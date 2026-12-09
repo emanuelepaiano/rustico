@@ -9,22 +9,10 @@
 //!   block input = mean over streams of `xn ⊙ σ(gate)`. The final mixer has no inject rows.
 //! - [`combine`] (after each block): stream `s` += `2σ(inject[s]) · block_out`.
 
+pub use rustico_backend::blocks::HcDims;
+use rustico_backend::blocks::HcMixViews;
+
 use super::{Matrix, WeightError, rms_norm, sigmoid, silu};
-
-#[derive(Clone, Copy, Debug)]
-pub struct HcDims {
-    pub n_embd: usize,
-    /// Number of streams.
-    pub count: usize,
-    pub low_rank: usize,
-    pub eps: f32,
-}
-
-impl HcDims {
-    pub fn width(&self) -> usize {
-        self.count * self.n_embd
-    }
-}
 
 /// One mixer: `blk.{il}.hc_attn_*`, `blk.{il}.hc_ffn_*` or the final `output_hc_*`.
 pub struct HcMixWeights<'a> {
@@ -37,30 +25,23 @@ pub struct HcMixWeights<'a> {
 impl<'a> HcMixWeights<'a> {
     /// `prefix` is e.g. `blk.0.hc_attn` (down rows fused with inject: `_down_inject`) or
     /// `output_hc` (plain `_down`).
+    /// Prepares the views (`rustico_model::qwen4exp::load_hc_mix` checks their shapes).
+    pub fn from_views(v: &HcMixViews<'a>) -> Result<Self, WeightError> {
+        Ok(Self {
+            norm: Matrix::from_view(&v.norm)?.to_f32()?,
+            down: Matrix::from_view(&v.down)?,
+            up: Matrix::from_view(&v.up)?,
+        })
+    }
+
+    /// The mixer `{prefix}_*`: with inject rows if the tensor has them (layer mixers).
     pub fn from_model(
         m: &'a rustico_gguf::GgufModel,
         prefix: &str,
         d: &HcDims,
     ) -> Result<Self, WeightError> {
-        let down = Matrix::from_model(m, &format!("{prefix}_down_inject.weight"))
-            .or_else(|_| Matrix::from_model(m, &format!("{prefix}_down.weight")))?;
-        let w = Self {
-            norm: Matrix::from_model(m, &format!("{prefix}_norm.weight"))?.to_f32()?,
-            down,
-            up: Matrix::from_model(m, &format!("{prefix}_up.weight"))?,
-        };
-        let ok = w.norm.len() == d.width()
-            && w.down.cols == d.width()
-            && (w.down.rows == d.low_rank || w.down.rows == d.low_rank + d.count)
-            && w.up.cols == d.low_rank
-            && w.up.rows == d.width();
-        if !ok {
-            return Err(WeightError::Shape {
-                name: format!("{prefix}_*"),
-                msg: format!("does not match {d:?}"),
-            });
-        }
-        Ok(w)
+        let inject = m.tensor(&format!("{prefix}_down_inject.weight")).is_some();
+        Self::from_views(&rustico_model::qwen4exp::load_hc_mix(m, prefix, d, inject)?)
     }
 
     pub fn has_inject(&self, d: &HcDims) -> bool {

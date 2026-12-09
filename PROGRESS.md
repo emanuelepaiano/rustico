@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M3: trait `Backend` + implementazione CPU (refactor di M2) |
+| Prossima voce | M3: trait `Backend` (buffer, stati, op di blocco) + `CpuBackend` (ADR-002, sotto-voce 2) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 83 test verdi + 17 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 84 test verdi + 17 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -37,6 +37,25 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M3: viste dei pesi e caricatori comuni (prima sotto-voce del trait `Backend`)
+- Disegno: `docs/adr/ADR-002-backend-trait.md` (viste dei pesi e dimensioni dei blocchi in
+  `rustico-backend`, nomi GGUF e forme in `rustico-model`, op a livello di blocco nel trait, grafo
+  di produzione in `rustico-model`). Voce M3 "Trait `Backend` + CPU" divisa in 3 sotto-voci.
+- Fatto (sotto-voce 1): `rustico_backend::QTensor` (vista zero-copy di un tensore GGUF, 1–3
+  dimensioni, `matrix(i)` per gli esperti) e `rustico_backend::blocks` (dimensioni `HcDims`,
+  `DeltaNetDims`, `QsaDims` con `Rope`, `MoeDims`, `EngramParams`, `MtpDims` e viste dei pesi per
+  blocco). `rustico_model::qwen4exp`: `Dims::from_config` (spostato dal riferimento), `load` /
+  `load_*` per nome con i controlli di forma (spostati dal riferimento), `ModelViews`. Il
+  riferimento CPU prende le viste (`from_views`; `from_model` resta come scorciatoia); `Rope` è il
+  tipo comune e il calcolo è nel trait `RopeExt` del riferimento.
+- File: `crates/rustico-backend/src/{lib,tensor,blocks}.rs`, `crates/rustico-model/src/qwen4exp.rs`,
+  `crates/rustico-cpu/src/reference/*.rs`, Cargo.toml dei tre crate, ADR-002.
+- Test: `scripts/check.sh` verde (84 test; nuovo test delle viste). Golden `golden_blocks` (9 test,
+  150 s) con **numeri identici** a prima del refactor (logit coseno 0.992476390, KL 1.50e-2, 16/40
+  layer entro 1e-6): nessun calcolo cambiato. `rustico run` funziona.
+- Prossimo passo: M3 sotto-voce 2 — trait `Backend` (buffer, stati, op di blocco) + `CpuBackend`
+  sopra il riferimento.
 
 ### 2026-12-09 — D-013 confermata, M2 chiusa
 - L'utente ha confermato GSQ-RCO-IQ3_XXS come quant di riferimento dopo la misura di qualità;

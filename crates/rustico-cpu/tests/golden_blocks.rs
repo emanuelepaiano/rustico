@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rustico_cpu::reference::{Matrix, Rope, rms_norm_groups, sigmoid, silu, swiglu_ffn};
+use rustico_cpu::reference::{Matrix, Rope, RopeExt, rms_norm_groups, sigmoid, silu, swiglu_ffn};
 use rustico_gguf::GgufModel;
 use rustico_model::ModelConfig;
 

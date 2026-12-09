@@ -10,17 +10,13 @@
 //!    combine. The resulting residual is `h` for the next draft step.
 //! 4. Its own final mixer (`nextn.hc_head_*`), then the shared `output` projection.
 
-use super::hc::{self, HcDims, HcMixWeights};
-use super::moe::{self, MoeDims, MoeWeights};
-use super::qsa::{self, QsaCache, QsaDims, QsaWeights};
-use super::{Matrix, WeightError, rms_norm};
+use super::hc::{self, HcMixWeights};
+use super::moe::{self, MoeWeights};
+use super::qsa::{self, QsaCache, QsaWeights};
+pub use rustico_backend::blocks::MtpDims;
+use rustico_backend::blocks::MtpViews;
 
-#[derive(Clone, Copy, Debug)]
-pub struct MtpDims {
-    pub hc: HcDims,
-    pub attn: QsaDims,
-    pub moe: MoeDims,
-}
+use super::{Matrix, WeightError, rms_norm};
 
 pub struct MtpWeights<'a> {
     pub tok_embd: Matrix<'a>,
@@ -39,39 +35,28 @@ pub struct MtpWeights<'a> {
 
 impl<'a> MtpWeights<'a> {
     /// The MTP block stored as layer `il` (`n_layer`, after the main layers).
+    /// Prepares the views (`rustico_model::qwen4exp::load_mtp` checks their shapes).
+    pub fn from_views(v: &MtpViews<'a>) -> Result<Self, WeightError> {
+        Ok(Self {
+            tok_embd: Matrix::from_view(&v.tok_embd)?,
+            enorm: Matrix::from_view(&v.enorm)?.to_f32()?,
+            hnorm: Matrix::from_view(&v.hnorm)?.to_f32()?,
+            eh_proj: Matrix::from_view(&v.eh_proj)?,
+            attn_mix: HcMixWeights::from_views(&v.attn_mix)?,
+            attn: QsaWeights::from_views(&v.attn)?,
+            ffn_mix: HcMixWeights::from_views(&v.ffn_mix)?,
+            ffn: MoeWeights::from_views(&v.ffn)?,
+            head_mix: HcMixWeights::from_views(&v.head_mix)?,
+            output: Matrix::from_view(&v.output)?,
+        })
+    }
+
     pub fn from_model(
         m: &'a rustico_gguf::GgufModel,
         il: usize,
         d: &MtpDims,
     ) -> Result<Self, WeightError> {
-        let t = |n: &str| Matrix::from_model(m, &format!("blk.{il}.nextn.{n}.weight"));
-        let w = Self {
-            tok_embd: Matrix::from_model(m, "token_embd.weight")?,
-            enorm: t("enorm")?.to_f32()?,
-            hnorm: t("hnorm")?.to_f32()?,
-            eh_proj: t("eh_proj")?,
-            attn_mix: HcMixWeights::from_model(m, &format!("blk.{il}.hc_attn"), &d.hc)?,
-            attn: QsaWeights::from_model(m, il, &d.attn)?,
-            ffn_mix: HcMixWeights::from_model(m, &format!("blk.{il}.hc_ffn"), &d.hc)?,
-            ffn: MoeWeights::from_model(m, il, &d.moe)?,
-            head_mix: HcMixWeights::from_model(m, &format!("blk.{il}.nextn.hc_head"), &d.hc)?,
-            output: Matrix::from_model(m, "output.weight")?,
-        };
-        let n = d.hc.n_embd;
-        let ok = w.tok_embd.cols == n
-            && w.enorm.len() == n
-            && w.hnorm.len() == d.hc.width()
-            && w.eh_proj.cols == 2 * n
-            && w.eh_proj.rows == n
-            && w.output.cols == n
-            && !w.head_mix.has_inject(&d.hc);
-        if !ok {
-            return Err(WeightError::Shape {
-                name: format!("blk.{il}.nextn.*"),
-                msg: format!("does not match {d:?}"),
-            });
-        }
-        Ok(w)
+        Self::from_views(&rustico_model::qwen4exp::load_mtp(m, il, d)?)
     }
 }
 

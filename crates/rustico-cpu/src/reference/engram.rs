@@ -15,37 +15,10 @@
 //!    channel), then SiLU.
 //! 5. `res_s += gated_s + conv_s`.
 
+pub use rustico_backend::blocks::EngramParams;
+use rustico_backend::blocks::EngramViews;
+
 use super::{Matrix, WeightError, rms_norm, sigmoid, silu};
-
-#[derive(Clone, Debug)]
-pub struct EngramParams {
-    pub n_embd: usize,
-    /// Hyper-connection streams.
-    pub count: usize,
-    pub eps: f32,
-    pub ngram_size: usize,
-    pub heads_per_ngram: usize,
-    /// Row width of the table.
-    pub head_dim: usize,
-    pub conv_kernel: usize,
-    pub eos: u32,
-    pub multipliers: Vec<u64>,
-    pub offsets: Vec<u32>,
-    pub vocab_sizes: Vec<u32>,
-}
-
-impl EngramParams {
-    pub fn n_heads(&self) -> usize {
-        (self.ngram_size - 1) * self.heads_per_ngram
-    }
-    pub fn width(&self) -> usize {
-        self.count * self.n_embd
-    }
-    /// Conv inputs kept per channel.
-    pub fn history(&self) -> usize {
-        (self.conv_kernel - 1) * self.ngram_size
-    }
-}
 
 pub struct EngramWeights<'a> {
     /// `[n_rows][head_dim]`, shared by all heads.
@@ -62,44 +35,27 @@ pub struct EngramWeights<'a> {
 }
 
 impl<'a> EngramWeights<'a> {
+    /// Prepares the views (`rustico_model::qwen4exp::load_engram` checks their shapes).
+    pub fn from_views(v: &EngramViews<'a>) -> Result<Self, WeightError> {
+        let vec = |t| Matrix::from_view(t)?.to_f32();
+        Ok(Self {
+            table: Matrix::from_view(&v.table)?,
+            key: Matrix::from_view(&v.key)?,
+            value: Matrix::from_view(&v.value)?,
+            norm_key: vec(&v.norm_key)?,
+            norm_query: vec(&v.norm_query)?,
+            norm_conv: vec(&v.norm_conv)?,
+            conv1d: vec(&v.conv1d)?,
+            conv1d_ty: v.conv1d.ty,
+        })
+    }
+
     pub fn from_model(
         m: &'a rustico_gguf::GgufModel,
         il: usize,
         p: &EngramParams,
     ) -> Result<Self, WeightError> {
-        let t = |n: &str| Matrix::from_model(m, &format!("blk.{il}.ple_{n}.weight"));
-        let w = Self {
-            table: Matrix::from_model(m, "per_layer_token_embd.weight")?,
-            key: t("key")?,
-            value: t("value")?,
-            norm_key: t("norm_key")?.to_f32()?,
-            norm_query: t("norm_query")?.to_f32()?,
-            norm_conv: t("norm_conv")?.to_f32()?,
-            conv1d: t("conv1d")?.to_f32()?,
-            conv1d_ty: t("conv1d")?.ty,
-        };
-        let emb = p.n_heads() * p.head_dim;
-        let rows_needed = (0..p.n_heads())
-            .map(|h| p.offsets[h] as usize + p.vocab_sizes[h] as usize)
-            .max()
-            .unwrap_or(0);
-        let ok = w.table.cols == p.head_dim
-            && w.table.rows >= rows_needed
-            && w.key.cols == emb
-            && w.key.rows == p.width()
-            && w.value.cols == emb
-            && w.value.rows == p.n_embd
-            && [&w.norm_key, &w.norm_query, &w.norm_conv]
-                .iter()
-                .all(|v| v.len() == p.width())
-            && w.conv1d.len() == p.width() * p.conv_kernel;
-        if !ok {
-            return Err(WeightError::Shape {
-                name: format!("blk.{il}.ple_*"),
-                msg: format!("does not match {p:?}"),
-            });
-        }
-        Ok(w)
+        Self::from_views(&rustico_model::qwen4exp::load_engram(m, il, p)?)
     }
 }
 

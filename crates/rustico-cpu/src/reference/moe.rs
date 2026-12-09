@@ -9,13 +9,10 @@
 //! 3. Each kept expert is a SwiGLU FFN; outputs are weighted and added in rank order.
 //! 4. Shared expert: a SwiGLU FFN scaled by `σ(w_s · x)`, added to the routed sum.
 
-use super::{Matrix, WeightError, sigmoid, swiglu_ffn};
+pub use rustico_backend::blocks::MoeDims;
+use rustico_backend::blocks::MoeViews;
 
-#[derive(Clone, Copy, Debug)]
-pub struct MoeDims {
-    pub n_expert: usize,
-    pub n_used: usize,
-}
+use super::{Matrix, WeightError, sigmoid, swiglu_ffn};
 
 /// Smallest normal f16: ggml's floor for the weight sum.
 const WEIGHT_SUM_MIN: f32 = 1.0 / 16384.0;
@@ -38,51 +35,34 @@ pub struct MoeWeights<'a> {
 }
 
 impl<'a> MoeWeights<'a> {
+    /// Prepares the views (`rustico_model::qwen4exp::load_moe` checks their shapes).
+    pub fn from_views(v: &MoeViews<'a>) -> Result<Self, WeightError> {
+        let shared = match &v.shared {
+            Some(s) => Some(SharedExpert {
+                up: Matrix::from_view(&s.up)?,
+                gate: Matrix::from_view(&s.gate)?,
+                down: Matrix::from_view(&s.down)?,
+                gate_inp: Matrix::from_view(&s.gate_inp)?,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            router: Matrix::from_view(&v.router)?,
+            up: Matrix::stack_from_view(&v.up)?,
+            gate: Matrix::stack_from_view(&v.gate)?,
+            down: Matrix::stack_from_view(&v.down)?,
+            shared,
+        })
+    }
+
     pub fn from_model(
         m: &'a rustico_gguf::GgufModel,
         il: usize,
         d: &MoeDims,
     ) -> Result<Self, WeightError> {
-        let name = |n: &str| format!("blk.{il}.{n}.weight");
-        let t = |n: &str| Matrix::from_model(m, &name(n));
-        let stack = |n: &str| Matrix::stack_from_model(m, &name(n));
-        let shared = match t("ffn_up_shexp") {
-            Ok(up) => Some(SharedExpert {
-                up,
-                gate: t("ffn_gate_shexp")?,
-                down: t("ffn_down_shexp")?,
-                gate_inp: t("ffn_gate_inp_shexp")?,
-            }),
-            Err(WeightError::Missing(_)) => None,
-            Err(e) => return Err(e),
-        };
-        let w = Self {
-            router: t("ffn_gate_inp")?,
-            up: stack("ffn_up_exps")?,
-            gate: stack("ffn_gate_exps")?,
-            down: stack("ffn_down_exps")?,
-            shared,
-        };
-        let n_embd = w.router.cols;
-        let ok = w.router.rows == d.n_expert
-            && [&w.up, &w.gate, &w.down]
-                .iter()
-                .all(|s| s.len() == d.n_expert)
-            && w.up[0].cols == n_embd
-            && w.gate[0].rows == w.up[0].rows
-            && w.down[0].cols == w.up[0].rows
-            && w.down[0].rows == n_embd
-            && d.n_used <= d.n_expert
-            && w.shared.as_ref().is_none_or(|s| {
-                s.up.cols == n_embd && s.down.rows == n_embd && s.gate_inp.rows == 1
-            });
-        if !ok {
-            return Err(WeightError::Shape {
-                name: format!("blk.{il}.ffn_*"),
-                msg: format!("does not match {d:?}"),
-            });
-        }
-        Ok(w)
+        let n_embd =
+            rustico_backend::QTensor::from_model(m, &format!("blk.{il}.ffn_gate_inp.weight"))?.cols;
+        Self::from_views(&rustico_model::qwen4exp::load_moe(m, il, d, n_embd)?)
     }
 }
 

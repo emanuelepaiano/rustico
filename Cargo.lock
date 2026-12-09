@@ -242,6 +242,10 @@ dependencies = [
 [[package]]
 name = "rustico-backend"
 version = "0.1.0"
+dependencies = [
+ "rustico-gguf",
+ "thiserror",
+]
 
 [[package]]
 name = "rustico-cli"
@@ -263,6 +267,7 @@ name = "rustico-cpu"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustico-backend",
  "rustico-engine",
  "rustico-gguf",
  "rustico-model",
@@ -299,6 +304,7 @@ version = "0.1.0"
 name = "rustico-model"
 version = "0.1.0"
 dependencies = [
+ "rustico-backend",
  "rustico-gguf",
  "thiserror",
 ]

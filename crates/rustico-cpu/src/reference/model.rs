@@ -9,101 +9,17 @@
 //!
 //! The MTP block after the main layers is in [`super::mtp`]; it reads the residual returned here.
 
-use rustico_model::{LayerKind, ModelConfig};
+use rustico_model::ModelConfig;
+use rustico_model::qwen4exp::{MixerViews, ModelViews};
 
-use super::deltanet::{self, DeltaNetDims, DeltaNetState, DeltaNetWeights};
-use super::engram::{self, EngramParams, EngramState, EngramWeights};
-use super::hc::{self, HcDims, HcMixWeights};
-use super::moe::{self, MoeDims, MoeWeights};
+use super::deltanet::{self, DeltaNetState, DeltaNetWeights};
+use super::engram::{self, EngramState, EngramWeights};
+use super::hc::{self, HcMixWeights};
+use super::moe::{self, MoeWeights};
 use super::qsa::{self, QsaCache, QsaDims, QsaWeights};
-use super::{Matrix, Rope, WeightError};
+use super::{Matrix, WeightError};
 
-/// Block dimensions of the main layers, derived from the model's metadata.
-#[derive(Clone, Debug)]
-pub struct Dims {
-    pub n_embd: usize,
-    pub n_vocab: usize,
-    pub hc: HcDims,
-    pub delta: DeltaNetDims,
-    /// Sparse attention; `kpool` is replaced by the layer's own compress ratio.
-    pub attn: QsaDims,
-    pub moe: MoeDims,
-    /// `(layer, params)`.
-    pub engram: Option<(usize, EngramParams)>,
-    pub layers: Vec<LayerKind>,
-}
-
-impl Dims {
-    pub fn from_config(c: &ModelConfig) -> Self {
-        let n_embd = c.n_embd as usize;
-        let hc = HcDims {
-            n_embd,
-            count: c.hyper_conn.count as usize,
-            low_rank: c.hyper_conn.low_rank as usize,
-            eps: c.rms_eps,
-        };
-        let engram = c.engram.as_ref().map(|e| {
-            (
-                e.layer as usize,
-                EngramParams {
-                    n_embd,
-                    count: hc.count,
-                    eps: c.rms_eps,
-                    ngram_size: e.ngram_size as usize,
-                    heads_per_ngram: e.heads_per_ngram as usize,
-                    head_dim: e.head_dim as usize,
-                    conv_kernel: e.conv_kernel as usize,
-                    eos: e.eos_token_id,
-                    multipliers: e.layer_multipliers.clone(),
-                    offsets: e.head_offsets.clone(),
-                    vocab_sizes: e.head_vocab_sizes.clone(),
-                },
-            )
-        });
-        Self {
-            n_embd,
-            n_vocab: c.n_vocab as usize,
-            hc,
-            delta: DeltaNetDims {
-                n_k_heads: c.ssm.group_count as usize,
-                n_v_heads: c.ssm.time_step_rank as usize,
-                head_dim: c.ssm.state_size as usize,
-                conv_kernel: c.ssm.conv_kernel as usize,
-                eps: c.rms_eps,
-            },
-            attn: QsaDims {
-                n_head: c.n_head as usize,
-                n_head_kv: c.n_head_kv as usize,
-                head_dim: c.head_dim_k as usize,
-                eps: c.rms_eps,
-                rope: Rope {
-                    n_dims: c.rope.n_dims as usize,
-                    freq_base: c.rope.freq_base,
-                    sections: c.rope.sections,
-                    interleaved: true,
-                },
-                idx_n_head: c.indexer.n_head as usize,
-                idx_head_dim: c.indexer.head_dim as usize,
-                kpool: c.indexer.kpool as usize,
-                top_k: c.indexer.top_k as usize,
-            },
-            moe: MoeDims {
-                n_expert: c.moe.n_expert as usize,
-                n_used: c.moe.n_expert_used as usize,
-            },
-            engram,
-            layers: c.layers[..c.n_layer() as usize].to_vec(),
-        }
-    }
-
-    /// Sparse-attention dimensions of a layer with this compress ratio.
-    pub fn attn_with(&self, compress_ratio: u32) -> QsaDims {
-        QsaDims {
-            kpool: compress_ratio as usize,
-            ..self.attn
-        }
-    }
-}
+pub use rustico_model::qwen4exp::Dims;
 
 pub enum Mixer<'a> {
     Recurrent(DeltaNetWeights<'a>),
@@ -144,49 +60,36 @@ impl<'a> Model<'a> {
         m: &'a rustico_gguf::GgufModel,
         c: &ModelConfig,
     ) -> Result<Self, WeightError> {
-        let dims = Dims::from_config(c);
-        let mut layers = Vec::with_capacity(dims.layers.len());
-        for (il, kind) in dims.layers.iter().enumerate() {
-            let mixer = match *kind {
-                LayerKind::Recurrent => {
-                    Mixer::Recurrent(DeltaNetWeights::from_model(m, il, &dims.delta)?)
-                }
-                LayerKind::SparseAttention { compress_ratio } => {
-                    let d = dims.attn_with(compress_ratio);
-                    Mixer::Sparse(d, Box::new(QsaWeights::from_model(m, il, &d)?))
-                }
+        Self::from_views(&rustico_model::qwen4exp::load(m, c)?)
+    }
+
+    /// Prepares the views (`rustico_model::qwen4exp::load` checks their shapes).
+    pub fn from_views(v: &ModelViews<'a>) -> Result<Self, WeightError> {
+        let mut layers = Vec::with_capacity(v.layers.len());
+        for l in &v.layers {
+            let mixer = match &l.mixer {
+                MixerViews::Recurrent(w) => Mixer::Recurrent(DeltaNetWeights::from_views(w)?),
+                MixerViews::Sparse(d, w) => Mixer::Sparse(*d, Box::new(QsaWeights::from_views(w)?)),
             };
             layers.push(Layer {
-                attn_mix: HcMixWeights::from_model(m, &format!("blk.{il}.hc_attn"), &dims.hc)?,
+                attn_mix: HcMixWeights::from_views(&l.attn_mix)?,
                 mixer,
-                ffn_mix: HcMixWeights::from_model(m, &format!("blk.{il}.hc_ffn"), &dims.hc)?,
-                ffn: MoeWeights::from_model(m, il, &dims.moe)?,
+                ffn_mix: HcMixWeights::from_views(&l.ffn_mix)?,
+                ffn: MoeWeights::from_views(&l.ffn)?,
             });
         }
-        let engram = match &dims.engram {
-            Some((il, p)) => Some(EngramWeights::from_model(m, *il, p)?),
-            None => None,
-        };
-        let model = Self {
-            tok_embd: Matrix::from_model(m, "token_embd.weight")?,
+        Ok(Self {
+            dims: v.dims.clone(),
+            tok_embd: Matrix::from_view(&v.tok_embd)?,
             layers,
-            engram,
-            head_mix: HcMixWeights::from_model(m, "output_hc", &dims.hc)?,
-            output: Matrix::from_model(m, "output.weight")?,
-            dims,
-        };
-        let d = &model.dims;
-        if model.tok_embd.cols != d.n_embd
-            || model.output.cols != d.n_embd
-            || model.output.rows != d.n_vocab
-            || model.head_mix.has_inject(&d.hc)
-        {
-            return Err(WeightError::Shape {
-                name: "token_embd/output/output_hc".into(),
-                msg: format!("does not match n_embd {} n_vocab {}", d.n_embd, d.n_vocab),
-            });
-        }
-        Ok(model)
+            engram: v
+                .engram
+                .as_ref()
+                .map(EngramWeights::from_views)
+                .transpose()?,
+            head_mix: HcMixWeights::from_views(&v.head_mix)?,
+            output: Matrix::from_view(&v.output)?,
+        })
     }
 
     pub fn new_state(&self) -> State {

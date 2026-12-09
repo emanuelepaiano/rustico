@@ -14,31 +14,10 @@
 //! The state matrix is stored like ggml (`m[j·S_v + i] = S[i][j]`) so it can be compared and,
 //! later, exchanged with the optimized kernels as is.
 
+pub use rustico_backend::blocks::DeltaNetDims;
+use rustico_backend::blocks::DeltaNetViews;
+
 use super::{Matrix, WeightError, rms_norm, sigmoid, silu};
-
-/// Shapes, all from `ModelConfig` (`ssm.*`).
-#[derive(Clone, Copy, Debug)]
-pub struct DeltaNetDims {
-    pub n_k_heads: usize,
-    pub n_v_heads: usize,
-    /// Head size of q, k and v (`ssm.state_size`).
-    pub head_dim: usize,
-    pub conv_kernel: usize,
-    pub eps: f32,
-}
-
-impl DeltaNetDims {
-    pub fn qk_dim(&self) -> usize {
-        self.n_k_heads * self.head_dim
-    }
-    pub fn v_dim(&self) -> usize {
-        self.n_v_heads * self.head_dim
-    }
-    /// Channels of the convolution: q, k and v.
-    pub fn conv_channels(&self) -> usize {
-        2 * self.qk_dim() + self.v_dim()
-    }
-}
 
 /// Recurrent state of one layer for one sequence.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,48 +55,25 @@ pub struct DeltaNetWeights<'a> {
 
 impl<'a> DeltaNetWeights<'a> {
     /// Weights of layer `il` (`blk.{il}.attn_qkv_gate`, `ssm_*`).
+    /// Prepares the views (`rustico_model::qwen4exp::load_deltanet` checks their shapes).
+    pub fn from_views(v: &DeltaNetViews<'a>) -> Result<Self, WeightError> {
+        Ok(Self {
+            qkvz: Matrix::from_view(&v.qkvz)?,
+            beta_alpha: Matrix::from_view(&v.beta_alpha)?,
+            conv1d: Matrix::from_view(&v.conv1d)?.to_f32()?,
+            dt_bias: Matrix::from_view(&v.dt_bias)?.to_f32()?,
+            a: Matrix::from_view(&v.a)?.to_f32()?,
+            norm: Matrix::from_view(&v.norm)?.to_f32()?,
+            out: Matrix::from_view(&v.out)?,
+        })
+    }
+
     pub fn from_model(
         m: &'a rustico_gguf::GgufModel,
         il: usize,
         d: &DeltaNetDims,
     ) -> Result<Self, WeightError> {
-        let t = |n: &str| Matrix::from_model(m, &format!("blk.{il}.{n}"));
-        let v = |n: &str| t(n)?.to_f32();
-        let w = Self {
-            qkvz: t("attn_qkv_gate.weight")?,
-            beta_alpha: t("ssm_beta_alpha.weight")?,
-            conv1d: v("ssm_conv1d.weight")?,
-            dt_bias: v("ssm_dt.bias")?,
-            a: v("ssm_a")?,
-            norm: v("ssm_norm.weight")?,
-            out: t("ssm_out.weight")?,
-        };
-        let shape = |name: &str, ok: bool| {
-            if ok {
-                Ok(())
-            } else {
-                Err(WeightError::Shape {
-                    name: format!("blk.{il}.{name}"),
-                    msg: format!("does not match {d:?}"),
-                })
-            }
-        };
-        shape(
-            "attn_qkv_gate",
-            w.qkvz.rows == d.conv_channels() + d.v_dim(),
-        )?;
-        shape("ssm_beta_alpha", w.beta_alpha.rows == 2 * d.n_v_heads)?;
-        shape(
-            "ssm_conv1d",
-            w.conv1d.len() == d.conv_channels() * d.conv_kernel,
-        )?;
-        shape(
-            "ssm_dt",
-            w.dt_bias.len() == d.n_v_heads && w.a.len() == d.n_v_heads,
-        )?;
-        shape("ssm_norm", w.norm.len() == d.head_dim)?;
-        shape("ssm_out", w.out.cols == d.v_dim())?;
-        Ok(w)
+        Self::from_views(&rustico_model::qwen4exp::load_deltanet(m, il, d)?)
     }
 }
 

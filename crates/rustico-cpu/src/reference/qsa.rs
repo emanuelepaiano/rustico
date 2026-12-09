@@ -18,31 +18,10 @@
 //! Ties in the block scores (all heads ≤ 0 give exactly 0) are broken by the lower block index;
 //! ggml uses `std::partial_sort`, which leaves ties unspecified.
 
-use super::{Matrix, Rope, WeightError, rms_norm, rms_norm_groups, sigmoid};
+pub use rustico_backend::blocks::QsaDims;
+use rustico_backend::blocks::QsaViews;
 
-#[derive(Clone, Copy, Debug)]
-pub struct QsaDims {
-    pub n_head: usize,
-    pub n_head_kv: usize,
-    pub head_dim: usize,
-    pub eps: f32,
-    pub rope: Rope,
-    pub idx_n_head: usize,
-    pub idx_head_dim: usize,
-    /// Positions per pooled block (`compress_ratio`).
-    pub kpool: usize,
-    /// Positions selected per query, in blocks of `kpool`.
-    pub top_k: usize,
-}
-
-impl QsaDims {
-    pub fn kv_dim(&self) -> usize {
-        self.n_head_kv * self.head_dim
-    }
-    pub fn q_dim(&self) -> usize {
-        self.n_head * self.head_dim
-    }
-}
+use super::{Matrix, RopeExt, WeightError, rms_norm, rms_norm_groups, sigmoid};
 
 pub struct QsaWeights<'a> {
     /// `[n_embd] → [n_head · 2 · head_dim]`: per head, query then gate.
@@ -59,42 +38,29 @@ pub struct QsaWeights<'a> {
 }
 
 impl<'a> QsaWeights<'a> {
+    /// Prepares the views (`rustico_model::qwen4exp::load_qsa` checks their shapes).
+    pub fn from_views(v: &QsaViews<'a>) -> Result<Self, WeightError> {
+        let vec = |t| Matrix::from_view(t)?.to_f32();
+        Ok(Self {
+            q: Matrix::from_view(&v.q)?,
+            k: Matrix::from_view(&v.k)?,
+            v: Matrix::from_view(&v.v)?,
+            q_norm: vec(&v.q_norm)?,
+            k_norm: vec(&v.k_norm)?,
+            o: Matrix::from_view(&v.o)?,
+            idx_q: Matrix::from_view(&v.idx_q)?,
+            idx_k: Matrix::from_view(&v.idx_k)?,
+            idx_q_norm: vec(&v.idx_q_norm)?,
+            idx_k_norm: vec(&v.idx_k_norm)?,
+        })
+    }
+
     pub fn from_model(
         m: &'a rustico_gguf::GgufModel,
         il: usize,
         d: &QsaDims,
     ) -> Result<Self, WeightError> {
-        let t = |n: &str| Matrix::from_model(m, &format!("blk.{il}.{n}"));
-        let v = |n: &str| t(n)?.to_f32();
-        let w = Self {
-            q: t("attn_q.weight")?,
-            k: t("attn_k.weight")?,
-            v: t("attn_v.weight")?,
-            q_norm: v("attn_q_norm.weight")?,
-            k_norm: v("attn_k_norm.weight")?,
-            o: t("attn_output.weight")?,
-            idx_q: t("indexer.q_proj.weight")?,
-            idx_k: t("indexer.k_proj.weight")?,
-            idx_q_norm: v("indexer.q_norm.weight")?,
-            idx_k_norm: v("indexer.k_norm.weight")?,
-        };
-        let ok = w.q.rows == 2 * d.q_dim()
-            && w.k.rows == d.kv_dim()
-            && w.v.rows == d.kv_dim()
-            && w.q_norm.len() == d.head_dim
-            && w.k_norm.len() == d.head_dim
-            && w.o.cols == d.q_dim()
-            && w.idx_q.rows == d.idx_n_head * d.idx_head_dim
-            && w.idx_k.rows == d.idx_head_dim
-            && w.idx_q_norm.len() == d.idx_head_dim
-            && w.idx_k_norm.len() == d.idx_head_dim;
-        if !ok {
-            return Err(WeightError::Shape {
-                name: format!("blk.{il}.attn_*/indexer.*"),
-                msg: format!("does not match {d:?}"),
-            });
-        }
-        Ok(w)
+        Self::from_views(&rustico_model::qwen4exp::load_qsa(m, il, d)?)
     }
 }
 
@@ -280,6 +246,7 @@ pub fn forward_token(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Rope;
     use super::*;
 
     fn dims() -> QsaDims {

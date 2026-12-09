@@ -64,22 +64,20 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-/// Rotary embedding parameters (`ggml_rope_multi` with no YaRN scaling).
-#[derive(Clone, Copy, Debug)]
-pub struct Rope {
-    /// Rotated dimensions at the start of each head (the rest pass through).
-    pub n_dims: usize,
-    pub freq_base: f32,
-    /// Multimodal sections (t, h, w, e) in rotation pairs; all zero means plain NeoX RoPE.
-    pub sections: [u32; 4],
-    /// Interleaved M-RoPE (Qwen3-VL style) instead of contiguous sections.
-    pub interleaved: bool,
-}
+pub use rustico_backend::blocks::Rope;
+use rustico_backend::{QTensor, ViewError};
 
-impl Rope {
+/// The rotary embedding computed as ggml does.
+pub trait RopeExt {
     /// cos/sin for each rotation pair of a token at positions `pos` (t, h, w, e); for text all
     /// four are the token index. Mirrors `ggml_mrope_cache_init` / `ggml_rope_cache_init`.
-    pub fn cache(&self, pos: [i32; 4], out: &mut Vec<(f32, f32)>) {
+    fn cache(&self, pos: [i32; 4], out: &mut Vec<(f32, f32)>);
+    /// Rotates every head of `x` (`n_head × head_dim`, NeoX pairing: i with i + n_dims/2).
+    fn apply(&self, x: &mut [f32], head_dim: usize, cache: &[(f32, f32)]);
+}
+
+impl RopeExt for Rope {
+    fn cache(&self, pos: [i32; 4], out: &mut Vec<(f32, f32)>) {
         out.clear();
         let theta_scale = self.freq_base.powf(-2.0 / self.n_dims as f32);
         let s = self.sections.map(|v| v as usize);
@@ -115,8 +113,7 @@ impl Rope {
         }
     }
 
-    /// Rotates every head of `x` (`n_head × head_dim`, NeoX pairing: i with i + n_dims/2).
-    pub fn apply(&self, x: &mut [f32], head_dim: usize, cache: &[(f32, f32)]) {
+    fn apply(&self, x: &mut [f32], head_dim: usize, cache: &[(f32, f32)]) {
         let half = self.n_dims / 2;
         assert_eq!(cache.len(), half);
         assert!(self.n_dims <= head_dim && x.len() % head_dim == 0);
@@ -150,6 +147,15 @@ pub enum WeightError {
     Quant(#[from] QuantError),
 }
 
+impl From<ViewError> for WeightError {
+    fn from(e: ViewError) -> Self {
+        match e {
+            ViewError::Missing(n) => Self::Missing(n),
+            ViewError::Shape { name, msg } => Self::Shape { name, msg },
+        }
+    }
+}
+
 impl<'a> Matrix<'a> {
     pub fn new(
         ty: GgmlType,
@@ -176,6 +182,28 @@ impl<'a> Matrix<'a> {
             data,
             row_bytes,
         })
+    }
+
+    /// A 1-D or 2-D view (1-D tensors are one row).
+    pub fn from_view(v: &QTensor<'a>) -> Result<Self, WeightError> {
+        if v.n != 1 {
+            return Err(WeightError::Shape {
+                name: v.name.into(),
+                msg: format!("expected 1 or 2 dims, got {} matrices", v.n),
+            });
+        }
+        Ok(Self {
+            ty: v.ty,
+            cols: v.cols,
+            rows: v.rows,
+            data: v.data(),
+            row_bytes: v.row_bytes(),
+        })
+    }
+
+    /// The matrices of a 3-D view (e.g. the routed experts).
+    pub fn stack_from_view(v: &QTensor<'a>) -> Result<Vec<Self>, WeightError> {
+        (0..v.n).map(|i| Self::from_view(&v.matrix(i))).collect()
     }
 
     /// The tensor `name` of `model`; 1-D tensors are one row.

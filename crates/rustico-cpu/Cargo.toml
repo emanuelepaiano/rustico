@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 libc = "0.2"
+rustico-backend = { path = "../rustico-backend" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-model = { path = "../rustico-model" }
 rustico-quant = { path = "../rustico-quant" }
