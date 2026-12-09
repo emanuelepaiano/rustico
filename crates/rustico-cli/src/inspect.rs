@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rustico_gguf::{GgmlType, GgufFile, GgufModel, TensorInfo, Value};
 use rustico_model::{LayerKind, ModelConfig};
+use rustico_moe::plan::{PlanOptions, parse_size, role};
 
 pub struct Options {
     pub max_array: usize,
@@ -272,33 +273,6 @@ pub fn config(path: &Path, extra: &[std::path::PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Coarse placement-oriented classification of a tensor by name.
-fn role(name: &str) -> &'static str {
-    let n = name.rsplit_once("blk.").map_or(name, |(_, rest)| rest);
-    if n.contains("_exps") {
-        "routed experts"
-    } else if n.contains("_shexp") {
-        "shared expert"
-    } else if n.contains("ffn_gate_inp") {
-        "router"
-    } else if name.starts_with("token_embd") {
-        "token embedding"
-    } else if name.starts_with("output") && !name.starts_with("output_norm") {
-        "lm head"
-    } else if name.starts_with("per_layer_token_embd") || n.contains(".ple_") {
-        // Engram n-gram embedding: llama.cpp calls it "ple" (per-layer embedding).
-        "engram"
-    } else if n.contains("norm") {
-        "norms"
-    } else if n.contains("attn") || n.contains("ssm") || n.contains("idx") || n.contains("indexer")
-    {
-        "attention / linear attention"
-    } else {
-        "other"
-    }
-}
-
-/// `blk.12.attn_q.weight` -> (`blk.*.attn_q.weight`, Some(12)).
 fn collapse(name: &str) -> (String, Option<u64>) {
     let mut parts: Vec<&str> = name.split('.').collect();
     if parts.len() > 2
@@ -358,6 +332,46 @@ fn clip(s: &str, max: usize) -> String {
 
 fn md_cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', "⏎").replace('\r', "")
+}
+
+/// Options of the memory plan (`--vram-budget` and friends).
+pub struct PlanArgs {
+    pub vram_budget: String,
+    pub ctx: usize,
+    pub expert_cache: Option<String>,
+    pub cache_type_k: String,
+    pub cache_type_v: String,
+    pub batch: usize,
+    pub seqs: usize,
+    pub mtp: bool,
+}
+
+fn cache_type(s: &str) -> Result<GgmlType> {
+    let t = match s.to_ascii_lowercase().as_str() {
+        "f32" => GgmlType::F32,
+        "f16" => GgmlType::F16,
+        "q8_0" => GgmlType::Q8_0,
+        "q4_0" => GgmlType::Q4_0,
+        _ => anyhow::bail!("cache type {s:?}: expected f32, f16, q8_0 or q4_0"),
+    };
+    Ok(t)
+}
+
+/// Prints the memory placement plan (APP.md §5.1) for `path` (all splits).
+pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
+    let m = GgufModel::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let cfg = ModelConfig::from_header(m.header())?;
+    let dims = rustico_model::qwen4exp::Dims::from_config(&cfg);
+    let mut o = PlanOptions::new(parse_size(&a.vram_budget)?, a.ctx);
+    o.expert_cache = a.expert_cache.as_deref().map(parse_size).transpose()?;
+    o.cache_k = cache_type(&a.cache_type_k)?;
+    o.cache_v = cache_type(&a.cache_type_v)?;
+    o.max_batch = a.batch;
+    o.n_seq = a.seqs;
+    o.mtp = a.mtp;
+    let p = rustico_moe::plan(m.tensors(), &dims, &o)?;
+    print!("{}", p.to_markdown());
+    Ok(())
 }
 
 #[cfg(test)]

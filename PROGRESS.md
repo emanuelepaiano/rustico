@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M4 — MoE offloading ibrido** (M3 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M4: planner di placement (residenti / cache esperti / KV sotto `--vram-budget`) |
+| Prossima voce | M4: arena unica per i pesi residenti in VRAM + caricamento secondo il piano |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 105 test verdi (19 su GPU) + 19 golden sul modello reale (1 su GPU); `scripts/check.sh` ok |
+| Test | 108 test verdi (19 su GPU) + 20 golden sul modello reale (2 su GPU); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -17,7 +17,7 @@
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
 | M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
-| M4 MoE offload | — |
+| M4 MoE offload | 🔄 planner di placement fatto (validato sulla VRAM misurata) |
 | M5 Engine, API, long ctx | — |
 | M6 Cache RAM/disco | — |
 | M7 Speculative (n-gram, MTP) | — |
@@ -37,6 +37,42 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M4: planner di placement (`--vram-budget`)
+- Fatto: `rustico_moe::plan` (primo contenuto del crate `rustico-moe`).
+  - Dai tensori del GGUF e dalle `Dims` decide cosa va in VRAM (pesi letti a ogni token, KV +
+    chiavi indexer, stati DeltaNet/Engram, attivazioni, tile SGEMM, riserva per il contesto CUDA),
+    in RAM (esperti routed, token embedding) e su disco (tabella Engram). Il blocco MTP si carica
+    solo con `--mtp`. La cache esperti prende il resto del budget, con un tetto opzionale
+    `--expert-cache`.
+  - Errori espliciti se il budget non basta, con le parti più grandi.
+  - Le stime seguono i buffer che `CudaBackend` alloca davvero, arrotondati come il pool, più il
+    10% di riserva per il riuso dei blocchi.
+  - `role()` dei tensori spostato dalla CLI al planner.
+  - CLI: `rustico inspect --model … --vram-budget 5.8G --ctx 65536 [--cache-type-k/v q8_0]
+    [--expert-cache 2G] [--batch 512] [--seqs 1] [--mtp]`.
+- Fatto: `CudaBackend` tiene solo le chiavi grezze dell'indexer del blocco incompleto (≤ kpool
+  righe) invece di una per posizione: −320 MiB a 64k. I test della sparse attention restano a 2e-7
+  dal riferimento; golden GPU invariato (1.5e-6).
+- File:
+  - `crates/rustico-moe/{Cargo.toml,src/lib.rs,src/plan.rs}`;
+  - `crates/rustico-cli/{Cargo.toml,src/main.rs,src/inspect.rs}`;
+  - `crates/rustico-cuda/src/backend.rs`, `crates/rustico-cuda/tests/golden_gpu.rs`
+    (`plan_matches_measured_vram`);
+  - `docs/bench/2026-12-09-memory-plan.md`.
+- Test:
+  - 3 unit test del planner (posizioni, KV, stati, MTP, errori di budget, tetto della cache,
+    troncamento, parsing delle taglie);
+  - golden GPU `plan_matches_measured_vram`: pesi 2470.2 MiB misurati / 2470.1 previsti, picco
+    dinamico 58.8 misurato / 64.6 previsto (prima dell'arrotondamento per buffer: −4 e −49 MiB di
+    sottostima);
+  - tutti i golden GPU verdi.
+- Piano sul modello intero (5.8 GiB, 64k, KV q8_0 come proiezione): 3967 MiB senza cache, cache
+  esperti 1862 MiB (~1650 esperti, 16% dei byte degli esperti). L'arrotondamento a 2 MiB dei pesi
+  residenti costa ~0.5 GiB.
+- Prossimo passo: arena unica per i pesi residenti (la cache sale a ~2.3 GiB) e caricamento del
+  grafo secondo il piano (token embedding in RAM, esperti fuori dalla VRAM, KV pre-allocata a
+  `ctx` invece della crescita per raddoppio).
 
 ### 2026-12-09 — M3: matvec/matmul quantizzati, kernel dei blocchi, `CudaBackend`, modello full-GPU (M3 chiusa)
 - Fatto: tutte le voci rimaste di M3 ("finisci tutto M3").
@@ -837,6 +873,14 @@
   e dequantizzate sull'host dall'mmap e caricate per batch (n × 64 × 128 f32). È coerente con la
   voce M4 "Engram su disco", che ci metterà davanti una cache LRU in RAM.
 
+- **D-024 (2026-12-09)** — Il piano di memoria (`rustico_moe::plan`) stima la VRAM a partire dai
+  buffer che il backend CUDA alloca davvero, arrotondati come il pool, più il 10% di riserva. È
+  validato da un golden che misura il pool, così non diverge dal codice. Riserva fissa di 650 MiB
+  per il contesto CUDA e il margine (`docs/budget-decode.md`). La KV di default è f32, l'unico tipo
+  che il backend memorizza oggi; q8_0/q4_0 nel piano sono una proiezione dichiarata nell'output.
+  Il token embedding va in RAM: si legge una riga per token, e 970 MB di VRAM valgono ~860 esperti
+  in cache.
+
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
@@ -854,4 +898,8 @@
   layer (router, score dei blocchi), scratch presi dal pool e piccoli `Vec` host per op (nessuna
   allocazione driver una volta a regime, ma non è ancora "zero allocazioni" come chiede AGENTS §4),
   ~10 lanci per blocco. Da chiudere in M4 con mmvq, workspace pre-allocati e CUDA graphs.
+- [ ] I pesi residenti in VRAM passano dal pool tensore per tensore e sono arrotondati a 2 MiB:
+  ~0.5 GiB persi sul modello intero (`docs/bench/2026-12-09-memory-plan.md`). Prossima voce M4:
+  arena unica. Il backend CUDA inoltre fa crescere la KV per raddoppio (fino a 2× il necessario):
+  va pre-allocata a `ctx` secondo il piano.
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.

@@ -269,3 +269,66 @@ fn bench_block_ops_gpu() {
         });
     }
 }
+
+/// The memory plan of the truncated model against the pool: the weights uploaded at load and
+/// the dynamic peak (KV, states, workspace, op scratch) of the same run as the golden.
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a GPU"]
+fn plan_matches_measured_vram() {
+    use rustico_moe::PlanOptions;
+    let _g = gpu_lock();
+    if Device::count() == 0 {
+        return;
+    }
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let v = truncated(&m, &cfg);
+    let gpu = Model::new(CudaBackend::new(0, 5 << 30).unwrap(), &v).unwrap();
+    let loaded = gpu.backend().pool_stats().in_use as u64;
+    let prompt: Vec<u32> = (0..48u32).map(|i| 1000 + i * 31).collect();
+    run(&gpu, &prompt, &[3, 3, 2, 40], 4);
+    let peak = gpu.backend().pool_stats().peak_in_use as u64;
+
+    // Same shape as the run: batches up to 40 with every logit; the KV cache has grown to its
+    // first capacity, 256 positions.
+    let mut o = PlanOptions::new(5 << 30, 256);
+    o.layers = Some(LAYERS);
+    o.max_batch = 40;
+    o.logit_rows = 40;
+    let d = qwen4exp::Dims::from_config(&cfg);
+    let p = rustico_moe::plan(m.tensors(), &d, &o).unwrap();
+    let mib = |b: u64| b as f64 / (1 << 20) as f64;
+    let dyn_pred = p.dynamic.total() - p.dynamic.gemm_tile;
+    // This test uploads every weight it uses: the VRAM weights of the plan plus the routed experts
+    // and the token embedding (which the plan keeps in RAM).
+    let weights_meas = loaded - p.dynamic.gemm_tile;
+    let in_ram = |w: &str| p.lines.iter().find(|l| l.what == w).map_or(0, |l| l.bytes);
+    let weights_pred = p.bytes_in(rustico_moe::Place::Vram) - p.dynamic.total() - o.reserve
+        + in_ram("routed experts")
+        + in_ram("token embedding");
+    let dyn_meas = peak - loaded;
+    eprintln!(
+        "loaded {:.1} MiB (tile {:.0}); dynamic peak {:.1} MiB measured, {:.1} predicted \
+         (kv {:.1}, states {:.1}, workspace {:.1}, op scratch {:.1})",
+        mib(loaded),
+        mib(p.dynamic.gemm_tile),
+        mib(dyn_meas),
+        mib(dyn_pred),
+        mib(p.dynamic.kv),
+        mib(p.dynamic.states),
+        mib(p.dynamic.workspace),
+        mib(p.dynamic.op_scratch)
+    );
+    eprintln!(
+        "weights {:.1} MiB measured, {:.1} MiB predicted",
+        mib(weights_meas),
+        mib(weights_pred)
+    );
+    let werr = (weights_meas as f64 - weights_pred as f64).abs() / weights_pred as f64;
+    assert!(werr <= 0.02, "weights: {:.1}% off", werr * 100.0);
+    assert!(dyn_pred >= dyn_meas, "plan underestimates the dynamic VRAM");
+    assert!(
+        dyn_pred as f64 <= 1.5 * dyn_meas as f64,
+        "plan overestimates the dynamic VRAM by more than 50%"
+    );
+}

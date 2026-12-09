@@ -258,6 +258,7 @@ dependencies = [
  "rustico-engine",
  "rustico-gguf",
  "rustico-model",
+ "rustico-moe",
  "rustico-tokenizer",
  "serde_json",
 ]
@@ -285,6 +286,7 @@ dependencies = [
  "rustico-cpu",
  "rustico-gguf",
  "rustico-model",
+ "rustico-moe",
  "rustico-quant",
  "thiserror",
 ]
@@ -317,6 +319,12 @@ dependencies = [
 [[package]]
 name = "rustico-moe"
 version = "0.1.0"
+dependencies = [
+ "rustico-backend",
+ "rustico-gguf",
+ "rustico-model",
+ "thiserror",
+]
 
 [[package]]
 name = "rustico-quant"

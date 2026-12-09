@@ -89,6 +89,30 @@ enum Cmd {
         /// Print the raw `tokenizer.chat_template` and exit.
         #[arg(long)]
         chat_template: bool,
+        /// Print the memory placement plan for this VRAM budget (e.g. 5.5G) instead.
+        #[arg(long, value_name = "SIZE")]
+        vram_budget: Option<String>,
+        /// Context length of the plan.
+        #[arg(long, default_value_t = 65536)]
+        ctx: usize,
+        /// Cap of the VRAM expert cache (default: all that is left).
+        #[arg(long, value_name = "SIZE")]
+        expert_cache: Option<String>,
+        /// K cache type of the plan: f32, f16, q8_0, q4_0.
+        #[arg(long, default_value = "f32")]
+        cache_type_k: String,
+        /// V cache type of the plan.
+        #[arg(long, default_value = "f32")]
+        cache_type_v: String,
+        /// Largest batch (prefill chunk) of the plan.
+        #[arg(long, default_value_t = 512)]
+        batch: usize,
+        /// Sequences kept at once.
+        #[arg(long, default_value_t = 1)]
+        seqs: usize,
+        /// Load the MTP block (speculative decoding).
+        #[arg(long)]
+        mtp: bool,
     },
 }
 
@@ -143,6 +167,30 @@ fn main() -> Result<()> {
             splits,
             ..
         } => inspect::config(&model, &splits),
+        Cmd::Inspect {
+            model,
+            vram_budget: Some(vram_budget),
+            ctx,
+            expert_cache,
+            cache_type_k,
+            cache_type_v,
+            batch,
+            seqs,
+            mtp,
+            ..
+        } => inspect::plan(
+            &model,
+            &inspect::PlanArgs {
+                vram_budget,
+                ctx,
+                expert_cache,
+                cache_type_k,
+                cache_type_v,
+                batch,
+                seqs,
+                mtp,
+            },
+        ),
         Cmd::Inspect {
             model,
             max_array,

@@ -18,3 +18,4 @@ thiserror.workspace = true
 [dev-dependencies]
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-model = { path = "../rustico-model" }
+rustico-moe = { path = "../rustico-moe" }

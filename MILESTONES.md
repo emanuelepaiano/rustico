@@ -94,7 +94,8 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 **Uscita:** modello piccolo full-GPU corretto; kernel testati; nessun tipo CUDA fuori dal crate.
 
 ## M4 — MoE offloading ibrido (CPU RAM + VRAM)
-- [ ] Planner di placement: dato `--vram-budget`, decide residenti, cache esperti, KV
+- [x] Planner di placement: dato `--vram-budget`, decide residenti, cache esperti, KV — `rustico_moe::plan`, `rustico inspect --vram-budget … --ctx …`; validato sulla VRAM misurata (pesi esatti, dinamico +10%) `docs/bench/2026-12-09-memory-plan.md`
+- [ ] Arena unica per i pesi residenti in VRAM (oggi ogni tensore è arrotondato a 2 MiB dal pool: ~0.5 GiB persi sul modello intero) e caricamento del grafo secondo il piano (token embedding in RAM, esperti fuori dalla VRAM)
 - [ ] Esperti in RAM (mmap) + staging pinned; opzione `mlock`
 - [ ] Kernel CPU ottimizzati: matvec quantizzato AVX2 sui blocchi GGUF con prefetch software, thread pool pinnato; obiettivo ≥ 80% della banda RAM misurata in M0
 - [ ] Esperti in memoria anonima con hugepages (THP/hugetlbfs) copiati all'avvio; confronto con mmap 4 KB

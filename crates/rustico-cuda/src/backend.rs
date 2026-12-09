@@ -104,7 +104,7 @@ pub struct DeltaNetState {
 pub struct AttentionState {
     k: DeviceBuf,
     v: DeviceBuf,
-    /// Raw indexer keys, one row per position.
+    /// Raw indexer keys of the current incomplete block (`kpool` rows).
     idx_raw: DeviceBuf,
     /// One pooled key per complete block.
     pooled: DeviceBuf,
@@ -284,7 +284,6 @@ impl CudaBackend {
         let blocks = st.len / d.kpool;
         st.k = grown(&st.k, kvd, cap, st.len)?;
         st.v = grown(&st.v, kvd, cap, st.len)?;
-        st.idx_raw = grown(&st.idx_raw, ihd, cap, st.len)?;
         st.pooled = grown(&st.pooled, ihd, cap / d.kpool, blocks)?;
         st.cap = cap;
         Ok(())
@@ -459,12 +458,14 @@ impl Backend for CudaBackend {
         })
     }
 
-    fn new_attention_state(&self, _: &QsaDims) -> Result<AttentionState> {
+    fn new_attention_state(&self, d: &QsaDims) -> Result<AttentionState> {
         let z = || self.pool.alloc_zeros::<f32>(1, &self.stream);
         Ok(AttentionState {
             k: z()?,
             v: z()?,
-            idx_raw: z()?,
+            idx_raw: self
+                .pool
+                .alloc_zeros::<f32>(d.kpool * d.idx_head_dim, &self.stream)?,
             pooled: z()?,
             cap: 0,
             len: 0,
@@ -780,24 +781,28 @@ impl Backend for CudaBackend {
         ops::rope_f32(&self.k, &mut kn, &pos, &d.rope, nkv, hd, n, s)?;
         st.k.copy_f32_range(pos0 * kvd, &kn, 0, n * kvd, s)?;
         self.mm_rows(&w.v, 0, kvd, x, 0, &mut st.v, pos0, n)?;
-        self.mm_rows(&w.idx_k, 0, ihd, x, 0, &mut st.idx_raw, pos0, n)?;
+        // Raw indexer keys of the incomplete block carried over, then of this batch.
+        let carry = pos0 % kp;
+        let mut raw = self.scratch((carry + n) * ihd)?;
+        raw.copy_f32_range(0, &st.idx_raw, 0, carry * ihd, s)?;
+        self.mm_rows(&w.idx_k, 0, ihd, x, 0, &mut raw, carry, n)?;
         st.len = pos0 + n;
 
-        // Pooled keys of the blocks completed by this batch.
+        // Pooled keys of the blocks completed by this batch (`raw` starts at block b_before).
         let (b_before, b_after) = (pos0 / kp, st.len / kp);
         let nb = b_after - b_before;
+        st.idx_raw
+            .copy_f32_range(0, &raw, nb * kp * ihd, (st.len % kp) * ihd, s)?;
         if nb > 0 {
             let mut pk = self.scratch(nb * ihd)?;
             let f = self.f("qsa_pool")?;
-            let (ihu, kpu, b0) = (u32_of(ihd)?, u32_of(kp)?, u32_of(b_before)?);
+            let (ihu, kpu, b0) = (u32_of(ihd)?, u32_of(kp)?, 0u32);
             let mut b = s.inner.launch_builder(&f);
-            b.arg(pk.raw_mut())
-                .arg(st.idx_raw.raw())
-                .arg(w.idx_k_norm.raw());
+            b.arg(pk.raw_mut()).arg(raw.raw()).arg(w.idx_k_norm.raw());
             b.arg(&ihu).arg(&kpu).arg(&b0).arg(&d.eps);
             // SAFETY: matches `qsa_pool(float*, const float*, const float*, uint×3, float)`;
-            // block i reads raw keys of positions (b0 + i)·kpool .. +kpool ≤ len (< cap rows)
-            // and writes row i of pk (nb × ihd).
+            // block i reads rows i·kpool .. (i + 1)·kpool ≤ carry + n of `raw` and writes row i
+            // of pk (nb × ihd).
             unsafe { b.launch(grid2(nb, 1, row_threads(ihd), 0)) }?;
             let starts: Vec<i32> = (b_before..b_after)
                 .flat_map(|b| [(b * kp) as i32; 4])
