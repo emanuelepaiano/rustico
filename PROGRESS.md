@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: layer MTP di riferimento |
+| Prossima voce | M2: grafo del modello completo |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 72 test verdi + 11 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 72 test verdi + 12 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections, Engram, MoE fatti |
+| M2 CPU reference | 🔄 tutti i blocchi fatti (RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections, Engram, MoE, MTP) |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,30 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: layer MTP di riferimento
+- Fatto: `rustico_cpu::reference::mtp` (porting di `graph_mtp`), composto dai blocchi già
+  verificati. Un passo MTP alla posizione p prende il token `x_p` e il residuo del modello
+  principale `h_{p−1}` (8192, zeri per il primo token, come `common/speculative.cpp`) e predice
+  `x_{p+1}`: RMSNorm di h sull'intero vettore da 8192 (non per stream) e dell'embedding; per stream
+  `eh_proj·[e | h_s]`; un layer (mix, sparse attention con la sua cache KV, combine, mix, MoE,
+  combine) il cui residuo è l'h del passo successivo; mixer finale `nextn.hc_head_*`; `output`
+  condiviso. `MtpState` tiene la cache del blocco.
+- `act_dump`: i nomi dopo `--mtp` vengono estratti da un secondo contesto di tipo MTP
+  (`ctx_other` = il target, `load_mtp`), pilotato come il driver speculativo di llama.cpp; scrive
+  anche `h_nextn#0` del target e i logit MTP in `<out>/mtp/`.
+- File: `crates/rustico-cpu/src/reference/{mtp,mod}.rs`, `crates/rustico-cpu/tests/golden_blocks.rs`,
+  `tools/act-dump/{act_dump.cpp,dump-m2.sh}`, THIRD_PARTY.md.
+- Test: `scripts/check.sh` verde (72 test; il blocco è composizione di moduli già testati, il
+  test è il golden). Golden su p1: `h_nextn` del target = `l_last-39` bit per bit; embedding,
+  enorm, hnorm identici bit per bit; `eh_proj` 9.3e-8; attenzione di `blk.40` (q, k, v, o tutti
+  Q4_K) con arrotondamento Q8_K emulato: proiezioni ≤ 4.1e-7, attenzione 1.4e-6, gate + uscita
+  7.5e-7; top-8 della MoE identico; logit MTP 9.2e-8 con top-1 identico su tutti i token. Senza
+  emulazione: sotto-blocchi 4.3e-3…4.0e-2, passo intero 3.7e-2 (coseno 0.9990).
+- Osservazione: sul prompt corto il top-1 di llama.cpp per l'MTP coincide con quello del modello
+  principale solo su 4 posizioni su 12 (il primo token non ha contesto). Il tasso di accettazione
+  va misurato su generazioni vere in M7; il nostro MTP riproduce comunque i logit di llama.cpp.
+- Prossimo passo: M2 — grafo del modello composto dai blocchi in base a `ModelConfig`.
 
 ### 2026-12-09 — M2: MoE di riferimento
 - Fatto: `rustico_cpu::reference::moe` (porting di `build_layer_ffn` e del percorso softmax di
@@ -459,7 +483,7 @@
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
-- [ ] Dettagli implementativi di Engram, hyper-connections e indexer: ricavarli da transformers / llama.cpp `qwen4exp`.
+- [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
 - [x] MTP: nel quant locale è integrato (`blk.40`, `nextn_predict_layers = 1`). Da ricontrollare su UD-Q4_K_M e sui file `mtp-*`.
 - [ ] Quale tipo quant usa la tabella Engram nel file UD-Q4_K_M (nel quant locale: Q8_0, 20.27 GiB, riga 136 B).
 - [ ] Dettagli hashing Engram: `ple.layer_multipliers`, `head_offsets`, `head_vocab_sizes` → leggere `src/models/qwen4exp.cpp` in llama.cpp.

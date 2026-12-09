@@ -10,6 +10,7 @@
 // for every token of prompts up to 64 tokens, else for the last one only.
 // tokens.bin: "RXT1", u32 n, i32 tokens[n].
 #include "llama.h"
+#include <sys/stat.h>
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -61,18 +62,36 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * ud) {
     return true;
 }
 
+static void write_tensor(const std::string & path, const std::vector<float> & v, int64_t ne0, int64_t ne1) {
+    FILE * f = fopen(path.c_str(), "wb");
+    const uint32_t nd = 4;
+    const int64_t ne[4] = { ne0, ne1, 1, 1 };
+    fwrite("RXA1", 1, 4, f);
+    fwrite(&nd, 4, 1, f);
+    fwrite(ne, sizeof(int64_t), 4, f);
+    fwrite(v.data(), sizeof(float), v.size(), f);
+    fclose(f);
+    fprintf(stderr, "dump %s [%lld %lld 1 1]\n", path.c_str(), (long long) ne0, (long long) ne1);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: %s <model.gguf> <out_dir> <prompt> <name> [<name> ...]\n", argv[0]);
+        fprintf(stderr, "usage: %s <model.gguf> <out_dir> <prompt> <name> ... [--mtp <name> ...]\n", argv[0]);
         return 1;
     }
     state st;
     st.dir = argv[2];
-    for (int i = 4; i < argc; i++) st.want.insert(argv[i]);
+    std::set<std::string> want_mtp;
+    bool mtp = false;
+    for (int i = 4; i < argc; i++) {
+        if (std::string(argv[i]) == "--mtp") { mtp = true; continue; }
+        (mtp ? want_mtp : st.want).insert(argv[i]);
+    }
 
     llama_backend_init();
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    mp.load_mtp = mtp;
     llama_model * model = llama_model_load_from_file(argv[1], mp);
     if (!model) return 1;
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -118,6 +137,7 @@ int main(int argc, char ** argv) {
         batch.logits[i] = n <= 64 || i == n - 1;
     }
     batch.n_tokens = n;
+    if (mtp) llama_set_embeddings_nextn(ctx, true, false);
     if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
 
     FILE * f = fopen((st.dir + "/tokens.bin").c_str(), "wb");
@@ -138,6 +158,40 @@ int main(int argc, char ** argv) {
     fwrite(ne, sizeof(int64_t), 4, f);
     fwrite(st.buf.data(), sizeof(float), st.buf.size(), f);
     fclose(f);
+
+    if (mtp) {
+        // MTP draft context, driven as common/speculative.cpp does: token k is paired with the
+        // target's h_nextn of position k - 1, the first token with zeros.
+        const int n_h = llama_model_n_embd_out(model);
+        std::vector<float> h(llama_get_embeddings_nextn(ctx), llama_get_embeddings_nextn(ctx) + (size_t) n * n_h);
+        write_tensor(st.dir + "/h_nextn#0.bin", h, n_h, n);
+        std::vector<float> zeros(n_h, 0.0f);
+
+        st.dir += "/mtp";
+        mkdir(st.dir.c_str(), 0755);
+        st.want = want_mtp;
+        st.seen.clear();
+        auto cpd = cp;
+        cpd.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cpd.ctx_other = ctx;
+        cpd.n_rs_seq = 0;
+        llama_context * dft = llama_init_from_model(model, cpd);
+        if (!dft) { fprintf(stderr, "MTP context failed\n"); return 1; }
+        llama_batch_ext * b = llama_batch_ext_init(dft);
+        for (int k = 0; k < n; k++) {
+            const int32_t idx = llama_batch_ext_add_token(b, 0, toks[k]);
+            const llama_pos pos = k;
+            llama_batch_ext_set_pos(b, idx, &pos);
+            const float * row = k == 0 ? zeros.data() : h.data() + (size_t) (k - 1) * n_h;
+            llama_batch_ext_set_embd_state(b, idx, { row, 1, (size_t) n_h });
+            llama_batch_ext_set_output_logits(b, idx, n <= 64 || k == n - 1);
+        }
+        if (llama_process(dft, LLAMA_PROCESS_TYPE_DECODE, b) != 0) { fprintf(stderr, "MTP decode failed\n"); return 1; }
+        st.buf.assign(llama_get_logits(dft), llama_get_logits(dft) + (size_t) n_out * llama_vocab_n_tokens(vocab));
+        write_tensor(st.dir + "/logits#0.bin", st.buf, llama_vocab_n_tokens(vocab), n_out);
+        llama_batch_ext_free(b);
+        llama_free(dft);
+    }
 
     llama_batch_free(batch);
     llama_free(ctx);

@@ -64,7 +64,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Hyper-connections (gated residual a 4 rami, low-rank 256) — `reference::hc`, mixer e combine dei layer 0 e 3 e mixer finale confrontati con llama.cpp
 - [x] Engram: hashing bigrammi/trigrammi, lookup tabella, conv e iniezione al layer 1 (0-based, D-015) — `reference::engram`, lookup identico a llama.cpp anche con reset su EOS
 - [x] MoE: router top-8 su 256, normalizzazione pesi, shared expert — `reference::moe`, top-8 identico a llama.cpp su 3177 token
-- [ ] Layer MTP (forward singolo, usato in M7)
+- [x] Layer MTP (forward singolo, usato in M7) — `reference::mtp`, confrontato con il contesto MTP di llama.cpp
 - [ ] Grafo del modello composto dai blocchi in base a `ModelConfig`
 - [ ] Sampler base (greedy, temperature, top-k, top-p, min-p, seed)
 - [ ] `rustico run` su CPU: generazione coerente sul modello target

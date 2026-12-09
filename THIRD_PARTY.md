@@ -20,6 +20,7 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-cpu/src/reference/engram.rs` | `llm_graph_input_qwen4exp_ple::set_input` (hash degli n-grammi), `build_inp_ple`, `build_ple` di `qwen4exp.cpp` |
 | `crates/rustico-cpu/src/reference/hc.rs` | `build_hc_mix`, `build_hc_combine` e `hc_init` di `qwen4exp.cpp` (percorso non fuso, come sulla CPU); op CPU `dsv4_hc_post` |
 | `crates/rustico-cpu/src/reference/moe.rs` | `build_layer_ffn` di `qwen4exp.cpp`; percorso softmax di `llm_graph_context::build_moe_ffn` (`src/llama-graph.cpp`) |
+| `crates/rustico-cpu/src/reference/mtp.rs` | `llama_model_qwen4exp::graph_mtp` di `qwen4exp.cpp`; accoppiamento token/h di `common_speculative_impl_draft_mtp` (`common/speculative.cpp`) |
 | `crates/rustico-cpu/src/reference/qsa.rs` | `build_layer_attn`, `build_qsa_sel`, `build_attn_qsa` di `qwen4exp.cpp`; k-pool di `llama-memory-hybrid-idx.cpp` (`set_input_kpool`); op CPU `lightning_indexer` |
 | `tools/act-dump/` | Estrattore di attivazioni intermedie (callback `cb_eval` di libllama) |
 | `crates/rustico-model/src/config.rs` | Chiavi di metadata e regole di validazione di `qwen4exp` (`src/models/qwen4exp.cpp`) |

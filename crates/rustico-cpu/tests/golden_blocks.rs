@@ -1129,3 +1129,286 @@ fn moe_matches_llama_cpp() {
     let w = MoeWeights::from_model(&m, 3, &d).unwrap();
     check_router("p2", 3, &w, false);
 }
+
+/// MTP block (blk.40) on p1, driven as llama.cpp's speculative driver does: token k with the
+/// main model's h of position k − 1. Stages from llama.cpp's own inputs, then the whole step.
+#[test]
+#[ignore]
+fn mtp_matches_llama_cpp() {
+    use rustico_cpu::reference::{hc, moe, mtp::*, qsa};
+    let m = model();
+    let (attn, cfg) = qsa_setup(&m);
+    let d = MtpDims {
+        hc: hc::HcDims {
+            n_embd: cfg.n_embd as usize,
+            count: cfg.hyper_conn.count as usize,
+            low_rank: cfg.hyper_conn.low_rank as usize,
+            eps: cfg.rms_eps,
+        },
+        attn,
+        moe: moe::MoeDims {
+            n_expert: cfg.moe.n_expert as usize,
+            n_used: cfg.moe.n_expert_used as usize,
+        },
+    };
+    let il = cfg.n_layer() as usize;
+    let w = MtpWeights::from_model(&m, il, &d).unwrap();
+    let (n, wd) = (d.hc.n_embd, d.hc.width());
+    let l = |name: &str| load(&format!("mtp/{name}"));
+    let toks = load_tokens("p1");
+    let n_tok = toks.len();
+
+    // The main model's h is its last residual.
+    let h = load("h_nextn#0");
+    compare(
+        "h_nextn = l_last of the last layer",
+        &h.data,
+        &load(&format!("l_last-{}#0", il - 1)).data,
+        0.0,
+    );
+    let h_in = |t: usize| -> Vec<f32> {
+        if t == 0 {
+            vec![0.0; wd]
+        } else {
+            row(&h, n_tok, t - 1).to_vec()
+        }
+    };
+
+    // Input projection, staged.
+    let (mut e, mut en, mut hn, mut eh) =
+        (vec![0.0; n * n_tok], Vec::new(), Vec::new(), Vec::new());
+    for (t, &tok) in toks.iter().enumerate() {
+        let et = &mut e[t * n..(t + 1) * n];
+        w.tok_embd.row(tok as usize, et).unwrap();
+        let mut a = vec![0.0; n];
+        rustico_cpu::reference::rms_norm(et, Some(&w.enorm), d.hc.eps, &mut a);
+        let mut b = vec![0.0; wd];
+        rustico_cpu::reference::rms_norm(&h_in(t), Some(&w.hnorm), d.hc.eps, &mut b);
+        for s in 0..d.hc.count {
+            en.extend_from_slice(&a);
+            hn.extend_from_slice(&b[s * n..(s + 1) * n]);
+            let cat: Vec<f32> = a.iter().chain(&b[s * n..(s + 1) * n]).copied().collect();
+            let mut o = vec![0.0; n];
+            w.eh_proj.matvec(&q8_k_roundtrip(&cat), &mut o).unwrap();
+            eh.extend(o);
+        }
+    }
+    compare("token embedding", &e, &l("mtp_tok_embd-40#0").data, 0.0);
+    compare("enorm", &en, &l("mtp_enorm-40#0").data, 1e-6);
+    compare(
+        "hnorm (whole residual)",
+        &hn,
+        &l("mtp_hnorm-40#0").data,
+        1e-6,
+    );
+    compare(
+        "eh_proj per stream (Q4_K)",
+        &eh,
+        &l("mtp_eh_proj-40#0").data,
+        1e-5,
+    );
+
+    // Sub-blocks from llama.cpp's inputs, no rounding emulation.
+    let mix_from = |w_mix: &hc::HcMixWeights, src: &Act| -> Vec<f32> {
+        let mut y = vec![0.0; n * n_tok];
+        for t in 0..n_tok {
+            hc::mix(&d.hc, w_mix, row(src, n_tok, t), &mut y[t * n..(t + 1) * n]).unwrap();
+        }
+        y
+    };
+    let eh_g = l("mtp_eh_proj-40#0");
+    compare(
+        "attention mix",
+        &mix_from(&w.attn_mix, &eh_g),
+        &l("hc_mixed-40#0").data,
+        5e-2,
+    );
+    let xa = l("hc_mixed-40#0");
+    let mut cache = qsa::QsaCache::default();
+    let mut y = vec![0.0; n * n_tok];
+    for t in 0..n_tok {
+        qsa::forward_token(
+            &d.attn,
+            &w.attn,
+            row(&xa, n_tok, t),
+            &mut cache,
+            &mut y[t * n..(t + 1) * n],
+        )
+        .unwrap();
+    }
+    compare(
+        "sparse attention (own cache)",
+        &y,
+        &l("attn_output-40#0").data,
+        5e-2,
+    );
+    // The same attention, staged with ggml's rounding: blk.40's q, k, v, o are all Q4_K.
+    let proj = |mat: &rustico_cpu::reference::Matrix| -> Vec<f32> {
+        let mut o = vec![0.0; mat.rows * n_tok];
+        for t in 0..n_tok {
+            mat.matvec(
+                &q8_k_roundtrip(row(&xa, n_tok, t)),
+                &mut o[t * mat.rows..(t + 1) * mat.rows],
+            )
+            .unwrap();
+        }
+        o
+    };
+    compare(
+        "MTP q|gate proj. (Q4_K)",
+        &proj(&w.attn.q),
+        &l("Qcur_full-40#0").data,
+        1e-5,
+    );
+    compare(
+        "MTP k proj. (Q4_K)",
+        &proj(&w.attn.k),
+        &l("Kcur-40#0").data,
+        1e-5,
+    );
+    compare(
+        "MTP v proj. (Q4_K)",
+        &proj(&w.attn.v),
+        &l("Vcur-40#0").data,
+        1e-5,
+    );
+    let qa = l("Qcur-40#0");
+    let kv = qsa::QsaCache {
+        k: l("Kcur-40#1").data,
+        v: l("Vcur-40#0").data,
+        len: n_tok,
+        ..Default::default()
+    };
+    let qd = d.attn.q_dim();
+    let mut o = vec![0.0; qd * n_tok];
+    for t in 0..n_tok {
+        let cells = qsa::select_positions(&d.attn, t, &vec![0.0; (t + 1) / d.attn.kpool]);
+        qsa::attend(
+            &d.attn,
+            row(&qa, n_tok, t),
+            &kv,
+            &cells,
+            &mut o[t * qd..(t + 1) * qd],
+        );
+    }
+    let pre = l("attn_pregate-40#0");
+    compare("MTP attention", &o, &pre.data, 1e-5);
+    let qf = l("Qcur_full-40#0");
+    let hdim = d.attn.head_dim;
+    for t in 0..n_tok {
+        let g = row(&qf, n_tok, t);
+        let gated: Vec<f32> = row(&pre, n_tok, t)
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                v * rustico_cpu::reference::sigmoid(g[(i / hdim) * 2 * hdim + hdim + i % hdim])
+            })
+            .collect();
+        w.attn
+            .o
+            .matvec(&q8_k_roundtrip(&gated), &mut y[t * n..(t + 1) * n])
+            .unwrap();
+    }
+    compare(
+        "MTP gate + out proj. (Q4_K)",
+        &y,
+        &l("attn_output-40#0").data,
+        1e-5,
+    );
+    compare(
+        "FFN mix",
+        &mix_from(&w.ffn_mix, &l("hc_combine-40#0")),
+        &l("hc_mixed-40#1").data,
+        5e-2,
+    );
+    let xf = l("hc_mixed-40#1");
+    let ga = l("ffn_moe_argsort-40#0");
+    for t in 0..n_tok {
+        let mut lg = vec![0.0; d.moe.n_expert];
+        w.ffn.router.matvec(row(&xf, n_tok, t), &mut lg).unwrap();
+        let (e, _) = moe::route(&d.moe, &moe::softmax(&lg));
+        let theirs: Vec<usize> = row(&ga, n_tok, t)[..d.moe.n_used]
+            .iter()
+            .map(|&v| v as usize)
+            .collect();
+        assert_eq!(e, theirs, "MTP top-8, t={t}");
+        moe::forward(
+            &d.moe,
+            &w.ffn,
+            row(&xf, n_tok, t),
+            &mut y[t * n..(t + 1) * n],
+        )
+        .unwrap();
+    }
+    compare("MoE FFN", &y, &l("ffn_out-40#0").data, 5e-2);
+    compare(
+        "final mixer",
+        &mix_from(&w.head_mix, &l("h_nextn-40#0")),
+        &l("result_norm#0").data,
+        5e-2,
+    );
+
+    // Logits from llama.cpp's normalized output, Q8_K activations emulated (Q6_K output).
+    let rn = l("result_norm#0");
+    let gl = l("logits#0");
+    let n_vocab = gl.ne[0];
+    let mut logit = vec![0.0f32; n_vocab * n_tok];
+    std::thread::scope(|sc| {
+        for (t, out) in logit.chunks_mut(n_vocab).enumerate() {
+            let (w, rn) = (&w, &rn);
+            sc.spawn(move || logits(w, &q8_k_roundtrip(row(rn, n_tok, t)), out).unwrap());
+        }
+    });
+    compare("MTP logits (Q6_K)", &logit, &gl.data, 1e-5);
+    let argmax = |v: &[f32]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+    let mut hits = 0;
+    for t in 0..n_tok {
+        let (a, b) = (
+            argmax(row(
+                &Act {
+                    ne: gl.ne,
+                    data: logit.clone(),
+                },
+                n_tok,
+                t,
+            )),
+            argmax(row(&gl, n_tok, t)),
+        );
+        assert_eq!(a, b, "MTP top-1, t={t}");
+        if t + 1 < n_tok && a as u32 == toks[t + 1] {
+            hits += 1;
+        }
+    }
+    // Draft acceptance in greedy: the MTP's top-1 at position t against the main model's.
+    let main = load("logits#0");
+    let agree = (0..n_tok)
+        .filter(|&t| argmax(row(&gl, n_tok, t)) == argmax(row(&main, n_tok, t)))
+        .count();
+    eprintln!(
+        "MTP top-1 = next prompt token on {hits}/{}; = main model top-1 on {agree}/{n_tok}",
+        n_tok - 1
+    );
+
+    // The whole step, token by token with the block's own cache.
+    let mut st = MtpState::default();
+    let (mut h_out, mut norm) = (vec![0.0; wd * n_tok], vec![0.0; n * n_tok]);
+    for (t, &tok) in toks.iter().enumerate() {
+        forward_token(
+            &d,
+            &w,
+            tok,
+            &h_in(t),
+            &mut st,
+            &mut h_out[t * wd..(t + 1) * wd],
+            &mut norm[t * n..(t + 1) * n],
+        )
+        .unwrap();
+    }
+    compare(
+        "MTP step end to end: h",
+        &h_out,
+        &l("h_nextn-40#0").data,
+        5e-2,
+    );
+    compare("MTP step end to end: norm", &norm, &rn.data, 5e-2);
+}

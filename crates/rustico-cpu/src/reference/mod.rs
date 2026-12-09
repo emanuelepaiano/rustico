@@ -10,6 +10,7 @@ pub mod deltanet;
 pub mod engram;
 pub mod hc;
 pub mod moe;
+pub mod mtp;
 pub mod qsa;
 
 use rustico_gguf::{GgmlType, GgufModel};
