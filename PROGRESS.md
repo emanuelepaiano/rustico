@@ -4,10 +4,10 @@
 
 | Campo | Valore |
 |-------|--------|
-| Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M3: matvec quantizzato per il decode (porting ggml mmvq) |
+| Milestone attiva | **M4 — MoE offloading ibrido** (M3 chiusa; restano voci non bloccanti di M0) |
+| Prossima voce | M4: planner di placement (residenti / cache esperti / KV sotto `--vram-budget`) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 96 test verdi (10 su GPU) + 18 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 105 test verdi (19 su GPU) + 19 golden sul modello reale (1 su GPU); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -16,7 +16,7 @@
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
 | M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
-| M3 CUDA base | — |
+| M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
 | M6 Cache RAM/disco | — |
@@ -37,6 +37,57 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M3: matvec/matmul quantizzati, kernel dei blocchi, `CudaBackend`, modello full-GPU (M3 chiusa)
+- Fatto: tutte le voci rimaste di M3 ("finisci tutto M3").
+  - `kernels/quant.cu`: dequantizzazione per sotto-blocco di 32 valori per i 17 tipi del modello
+    (F32, F16, BF16, Q4_0, Q8_0, IQ4_NL, Q4_K, Q5_K, Q6_K, IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M,
+    IQ4_XS), porting di `dequantize_row_*`; tabelle IQ generate in `kernels/iq_tables.cuh` dallo
+    stesso `scripts/gen-iq-tables.py` (le tabelle Rust rigenerate sono identiche).
+    - Kernel `dequant_*`, `gather_*` (embedding da tabelle quantizzate) e `matvec_*`: un warp per
+      riga, x in shared memory con padding anti-bank-conflict, fino a 8 token per lettura dei pesi.
+    - `quant::matmul`: matvec fino a 16 token, oltre dequant a tile f32 da 64 MiB + cuBLAS SGEMM
+      (feature `cublas` di cudarc).
+  - `kernels/blocks.cu`:
+    - hyper-connections (`hc_repeat`, `hc_post_down`, `hc_gated_mean`, `hc_combine`);
+    - DeltaNet (`dn_conv` con stato, `dn_l2_norm`, `dn_gate_beta`, `dn_delta`: un warp per riga
+      dello stato, tenuta nei registri per tutto il batch; `dn_norm_gated`);
+    - QSA (`qsa_split_q`, `qsa_pool`, `qsa_scores`, `qsa_attend` GQA con logit in shared memory e
+      gate fuso);
+    - MoE (`gather_rows_f32`, `moe_combine` che somma gli esperti in ordine di rango come il
+      riferimento + esperto condiviso);
+    - Engram (`engram_gate`, `engram_gated`, `engram_conv` dilatata).
+  - `CudaBackend` (`src/backend.rs`) implementa tutto il trait `Backend`.
+    - Pesi caricati in VRAM dal pool, tranne la tabella Engram, che resta nell'mmap.
+    - Cache KV/indexer che cresce raddoppiando.
+    - Scelte discrete sull'host (D-021): le funzioni `route`/`softmax`, `select_positions` e
+      `hash_rows` sono spostate in `rustico_backend::host`, condivise da tutti i backend; il
+      riferimento CPU le ri-esporta (nessun cambio di comportamento).
+  - `DeviceBuf::copy_f32_range`.
+- File:
+  - `crates/rustico-cuda/{kernels/{quant.cu,blocks.cu,iq_tables.cuh},src/{quant.rs,backend.rs,pool.rs,lib.rs},Cargo.toml}`;
+  - `crates/rustico-backend/src/host.rs`, `crates/rustico-cpu/src/reference/{moe,qsa,engram}.rs`;
+  - `scripts/gen-iq-tables.py`;
+  - test `crates/rustico-cuda/tests/{quant_kernels,backend_ops,golden_gpu}.rs`;
+  - bench `docs/bench/2026-12-09-cuda-{quant-matvec,backend}.md`;
+  - THIRD_PARTY.md, MILESTONES.md.
+- Test:
+  - dequant bit-esatta vs riferimento su tutte le 16 fixture;
+  - matvec e SGEMM ≤ 1.4e-7 (relativo a Σ|w·x|);
+  - ogni op di `CudaBackend` contro `CpuBackend` ≤ 8e-7 (soglia 1e-5), su più batch con stato,
+    incluso il percorso sparse oltre top_k e la crescita della cache oltre 256 posizioni;
+  - golden: modello reale troncato a 4 layer, grafo su GPU contro grafo su CPU, prompt 48 token
+    (3+3+2+40) + 4 passi greedy → 52 righe di logit, top-1 identico ovunque, errore 1.5e-6;
+  - verdi anche con `RUSTICO_NVRTC=1`;
+  - `cargo test --workspace` 105 test (19 su GPU).
+- Bench (`docs/bench/2026-12-09-cuda-backend.md`, `…-cuda-quant-matvec.md`):
+  - matvec decode Q4_K 2048→12288: 125 µs (113 GB/s; prima versione senza shared memory 668 µs);
+  - SGEMM ~4 TFLOP/s;
+  - modello a 4 layer: prefill 512 a 2098 tok/s, decode 11.8 ms/token;
+  - per op in decode: hc_mix 95 µs, delta_net 340, attention 498, MoE 507, Engram 637.
+- Problemi: prima versione corretta, non veloce (vedi Problemi noti, D-020…D-023).
+- Prossimo passo: M4 — planner di placement sotto `--vram-budget` (pesi residenti, cache esperti,
+  KV), poi esperti in RAM con i kernel CPU AVX2.
 
 ### 2026-12-09 — M3: kernel CUDA di base (RMSNorm, RoPE, softmax, SwiGLU, add, gather)
 - Fatto: `kernels/basic.cu` (+ riduzioni di warp/blocco in `common.cuh`): `rms_norm_f32` (un
@@ -757,6 +808,34 @@
   ammessa da AGENTS.md §5) invece della cartella `kernels/` alla radice citata in APP.md §4: il crate
   resta autosufficiente (build.rs, `include_bytes!`, packaging). La cartella radice resta vuota
   finché non serve condividere sorgenti con altri crate.
+- **D-019 (2026-12-09)** — "Modello denso piccolo interamente su GPU" (M3): non esiste una variante
+  densa piccola dell'architettura `qwen4exp`, e il modello intero non sta in 6 GB. Si usa il modello
+  reale **troncato ai primi 4 layer** (`ModelViews` con `layers` e `dims.layers` accorciati), che
+  contiene tutti i tipi di blocco (DeltaNet, Engram sul layer 1, sparse attention sul layer 3, MoE,
+  mixer finale e testa), ~2.7 GB in VRAM. Il golden confronta il grafo su GPU con lo stesso grafo su
+  `CpuBackend`, che è bit-identico al riferimento M2. Scartati: un modello sintetico (non
+  esercita i tipi quant reali), un altro modello GGUF (architettura diversa).
+- **D-020 (2026-12-09)** — I kernel quantizzati GPU di M3 dequantizzano a f32 e moltiplicano per
+  le attivazioni f32. Sono numericamente il prodotto del riferimento (errore ~1e-7), mentre ggml
+  mmvq quantizza le attivazioni a q8_1 e usa `dp4a`. Prima la correttezza (AGENTS §2): il decode
+  arriva a ~1/3 della banda (113 GB/s su Q4_K). Il porting di mmvq e i workspace pre-allocati sono
+  una voce di M4, misurata contro questo kernel e con la sua stessa tolleranza verso il riferimento.
+- **D-021 (2026-12-09)** — Le scelte discrete dei blocchi (routing degli esperti, selezione dei
+  blocchi QSA, hash Engram) stanno in `rustico_backend::host` e girano sull'host per ogni backend.
+  Così CPU e GPU scelgono le stesse cose a parità di logit e i pareggi si rompono allo stesso
+  modo (indice minore). Il backend CUDA scarica i logit del router (sincronizzazione per layer
+  MoE) e, solo quando i blocchi visibili superano `top_k / kpool`, gli score dei blocchi. Il
+  router su memoria host mappata con spin-wait è già previsto in M4. La documentazione di
+  `rustico-backend` è aggiornata: non contiene aritmetica dei blocchi, solo queste scelte.
+- **D-022 (2026-12-09)** — Gated DeltaNet su GPU: un unico kernel ricorrente per decode e prefill
+  (un warp per riga dello stato, stato nei registri per tutti i token del batch). La forma chunked
+  per il prefill è rimandata a M5, accanto alla FlashAttention: per ora il prefill è dominato dalle
+  matmul, non dalla ricorrenza. L'attention QSA usa un kernel semplice (logit in shared memory, al
+  massimo ~12k celle): basta, perché la selezione limita le celle a `top_k + kpool − 1` (2051 sul
+  modello) e il caso denso vale solo sotto quella soglia.
+- **D-023 (2026-12-09)** — La tabella Engram (160 M righe) non va in VRAM: le righe sono raccolte
+  e dequantizzate sull'host dall'mmap e caricate per batch (n × 64 × 128 f32). È coerente con la
+  voce M4 "Engram su disco", che ci metterà davanti una cache LRU in RAM.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
@@ -771,4 +850,8 @@
 - [x] CUDA Toolkit 13.2 compatibile con il driver 595.x (installato). Compatibilità con `cudarc` da verificare quando `rustico-cuda` userà NVRTC/cuBLAS.
 - [x] APP.md §10: soglie assolute top-1/KL irraggiungibili anche per llama.cpp CUDA vs CPU; criterio relativo di D-017 confermato e riportato in APP.md.
 - [ ] Licenza del progetto da scegliere (MIT / Apache-2.0).
+- [ ] Decode GPU non ottimizzato (D-020): matvec a ~1/3 della banda, sincronizzazioni host per
+  layer (router, score dei blocchi), scratch presi dal pool e piccoli `Vec` host per op (nessuna
+  allocazione driver una volta a regime, ma non è ancora "zero allocazioni" come chiede AGENTS §4),
+  ~10 lanci per blocco. Da chiudere in M4 con mmvq, workspace pre-allocati e CUDA graphs.
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.

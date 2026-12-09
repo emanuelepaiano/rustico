@@ -1,8 +1,10 @@
 //! CUDA backend: device, streams, events, pinned memory, a device memory pool under a VRAM budget
-//! and the kernels compiled from `kernels/*.cu` by `build.rs` (`ops` launches them).
+//! and the kernels compiled from `kernels/*.cu` by `build.rs` (`ops` launches them), and
+//! [`CudaBackend`], the `Backend` trait over all of it.
 //!
 //! No `cudarc` type may appear in this crate's public API (see AGENTS.md).
 
+mod backend;
 mod device;
 pub mod hwbench;
 mod kernels;
@@ -10,6 +12,10 @@ pub mod ops;
 mod pool;
 pub mod quant;
 
+pub use backend::{
+    AttentionState, AttentionWeights, CudaBackend, DeltaNetState, DeltaNetWeights, EngramState,
+    EngramWeights, HcMixWeights, MoeWeights, SharedExpertWeights,
+};
 pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
 pub use kernels::{KernelBuild, Kernels, kernel_build};
 pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};

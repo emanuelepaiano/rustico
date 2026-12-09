@@ -5,12 +5,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+golden = []
+
 [dependencies]
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "dynamic-loading", "cuda-12080"] }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-backend = { path = "../rustico-backend" }
+rustico-quant = { path = "../rustico-quant" }
 thiserror.workspace = true
 
 [dev-dependencies]
 rustico-cpu = { path = "../rustico-cpu" }
-rustico-quant = { path = "../rustico-quant" }
+rustico-model = { path = "../rustico-model" }

@@ -310,6 +310,22 @@ __device__ void dequant_impl(float *out, const u8 *w, unsigned int rows, unsigne
     }
 }
 
+// out[t] = W[ids[t]] as f32 for t < n (embedding lookup): one thread per 32-value sub-block.
+template <int T>
+__device__ void gather_impl(float *out, const u8 *w, const unsigned int *ids, unsigned int n,
+                            unsigned int cols, unsigned int row_bytes) {
+    const unsigned int spr = cols / 32;
+    const unsigned long long total = (unsigned long long)n * spr;
+    RUSTICO_FOR_EACH(i, total) {
+        const unsigned int t = i / spr, sb = i % spr;
+        float v[32];
+        row_dq32<T>(w + (unsigned long long)ids[t] * row_bytes, sb, v);
+        float *o = out + (unsigned long long)t * cols + sb * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) o[j] = v[j];
+    }
+}
+
 #define MV_MAX_COLS 8
 #define MV_WARPS 8
 
@@ -364,6 +380,11 @@ __device__ void matvec_impl(float *y, const u8 *w, const float *x, unsigned int 
     extern "C" __global__ void dequant_##NAME(float *out, const u8 *w, unsigned int rows,         \
                                               unsigned int cols, unsigned int row_bytes) {        \
         dequant_impl<T>(out, w, rows, cols, row_bytes);                                           \
+    }                                                                                             \
+    extern "C" __global__ void gather_##NAME(float *out, const u8 *w, const unsigned int *ids,   \
+                                             unsigned int n, unsigned int cols,                   \
+                                             unsigned int row_bytes) {                            \
+        gather_impl<T>(out, w, ids, n, cols, row_bytes);                                          \
     }                                                                                             \
     extern "C" __global__ void matvec_##NAME(float *y, const u8 *w, const float *x,              \
                                              unsigned int rows, unsigned int cols,                \

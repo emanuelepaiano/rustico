@@ -31,6 +31,8 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-model/src/config.rs` | Chiavi di metadata e regole di validazione di `qwen4exp` (`src/models/qwen4exp.cpp`) |
 | `crates/rustico-cuda/kernels/{basic.cu,common.cuh}` | struttura delle riduzioni per riga di ggml-cuda (`ggml/src/ggml-cuda/norm.cu`, `softmax.cu`: un blocco per riga, shuffle di warp e memoria condivisa); semantica di rope/mrope di `rope.cu` |
 | `crates/rustico-cuda/kernels/{quant.cu,iq_tables.cuh}` | layout dei blocchi e aritmetica di `dequantize_row_*` (`ggml/src/ggml-quants.c`), tabelle IQ generate da `ggml-common.h` con `scripts/gen-iq-tables.py` |
+| `crates/rustico-cuda/kernels/blocks.cu` | aritmetica di `build_layer_attn_linear`, `build_layer_attn`/`build_attn_qsa`, `build_hc_mix`/`build_hc_combine`, `build_moe_ffn`, `build_ple` (`src/models/qwen4exp.cpp`, `src/llama-graph.cpp`) e degli op CPU `ssm_conv`, `gated_delta_net`, `lightning_indexer`; struttura del kernel ricorrente da `ggml/src/ggml-cuda/gated_delta_net.cu` (un warp per riga dello stato) |
+| `crates/rustico-backend/src/host.rs` | routing degli esperti (`build_moe_ffn`), selezione dei blocchi (`build_qsa_sel`), hash n-gram (`llm_graph_input_qwen4exp_ple::set_input`) |
 | `tools/expert-trace/` | Strumento di misura che si collega a libllama (non distribuito con rustico) |
 
 Il testo della licenza MIT di llama.cpp si trova nel file `LICENSE` del repository originale.

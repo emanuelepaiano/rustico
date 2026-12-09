@@ -280,6 +280,30 @@ impl DeviceBuf {
         Ok(())
     }
 
+    /// Copies `len` f32 from `src` at f32 offset `src_off` to this buffer at `dst_off`.
+    pub fn copy_f32_range(
+        &mut self,
+        dst_off: usize,
+        src: &DeviceBuf,
+        src_off: usize,
+        len: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.fits::<f32>(dst_off + len)?;
+        src.fits::<f32>(src_off + len)?;
+        let s = src
+            .block
+            .as_ref()
+            .expect("block present until drop")
+            .slice(src_off * 4..(src_off + len) * 4);
+        let mut d = self.block().slice_mut(dst_off * 4..(dst_off + len) * 4);
+        stream.inner.memcpy_dtod(&s, &mut d)?;
+        Ok(())
+    }
+
     /// Copies `bytes` bytes from the start of `src` to the start of this buffer.
     pub fn copy_from(&mut self, src: &DeviceBuf, bytes: usize, stream: &Stream) -> Result<()> {
         self.fits::<u8>(bytes)?;

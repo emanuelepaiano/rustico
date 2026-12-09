@@ -284,6 +284,7 @@ dependencies = [
  "rustico-backend",
  "rustico-cpu",
  "rustico-gguf",
+ "rustico-model",
  "rustico-quant",
  "thiserror",
 ]

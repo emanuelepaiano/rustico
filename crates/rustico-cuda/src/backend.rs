@@ -1,0 +1,1106 @@
+//! [`CudaBackend`]: the `Backend` trait (ADR-002) on one CUDA device and one stream.
+//!
+//! Every weight is uploaded to VRAM at `prepare_*` time through the memory pool (so the VRAM
+//! budget applies), except the Engram table (≈160 M rows), which stays in the model's mmap: its
+//! rows are gathered and dequantized on the host and uploaded per batch. The discrete choices
+//! run on the host for every backend (`rustico_backend::host`): expert routing (the router logits
+//! are downloaded), the sparse-attention block selection (the block scores are downloaded, and
+//! only once the context has more blocks than are kept) and the Engram hash.
+//!
+//! Scratch buffers come from the pool's cache (no driver allocation once warm). Ops are enqueued
+//! on the backend's stream; `download` waits for them.
+
+use std::sync::Mutex;
+
+use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
+use rustico_backend::blocks::{
+    DeltaNetDims, DeltaNetViews, EngramParams, EngramViews, HcDims, HcMixViews, MoeDims, MoeViews,
+    QsaDims, QsaViews,
+};
+use rustico_backend::{Backend, QTensor, host};
+
+use crate::device::{Device, Stream};
+use crate::kernels::Kernels;
+use crate::ops;
+use crate::pool::{DeviceBuf, MemPool, PoolStats};
+use crate::quant::{self, Blas, QMatrix};
+use crate::{CudaError, Result};
+
+/// The CUDA backend: device, stream, kernels, VRAM pool and cuBLAS.
+pub struct CudaBackend {
+    device: Device,
+    stream: Stream,
+    k: Kernels,
+    pool: MemPool,
+    blas: Mutex<Blas>,
+}
+
+pub struct HcMixWeights {
+    norm: DeviceBuf,
+    down: QMatrix,
+    up: QMatrix,
+    has_inject: bool,
+}
+
+pub struct DeltaNetWeights {
+    qkvz: QMatrix,
+    beta_alpha: QMatrix,
+    conv1d: DeviceBuf,
+    dt_bias: DeviceBuf,
+    a: DeviceBuf,
+    norm: DeviceBuf,
+    out: QMatrix,
+}
+
+pub struct AttentionWeights {
+    q: QMatrix,
+    k: QMatrix,
+    v: QMatrix,
+    q_norm: DeviceBuf,
+    k_norm: DeviceBuf,
+    o: QMatrix,
+    idx_q: QMatrix,
+    idx_k: QMatrix,
+    idx_q_norm: DeviceBuf,
+    idx_k_norm: DeviceBuf,
+}
+
+pub struct SharedExpertWeights {
+    up: QMatrix,
+    gate: QMatrix,
+    down: QMatrix,
+    gate_inp: QMatrix,
+}
+
+pub struct MoeWeights {
+    router: QMatrix,
+    /// All experts stacked: expert `e` is rows `e·ff ..` (`e·n_embd ..` for `down`).
+    up: QMatrix,
+    gate: QMatrix,
+    down: QMatrix,
+    ff: usize,
+    shared: Option<SharedExpertWeights>,
+}
+
+pub struct EngramWeights<'m> {
+    /// Stays in host memory (the model's mmap).
+    table: QTensor<'m>,
+    key: QMatrix,
+    value: QMatrix,
+    norm_key: DeviceBuf,
+    norm_query: DeviceBuf,
+    norm_conv: DeviceBuf,
+    conv1d: DeviceBuf,
+}
+
+pub struct DeltaNetState {
+    /// `conv_channels × (conv_kernel − 1)`, oldest first.
+    conv: DeviceBuf,
+    /// `n_v_heads` matrices `head_dim²`, ggml layout.
+    ssm: DeviceBuf,
+}
+
+/// KV cache and indexer keys of one sparse-attention layer, grown by doubling.
+pub struct AttentionState {
+    k: DeviceBuf,
+    v: DeviceBuf,
+    /// Raw indexer keys, one row per position.
+    idx_raw: DeviceBuf,
+    /// One pooled key per complete block.
+    pooled: DeviceBuf,
+    cap: usize,
+    len: usize,
+}
+
+pub struct EngramState {
+    /// Predecessors, most recent first.
+    prev: Vec<Option<u32>>,
+    /// `width × history`, oldest first.
+    conv: DeviceBuf,
+}
+
+impl AttentionState {
+    /// Positions in the cache.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+fn invalid(msg: impl Into<String>) -> CudaError {
+    CudaError::Kernel(msg.into())
+}
+
+fn u32_of(v: usize) -> Result<u32> {
+    u32::try_from(v).map_err(|_| invalid(format!("{v} does not fit a kernel argument")))
+}
+
+/// A launch with one block per `(x, y)` and `threads` threads.
+fn grid2(x: usize, y: usize, threads: u32, smem: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (x as u32, y as u32, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: smem as u32,
+    }
+}
+
+/// Per-row kernels: 128 threads for heads up to 128 wide, 256 above.
+fn row_threads(width: usize) -> u32 {
+    if width > 128 { 256 } else { 128 }
+}
+
+const NULL: u64 = 0;
+/// `qsa_attend` keeps the query and the logits of all its cells in 48 KiB of shared memory.
+const ATTEND_SMEM: usize = 48 << 10;
+
+impl CudaBackend {
+    /// The backend on device `ordinal`, allocating at most `vram_budget` bytes.
+    pub fn new(ordinal: usize, vram_budget: usize) -> Result<Self> {
+        let device = Device::new(ordinal)?;
+        let stream = device.new_stream()?;
+        let k = Kernels::load(&device)?;
+        let pool = MemPool::new(&device, vram_budget);
+        let blas = Mutex::new(Blas::new(&pool, &stream)?);
+        Ok(Self {
+            device,
+            stream,
+            k,
+            pool,
+            blas,
+        })
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn pool_stats(&self) -> PoolStats {
+        self.pool.stats()
+    }
+
+    /// Waits for every enqueued op.
+    pub fn synchronize(&self) -> Result<()> {
+        self.stream.synchronize()
+    }
+
+    fn f(&self, name: &'static str) -> Result<CudaFunction> {
+        self.k.function("blocks", name)
+    }
+
+    /// Uninitialized scratch of `len` f32 (from the pool's cache).
+    fn scratch(&self, len: usize) -> Result<DeviceBuf> {
+        self.pool.alloc(len.max(1) * 4, &self.stream)
+    }
+
+    fn upload_new<T: crate::Scalar>(&self, v: &[T]) -> Result<DeviceBuf> {
+        let mut b = self
+            .pool
+            .alloc((std::mem::size_of_val(v)).max(4), &self.stream)?;
+        b.upload(v, &self.stream)?;
+        Ok(b)
+    }
+
+    fn vector(&self, t: &QTensor<'_>) -> Result<DeviceBuf> {
+        let mut v = vec![0.0f32; t.len()];
+        rustico_quant::dequantize(t.ty, t.data(), &mut v)
+            .map_err(|e| invalid(format!("{}: {e}", t.name)))?;
+        self.upload_new(&v)
+    }
+
+    fn matrix(&self, t: &QTensor<'_>) -> Result<QMatrix> {
+        QMatrix::upload(
+            &self.pool,
+            &self.stream,
+            t.ty,
+            t.cols,
+            t.rows * t.n,
+            t.data(),
+        )
+        .map_err(|e| invalid(format!("{}: {e}", t.name)))
+    }
+
+    fn mm(&self, w: &QMatrix, x: &DeviceBuf, y: &mut DeviceBuf, n: usize) -> Result<()> {
+        let mut blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+        quant::matmul(&self.k, &mut blas, y, w, x, n, &self.stream)
+    }
+
+    /// `y[y_row..] = W[r0 .. r0 + rows] · x[x_row..]` for `n` tokens (rows of the buffers in
+    /// units of the matrix's input and output widths).
+    #[allow(clippy::too_many_arguments)]
+    fn mm_rows(
+        &self,
+        w: &QMatrix,
+        r0: usize,
+        rows: usize,
+        x: &DeviceBuf,
+        x_row: usize,
+        y: &mut DeviceBuf,
+        y_row: usize,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        x.check_len::<f32>((x_row + n) * w.cols)?;
+        y.check_len::<f32>((y_row + n) * rows)?;
+        let xv = x.raw().slice(x_row * w.cols * 4..(x_row + n) * w.cols * 4);
+        let ym = y.raw_mut();
+        let mut yv = ym.slice_mut(y_row * rows * 4..(y_row + n) * rows * 4);
+        let mut blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+        quant::matmul_view(
+            &self.k,
+            &mut blas,
+            &mut yv,
+            &w.sub(r0, rows),
+            &xv,
+            n,
+            &self.stream,
+        )
+    }
+
+    /// RoPE positions (t, h, w, e) for tokens at `pos0 ..`: text uses (p, p, p, 0).
+    fn positions(&self, pos0: usize, n: usize) -> Result<DeviceBuf> {
+        let p: Vec<i32> = (pos0..pos0 + n)
+            .flat_map(|p| [p as i32, p as i32, p as i32, 0])
+            .collect();
+        self.upload_new(&p)
+    }
+
+    fn grow_attention(&self, d: &QsaDims, st: &mut AttentionState, need: usize) -> Result<()> {
+        if need <= st.cap {
+            return Ok(());
+        }
+        let cap = need.max(2 * st.cap).max(256).next_multiple_of(d.kpool);
+        let (kvd, ihd) = (d.kv_dim(), d.idx_head_dim);
+        let s = &self.stream;
+        let grown = |old: &DeviceBuf, width: usize, rows: usize, keep: usize| {
+            let mut b = self.pool.alloc_zeros::<f32>((rows * width).max(1), s)?;
+            b.copy_f32_range(0, old, 0, keep * width, s)?;
+            Ok::<_, CudaError>(b)
+        };
+        let blocks = st.len / d.kpool;
+        st.k = grown(&st.k, kvd, cap, st.len)?;
+        st.v = grown(&st.v, kvd, cap, st.len)?;
+        st.idx_raw = grown(&st.idx_raw, ihd, cap, st.len)?;
+        st.pooled = grown(&st.pooled, ihd, cap / d.kpool, blocks)?;
+        st.cap = cap;
+        Ok(())
+    }
+}
+
+impl Backend for CudaBackend {
+    type Error = CudaError;
+    type Buffer = DeviceBuf;
+
+    type Vector<'m> = DeviceBuf;
+    type Matrix<'m> = QMatrix;
+    type HcMix<'m> = HcMixWeights;
+    type DeltaNet<'m> = DeltaNetWeights;
+    type Attention<'m> = AttentionWeights;
+    type Moe<'m> = MoeWeights;
+    type Engram<'m> = EngramWeights<'m>;
+
+    type DeltaNetState = DeltaNetState;
+    type AttentionState = AttentionState;
+    type EngramState = EngramState;
+
+    fn name(&self) -> &str {
+        "cuda"
+    }
+
+    // ---- buffers -------------------------------------------------------------------------------
+
+    fn alloc(&self, len: usize) -> Result<DeviceBuf> {
+        self.pool.alloc_zeros::<f32>(len.max(1), &self.stream)
+    }
+
+    fn upload(&self, src: &[f32], dst: &mut DeviceBuf) -> Result<()> {
+        dst.upload(src, &self.stream)
+    }
+
+    fn download(&self, src: &DeviceBuf, dst: &mut [f32]) -> Result<()> {
+        src.download(dst, &self.stream)
+    }
+
+    fn copy_rows(
+        &self,
+        src: &DeviceBuf,
+        src_row: usize,
+        dst: &mut DeviceBuf,
+        dst_row: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        dst.copy_f32_range(
+            dst_row * width,
+            src,
+            src_row * width,
+            rows * width,
+            &self.stream,
+        )
+    }
+
+    // ---- weights ------------------------------------------------------------------------------
+
+    fn prepare_vector<'m>(&self, t: &QTensor<'m>) -> Result<DeviceBuf> {
+        self.vector(t)
+    }
+
+    fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<QMatrix> {
+        self.matrix(t)
+    }
+
+    fn prepare_hc_mix<'m>(&self, d: &HcDims, v: &HcMixViews<'m>) -> Result<HcMixWeights> {
+        Ok(HcMixWeights {
+            norm: self.vector(&v.norm)?,
+            down: self.matrix(&v.down)?,
+            up: self.matrix(&v.up)?,
+            has_inject: v.has_inject(d),
+        })
+    }
+
+    fn prepare_delta_net<'m>(
+        &self,
+        d: &DeltaNetDims,
+        v: &DeltaNetViews<'m>,
+    ) -> Result<DeltaNetWeights> {
+        if d.head_dim % 32 != 0 || d.head_dim > 256 || d.conv_kernel > 8 || d.conv_kernel == 0 {
+            return Err(invalid(format!(
+                "DeltaNet kernels need head_dim a multiple of 32 up to 256 and conv kernel 1..=8, \
+                 got {} and {}",
+                d.head_dim, d.conv_kernel
+            )));
+        }
+        Ok(DeltaNetWeights {
+            qkvz: self.matrix(&v.qkvz)?,
+            beta_alpha: self.matrix(&v.beta_alpha)?,
+            conv1d: self.vector(&v.conv1d)?,
+            dt_bias: self.vector(&v.dt_bias)?,
+            a: self.vector(&v.a)?,
+            norm: self.vector(&v.norm)?,
+            out: self.matrix(&v.out)?,
+        })
+    }
+
+    fn prepare_attention<'m>(&self, d: &QsaDims, v: &QsaViews<'m>) -> Result<AttentionWeights> {
+        if d.n_head_kv == 0 || d.n_head % d.n_head_kv != 0 || d.kpool == 0 {
+            return Err(invalid(format!(
+                "sparse attention: {} heads over {} KV heads, kpool {}",
+                d.n_head, d.n_head_kv, d.kpool
+            )));
+        }
+        Ok(AttentionWeights {
+            q: self.matrix(&v.q)?,
+            k: self.matrix(&v.k)?,
+            v: self.matrix(&v.v)?,
+            q_norm: self.vector(&v.q_norm)?,
+            k_norm: self.vector(&v.k_norm)?,
+            o: self.matrix(&v.o)?,
+            idx_q: self.matrix(&v.idx_q)?,
+            idx_k: self.matrix(&v.idx_k)?,
+            idx_q_norm: self.vector(&v.idx_q_norm)?,
+            idx_k_norm: self.vector(&v.idx_k_norm)?,
+        })
+    }
+
+    fn prepare_moe<'m>(&self, _: &MoeDims, v: &MoeViews<'m>) -> Result<MoeWeights> {
+        let shared = match &v.shared {
+            Some(s) => Some(SharedExpertWeights {
+                up: self.matrix(&s.up)?,
+                gate: self.matrix(&s.gate)?,
+                down: self.matrix(&s.down)?,
+                gate_inp: self.matrix(&s.gate_inp)?,
+            }),
+            None => None,
+        };
+        Ok(MoeWeights {
+            router: self.matrix(&v.router)?,
+            up: self.matrix(&v.up)?,
+            gate: self.matrix(&v.gate)?,
+            down: self.matrix(&v.down)?,
+            ff: v.up.rows,
+            shared,
+        })
+    }
+
+    fn prepare_engram<'m>(
+        &self,
+        p: &EngramParams,
+        v: &EngramViews<'m>,
+    ) -> Result<EngramWeights<'m>> {
+        if p.history() > 64 {
+            return Err(invalid(format!("Engram conv history {} > 64", p.history())));
+        }
+        Ok(EngramWeights {
+            table: v.table,
+            key: self.matrix(&v.key)?,
+            value: self.matrix(&v.value)?,
+            norm_key: self.vector(&v.norm_key)?,
+            norm_query: self.vector(&v.norm_query)?,
+            norm_conv: self.vector(&v.norm_conv)?,
+            conv1d: self.vector(&v.conv1d)?,
+        })
+    }
+
+    // ---- per-sequence state -------------------------------------------------------------------
+
+    fn new_delta_net_state(&self, d: &DeltaNetDims) -> Result<DeltaNetState> {
+        let s = &self.stream;
+        Ok(DeltaNetState {
+            conv: self
+                .pool
+                .alloc_zeros::<f32>((d.conv_channels() * (d.conv_kernel - 1)).max(1), s)?,
+            ssm: self
+                .pool
+                .alloc_zeros::<f32>(d.n_v_heads * d.head_dim * d.head_dim, s)?,
+        })
+    }
+
+    fn new_attention_state(&self, _: &QsaDims) -> Result<AttentionState> {
+        let z = || self.pool.alloc_zeros::<f32>(1, &self.stream);
+        Ok(AttentionState {
+            k: z()?,
+            v: z()?,
+            idx_raw: z()?,
+            pooled: z()?,
+            cap: 0,
+            len: 0,
+        })
+    }
+
+    fn new_engram_state(&self, p: &EngramParams) -> Result<EngramState> {
+        Ok(EngramState {
+            prev: vec![None; p.ngram_size - 1],
+            conv: self
+                .pool
+                .alloc_zeros::<f32>((p.width() * p.history()).max(1), &self.stream)?,
+        })
+    }
+
+    // ---- ops ----------------------------------------------------------------------------------
+
+    fn embed(&self, w: &QMatrix, tokens: &[u32], out: &mut DeviceBuf) -> Result<()> {
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= w.rows) {
+            return Err(invalid(format!("embed: token {t} ≥ {} rows", w.rows)));
+        }
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let ids = self.upload_new(tokens)?;
+        quant::gather_rows(&self.k, out, w, &ids, tokens.len(), &self.stream)
+    }
+
+    fn matmul(&self, w: &QMatrix, x: &DeviceBuf, y: &mut DeviceBuf, n: usize) -> Result<()> {
+        self.mm(w, x, y, n)
+    }
+
+    fn rms_norm(
+        &self,
+        w: &DeviceBuf,
+        eps: f32,
+        x: &DeviceBuf,
+        y: &mut DeviceBuf,
+        rows: usize,
+    ) -> Result<()> {
+        let k = w.len_of::<f32>();
+        ops::rms_norm_f32(&self.k, y, x, Some((w, 1)), k, rows, eps, &self.stream)
+    }
+
+    fn hc_init(&self, d: &HcDims, x: &DeviceBuf, res: &mut DeviceBuf, n: usize) -> Result<()> {
+        let total = n * d.width();
+        x.check_len::<f32>(n * d.n_embd)?;
+        res.check_len::<f32>(total)?;
+        if total == 0 {
+            return Ok(());
+        }
+        let f = self.f("hc_repeat")?;
+        let (ne, c, tot) = (u32_of(d.n_embd)?, u32_of(d.count)?, total as u64);
+        let mut b = self.stream.inner.launch_builder(&f);
+        b.arg(res.raw_mut()).arg(x.raw()).arg(&ne).arg(&c).arg(&tot);
+        // SAFETY: matches `hc_repeat(float*, const float*, uint, uint, u64)`; `res` holds
+        // `n × count × n_embd` f32 and `x` `n × n_embd` (checked).
+        unsafe { b.launch(self.k.grid_1d(total)) }?;
+        Ok(())
+    }
+
+    fn hc_mix(
+        &self,
+        d: &HcDims,
+        w: &HcMixWeights,
+        res: &DeviceBuf,
+        y: &mut DeviceBuf,
+        inject: Option<&mut DeviceBuf>,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let s = &self.stream;
+        res.check_len::<f32>(n * d.width())?;
+        y.check_len::<f32>(n * d.n_embd)?;
+        if inject.is_some() && !w.has_inject {
+            return Err(invalid("hc_mix: mixer has no inject rows"));
+        }
+        let mut xn = self.scratch(n * d.width())?;
+        let norm = Some((&w.norm, d.count));
+        ops::rms_norm_f32(&self.k, &mut xn, res, norm, d.n_embd, n * d.count, d.eps, s)?;
+        let rows = w.down.rows;
+        let mut lo = self.scratch(n * rows)?;
+        self.mm(&w.down, &xn, &mut lo, n)?;
+        let mut act = self.scratch(n * d.low_rank)?;
+        {
+            let f = self.f("hc_post_down")?;
+            let (r, lr, c, nn) = (
+                u32_of(rows)?,
+                u32_of(d.low_rank)?,
+                u32_of(d.count)?,
+                u32_of(n)?,
+            );
+            let inv = 1.0 / d.count as f32;
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(act.raw_mut());
+            match inject {
+                Some(inj) => {
+                    inj.check_len::<f32>(n * d.count)?;
+                    b.arg(inj.raw_mut());
+                    b.arg(lo.raw()).arg(&r).arg(&lr).arg(&c).arg(&inv).arg(&nn);
+                    // SAFETY: matches `hc_post_down(float*, float*, const float*, uint×3, float,
+                    // uint)`; `act` holds n × low_rank, `inject` n × count, `lo` n × rows f32.
+                    unsafe { b.launch(self.k.grid_1d(n * rows)) }?;
+                }
+                None => {
+                    b.arg(&NULL);
+                    b.arg(lo.raw()).arg(&r).arg(&lr).arg(&c).arg(&inv).arg(&nn);
+                    // SAFETY: as above with a null `inject` (the kernel skips those rows).
+                    unsafe { b.launch(self.k.grid_1d(n * rows)) }?;
+                }
+            }
+        }
+        let mut gate = self.scratch(n * d.width())?;
+        self.mm(&w.up, &act, &mut gate, n)?;
+        let total = n * d.n_embd;
+        let f = self.f("hc_gated_mean")?;
+        let (ne, c, tot) = (u32_of(d.n_embd)?, u32_of(d.count)?, total as u64);
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(y.raw_mut()).arg(xn.raw()).arg(gate.raw());
+        b.arg(&ne).arg(&c).arg(&tot);
+        // SAFETY: matches `hc_gated_mean(float*, const float*, const float*, uint, uint, u64)`;
+        // `y` holds n × n_embd, `xn` and `gate` n × count × n_embd f32.
+        unsafe { b.launch(self.k.grid_1d(total)) }?;
+        Ok(())
+    }
+
+    fn hc_combine(
+        &self,
+        d: &HcDims,
+        res: &mut DeviceBuf,
+        out: &DeviceBuf,
+        inject: &DeviceBuf,
+        n: usize,
+    ) -> Result<()> {
+        let total = n * d.width();
+        if total == 0 {
+            return Ok(());
+        }
+        res.check_len::<f32>(total)?;
+        out.check_len::<f32>(n * d.n_embd)?;
+        inject.check_len::<f32>(n * d.count)?;
+        let f = self.f("hc_combine")?;
+        let (ne, c, tot) = (u32_of(d.n_embd)?, u32_of(d.count)?, total as u64);
+        let mut b = self.stream.inner.launch_builder(&f);
+        b.arg(res.raw_mut()).arg(out.raw()).arg(inject.raw());
+        b.arg(&ne).arg(&c).arg(&tot);
+        // SAFETY: matches `hc_combine(float*, const float*, const float*, uint, uint, u64)`;
+        // sizes checked above.
+        unsafe { b.launch(self.k.grid_1d(total)) }?;
+        Ok(())
+    }
+
+    fn delta_net(
+        &self,
+        d: &DeltaNetDims,
+        w: &DeltaNetWeights,
+        x: &DeviceBuf,
+        state: &mut DeltaNetState,
+        y: &mut DeviceBuf,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let s = &self.stream;
+        let (ch, vd, nv, hd) = (d.conv_channels(), d.v_dim(), d.n_v_heads, d.head_dim);
+        let stride = w.qkvz.rows;
+        if stride != ch + vd {
+            return Err(invalid(format!(
+                "delta_net: qkvz has {stride} rows, expected {}",
+                ch + vd
+            )));
+        }
+        let mut proj = self.scratch(n * stride)?;
+        self.mm(&w.qkvz, x, &mut proj, n)?;
+        let mut ba = self.scratch(n * 2 * nv)?;
+        self.mm(&w.beta_alpha, x, &mut ba, n)?;
+
+        let (mut g, mut beta) = (self.scratch(n * nv)?, self.scratch(n * nv)?);
+        {
+            let f = self.f("dn_gate_beta")?;
+            let (nvu, nn) = (u32_of(nv)?, u32_of(n)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(g.raw_mut()).arg(beta.raw_mut()).arg(ba.raw());
+            b.arg(w.dt_bias.raw()).arg(w.a.raw()).arg(&nvu).arg(&nn);
+            // SAFETY: matches `dn_gate_beta(float*, float*, const float*, const float*,
+            // const float*, uint, uint)`; g, beta hold n × nv, ba n × 2nv, dt_bias and a nv f32.
+            unsafe { b.launch(self.k.grid_1d(n * nv)) }?;
+        }
+        let mut conv = self.scratch(n * ch)?;
+        {
+            let f = self.f("dn_conv")?;
+            let (chu, st, kk, nn) = (
+                u32_of(ch)?,
+                u32_of(stride)?,
+                u32_of(d.conv_kernel)?,
+                u32_of(n)?,
+            );
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(conv.raw_mut())
+                .arg(state.conv.raw_mut())
+                .arg(proj.raw());
+            b.arg(w.conv1d.raw()).arg(&chu).arg(&st).arg(&kk).arg(&nn);
+            // SAFETY: matches `dn_conv(float*, float*, const float*, const float*, uint×4)`;
+            // conv holds n × ch, the state ch × (kernel − 1), proj n × stride (stride ≥ ch) and
+            // conv1d ch × kernel f32; kernel ≤ 8 (checked at prepare).
+            unsafe { b.launch(self.k.grid_1d(ch)) }?;
+        }
+        {
+            let f = self.f("dn_l2_norm")?;
+            let (hdu, chu) = (u32_of(hd)?, u32_of(ch)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(conv.raw_mut()).arg(&hdu).arg(&chu).arg(&d.eps);
+            // SAFETY: matches `dn_l2_norm(float*, uint, uint, float)`; blocks (h, t) with
+            // h < 2·n_k_heads touch the q and k heads of row t of conv (n × ch).
+            unsafe { b.launch(grid2(2 * d.n_k_heads, n, row_threads(hd), 0)) }?;
+        }
+        let mut o = self.scratch(n * vd)?;
+        {
+            let f = self.f("dn_delta")?;
+            let (nk, nvu, hdu, chu, nn) = (
+                u32_of(d.n_k_heads)?,
+                u32_of(nv)?,
+                u32_of(hd)?,
+                u32_of(ch)?,
+                u32_of(n)?,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (nv as u32, hd.div_ceil(4) as u32, 1),
+                block_dim: (32, 4, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(o.raw_mut()).arg(state.ssm.raw_mut()).arg(conv.raw());
+            b.arg(g.raw()).arg(beta.raw());
+            b.arg(&nk).arg(&nvu).arg(&hdu).arg(&chu).arg(&nn);
+            // SAFETY: matches `dn_delta(float*, float*, const float*, const float*, const float*,
+            // uint×5)`; o holds n × nv·hd, the state nv × hd², conv n × ch, g and beta n × nv;
+            // hd is a multiple of 32 up to 256 (checked at prepare).
+            unsafe { b.launch(cfg) }?;
+        }
+        let mut gated = self.scratch(n * vd)?;
+        {
+            let f = self.f("dn_norm_gated")?;
+            let (hdu, nvu, zo, st) = (u32_of(hd)?, u32_of(nv)?, u32_of(ch)?, u32_of(stride)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(gated.raw_mut())
+                .arg(o.raw())
+                .arg(proj.raw())
+                .arg(w.norm.raw());
+            b.arg(&hdu).arg(&nvu).arg(&zo).arg(&st).arg(&d.eps);
+            // SAFETY: matches `dn_norm_gated(float*, const float*, const float*, const float*,
+            // uint×4, float)`; gated and o hold n × nv·hd, proj n × stride with z at ch.
+            unsafe { b.launch(grid2(nv, n, row_threads(hd), 0)) }?;
+        }
+        self.mm(&w.out, &gated, y, n)
+    }
+
+    fn sparse_attention(
+        &self,
+        d: &QsaDims,
+        w: &AttentionWeights,
+        x: &DeviceBuf,
+        st: &mut AttentionState,
+        y: &mut DeviceBuf,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let s = &self.stream;
+        let (hd, nh, nkv, kvd) = (d.head_dim, d.n_head, d.n_head_kv, d.kv_dim());
+        let (ihd, nih, kp) = (d.idx_head_dim, d.idx_n_head, d.kpool);
+        let pos0 = st.len;
+        self.grow_attention(d, st, pos0 + n)?;
+        let pos = self.positions(pos0, n)?;
+
+        // Query (normed, rotated) and output gate.
+        let mut qg = self.scratch(n * 2 * d.q_dim())?;
+        self.mm(&w.q, x, &mut qg, n)?;
+        let (mut q, mut gate) = (self.scratch(n * d.q_dim())?, self.scratch(n * d.q_dim())?);
+        {
+            let f = self.f("qsa_split_q")?;
+            let (hdu, nhu) = (u32_of(hd)?, u32_of(nh)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(q.raw_mut())
+                .arg(gate.raw_mut())
+                .arg(qg.raw())
+                .arg(w.q_norm.raw());
+            b.arg(&hdu).arg(&nhu).arg(&d.eps);
+            // SAFETY: matches `qsa_split_q(float*, float*, const float*, const float*, uint,
+            // uint, float)`; q, gate hold n × nh·hd, qg n × nh·2hd, q_norm hd f32.
+            unsafe { b.launch(grid2(nh, n, row_threads(hd), 0)) }?;
+        }
+        ops::rope_f32(&self.k, &mut q, &pos, &d.rope, nh, hd, n, s)?;
+
+        // Keys (normed, rotated), values and raw indexer keys go to the cache.
+        let mut kr = self.scratch(n * kvd)?;
+        self.mm(&w.k, x, &mut kr, n)?;
+        let mut kn = self.scratch(n * kvd)?;
+        ops::rms_norm_f32(
+            &self.k,
+            &mut kn,
+            &kr,
+            Some((&w.k_norm, 1)),
+            hd,
+            n * nkv,
+            d.eps,
+            s,
+        )?;
+        ops::rope_f32(&self.k, &mut kn, &pos, &d.rope, nkv, hd, n, s)?;
+        st.k.copy_f32_range(pos0 * kvd, &kn, 0, n * kvd, s)?;
+        self.mm_rows(&w.v, 0, kvd, x, 0, &mut st.v, pos0, n)?;
+        self.mm_rows(&w.idx_k, 0, ihd, x, 0, &mut st.idx_raw, pos0, n)?;
+        st.len = pos0 + n;
+
+        // Pooled keys of the blocks completed by this batch.
+        let (b_before, b_after) = (pos0 / kp, st.len / kp);
+        let nb = b_after - b_before;
+        if nb > 0 {
+            let mut pk = self.scratch(nb * ihd)?;
+            let f = self.f("qsa_pool")?;
+            let (ihu, kpu, b0) = (u32_of(ihd)?, u32_of(kp)?, u32_of(b_before)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(pk.raw_mut())
+                .arg(st.idx_raw.raw())
+                .arg(w.idx_k_norm.raw());
+            b.arg(&ihu).arg(&kpu).arg(&b0).arg(&d.eps);
+            // SAFETY: matches `qsa_pool(float*, const float*, const float*, uint×3, float)`;
+            // block i reads raw keys of positions (b0 + i)·kpool .. +kpool ≤ len (< cap rows)
+            // and writes row i of pk (nb × ihd).
+            unsafe { b.launch(grid2(nb, 1, row_threads(ihd), 0)) }?;
+            let starts: Vec<i32> = (b_before..b_after)
+                .flat_map(|b| [(b * kp) as i32; 4])
+                .collect();
+            let bpos = self.upload_new(&starts)?;
+            ops::rope_f32(&self.k, &mut pk, &bpos, &d.rope, 1, ihd, nb, s)?;
+            st.pooled
+                .copy_f32_range(b_before * ihd, &pk, 0, nb * ihd, s)?;
+        }
+
+        // Block selection: dense while every visible block is kept.
+        let n_top = d.top_k / kp;
+        let mut iq = self.scratch(n * nih * ihd)?;
+        let selection = if b_after > n_top {
+            self.mm(&w.idx_q, x, &mut iq, n)?;
+            let mut iqn = self.scratch(n * nih * ihd)?;
+            let norm = Some((&w.idx_q_norm, 1));
+            ops::rms_norm_f32(&self.k, &mut iqn, &iq, norm, ihd, n * nih, d.eps, s)?;
+            ops::rope_f32(&self.k, &mut iqn, &pos, &d.rope, nih, ihd, n, s)?;
+            let mut scores = self.scratch(n * b_after)?;
+            {
+                let f = self.f("qsa_scores")?;
+                let (nihu, ihu, nbk, p0, kpu) = (
+                    u32_of(nih)?,
+                    u32_of(ihd)?,
+                    u32_of(b_after)?,
+                    u32_of(pos0)?,
+                    u32_of(kp)?,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (b_after.div_ceil(8) as u32, n as u32, 1),
+                    block_dim: (32, 8, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(scores.raw_mut()).arg(iqn.raw()).arg(st.pooled.raw());
+                b.arg(&nihu).arg(&ihu).arg(&nbk).arg(&p0).arg(&kpu);
+                // SAFETY: matches `qsa_scores(float*, const float*, const float*, uint×5)`;
+                // scores hold n × nblk, iqn n × nih·ihd, pooled ≥ nblk × ihd f32.
+                unsafe { b.launch(cfg) }?;
+            }
+            let mut sc = vec![0.0f32; n * b_after];
+            scores.download(&mut sc, s)?;
+            let stride = n_top * kp + kp - 1;
+            let (mut cells, mut counts) = (vec![0i32; n * stride], vec![0u32; n]);
+            for t in 0..n {
+                let p = pos0 + t;
+                let visible = (p + 1) / kp;
+                let sel = host::select_positions(d, p, &sc[t * b_after..t * b_after + visible]);
+                debug_assert!(sel.len() <= stride);
+                counts[t] = sel.len() as u32;
+                for (c, &v) in cells[t * stride..].iter_mut().zip(&sel) {
+                    *c = v as i32;
+                }
+            }
+            Some((self.upload_new(&cells)?, self.upload_new(&counts)?, stride))
+        } else {
+            None
+        };
+
+        // Attention over the kept cells, times σ(gate).
+        let max_cells = selection.as_ref().map_or(st.len, |s| s.2);
+        let smem = (hd + max_cells) * 4;
+        if smem > ATTEND_SMEM {
+            return Err(invalid(format!(
+                "sparse attention over {max_cells} cells exceeds the shared memory"
+            )));
+        }
+        let mut o = self.scratch(n * d.q_dim())?;
+        {
+            let f = self.f("qsa_attend")?;
+            let (p0, nhu, nkvu, hdu) = (u32_of(pos0)?, u32_of(nh)?, u32_of(nkv)?, u32_of(hd)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(o.raw_mut()).arg(q.raw()).arg(gate.raw());
+            b.arg(st.k.raw()).arg(st.v.raw());
+            let stride;
+            match &selection {
+                Some((cells, counts, cs)) => {
+                    stride = u32_of(*cs)?;
+                    b.arg(cells.raw()).arg(counts.raw());
+                }
+                None => {
+                    stride = 0;
+                    b.arg(&NULL).arg(&NULL);
+                }
+            }
+            b.arg(&stride).arg(&p0).arg(&nhu).arg(&nkvu).arg(&hdu);
+            // SAFETY: matches `qsa_attend(float*, const float*, const float*, const float*,
+            // const float*, const int*, const uint*, uint×5)`; o, q, gate hold n × nh·hd; every
+            // cell (dense: 0 ..= pos0 + t; sparse: selected positions ≤ pos0 + t) is < len rows of
+            // the caches; the shared memory holds hd + the most cells (checked above).
+            unsafe { b.launch(grid2(nh, n, 128, smem)) }?;
+        }
+        self.mm(&w.o, &o, y, n)
+    }
+
+    fn moe_ffn(
+        &self,
+        d: &MoeDims,
+        w: &MoeWeights,
+        x: &DeviceBuf,
+        y: &mut DeviceBuf,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let s = &self.stream;
+        let (ne, nu, ff, width) = (d.n_expert, d.n_used, w.ff, w.router.cols);
+        let mut logits = self.scratch(n * ne)?;
+        self.mm(&w.router, x, &mut logits, n)?;
+        let mut lg = vec![0.0f32; n * ne];
+        logits.download(&mut lg, s)?;
+
+        // Routing on the host; (token, rank) pairs grouped by expert.
+        let mut sel = Vec::with_capacity(n);
+        let mut wts = vec![0.0f32; n * nu];
+        for t in 0..n {
+            let (e, wt) = host::route(d, &host::softmax(&lg[t * ne..(t + 1) * ne]));
+            wts[t * nu..(t + 1) * nu].copy_from_slice(&wt);
+            sel.push(e);
+        }
+        let mut ids = Vec::with_capacity(n * nu);
+        let mut slot = vec![0u32; n * nu];
+        let mut segments = Vec::new();
+        for e in 0..ne {
+            let start = ids.len();
+            for (t, es) in sel.iter().enumerate() {
+                if let Some(r) = es.iter().position(|&x| x == e) {
+                    slot[t * nu + r] = ids.len() as u32;
+                    ids.push(t as u32);
+                }
+            }
+            if ids.len() > start {
+                segments.push((e, start, ids.len() - start));
+            }
+        }
+        let np = ids.len();
+        let ids_d = self.upload_new(&ids)?;
+        let slot_d = self.upload_new(&slot)?;
+        let wts_d = self.upload_new(&wts)?;
+
+        let mut xg = self.scratch(np * width)?;
+        {
+            let f = self.f("gather_rows_f32")?;
+            let (wu, tot) = (u32_of(width)?, (np * width) as u64);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(xg.raw_mut())
+                .arg(x.raw())
+                .arg(ids_d.raw())
+                .arg(&wu)
+                .arg(&tot);
+            // SAFETY: matches `gather_rows_f32(float*, const float*, const uint*, uint, u64)`;
+            // xg holds np × width, every id is a token < n of x (n × width).
+            unsafe { b.launch(self.k.grid_1d(np * width)) }?;
+        }
+        let (mut up, mut gate) = (self.scratch(np * ff)?, self.scratch(np * ff)?);
+        for &(e, start, cnt) in &segments {
+            self.mm_rows(&w.up, e * ff, ff, &xg, start, &mut up, start, cnt)?;
+            self.mm_rows(&w.gate, e * ff, ff, &xg, start, &mut gate, start, cnt)?;
+        }
+        let mut act = self.scratch(np * ff)?;
+        ops::swiglu_f32(&self.k, &mut act, &gate, &up, np * ff, s)?;
+        let mut eo = self.scratch(np * width)?;
+        for &(e, start, cnt) in &segments {
+            self.mm_rows(&w.down, e * width, width, &act, start, &mut eo, start, cnt)?;
+        }
+
+        let shared = match &w.shared {
+            Some(sw) => {
+                let sff = sw.up.rows;
+                let (mut su, mut sg) = (self.scratch(n * sff)?, self.scratch(n * sff)?);
+                self.mm(&sw.up, x, &mut su, n)?;
+                self.mm(&sw.gate, x, &mut sg, n)?;
+                let mut sa = self.scratch(n * sff)?;
+                ops::swiglu_f32(&self.k, &mut sa, &sg, &su, n * sff, s)?;
+                let mut so = self.scratch(n * width)?;
+                self.mm(&sw.down, &sa, &mut so, n)?;
+                let mut gl = self.scratch(n)?;
+                self.mm(&sw.gate_inp, x, &mut gl, n)?;
+                Some((so, gl))
+            }
+            None => None,
+        };
+        y.check_len::<f32>(n * width)?;
+        let f = self.f("moe_combine")?;
+        let (nuu, wu, tot) = (u32_of(nu)?, u32_of(width)?, (n * width) as u64);
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(y.raw_mut())
+            .arg(eo.raw())
+            .arg(slot_d.raw())
+            .arg(wts_d.raw());
+        b.arg(&nuu).arg(&wu);
+        match &shared {
+            Some((so, gl)) => {
+                b.arg(so.raw()).arg(gl.raw());
+            }
+            None => {
+                b.arg(&NULL).arg(&NULL);
+            }
+        }
+        b.arg(&tot);
+        // SAFETY: matches `moe_combine(float*, const float*, const uint*, const float*, uint,
+        // uint, const float*, const float*, u64)`; y holds n × width, eo np × width with every
+        // slot < np, wts n × n_used; the shared outputs (if any) n × width and n f32.
+        unsafe { b.launch(self.k.grid_1d(n * width)) }?;
+        Ok(())
+    }
+
+    fn engram(
+        &self,
+        p: &EngramParams,
+        w: &EngramWeights<'_>,
+        tokens: &[u32],
+        state: &mut EngramState,
+        res: &mut DeviceBuf,
+    ) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let s = &self.stream;
+        let (ne, width, nh, hd) = (p.n_embd, p.width(), p.n_heads(), p.head_dim);
+        res.check_len::<f32>(n * width)?;
+
+        // Hash and table rows on the host.
+        let rb = w.table.row_bytes();
+        let mut emb = vec![0.0f32; n * nh * hd];
+        for (&tok, e) in tokens.iter().zip(emb.chunks_mut(nh * hd)) {
+            let rows = host::hash_rows(p, tok, &state.prev);
+            state.prev.rotate_right(1);
+            if let Some(first) = state.prev.first_mut() {
+                *first = Some(tok);
+            }
+            for (&r, out) in rows.iter().zip(e.chunks_mut(hd)) {
+                let r = r as usize;
+                if r >= w.table.rows {
+                    return Err(invalid(format!("engram: row {r} ≥ {}", w.table.rows)));
+                }
+                rustico_quant::dequantize(w.table.ty, &w.table.data()[r * rb..(r + 1) * rb], out)
+                    .map_err(|e| invalid(format!("engram table: {e}")))?;
+            }
+        }
+        let emb_d = self.upload_new(&emb)?;
+        let mut key = self.scratch(n * width)?;
+        self.mm(&w.key, &emb_d, &mut key, n)?;
+        let mut value = self.scratch(n * ne)?;
+        self.mm(&w.value, &emb_d, &mut value, n)?;
+
+        let mut gates = self.scratch(n * p.count)?;
+        {
+            let f = self.f("engram_gate")?;
+            let (neu, c) = (u32_of(ne)?, u32_of(p.count)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(gates.raw_mut()).arg(key.raw()).arg(res.raw());
+            b.arg(w.norm_key.raw()).arg(w.norm_query.raw());
+            b.arg(&neu).arg(&c).arg(&p.eps);
+            // SAFETY: matches `engram_gate(float*, const float*, const float*, const float*,
+            // const float*, uint, uint, float)`; gates hold n × count, key and res n × width,
+            // the norms width f32.
+            unsafe { b.launch(grid2(p.count, n, 256, 0)) }?;
+        }
+        let mut gated = self.scratch(n * width)?;
+        {
+            let f = self.f("engram_gated")?;
+            let (neu, c, tot) = (u32_of(ne)?, u32_of(p.count)?, (n * width) as u64);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(gated.raw_mut()).arg(value.raw()).arg(gates.raw());
+            b.arg(&neu).arg(&c).arg(&tot);
+            // SAFETY: matches `engram_gated(float*, const float*, const float*, uint, uint,
+            // u64)`; gated holds n × width, value n × n_embd, gates n × count.
+            unsafe { b.launch(self.k.grid_1d(n * width)) }?;
+        }
+        let mut normed = self.scratch(n * width)?;
+        let norm = Some((&w.norm_conv, p.count));
+        ops::rms_norm_f32(
+            &self.k,
+            &mut normed,
+            &gated,
+            norm,
+            ne,
+            n * p.count,
+            p.eps,
+            s,
+        )?;
+        let f = self.f("engram_conv")?;
+        let (wu, ku, dil, hl, nn) = (
+            u32_of(width)?,
+            u32_of(p.conv_kernel)?,
+            u32_of(p.ngram_size)?,
+            u32_of(p.history())?,
+            u32_of(n)?,
+        );
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(res.raw_mut())
+            .arg(state.conv.raw_mut())
+            .arg(normed.raw());
+        b.arg(gated.raw()).arg(w.conv1d.raw());
+        b.arg(&wu).arg(&ku).arg(&dil).arg(&hl).arg(&nn);
+        // SAFETY: matches `engram_conv(float*, float*, const float*, const float*, const float*,
+        // uint×5)`; res, normed, gated hold n × width, the history width × hlen (hlen ≤ 64,
+        // checked at prepare) and conv1d width × kernel f32.
+        unsafe { b.launch(self.k.grid_1d(width)) }?;
+        Ok(())
+    }
+}

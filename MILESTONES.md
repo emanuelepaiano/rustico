@@ -82,14 +82,14 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] `rustico-cuda`: device init, stream, eventi, memory pool (caching allocator), pinned host buffer — pool con budget VRAM (`docs/bench/2026-12-09-cuda-pool.md`)
 - [x] `build.rs`: compilazione `.cu` → PTX/cubin con `CUDA_ARCHS`, fallback NVRTC opzionale — fatbin per arch + PTX della più nuova; NVRTC se manca nvcc o con `RUSTICO_NVRTC=1`
 - [x] Kernel: RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather — errore ≤ 2e-7 vs riferimento; `docs/bench/2026-12-09-cuda-basic-kernels.md` (gather per ora f32/f16/bf16; tipi quantizzati con i kernel di dequant)
-- [ ] Matvec quantizzato (decode) per Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS (porting ggml mmvq)
-- [ ] Matmul quantizzato per prefill (mmq porting o dequant→cuBLAS come primo passo)
-- [ ] Attention decode e prefill (prima versione semplice, poi flash in M5)
-- [ ] Kernel Gated DeltaNet (chunked per prefill, ricorrente per decode)
-- [ ] Kernel indexer (score sulle chiavi compresse + top-k blocchi) e sparse attention su blocchi selezionati
-- [ ] Kernel fusi hyper-connections + RMSNorm + residual
-- [ ] Test di ogni kernel vs riferimento CPU (tolleranze documentate)
-- [ ] Modello denso piccolo interamente su GPU end-to-end + golden test
+- [x] Matvec quantizzato (decode) per Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS (porting ggml mmvq) — tutti i tipi del modello (17), dequant per sotto-blocco bit-esatta vs fixture, prodotto f32 (non dp4a: D-020); `docs/bench/2026-12-09-cuda-quant-matvec.md`
+- [x] Matmul quantizzato per prefill (mmq porting o dequant→cuBLAS come primo passo) — dequant a tile f32 + cuBLAS SGEMM oltre 16 token (~4 TFLOP/s)
+- [x] Attention decode e prefill (prima versione semplice, poi flash in M5) — un blocco per (testa, token), logit in shared memory (le celle QSA sono ≤ top_k + kpool − 1)
+- [x] Kernel Gated DeltaNet (chunked per prefill, ricorrente per decode) — conv, L2 norm, gate/β, ricorrenza (stato in registri per tutto il batch), norm gated; la forma chunked è rimandata (D-022)
+- [x] Kernel indexer (score sulle chiavi compresse + top-k blocchi) e sparse attention su blocchi selezionati — pooling, score dei blocchi su GPU, top-k sull'host (D-021), denso finché tutti i blocchi visibili sono tenuti
+- [x] Kernel fusi hyper-connections + RMSNorm + residual — `hc_post_down`, `hc_gated_mean`, `hc_combine` (residual con 2σ(inject)) + RMSNorm per stream
+- [x] Test di ogni kernel vs riferimento CPU (tolleranze documentate) — `tests/{basic_kernels,quant_kernels,backend_ops}.rs`: ogni op di `CudaBackend` contro `CpuBackend`, errore ≤ 8e-7 (soglia 1e-5)
+- [x] Modello denso piccolo interamente su GPU end-to-end + golden test — modello reale troncato a 4 layer (D-019), 52 righe di logit con top-1 identico, errore 1.5e-6; `docs/bench/2026-12-09-cuda-backend.md`
 
 **Uscita:** modello piccolo full-GPU corretto; kernel testati; nessun tipo CUDA fuori dal crate.
 
@@ -106,6 +106,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Auto-calibrazione soglie (CPU vs upload, `prefill_gpu_min_tokens`) all'avvio o via `bench`
 - [ ] Prefetch esperti layer successivo (sperimentale, dietro flag)
 - [ ] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer
+- [ ] Matvec GPU a banda piena: porting di ggml mmvq (attivazioni q8_1 + `dp4a`) per i tipi del modello; workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020)
 - [ ] Engram su disco: tabella letta via mmap/`pread` dal GGUF, cache LRU in RAM con budget, prefetch appena il token è campionato (necessario: modello + Engram 34.8 GiB non stanno in RAM)
 - [ ] `rustico bench` (pp/tg, JSON + markdown) e confronto con baseline M0
 
@@ -116,6 +117,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Paged KV cache con blocchi allineati all'indexer (4 token), allocazione on-demand, statistiche
 - [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V)
 - [ ] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata
+- [ ] Gated DeltaNet chunked per il prefill (forma a blocchi WY / come ggml-cuda), al posto della ricorrenza token per token (D-022)
 - [ ] Stati DeltaNet gestiti per sessione
 - [ ] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, blocchi KV in RAM pinned, upload dei soli blocchi selezionati + cache dei blocchi recenti (`--kv-offload ram`)
 - [ ] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k
