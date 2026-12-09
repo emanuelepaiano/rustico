@@ -281,6 +281,9 @@ name = "rustico-cuda"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "rustico-backend",
+ "rustico-cpu",
+ "rustico-gguf",
  "thiserror",
 ]
 

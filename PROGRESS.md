@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M3: kernel RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather |
+| Prossima voce | M3: matvec quantizzato per il decode (porting ggml mmvq) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 91 test verdi (5 su GPU) + 18 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 96 test verdi (10 su GPU) + 18 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -37,6 +37,25 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M3: kernel CUDA di base (RMSNorm, RoPE, softmax, SwiGLU, add, gather)
+- Fatto: `kernels/basic.cu` (+ riduzioni di warp/blocco in `common.cuh`): `rms_norm_f32` (un
+  blocco per riga, peso per riga o per gruppo di righe, anche senza peso), `softmax_f32`,
+  `swiglu_f32`, `add_assign_f32`, `rope_f32` (NeoX, M-RoPE contiguo e interleaved; l'angolo usa la
+  stessa ricorrenza del riferimento CPU con `theta_scale` calcolato sull'host, quindi gli angoli
+  coincidono bit a bit), `get_rows_{f32,f16,bf16}` (id fuori tabella → riga di NaN, nessuna lettura
+  fuori). Lanci sicuri in `rustico_cuda::ops` con controllo delle dimensioni. `rustico-cuda` ora
+  dipende da `rustico-backend` (per `Rope`); `rustico-cpu` e `rustico-gguf` solo come dev-dependency
+  per i test contro il riferimento. Niente header CUDA nei kernel (f16 via `cvt.f32.f16` in PTX,
+  inf/NaN da bit), così compilano uguali con nvcc e NVRTC.
+- File: `crates/rustico-cuda/kernels/{basic.cu,common.cuh}`, `src/ops.rs`,
+  `tests/basic_kernels.rs`, `docs/bench/2026-12-09-cuda-basic-kernels.md`, THIRD_PARTY.md.
+- Test: 5 test contro il riferimento CPU, errore relativo massimo ≤ 1.9e-7 (soglie 1e-6, RoPE 2e-6),
+  somma e gather esatti; verdi anche con `RUSTICO_NVRTC=1`. Bench: 1 token 2.3–5.4 µs per lancio
+  (latenza), 512 token 120–300 GB/s (RMSNorm ed elementwise 260–300).
+- Gather dei tipi quantizzati (tabella Engram) rimandato ai kernel di dequant (voce matvec).
+- Prossimo passo: M3 — matvec quantizzato per il decode (porting di ggml mmvq), partendo dai tipi
+  del modello di riferimento (IQ3_XXS, Q4_K, Q5_K, Q6_K, …).
 
 ### 2026-12-09 — M3: `build.rs` dei kernel CUDA (nvcc → fatbin, fallback NVRTC)
 - Fatto: `crates/rustico-cuda/build.rs` compila ogni `kernels/*.cu` con nvcc in un fatbin (cubin

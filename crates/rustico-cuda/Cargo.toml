@@ -7,4 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }
+rustico-backend = { path = "../rustico-backend" }
 thiserror.workspace = true
+
+[dev-dependencies]
+rustico-cpu = { path = "../rustico-cpu" }
+rustico-gguf = { path = "../rustico-gguf" }

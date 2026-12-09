@@ -81,7 +81,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
   - [x] Grafo di produzione `rustico_model::qwen4exp` generico su `B: Backend`, identico al riferimento; `rustico run`/`perplexity` lo usano
 - [x] `rustico-cuda`: device init, stream, eventi, memory pool (caching allocator), pinned host buffer — pool con budget VRAM (`docs/bench/2026-12-09-cuda-pool.md`)
 - [x] `build.rs`: compilazione `.cu` → PTX/cubin con `CUDA_ARCHS`, fallback NVRTC opzionale — fatbin per arch + PTX della più nuova; NVRTC se manca nvcc o con `RUSTICO_NVRTC=1`
-- [ ] Kernel: RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather
+- [x] Kernel: RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather — errore ≤ 2e-7 vs riferimento; `docs/bench/2026-12-09-cuda-basic-kernels.md` (gather per ora f32/f16/bf16; tipi quantizzati con i kernel di dequant)
 - [ ] Matvec quantizzato (decode) per Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS (porting ggml mmvq)
 - [ ] Matmul quantizzato per prefill (mmq porting o dequant→cuBLAS come primo passo)
 - [ ] Attention decode e prefill (prima versione semplice, poi flash in M5)
