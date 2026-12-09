@@ -1,4 +1,5 @@
 mod inspect;
+mod run;
 
 use std::path::PathBuf;
 
@@ -58,6 +59,8 @@ enum Cmd {
         reasoning_effort: Option<String>,
         text: String,
     },
+    /// Generate text from a prompt (CPU reference graph: correct but slow, no CUDA yet).
+    Run(run::Args),
     /// Print GGUF metadata, tensor layout and memory breakdown (Markdown).
     Inspect {
         /// Path to a .gguf file.
@@ -107,6 +110,7 @@ fn main() -> Result<()> {
             reasoning_effort,
             text,
         } => tokenize(&model, &text, special, ids, chat, reasoning_effort),
+        Cmd::Run(a) => run::run(&a),
         Cmd::Inspect {
             model,
             chat_template: true,

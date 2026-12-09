@@ -17,6 +17,7 @@ cuda = ["dep:rustico-cuda"]
 anyhow.workspace = true
 clap.workspace = true
 rustico-cpu = { path = "../rustico-cpu" }
+rustico-engine = { path = "../rustico-engine" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-model = { path = "../rustico-model" }
 rustico-tokenizer = { path = "../rustico-tokenizer" }

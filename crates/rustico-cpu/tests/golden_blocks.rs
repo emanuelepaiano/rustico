@@ -1594,3 +1594,38 @@ fn model_matches_llama_cpp() {
     assert_eq!(same, n_tok, "top-1");
     assert!(kl_sum / (n_tok as f64) < 5e-2, "mean KL");
 }
+
+/// Greedy generation from p1: the 16 tokens llama.cpp generates
+/// (`llama-simple -n 16 -ngl 0`, same text; ids from `rustico run --temp 0 --ids`).
+#[test]
+#[ignore]
+fn greedy_generation_matches_llama_cpp() {
+    use rustico_cpu::reference::model::*;
+    const WANT: [u32; 16] = [
+        33075, 888, 279, 15217, 5388, 13, 561, 3841, 13477, 37550, 33075, 888, 279, 15217, 5388, 13,
+    ];
+    rustico_cpu::reference::set_threads(std::thread::available_parallelism().unwrap().get());
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let mdl = Model::from_model(&m, &cfg).unwrap();
+    let d = &mdl.dims;
+    let mut st = mdl.new_state();
+    let (mut h, mut norm) = (vec![0.0; d.hc.width()], vec![0.0; d.n_embd]);
+    let mut logits = vec![0.0f32; d.n_vocab];
+    for &t in &load_tokens("p1") {
+        mdl.forward_token(&mut st, t, &mut h, &mut norm, |_, _| {})
+            .unwrap();
+    }
+    let mut got = Vec::new();
+    for _ in 0..WANT.len() {
+        mdl.logits(&norm, &mut logits).unwrap();
+        let next = (0..logits.len())
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]).then(b.cmp(&a)))
+            .unwrap() as u32;
+        got.push(next);
+        mdl.forward_token(&mut st, next, &mut h, &mut norm, |_, _| {})
+            .unwrap();
+    }
+    rustico_cpu::reference::set_threads(1);
+    assert_eq!(got, WANT);
+}

@@ -90,7 +90,38 @@ pub struct Tokenizer {
     pub pad: Option<TokenId>,
     pub add_bos: bool,
     pub add_eos: bool,
+    /// End-of-generation tokens, sorted.
+    eog: Vec<TokenId>,
 }
+
+/// Token texts llama.cpp treats as end of generation whatever the metadata says
+/// (`llama_vocab::impl::load`, `src/llama-vocab.cpp`, MIT; architecture-specific cases left out).
+const EOG_TEXTS: &[&str] = &[
+    "<|eot_id|>",
+    "<|eot|>",
+    "<|im_end|>",
+    "<|end|>",
+    "<|return|>",
+    "<|call|>",
+    "<|flush|>",
+    "<|calls|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "</s>",
+    "<|eom_id|>",
+    "<EOT>",
+    "_<EOT>",
+    "[EOT]",
+    "[EOS]",
+    "<|end_of_text|>",
+    "<end_of_utterance>",
+    "<eos>",
+    "<turn|>",
+    "<|tool_response>",
+    "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+    "[e~[",
+    "<|ifm|im_end|>",
+];
 
 const K_MODEL: &str = "tokenizer.ggml.model";
 const K_PRE: &str = "tokenizer.ggml.pre";
@@ -185,9 +216,20 @@ impl Tokenizer {
             }
         };
         let byte_to_char = unicode::byte_to_char_table();
+        let eos = id("tokenizer.ggml.eos_token_id")?;
+        let mut eog: Vec<TokenId> = EOG_TEXTS
+            .iter()
+            .filter_map(|t| token_to_id.get(*t).copied())
+            .collect();
+        eog.extend(eos);
+        eog.extend(id("tokenizer.ggml.eot_token_id")?);
+        eog.extend(id("tokenizer.ggml.eom_token_id")?);
+        eog.sort_unstable();
+        eog.dedup();
         Ok(Self {
             bos: id("tokenizer.ggml.bos_token_id")?,
-            eos: id("tokenizer.ggml.eos_token_id")?,
+            eos,
+            eog,
             pad: id("tokenizer.ggml.padding_token_id")?,
             add_bos: h.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(false),
             add_eos: h.get_bool("tokenizer.ggml.add_eos_token").unwrap_or(false),
@@ -218,6 +260,11 @@ impl Tokenizer {
 
     pub fn token_type(&self, id: TokenId) -> Option<TokenType> {
         self.types.get(id as usize).copied()
+    }
+
+    /// Whether generation stops at `id` (EOS, EOT, EOM or an end-of-turn token).
+    pub fn is_eog(&self, id: TokenId) -> bool {
+        self.eog.binary_search(&id).is_ok()
     }
 
     pub fn token_id(&self, text: &str) -> Option<TokenId> {

@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: `rustico run` sul riferimento CPU |
+| Prossima voce | M2: harness golden (top-1 e KL su più prompt) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 78 test verdi + 14 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 79 test verdi + 15 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; mancano `rustico run`, harness golden, perplexity |
+| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; mancano harness golden, perplexity |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,32 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: `rustico run` su CPU
+- Fatto: nuovo comando `rustico run` (`crates/rustico-cli/src/run.rs`): carica modello e split,
+  tokenizer e grafo di riferimento; con `--chat` applica il template (anche `--reasoning-effort`);
+  elabora il prompt token per token, poi campiona con `rustico_engine::Sampler` (`--temp`,
+  `--top-k`, `--top-p`, `--min-p`, `--seed`, default di llama.cpp) fino a `-n` token o a un token
+  di fine generazione. Stampa il testo man mano (solo caratteri UTF-8 completi) e i tempi su
+  stderr; `--ids` stampa gli id generati.
+- `Tokenizer::is_eog`: EOS, EOT, EOM dai metadati più i testi di fine turno che llama.cpp
+  riconosce (`<|im_end|>`, `<|endoftext|>`, …; porting da `llama-vocab.cpp`).
+- `reference::set_threads(n)`: `Matrix::matvec` divide fra n thread le righe delle matrici con
+  almeno 2²⁰ pesi (risultati identici, ogni riga è indipendente). Default 1; `run` usa tutti i core.
+- File: `crates/rustico-cli/{Cargo.toml,src/main.rs,src/run.rs}`,
+  `crates/rustico-tokenizer/src/{lib.rs,tests.rs}`, `crates/rustico-cpu/src/reference/mod.rs`,
+  `crates/rustico-cpu/tests/golden_blocks.rs`, `docs/bench/2026-12-09-reference-run.md`.
+- Test: `scripts/check.sh` verde (79 test; nuovi: matvec parallelo = seriale, `is_eog`). Nuovo
+  golden `greedy_generation_matches_llama_cpp`: 16 token greedy da p1 uguali a llama.cpp (54 s).
+  A mano: su p1 `llama-simple -n 16 -ngl 0` e `rustico run --temp 0 -n 16` danno lo stesso testo
+  ("jumps over the lazy dog. The quick brown fox jumps over the lazy dog."); sul prompt chat
+  "Spiega in due frasi perché il cielo è blu." (34 token, reasoning high) i 40 token greedy di
+  `llama-completion -ngl 0` e di `rustico run --chat` coincidono.
+- Prestazioni (`docs/bench/2026-12-09-reference-run.md`): 1 thread 0.13/0.16 tok/s
+  (prompt/generazione), 16 thread 0.56/0.66 tok/s. Utilizzabile per prove brevi; la velocità vera
+  arriva con i kernel (M3).
+- Prossimo passo: M2 — harness golden (molti prompt, top-1 e KL contro llama.cpp; serve anche a
+  tarare la soglia KL di D-017).
 
 ### 2026-12-09 — M2: sampler base
 - Fatto: `rustico_engine::sampler` — `SamplerParams` (default di llama.cpp: temp 0.8, top-k 40,

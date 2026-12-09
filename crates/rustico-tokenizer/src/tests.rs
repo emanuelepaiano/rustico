@@ -112,6 +112,8 @@ fn special_tokens() {
     assert_eq!(t.decode(&[start, tool], false), "<tool>");
     assert_eq!(t.decode(&[start, tool], true), "<|im_start|><tool>");
     assert_eq!(t.eos, Some(end));
+    assert!(t.is_eog(end));
+    assert!(!t.is_eog(start) && !t.is_eog(tool));
 }
 
 #[test]

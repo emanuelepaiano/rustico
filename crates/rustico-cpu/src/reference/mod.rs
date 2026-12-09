@@ -262,9 +262,27 @@ impl<'a> Matrix<'a> {
             None
         };
         let x = rounded.as_deref().unwrap_or(x);
+        let threads = threads();
+        if threads > 1 && self.rows * self.cols >= PARALLEL_MIN {
+            // rows are independent: splitting them does not change any result
+            let chunk = self.rows.div_ceil(threads);
+            return std::thread::scope(|sc| {
+                let parts: Vec<_> = y
+                    .chunks_mut(chunk)
+                    .enumerate()
+                    .map(|(i, y)| sc.spawn(move || self.rows_dot(i * chunk, x, y)))
+                    .collect();
+                parts.into_iter().try_for_each(|p| p.join().unwrap())
+            });
+        }
+        self.rows_dot(0, x, y)
+    }
+
+    /// `y[i] = W[first + i] · x`.
+    fn rows_dot(&self, first: usize, x: &[f32], y: &mut [f32]) -> Result<(), WeightError> {
         let mut w = vec![0.0f32; self.cols];
-        for (r, y) in y.iter_mut().enumerate() {
-            self.row(r, &mut w)?;
+        for (i, y) in y.iter_mut().enumerate() {
+            self.row(first + i, &mut w)?;
             *y = w
                 .iter()
                 .zip(x)
@@ -273,6 +291,20 @@ impl<'a> Matrix<'a> {
         }
         Ok(())
     }
+}
+
+/// Matrices with fewer weights run on the calling thread.
+const PARALLEL_MIN: usize = 1 << 20;
+
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Threads [`Matrix::matvec`] splits large matrices over (default 1). Results do not depend on it.
+pub fn set_threads(n: usize) {
+    THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn threads() -> usize {
+    THREADS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// SwiGLU FFN: `down · (silu(gate · x) ⊙ (up · x))` (llama.cpp `LLM_FFN_SILU` + `LLM_FFN_PAR`).
@@ -296,6 +328,27 @@ pub fn swiglu_ffn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_matvec_equals_serial() {
+        let (cols, rows) = (1024, 1031); // above PARALLEL_MIN, rows not a multiple of the threads
+        let w: Vec<f32> = (0..cols * rows)
+            .map(|i| ((i * 7919) % 1013) as f32 / 1013.0 - 0.5)
+            .collect();
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let m = Matrix::new(GgmlType::F32, cols, rows, &bytes).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32).sin()).collect();
+        let (mut a, mut b) = (vec![0.0; rows], vec![0.0; rows]);
+        let mut serial = vec![0.0; rows];
+        m.rows_dot(0, &x, &mut serial).unwrap();
+        set_threads(5);
+        m.matvec(&x, &mut a).unwrap();
+        set_threads(16);
+        m.matvec(&x, &mut b).unwrap();
+        set_threads(1);
+        assert_eq!(a, serial);
+        assert_eq!(b, serial);
+    }
 
     #[test]
     fn rms_norm_unit_rms() {
