@@ -9,6 +9,7 @@
 pub mod deltanet;
 pub mod engram;
 pub mod hc;
+pub mod moe;
 pub mod qsa;
 
 use rustico_gguf::{GgmlType, GgufModel};
@@ -199,6 +200,38 @@ impl<'a> Matrix<'a> {
             },
             e => e,
         })
+    }
+
+    /// The 3-D tensor `name` (`[cols, rows, n]`, e.g. the routed experts) as `n` matrices.
+    pub fn stack_from_model(model: &'a GgufModel, name: &str) -> Result<Vec<Self>, WeightError> {
+        let t = model
+            .tensor(name)
+            .ok_or_else(|| WeightError::Missing(name.into()))?;
+        let data = model
+            .tensor_data(name)
+            .ok_or_else(|| WeightError::Missing(name.into()))?;
+        let [c, r, n] = t.dims.as_slice() else {
+            return Err(WeightError::Shape {
+                name: name.into(),
+                msg: format!("expected 3 dims, got {:?}", t.dims),
+            });
+        };
+        let (c, r, n) = (*c as usize, *r as usize, *n as usize);
+        let whole = Self::new(t.ty, c, r * n, data).map_err(|e| match e {
+            WeightError::Shape { msg, .. } => WeightError::Shape {
+                name: name.into(),
+                msg,
+            },
+            e => e,
+        })?;
+        let stride = whole.row_bytes * r;
+        Ok((0..n)
+            .map(|i| Self {
+                rows: r,
+                data: &data[i * stride..(i + 1) * stride],
+                ..whole
+            })
+            .collect())
     }
 
     /// Dequantizes row `r` into `out` (length `cols`).

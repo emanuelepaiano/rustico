@@ -10,6 +10,11 @@ M=${RUSTICO_MODELS:?set RUSTICO_MODELS}/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_
 A=${RUSTICO_ACT:-$HOME/.cache/rustico/act}
 QSA="hc_mixed-3 Qcur_full-3 Qcur_normed-3 Qcur-3 Kcur-3 Kcur_normed-3 Vcur-3 indexer_k_raw-3 indexer_pool_k_new-3
      indexer_k-3 indexer_q-3 indexer_score-3 indexer_top_k-3 kqv_out-3 attn_pregate-3 attn_output-3"
+MOE=""
+for l in 0 3; do
+    MOE="$MOE ffn_moe_logits-$l ffn_moe_probs-$l ffn_moe_argsort-$l ffn_moe_weights_norm-$l ffn_moe_gate-$l ffn_moe_up-$l"
+    MOE="$MOE ffn_moe_swiglu-$l ffn_moe_down-$l ffn_moe_weighted-$l ffn_moe_out-$l ffn_shexp_gated-$l"
+done
 PLE="ple_embd ple_gate-1 ple_gated_value-1 ple_conv_out-1 hc_norm-1"
 mkdir -p "$A/p1" "$A/p2" "$A/p3"
 CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A/p1" "La capitale d'Italia è Roma. The quick brown fox" \
@@ -18,9 +23,9 @@ CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A/p1" "La capitale d'Italia è Roma. The
     q_conv_predelta-0 k_conv_predelta-0 v_conv_predelta-0 attn_output-0 new_state-0 final_output-0 linear_attn_out-0 \
     ffn_shexp-0 shared_expert_gate-0 ffn_shexp_gated-0 ffn_moe_out-0 ffn_out-0 $QSA \
     hc_inject-0 hc_combine-0 l_last-0 l_last-2 hc_norm-3 hc_gate-3 hc_inject-3 hc_combine-3 ffn_out-3 l_last-3 \
-    l_last-39 hc_norm hc_gate result_norm $PLE \
+    l_last-39 hc_norm hc_gate result_norm $PLE $MOE \
     2>&1 | grep -E "^(dump|skip)"
 head -c 9500 ../../APP.md > "$A/p2/prompt.txt"
-CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A/p2" "@$A/p2/prompt.txt" $QSA ple_embd 2>&1 | grep -E "^(dump|skip)"
+CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A/p2" "@$A/p2/prompt.txt" $QSA ple_embd ffn_moe_logits-3 ffn_moe_argsort-3 2>&1 | grep -E "^(dump|skip)"
 CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A/p3" "Ciao<|endoftext|>mondo, come va? Bene<|endoftext|><|endoftext|>grazie" \
     l_last-0 $PLE 2>&1 | grep -E "^(dump|skip)"

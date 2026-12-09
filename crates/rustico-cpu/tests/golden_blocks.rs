@@ -975,3 +975,157 @@ fn engram_matches_llama_cpp() {
         compare("Engram end to end (normed)", &out, &hn.data, 1e-2);
     }
 }
+
+/// MoE FFN of layers 0 and 3 (p1, every stage from llama.cpp's input; K/IQ matmul activations
+/// rounded to Q8_K as ggml does) and the router's top-k on the 3177 tokens of p2.
+#[test]
+#[ignore]
+fn moe_matches_llama_cpp() {
+    use rustico_cpu::reference::moe::*;
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let d = MoeDims {
+        n_expert: cfg.moe.n_expert as usize,
+        n_used: cfg.moe.n_expert_used as usize,
+    };
+    let n = cfg.n_embd as usize;
+    let k = d.n_used;
+
+    // Router logits → probabilities → top-k and weights.
+    let check_router = |prompt: &str, il: usize, w: &MoeWeights, full: bool| {
+        let l = |name: &str| load_from(prompt, &format!("{name}-{il}#0"));
+        let x = load_from(prompt, &format!("hc_mixed-{il}#1"));
+        let (gl, ga) = (l("ffn_moe_logits"), l("ffn_moe_argsort"));
+        let n_tok = gl.ne[1];
+        let mut logits = vec![0.0; d.n_expert * n_tok];
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let per = n_tok.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for (i, chunk) in logits.chunks_mut(per * d.n_expert).enumerate() {
+                let x = &x;
+                sc.spawn(move || {
+                    for (j, out) in chunk.chunks_mut(d.n_expert).enumerate() {
+                        w.router.matvec(row(x, n_tok, i * per + j), out).unwrap();
+                    }
+                });
+            }
+        });
+        compare(
+            &format!("L{il} {prompt} router logits"),
+            &logits,
+            &gl.data,
+            1e-5,
+        );
+        let (mut probs, mut weights) = (Vec::new(), Vec::new());
+        let mut reordered = 0;
+        for t in 0..n_tok {
+            let p = softmax(row(&gl, n_tok, t));
+            let (e, wt) = route(&d, &p);
+            let theirs: Vec<usize> = row(&ga, n_tok, t)[..k]
+                .iter()
+                .map(|&v| v as usize)
+                .collect();
+            if e != theirs {
+                // only experts with exactly equal probability may swap places
+                let (mut a, mut b) = (e.clone(), theirs.clone());
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "L{il} {prompt} t={t}: top-{k}");
+                let pe: Vec<f32> = e.iter().map(|&i| p[i]).collect();
+                let pt: Vec<f32> = theirs.iter().map(|&i| p[i]).collect();
+                assert_eq!(pe, pt, "L{il} {prompt} t={t}: order");
+                reordered += 1;
+            }
+            probs.extend(p);
+            weights.extend(wt);
+        }
+        eprintln!("L{il} {prompt}: top-{k} identical on {n_tok} tokens ({reordered} tie swaps)");
+        if full {
+            compare(
+                &format!("L{il} softmax"),
+                &probs,
+                &l("ffn_moe_probs").data,
+                1e-6,
+            );
+            compare(
+                &format!("L{il} expert weights"),
+                &weights,
+                &l("ffn_moe_weights_norm").data,
+                1e-6,
+            );
+        }
+    };
+
+    for il in [0usize, 3] {
+        let w = MoeWeights::from_model(&m, il, &d).unwrap();
+        check_router("p1", il, &w, true);
+        let l = |name: &str| load(&format!("{name}-{il}#0"));
+        let x = load(&format!("hc_mixed-{il}#1"));
+        let n_tok = x.ne[1];
+        let (ga, gw) = (l("ffn_moe_argsort"), l("ffn_moe_weights_norm"));
+        let (g_gate, g_up, g_sw, g_down) = (
+            l("ffn_moe_gate"),
+            l("ffn_moe_up"),
+            l("ffn_moe_swiglu"),
+            l("ffn_moe_down"),
+        );
+        let n_ff = w.up[0].rows;
+        let (mut gate, mut up) = (vec![0.0; n_ff * k * n_tok], vec![0.0; n_ff * k * n_tok]);
+        let (mut sw, mut down) = (vec![0.0; n_ff * k * n_tok], vec![0.0; n * k * n_tok]);
+        let (mut weighted, mut out) = (vec![0.0; n * k * n_tok], vec![0.0; n * n_tok]);
+        for t in 0..n_tok {
+            let xq = q8_k_roundtrip(row(&x, n_tok, t));
+            for s in 0..k {
+                let e = row(&ga, n_tok, t)[s] as usize;
+                let i = t * k + s;
+                let f = i * n_ff..(i + 1) * n_ff;
+                w.gate[e].matvec(&xq, &mut gate[f.clone()]).unwrap();
+                w.up[e].matvec(&xq, &mut up[f.clone()]).unwrap();
+                for j in f.clone() {
+                    sw[j] = silu(g_gate.data[j]) * g_up.data[j];
+                }
+                let hq = q8_k_roundtrip(&g_sw.data[f]);
+                w.down[e]
+                    .matvec(&hq, &mut down[i * n..(i + 1) * n])
+                    .unwrap();
+                let wt = row(&gw, n_tok, t)[s];
+                for j in 0..n {
+                    let v = g_down.data[i * n + j] * wt;
+                    weighted[i * n + j] = v;
+                    out[t * n + j] = if s == 0 { v } else { out[t * n + j] + v };
+                }
+            }
+        }
+        compare(&format!("L{il} expert gate"), &gate, &g_gate.data, 1e-5);
+        compare(&format!("L{il} expert up"), &up, &g_up.data, 1e-5);
+        compare(&format!("L{il} expert swiglu"), &sw, &g_sw.data, 1e-6);
+        compare(&format!("L{il} expert down"), &down, &g_down.data, 1e-5);
+        compare(
+            &format!("L{il} weighted"),
+            &weighted,
+            &l("ffn_moe_weighted").data,
+            1e-6,
+        );
+        compare(
+            &format!("L{il} routed sum"),
+            &out,
+            &l("ffn_moe_out").data,
+            1e-6,
+        );
+
+        // Whole FFN (routed + shared), no rounding emulation.
+        let mut y = vec![0.0; n * n_tok];
+        for t in 0..n_tok {
+            forward(&d, &w, row(&x, n_tok, t), &mut y[t * n..(t + 1) * n]).unwrap();
+        }
+        compare(
+            &format!("L{il} MoE FFN end to end"),
+            &y,
+            &l("ffn_out").data,
+            5e-2,
+        );
+    }
+
+    let w = MoeWeights::from_model(&m, 3, &d).unwrap();
+    check_router("p2", 3, &w, false);
+}

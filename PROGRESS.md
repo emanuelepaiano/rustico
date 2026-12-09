@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: MoE di riferimento |
+| Prossima voce | M2: layer MTP di riferimento |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 70 test verdi + 10 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 72 test verdi + 11 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections, Engram fatti |
+| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections, Engram, MoE fatti |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,25 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: MoE di riferimento
+- Fatto: `rustico_cpu::reference::moe` (porting di `build_layer_ffn` e del percorso softmax di
+  `build_moe_ffn`): router `softmax(W_r·x)` su 256 esperti; i top-8 in ordine decrescente (a
+  parità vince l'indice minore); pesi = probabilità / somma (somma limitata a ≥ 2⁻¹⁴ come in ggml;
+  il modello non ha `expert_weights_scale` né clamp della SwiGLU); 8 esperti SwiGLU pesati e
+  sommati in ordine di rango; shared expert × σ(gate scalare) aggiunto alla fine. `softmax` e
+  `route` sono pubblici. Nuovo `Matrix::stack_from_model`: un tensore 3D (gli esperti) diventa una
+  vista 2D per esperto, senza copie. Dimensioni da `ModelConfig::moe`.
+- `dump-m2.sh`: stadi `ffn_moe_*` dei layer 0 e 3 su p1 (l'argsort completo al posto del top-k,
+  che è una vista non contigua); logit del router e argsort del layer 3 su p2.
+- File: `crates/rustico-cpu/src/reference/{moe,mod}.rs`, `crates/rustico-cpu/tests/golden_blocks.rs`,
+  `tools/act-dump/dump-m2.sh`, THIRD_PARTY.md.
+- Test: `scripts/check.sh` verde (72 test; 2 nuovi). Golden, layer 0 e 3: logit del router
+  ≤ 1.2e-7, softmax ≤ 1.0e-7, pesi ≤ 8.5e-8; **top-8 identico, nello stesso ordine**, su tutti i
+  token di p1 e sui 3177 di p2 (nessun pareggio); gate/up/down degli esperti ≤ 8.9e-8 (attivazioni
+  Q8_K emulate), swiglu ≤ 2.9e-8, pesatura e somma identiche bit per bit; FFN intera (con shared
+  expert) senza emulazione 5.0e-3 / 1.0e-2 (coseno ≥ 0.99986).
+- Prossimo passo: M2 — layer MTP (forward singolo), poi il grafo completo del modello.
 
 ### 2026-12-09 — M2: Engram di riferimento
 - Fatto: `rustico_cpu::reference::engram` (porting di `llm_graph_input_qwen4exp_ple::set_input`,

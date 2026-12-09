@@ -63,7 +63,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Qwen Sparse Attention: GQA 16/2 head dim 256, output gate sigmoid, indexer (MQA 4/1, compress 4, top 2048 token) — `reference::qsa`, selezione identica a llama.cpp su 3177 token
 - [x] Hyper-connections (gated residual a 4 rami, low-rank 256) — `reference::hc`, mixer e combine dei layer 0 e 3 e mixer finale confrontati con llama.cpp
 - [x] Engram: hashing bigrammi/trigrammi, lookup tabella, conv e iniezione al layer 1 (0-based, D-015) — `reference::engram`, lookup identico a llama.cpp anche con reset su EOS
-- [ ] MoE: router top-8 su 256, normalizzazione pesi, shared expert
+- [x] MoE: router top-8 su 256, normalizzazione pesi, shared expert — `reference::moe`, top-8 identico a llama.cpp su 3177 token
 - [ ] Layer MTP (forward singolo, usato in M7)
 - [ ] Grafo del modello composto dai blocchi in base a `ModelConfig`
 - [ ] Sampler base (greedy, temperature, top-k, top-p, min-p, seed)
