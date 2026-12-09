@@ -200,6 +200,18 @@ impl DeviceBuf {
         self.block.as_mut().expect("block present until drop")
     }
 
+    pub(crate) fn raw(&self) -> &CudaSlice<u8> {
+        self.block.as_ref().expect("block present until drop")
+    }
+
+    pub(crate) fn raw_mut(&mut self) -> &mut CudaSlice<u8> {
+        self.block()
+    }
+
+    pub(crate) fn check_len<T: Scalar>(&self, len: usize) -> Result<()> {
+        self.fits::<T>(len)
+    }
+
     /// Checks that `len` elements of `T` fit in the buffer.
     fn fits<T: Scalar>(&self, len: usize) -> Result<()> {
         let need = len * std::mem::size_of::<T>();

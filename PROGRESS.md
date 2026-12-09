@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M3: `build.rs` — compilazione `.cu` → PTX/cubin con `CUDA_ARCHS` |
+| Prossima voce | M3: kernel RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 90 test verdi (4 su GPU) + 18 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 91 test verdi (5 su GPU) + 18 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -37,6 +37,23 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M3: `build.rs` dei kernel CUDA (nvcc → fatbin, fallback NVRTC)
+- Fatto: `crates/rustico-cuda/build.rs` compila ogni `kernels/*.cu` con nvcc in un fatbin (cubin
+  per ogni architettura di `CUDA_ARCHS` + PTX della più nuova, `-O3 -std=c++17 -lineinfo`) e lo
+  incorpora nel binario; senza nvcc (o con `RUSTICO_NVRTC=1`) incorpora i sorgenti con gli
+  `#include` locali espansi e `Kernels::load` li compila con NVRTC per la compute capability del
+  device. `Kernels` carica i moduli e tiene in cache le funzioni; `ops` contiene i lanci sicuri
+  (controllo dimensioni prima del lancio). Primi kernel: `util.cu` (`fill_f32`, `axpy_f32`), che
+  servono a provare la catena build → load → launch; `common.cuh` con il ciclo grid-stride.
+  Feature `nvrtc` di `cudarc` abilitata (caricamento dinamico, come il driver).
+- File: `crates/rustico-cuda/{build.rs,kernels/,src/kernels.rs,src/ops.rs}`, `tests/kernels.rs`,
+  AGENTS.md (variabili `NVCC`, `RUSTICO_NVRTC`).
+- Test: `scripts/check.sh` verde (91 test). `util_kernels_match_cpu` passa con fatbin nvcc
+  (sm_86), con NVRTC (`RUSTICO_NVRTC=1`) e con `CUDA_ARCHS=80,86` (cuobjdump: cubin sm_80 e
+  sm_86 + PTX sm_86).
+- Prossimo passo: M3 — kernel RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather, con
+  test contro il riferimento CPU.
 
 ### 2026-12-09 — M3: `rustico-cuda` device, stream, eventi, pool, pinned
 - Fatto: in `rustico-cuda`, sopra `cudarc` (D-001) e senza tipi `cudarc` nell'API pubblica:
@@ -717,6 +734,10 @@
   misurate sullo stesso corpus (proposta confermata dall'utente; APP.md §10 aggiornato). Oggi: 94.1% (CUDA 94.7%), KL 0.027 (1.43× CUDA). La correttezza
   fine resta garantita dai golden per blocco. Il criterio di perplexity (±1%) va verificato nella
   voce perplexity.
+- **D-018 (2026-12-09)** — I sorgenti CUDA stanno in `crates/rustico-cuda/kernels/` (opzione
+  ammessa da AGENTS.md §5) invece della cartella `kernels/` alla radice citata in APP.md §4: il crate
+  resta autosufficiente (build.rs, `include_bytes!`, packaging). La cartella radice resta vuota
+  finché non serve condividere sorgenti con altri crate.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).

@@ -31,7 +31,7 @@ Va letto **all'inizio di ogni sessione**, insieme a `APP.md`, `MILESTONES.md` e 
 ## 3. Comandi
 
 ```bash
-cargo build --release                       # build completa (richiede nvcc per rustico-cuda)
+cargo build --release                       # build completa (nvcc per i kernel; senza, NVRTC a runtime)
 cargo build --release --no-default-features --features cpu   # build CPU-only
 cargo test --workspace                      # test unitari
 cargo test --workspace --features golden -- --ignored        # golden test (richiedono modelli in $RUSTICO_MODELS)
@@ -44,7 +44,9 @@ cargo fmt --all
 Variabili d'ambiente:
 - `RUSTICO_MODELS` — cartella con i GGUF (mai dentro il repo).
 - `RUSTICO_LLAMACPP` — path a una build di llama.cpp usata come riferimento.
-- `CUDA_ARCHS` — architetture target per i kernel (default `86`).
+- `CUDA_ARCHS` — architetture target per i kernel (default `86`; lista separata da virgole).
+- `NVCC` / `CUDA_PATH` — dove trovare nvcc (altrimenti `/usr/local/cuda/bin`, poi `PATH`).
+- `RUSTICO_NVRTC=1` — forza la compilazione dei kernel a runtime con NVRTC (fallback senza nvcc).
 
 ## 4. Stile del codice
 

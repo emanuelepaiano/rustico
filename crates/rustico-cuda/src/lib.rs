@@ -1,13 +1,16 @@
 //! CUDA backend: device, streams, events, pinned memory, a device memory pool under a VRAM budget
-//! and (next) kernels compiled from .cu sources.
+//! and the kernels compiled from `kernels/*.cu` by `build.rs` (`ops` launches them).
 //!
 //! No `cudarc` type may appear in this crate's public API (see AGENTS.md).
 
 mod device;
 pub mod hwbench;
+mod kernels;
+pub mod ops;
 mod pool;
 
 pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
+pub use kernels::{KernelBuild, Kernels, kernel_build};
 pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};
 
 /// Errors returned by the CUDA backend.
@@ -23,6 +26,8 @@ pub enum CudaError {
         in_use: usize,
         budget: usize,
     },
+    #[error("kernel: {0}")]
+    Kernel(String),
     #[error("buffer too small: {need} bytes needed, {have} available")]
     Size { need: usize, have: usize },
 }

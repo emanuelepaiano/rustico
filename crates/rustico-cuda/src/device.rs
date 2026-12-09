@@ -128,6 +128,10 @@ impl Device {
         unsafe { std::ptr::write_bytes(p, 0, len) };
         Ok(PinnedBuf { inner })
     }
+
+    pub(crate) fn ctx(&self) -> &Arc<CudaContext> {
+        &self.ctx
+    }
 }
 
 /// A stream of work, executed in order. Cheap to clone (same stream).
