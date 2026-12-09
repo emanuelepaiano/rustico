@@ -21,6 +21,8 @@
 pub use rustico_backend::blocks::QsaDims;
 use rustico_backend::blocks::QsaViews;
 
+pub use rustico_backend::host::select_positions;
+
 use super::{Matrix, RopeExt, WeightError, rms_norm, rms_norm_groups, sigmoid};
 
 pub struct QsaWeights<'a> {
@@ -117,21 +119,6 @@ pub fn block_scores(d: &QsaDims, q: &[f32], pooled: &[f32], n_visible: usize) ->
             score
         })
         .collect()
-}
-
-/// Positions attended by the token at `pos`, given the scores of its visible blocks:
-/// the best `top_k / kpool` blocks (lower index first on ties), then the tail.
-pub fn select_positions(d: &QsaDims, pos: usize, scores: &[f32]) -> Vec<usize> {
-    let n_top = (d.top_k / d.kpool).min(scores.len());
-    let mut order: Vec<usize> = (0..scores.len()).collect();
-    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-    let mut cells: Vec<usize> = order[..n_top]
-        .iter()
-        .flat_map(|&b| b * d.kpool..(b + 1) * d.kpool)
-        .collect();
-    let n_tail = (pos + 1) % d.kpool;
-    cells.extend((0..n_tail).map(|k| pos - k));
-    cells
 }
 
 /// Softmax attention of `q` (`n_head × head_dim`, rotated) over the cached positions `cells`.

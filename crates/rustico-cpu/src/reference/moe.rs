@@ -12,10 +12,9 @@
 pub use rustico_backend::blocks::MoeDims;
 use rustico_backend::blocks::MoeViews;
 
-use super::{Matrix, WeightError, sigmoid, swiglu_ffn};
+pub use rustico_backend::host::{WEIGHT_SUM_MIN, route, softmax};
 
-/// Smallest normal f16: ggml's floor for the weight sum.
-const WEIGHT_SUM_MIN: f32 = 1.0 / 16384.0;
+use super::{Matrix, WeightError, sigmoid, swiglu_ffn};
 
 pub struct SharedExpert<'a> {
     pub up: Matrix<'a>,
@@ -64,24 +63,6 @@ impl<'a> MoeWeights<'a> {
             rustico_backend::QTensor::from_model(m, &format!("blk.{il}.ffn_gate_inp.weight"))?.cols;
         Self::from_views(&rustico_model::qwen4exp::load_moe(m, il, d, n_embd)?)
     }
-}
-
-/// Softmax as ggml computes it: `exp(x − max)`, sum in f64, then times `1/sum`.
-pub fn softmax(x: &[f32]) -> Vec<f32> {
-    let max = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-    let e: Vec<f32> = x.iter().map(|&v| (v - max).exp()).collect();
-    let inv = (1.0 / e.iter().map(|&v| v as f64).sum::<f64>()) as f32;
-    e.iter().map(|&v| v * inv).collect()
-}
-
-/// The `n_used` experts with the highest probability (decreasing) and their normalized weights.
-pub fn route(d: &MoeDims, probs: &[f32]) -> (Vec<usize>, Vec<f32>) {
-    let mut order: Vec<usize> = (0..probs.len()).collect();
-    order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-    order.truncate(d.n_used);
-    let sel: Vec<f32> = order.iter().map(|&e| probs[e]).collect();
-    let sum = (sel.iter().map(|&v| v as f64).sum::<f64>() as f32).max(WEIGHT_SUM_MIN);
-    (order, sel.iter().map(|&v| v / sum).collect())
 }
 
 /// The whole FFN for one token: `x` → `y` (`n_embd`).

@@ -18,6 +18,8 @@
 pub use rustico_backend::blocks::EngramParams;
 use rustico_backend::blocks::EngramViews;
 
+pub use rustico_backend::host::hash_rows;
+
 use super::{Matrix, WeightError, rms_norm, sigmoid, silu};
 
 pub struct EngramWeights<'a> {
@@ -75,29 +77,6 @@ impl EngramState {
             conv: vec![0.0; p.width() * p.history()],
         }
     }
-}
-
-/// Table rows of token `tok` with predecessors `prev` (most recent first, `None` if missing).
-pub fn hash_rows(p: &EngramParams, tok: u32, prev: &[Option<u32>]) -> Vec<u32> {
-    let mut ctx = vec![tok as u64; p.ngram_size];
-    let mut cut = false;
-    for s in 1..p.ngram_size {
-        let t = if cut { None } else { prev[s - 1] };
-        cut = cut || t.is_none_or(|t| t == p.eos);
-        ctx[s] = if cut { p.eos } else { t.unwrap() } as u64;
-    }
-    let mut rows = Vec::with_capacity(p.n_heads());
-    for n in 2..=p.ngram_size {
-        let mut mixed = ctx[0].wrapping_mul(p.multipliers[0]);
-        for j in 1..n {
-            mixed ^= ctx[j].wrapping_mul(p.multipliers[j]);
-        }
-        for g in 0..p.heads_per_ngram {
-            let h = (n - 2) * p.heads_per_ngram + g;
-            rows.push((mixed % p.vocab_sizes[h] as u64) as u32 + p.offsets[h]);
-        }
-    }
-    rows
 }
 
 /// Concatenated table rows: `rows.len() × head_dim`.
