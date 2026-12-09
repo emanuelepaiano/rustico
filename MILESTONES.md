@@ -51,8 +51,8 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Caricamento di più file GGUF (file split `-0000N-of-…` automatici o elenco esplicito con nomi qualsiasi) — `GgufModel`
 - [ ] Caricamento di un file MTP separato (`mtp-*`, opzionale: nel quant di riferimento è già incluso)
 - [x] Dequantizzazione di riferimento (scalare, f32) con test su vettori noti — fixture generate da ggml, identiche bit per bit; tutti i tensori del modello reale decodificati
-- [ ] Tokenizer BPE byte-level da `tokenizer.ggml.*` (vocab, merges, pre-tokenizer regex Qwen, special tokens)
-- [ ] Test tokenizer: encode/decode identici a llama.cpp (`llama-tokenize`) su corpus di test (unicode, codice, emoji)
+- [x] Tokenizer BPE byte-level da `tokenizer.ggml.*` (vocab, merges, pre-tokenizer regex Qwen, special tokens) — `rustico-tokenizer`, `rustico tokenize`
+- [x] Test tokenizer: encode/decode identici a llama.cpp (`llama-tokenize`) su corpus di test (unicode, codice, emoji) — 1590 testi, 0 differenze
 - [ ] Chat template da `tokenizer.chat_template` con `minijinja` (+ tools / reasoning toggle)
 
 **Uscita:** `rustico inspect` funziona sul modello target; tokenizer 100% identico su corpus di test.

@@ -19,4 +19,5 @@ clap.workspace = true
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-model = { path = "../rustico-model" }
+rustico-tokenizer = { path = "../rustico-tokenizer" }
 rustico-cuda = { path = "../rustico-cuda", optional = true }

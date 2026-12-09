@@ -5,16 +5,16 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M1: tokenizer BPE da metadata GGUF |
+| Prossima voce | M1: chat template (`minijinja`) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 44 test verdi + 2 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 49 test verdi + 4 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
-| M1 GGUF + tokenizer | 🔄 parser, inspect, split, ModelConfig, dequantizzazione fatti |
+| M1 GGUF + tokenizer | 🔄 parser, inspect, split, ModelConfig, dequantizzazione, tokenizer fatti; manca chat template |
 | M2 CPU reference | — |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
@@ -37,6 +37,28 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M1: tokenizer BPE
+- Fatto: `rustico-tokenizer` costruito da `tokenizer.ggml.*` (modello `gpt2`, pre-tokenizer
+  `qwen35`/`qwen4`; altri rifiutati con errore esplicito). Porting da llama.cpp di: partizione dei
+  token speciali (più lunghi prima; i control solo con `parse_special`), pre-tokenizer Qwen3.5
+  scritto a mano (niente crate regex: la regex usa un lookahead), codifica byte GPT-2, BPE per rango
+  dei merge con `ignore_merges` per `qwen4`, fallback a byte, decodifica a byte (`token_bytes`,
+  `decode_bytes`, `decode`). Categorie Unicode generate da `unicode-data.cpp` di llama.cpp (1903
+  intervalli), così la classificazione è la stessa. CLI `rustico tokenize [--special] [--ids]`.
+- File: `crates/rustico-tokenizer/{Cargo.toml,src/{lib,pretok,unicode,unicode_tables,tests}.rs,tests/golden.rs}`,
+  `scripts/gen-unicode-flags.py`, `tools/tokenizer-ref/{tokenize_ref.cpp,gen_corpus.py,build.sh}`,
+  `tests/golden/tokenizer/` (corpus 89 KB, atteso 370 KB, attributi), `crates/rustico-cli/src/main.rs`.
+- Test: `scripts/check.sh` verde (49 test; 5 nuovi del tokenizer su vocabolario giocattolo). Golden
+  (`RUSTICO_MODELS=~/Modelli cargo test -p rustico-tokenizer --features golden -- --ignored`):
+  1590 testi (casi scelti a mano in 15+ lingue, codice, emoji, template chat, testo del repo, 1500
+  stringhe casuali a seme fisso) × 2 modalità = 82 484 token, **0 differenze** da llama.cpp;
+  `decode(encode(x)) == x` su tutti; attributi dei 248 320 token identici (33 control, 243 unused).
+  Prova manuale: `rustico tokenize` e `llama-tokenize` danno gli stessi 15 id su un prompt chat.
+- Limiti: niente attributi LSTRIP/RSTRIP né rilevamento euristico dei token speciali per nome
+  (llama.cpp li applica solo ad altri modelli; il test sugli attributi se ne accorgerebbe).
+  Costruzione del tokenizer ~0.2 s (247 587 merge), non ottimizzata.
+- Prossimo passo: M1 — chat template da `tokenizer.chat_template` con `minijinja`.
 
 ### 2026-12-09 — M1: tipi quantizzati e dequantizzazione di riferimento
 - Fatto: `rustico-quant` con `dequantize(ty, src, dst)` scalare f32 per F32, F16, BF16, Q4_0, Q8_0,

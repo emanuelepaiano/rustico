@@ -11,6 +11,9 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-quant/src/lib.rs` | Dequantizzazione di riferimento (`dequantize_row_*` in `ggml/src/ggml-quants.c`), layout dei blocchi (`ggml-common.h`) |
 | `crates/rustico-quant/src/tables.rs` | Tabelle IQ (`iq*_grid`, `ksigns_iq2xs`, `kmask_iq2xs`, `kvalues_iq4nl`) copiate da `ggml-common.h` con `scripts/gen-iq-tables.py` |
 | `tools/dequant-ref/` | Generatore delle fixture `tests/golden/dequant/` (si collega a libggml-base) |
+| `crates/rustico-tokenizer/src/{lib,pretok}.rs` | Tokenizer BPE, partizione dei token speciali e pre-tokenizer Qwen3.5 (`src/llama-vocab.cpp`, `unicode_regex_split_custom_qwen35` in `src/unicode.cpp`) |
+| `crates/rustico-tokenizer/src/unicode_tables.rs` | Categorie Unicode N/L/M e spazi bianchi ridotti da `src/unicode-data.cpp` con `scripts/gen-unicode-flags.py` |
+| `tools/tokenizer-ref/` | Generatore delle fixture `tests/golden/tokenizer/` (si collega a libllama) |
 | `crates/rustico-model/src/config.rs` | Chiavi di metadata e regole di validazione di `qwen4exp` (`src/models/qwen4exp.cpp`) |
 | `tools/expert-trace/` | Strumento di misura che si collega a libllama (non distribuito con rustico) |
 

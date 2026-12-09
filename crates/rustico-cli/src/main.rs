@@ -40,6 +40,18 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         threads: usize,
     },
+    /// Tokenize text with the model's tokenizer and print ids and pieces.
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        /// Parse control tokens written in the text (e.g. `<|im_start|>`).
+        #[arg(long)]
+        special: bool,
+        /// Only print the ids.
+        #[arg(long)]
+        ids: bool,
+        text: String,
+    },
     /// Print GGUF metadata, tensor layout and memory breakdown (Markdown).
     Inspect {
         /// Path to a .gguf file.
@@ -78,6 +90,12 @@ fn main() -> Result<()> {
             no_gpu,
             ..
         } => hw(ram_gib, xfer_mib, iters, no_gpu),
+        Cmd::Tokenize {
+            model,
+            special,
+            ids,
+            text,
+        } => tokenize(&model, &text, special, ids),
         Cmd::Inspect {
             model,
             config: true,
@@ -151,5 +169,22 @@ fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()>
     }
     #[cfg(not(feature = "cuda"))]
     let _ = (xfer_mib, no_gpu);
+    Ok(())
+}
+
+fn tokenize(model: &std::path::Path, text: &str, special: bool, ids_only: bool) -> Result<()> {
+    let f = rustico_gguf::GgufFile::open(model)?;
+    let t = rustico_tokenizer::Tokenizer::from_gguf(&f.header)?;
+    let ids = t.encode(text, true, special);
+    if ids_only {
+        let s: Vec<String> = ids.iter().map(u32::to_string).collect();
+        println!("{}", s.join(" "));
+        return Ok(());
+    }
+    for id in &ids {
+        let piece = String::from_utf8_lossy(&t.token_bytes(*id, true)).into_owned();
+        println!("{id:>7} {piece:?}");
+    }
+    println!("{} tokens", ids.len());
     Ok(())
 }

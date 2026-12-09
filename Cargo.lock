@@ -194,6 +194,7 @@ dependencies = [
  "rustico-cuda",
  "rustico-gguf",
  "rustico-model",
+ "rustico-tokenizer",
 ]
 
 [[package]]
@@ -258,6 +259,10 @@ version = "0.1.0"
 [[package]]
 name = "rustico-tokenizer"
 version = "0.1.0"
+dependencies = [
+ "rustico-gguf",
+ "thiserror",
+]
 
 [[package]]
 name = "strsim"
