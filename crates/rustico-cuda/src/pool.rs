@@ -280,6 +280,38 @@ impl DeviceBuf {
         Ok(())
     }
 
+    /// Copies `src` to byte offset `off` through a shared reference (an arena chunk behind an
+    /// `Arc`), then waits for the copy.
+    ///
+    /// # Safety
+    /// No kernel or copy may use bytes `off .. off + src.len()` of this buffer concurrently: the
+    /// caller owns that range exclusively (the arena hands each range out once).
+    pub(crate) unsafe fn write_shared(
+        &self,
+        off: usize,
+        src: &[u8],
+        stream: &Stream,
+    ) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        self.fits::<u8>(off + src.len())?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let block = self.block.as_ref().expect("block present until drop");
+        let (ptr, guard) = block.device_ptr(&stream.inner);
+        // SAFETY: the destination range lies inside the block (checked above) and is owned by
+        // the caller; the copy is enqueued on `stream` and awaited before `src` is released.
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                ptr + off as u64,
+                src,
+                stream.inner.cu_stream(),
+            )?;
+        }
+        drop(guard);
+        stream.synchronize()
+    }
+
     /// Copies `len` f32 from `src` at f32 offset `src_off` to this buffer at `dst_off`.
     pub fn copy_f32_range(
         &mut self,

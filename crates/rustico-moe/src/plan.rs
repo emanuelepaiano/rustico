@@ -357,6 +357,12 @@ fn op_scratch(d: &Dims, layers: &[LayerKind], ff: usize, sff: usize, b: usize, c
         .unwrap_or(0)
 }
 
+/// The weight arena of `rustico_cuda::WeightArena`: alignment, chunk size, and the size from
+/// which a tensor gets its own pool buffer.
+const ARENA_ALIGN: u64 = 256;
+const ARENA_CHUNK: u64 = 64 * MIB;
+const ARENA_OWN_MIN: u64 = 16 * MIB;
+
 /// Bytes the SGEMM path dequantizes at once (`rustico_cuda::quant`).
 pub const GEMM_TILE: u64 = 64 * MIB;
 
@@ -386,6 +392,7 @@ pub fn plan<'a>(
     };
     let mut per_layer = vec![0u64; n_layer];
     let (mut ff, mut sff) = (0usize, 0usize);
+    let mut arena_used = 0u64;
     for t in tensors {
         let r = role(&t.name);
         let layer = layer_of(&t.name);
@@ -416,13 +423,27 @@ pub fn plan<'a>(
         } else {
             r.to_string()
         };
-        // Tensors in VRAM go through the memory pool one buffer each.
-        let bytes = if place == Place::Vram {
-            pool_bytes(t.n_bytes() as usize)
-        } else {
-            t.n_bytes()
+        // Tensors in VRAM: large ones get a pool buffer each, the others are packed into the
+        // weight arena (`rustico_cuda::WeightArena`).
+        let bytes = match place {
+            Place::Vram if t.n_bytes() >= ARENA_OWN_MIN => pool_bytes(t.n_bytes() as usize),
+            Place::Vram => {
+                let b = t.n_bytes().max(1).next_multiple_of(ARENA_ALIGN);
+                arena_used += b;
+                b
+            }
+            _ => t.n_bytes(),
         };
         add(what, place, bytes);
+    }
+    // Unused tail of the arena chunks.
+    let arena_free = arena_used.div_ceil(ARENA_CHUNK) * ARENA_CHUNK - arena_used;
+    if arena_free > 0 {
+        groups.push((
+            "arena pesi (spazio libero)".to_string(),
+            Place::Vram,
+            arena_free,
+        ));
     }
     let experts = Experts {
         n_expert,

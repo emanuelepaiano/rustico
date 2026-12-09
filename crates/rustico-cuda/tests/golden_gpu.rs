@@ -299,13 +299,12 @@ fn plan_matches_measured_vram() {
     let p = rustico_moe::plan(m.tensors(), &d, &o).unwrap();
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     let dyn_pred = p.dynamic.total() - p.dynamic.gemm_tile;
-    // This test uploads every weight it uses: the VRAM weights of the plan plus the routed experts
-    // and the token embedding (which the plan keeps in RAM).
+    // This test uploads every weight it uses but the token embedding: the VRAM weights of the plan
+    // plus the routed experts (which the plan keeps in RAM).
     let weights_meas = loaded - p.dynamic.gemm_tile;
     let in_ram = |w: &str| p.lines.iter().find(|l| l.what == w).map_or(0, |l| l.bytes);
     let weights_pred = p.bytes_in(rustico_moe::Place::Vram) - p.dynamic.total() - o.reserve
-        + in_ram("routed experts")
-        + in_ram("token embedding");
+        + in_ram("routed experts");
     let dyn_meas = peak - loaded;
     eprintln!(
         "loaded {:.1} MiB (tile {:.0}); dynamic peak {:.1} MiB measured, {:.1} predicted \

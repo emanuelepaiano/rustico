@@ -27,8 +27,12 @@ pub trait Backend {
     type Vector<'m>
     where
         Self: 'm;
-    /// A 2-D weight used as `y = W x` (embeddings: one row per token).
+    /// A 2-D weight used as `y = W x`.
     type Matrix<'m>
+    where
+        Self: 'm;
+    /// The token embedding: one row read per token (it may stay in host memory).
+    type Embedding<'m>
     where
         Self: 'm;
     type HcMix<'m>
@@ -80,6 +84,7 @@ pub trait Backend {
 
     fn prepare_vector<'m>(&self, t: &QTensor<'m>) -> Result<Self::Vector<'m>, Self::Error>;
     fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<Self::Matrix<'m>, Self::Error>;
+    fn prepare_embedding<'m>(&self, t: &QTensor<'m>) -> Result<Self::Embedding<'m>, Self::Error>;
     fn prepare_hc_mix<'m>(
         &self,
         d: &HcDims,
@@ -113,7 +118,7 @@ pub trait Backend {
     /// Rows `tokens` of the embedding `w` into `out` (`n × w.cols`).
     fn embed(
         &self,
-        w: &Self::Matrix<'_>,
+        w: &Self::Embedding<'_>,
         tokens: &[u32],
         out: &mut Self::Buffer,
     ) -> Result<(), Self::Error>;

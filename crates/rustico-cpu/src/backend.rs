@@ -51,6 +51,7 @@ impl Backend for CpuBackend {
 
     type Vector<'m> = Vec<f32>;
     type Matrix<'m> = Matrix<'m>;
+    type Embedding<'m> = Matrix<'m>;
     type HcMix<'m> = HcMixWeights<'m>;
     type DeltaNet<'m> = DeltaNetWeights<'m>;
     type Attention<'m> = QsaWeights<'m>;
@@ -102,6 +103,10 @@ impl Backend for CpuBackend {
     }
 
     fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<Matrix<'m>, WeightError> {
+        Matrix::from_view(t)
+    }
+
+    fn prepare_embedding<'m>(&self, t: &QTensor<'m>) -> Result<Matrix<'m>, WeightError> {
         Matrix::from_view(t)
     }
 
@@ -390,7 +395,9 @@ mod tests {
         };
         let moe = b.prepare_moe(&md, &moe_v).unwrap();
         let emb_b = bytes(ne * 10, 8);
-        let emb = b.prepare_matrix(&view("emb", &emb_b, [ne, 10, 1])).unwrap();
+        let emb = b
+            .prepare_embedding(&view("emb", &emb_b, [ne, 10, 1]))
+            .unwrap();
 
         // Batched: embed → init → mix (with inject) → moe → combine.
         let tokens = [7u32, 2, 9];

@@ -98,10 +98,14 @@ fn simple_ops_match() {
     let toks = [3u32, 0, 39, 7];
     let mut ec = c.alloc(toks.len() * cols).unwrap();
     let mut eg = g.alloc(toks.len() * cols).unwrap();
-    c.embed(&wc, &toks, &mut ec).unwrap();
-    g.embed(&wg, &toks, &mut eg).unwrap();
+    let (ewc, ewg) = (
+        c.prepare_embedding(&wv).unwrap(),
+        g.prepare_embedding(&wv).unwrap(),
+    );
+    c.embed(&ewc, &toks, &mut ec).unwrap();
+    g.embed(&ewg, &toks, &mut eg).unwrap();
     assert_eq!(down(&g, &eg, toks.len() * cols), ec, "embed");
-    assert!(g.embed(&wg, &[40], &mut eg).is_err(), "out-of-range token");
+    assert!(g.embed(&ewg, &[40], &mut eg).is_err(), "out-of-range token");
 
     let nd = bytes(cols, 3, 1.0);
     let nv = view("norm", &nd, [cols, 1, 1]);

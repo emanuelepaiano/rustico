@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M4 — MoE offloading ibrido** (M3 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M4: arena unica per i pesi residenti in VRAM + caricamento secondo il piano |
+| Prossima voce | M4: kernel CPU AVX2 per gli esperti |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 108 test verdi (19 su GPU) + 20 golden sul modello reale (2 su GPU); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -37,6 +37,21 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M4: arena dei pesi residenti, token embedding in RAM
+- Fatto: `rustico_cuda::WeightArena` impacchetta i pesi residenti piccoli (< 16 MiB) in blocchi
+  del pool da 64 MiB (first-fit, allineamento 256 B); i grandi hanno un buffer proprio. Il token
+  embedding resta nel mmap: nuovo tipo `Backend::Embedding` + `prepare_embedding` (CPU: la stessa
+  `Matrix`; CUDA: riga dequantizzata sull'host e caricata). Il planner conta l'arena allo stesso
+  modo (riga "arena pesi (spazio libero)").
+- File: `crates/rustico-cuda/src/{quant.rs,pool.rs,backend.rs,lib.rs}`,
+  `crates/rustico-backend/src/backend.rs`, `crates/rustico-cpu/src/backend.rs`,
+  `crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-moe/src/plan.rs`, test.
+- Test: golden GPU verdi (1.5e-6); `plan_matches_measured_vram`: pesi 1494.9 MiB misurati /
+  1494.0 previsti (prima dell'arena 2470 con il token embedding).
+- Piano a 5.8 GiB / 64k / KV q8_0: senza cache 3650 MiB, cache esperti 2289 MiB (~2029 esperti,
+  19.8%) contro 1862 prima.
+- Prossimo passo: kernel CPU AVX2 per i tipi degli esperti.
 
 ### 2026-12-09 — M4: planner di placement (`--vram-budget`)
 - Fatto: `rustico_moe::plan` (primo contenuto del crate `rustico-moe`).
@@ -881,6 +896,11 @@
   Il token embedding va in RAM: si legge una riga per token, e 970 MB di VRAM valgono ~860 esperti
   in cache.
 
+- **D-025 (2026-12-10)** — Pesi residenti in un'arena (blocchi da 64 MiB, first-fit; tensori
+  ≥ 16 MiB in buffer propri) invece di un buffer del pool per tensore. Il token embedding non
+  entra mai in VRAM: `Backend::Embedding` separato da `Matrix`, così ogni backend sceglie dove
+  tenerlo; il CUDA dequantizza le righe sull'host (n righe da 2048 valori per batch).
+
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
@@ -898,8 +918,6 @@
   layer (router, score dei blocchi), scratch presi dal pool e piccoli `Vec` host per op (nessuna
   allocazione driver una volta a regime, ma non è ancora "zero allocazioni" come chiede AGENTS §4),
   ~10 lanci per blocco. Da chiudere in M4 con mmvq, workspace pre-allocati e CUDA graphs.
-- [ ] I pesi residenti in VRAM passano dal pool tensore per tensore e sono arrotondati a 2 MiB:
-  ~0.5 GiB persi sul modello intero (`docs/bench/2026-12-09-memory-plan.md`). Prossima voce M4:
-  arena unica. Il backend CUDA inoltre fa crescere la KV per raddoppio (fino a 2× il necessario):
-  va pre-allocata a `ctx` secondo il piano.
+- [ ] Il backend CUDA fa crescere la KV per raddoppio (fino a 2× il necessario): va pre-allocata a
+  `ctx` secondo il piano.
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.

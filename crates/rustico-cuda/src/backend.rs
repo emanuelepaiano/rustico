@@ -23,7 +23,7 @@ use crate::device::{Device, Stream};
 use crate::kernels::Kernels;
 use crate::ops;
 use crate::pool::{DeviceBuf, MemPool, PoolStats};
-use crate::quant::{self, Blas, QMatrix};
+use crate::quant::{self, Blas, QMatrix, WeightArena};
 use crate::{CudaError, Result};
 
 /// The CUDA backend: device, stream, kernels, VRAM pool and cuBLAS.
@@ -33,6 +33,8 @@ pub struct CudaBackend {
     k: Kernels,
     pool: MemPool,
     blas: Mutex<Blas>,
+    /// Resident weights (D-025).
+    arena: WeightArena,
 }
 
 pub struct HcMixWeights {
@@ -170,6 +172,7 @@ impl CudaBackend {
             k,
             pool,
             blas,
+            arena: WeightArena::default(),
         })
     }
 
@@ -211,7 +214,8 @@ impl CudaBackend {
     }
 
     fn matrix(&self, t: &QTensor<'_>) -> Result<QMatrix> {
-        QMatrix::upload(
+        QMatrix::upload_to(
+            Some(&self.arena),
             &self.pool,
             &self.stream,
             t.ty,
@@ -296,6 +300,7 @@ impl Backend for CudaBackend {
 
     type Vector<'m> = DeviceBuf;
     type Matrix<'m> = QMatrix;
+    type Embedding<'m> = QTensor<'m>;
     type HcMix<'m> = HcMixWeights;
     type DeltaNet<'m> = DeltaNetWeights;
     type Attention<'m> = AttentionWeights;
@@ -350,6 +355,18 @@ impl Backend for CudaBackend {
 
     fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<QMatrix> {
         self.matrix(t)
+    }
+
+    /// The token embedding stays in host memory (the model's mmap): one row per token is
+    /// dequantized on the host and uploaded (D-025).
+    fn prepare_embedding<'m>(&self, t: &QTensor<'m>) -> Result<QTensor<'m>> {
+        if !rustico_quant::is_supported(t.ty) || t.n != 1 {
+            return Err(invalid(format!(
+                "{}: unsupported embedding {:?}",
+                t.name, t.ty
+            )));
+        }
+        Ok(*t)
     }
 
     fn prepare_hc_mix<'m>(&self, d: &HcDims, v: &HcMixViews<'m>) -> Result<HcMixWeights> {
@@ -483,15 +500,22 @@ impl Backend for CudaBackend {
 
     // ---- ops ----------------------------------------------------------------------------------
 
-    fn embed(&self, w: &QMatrix, tokens: &[u32], out: &mut DeviceBuf) -> Result<()> {
+    fn embed(&self, w: &QTensor<'_>, tokens: &[u32], out: &mut DeviceBuf) -> Result<()> {
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= w.rows) {
             return Err(invalid(format!("embed: token {t} ≥ {} rows", w.rows)));
         }
         if tokens.is_empty() {
             return Ok(());
         }
-        let ids = self.upload_new(tokens)?;
-        quant::gather_rows(&self.k, out, w, &ids, tokens.len(), &self.stream)
+        let (rb, cols) = (w.row_bytes(), w.cols);
+        let mut rows = vec![0.0f32; tokens.len() * cols];
+        for (&t, row) in tokens.iter().zip(rows.chunks_mut(cols)) {
+            let t = t as usize;
+            rustico_quant::dequantize(w.ty, &w.data()[t * rb..(t + 1) * rb], row)
+                .map_err(|e| invalid(format!("{}: {e}", w.name)))?;
+        }
+        out.check_len::<f32>(rows.len())?;
+        out.upload(&rows, &self.stream)
     }
 
     fn matmul(&self, w: &QMatrix, x: &DeviceBuf, y: &mut DeviceBuf, n: usize) -> Result<()> {

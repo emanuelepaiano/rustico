@@ -19,7 +19,7 @@ pub use backend::{
 pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
 pub use kernels::{KernelBuild, Kernels, kernel_build};
 pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};
-pub use quant::{Blas, QMatrix};
+pub use quant::{ARENA_ALIGN, ARENA_CHUNK, ARENA_OWN_MIN, Blas, QMatrix, WeightArena};
 
 /// Errors returned by the CUDA backend.
 #[derive(Debug, thiserror::Error)]

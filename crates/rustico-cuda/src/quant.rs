@@ -5,6 +5,8 @@
 //! The public functions work on whole buffers; the crate-internal `*_view` ones on device views,
 //! so the blocks can address sub-matrices (one expert of a 3-D tensor) and buffer offsets.
 
+use std::sync::{Arc, Mutex};
+
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, sys::cublasOperation_t};
 use cudarc::driver::{CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
 use rustico_gguf::GgmlType;
@@ -59,7 +61,100 @@ pub struct QMatrix {
     pub rows: usize,
     pub cols: usize,
     row_bytes: usize,
-    data: DeviceBuf,
+    data: Storage,
+}
+
+/// Bytes of a matrix: its own pool buffer, or a range of a [`WeightArena`] chunk.
+enum Storage {
+    Own(DeviceBuf),
+    Shared {
+        chunk: Arc<DeviceBuf>,
+        off: usize,
+        len: usize,
+    },
+}
+
+impl Storage {
+    fn view(&self) -> CudaView<'_, u8> {
+        match self {
+            Storage::Own(b) => b.raw().slice(..),
+            Storage::Shared { chunk, off, len } => chunk.raw().slice(*off..*off + *len),
+        }
+    }
+}
+
+/// Packs weights that live for the whole run into large pool chunks, so each tensor costs its
+/// own bytes (256-byte aligned) instead of a pool size class (2 MiB multiples above 1 MiB).
+/// Tensors of at least `own_min` bytes get a pool buffer of their own (rounding ≤ 2 MiB on
+/// ≥ 16 MiB: < 12.5%); the others go first-fit into the open chunks.
+pub struct WeightArena {
+    chunk_bytes: usize,
+    own_min: usize,
+    chunks: Mutex<Vec<(Arc<DeviceBuf>, usize)>>,
+}
+
+/// Alignment of the tensors in an arena chunk.
+pub const ARENA_ALIGN: usize = 256;
+/// Default chunk size of the arena.
+pub const ARENA_CHUNK: usize = 64 << 20;
+/// Tensors this large get their own pool buffer.
+pub const ARENA_OWN_MIN: usize = 16 << 20;
+
+impl Default for WeightArena {
+    fn default() -> Self {
+        Self::new(ARENA_CHUNK, ARENA_OWN_MIN)
+    }
+}
+
+impl WeightArena {
+    pub fn new(chunk_bytes: usize, own_min: usize) -> Self {
+        Self {
+            chunk_bytes,
+            own_min: own_min.min(chunk_bytes),
+            chunks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Bytes reserved by the chunks and bytes handed out from them.
+    pub fn usage(&self) -> (usize, usize) {
+        let c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            c.iter().map(|(b, _)| b.bytes()).sum(),
+            c.iter().map(|(_, u)| *u).sum(),
+        )
+    }
+
+    /// Uploads `bytes` into the arena.
+    fn put(&self, pool: &MemPool, s: &Stream, bytes: &[u8]) -> Result<Storage> {
+        let len = bytes.len().max(1);
+        if len >= self.own_min {
+            let mut b = pool.alloc(len, s)?;
+            b.upload(bytes, s)?;
+            return Ok(Storage::Own(b));
+        }
+        let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let fit = chunks
+            .iter()
+            .position(|(c, used)| used.next_multiple_of(ARENA_ALIGN) + len <= c.bytes());
+        let i = match fit {
+            Some(i) => i,
+            None => {
+                chunks.push((Arc::new(pool.alloc(self.chunk_bytes, s)?), 0));
+                chunks.len() - 1
+            }
+        };
+        let (chunk, used) = &mut chunks[i];
+        let off = used.next_multiple_of(ARENA_ALIGN);
+        // SAFETY: bytes off .. off + len of the chunk were never handed out, and are handed out
+        // only once (to the storage returned here) after this copy completes.
+        unsafe { chunk.write_shared(off, bytes, s) }?;
+        *used = off + len;
+        Ok(Storage::Shared {
+            chunk: chunk.clone(),
+            off,
+            len: bytes.len(),
+        })
+    }
 }
 
 /// Rows of a [`QMatrix`] as a device view.
@@ -72,8 +167,22 @@ pub(crate) struct WView<'a> {
 }
 
 impl QMatrix {
-    /// Uploads `rows` rows of `cols` values of type `ty` (`bytes`, as stored in GGUF).
+    /// Uploads `rows` rows of `cols` values of type `ty` (`bytes`, as stored in GGUF) into its
+    /// own pool buffer.
     pub fn upload(
+        pool: &MemPool,
+        s: &Stream,
+        ty: GgmlType,
+        cols: usize,
+        rows: usize,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        Self::upload_to(None, pool, s, ty, cols, rows, bytes)
+    }
+
+    /// As [`QMatrix::upload`], into `arena` when given.
+    pub fn upload_to(
+        arena: Option<&WeightArena>,
         pool: &MemPool,
         s: &Stream,
         ty: GgmlType,
@@ -102,8 +211,14 @@ impl QMatrix {
                 have: bytes.len(),
             });
         }
-        let mut data = pool.alloc(bytes.len().max(1), s)?;
-        data.upload(bytes, s)?;
+        let data = match arena {
+            Some(a) => a.put(pool, s, bytes)?,
+            None => {
+                let mut b = pool.alloc(bytes.len().max(1), s)?;
+                b.upload(bytes, s)?;
+                Storage::Own(b)
+            }
+        };
         Ok(Self {
             ty,
             rows,
@@ -137,7 +252,7 @@ impl QMatrix {
             row_bytes: self.row_bytes,
             data: self
                 .data
-                .raw()
+                .view()
                 .slice(r0 * self.row_bytes..(r0 + rows) * self.row_bytes),
         }
     }
@@ -188,32 +303,6 @@ pub(crate) fn dequant_view(
     // SAFETY: matches `dequant_*(float*, const u8*, uint rows, uint cols, uint row_bytes)`;
     // the view holds `rows` rows of `row_bytes`, `out` `rows × cols` f32 (checked).
     unsafe { b.launch(k.grid_1d(w.rows * w.cols / 32)) }?;
-    Ok(())
-}
-
-/// `out[t] = W[ids[t]]` as f32 for the `n` row indices in `ids` (u32, on the device).
-pub(crate) fn gather_rows(
-    k: &Kernels,
-    out: &mut DeviceBuf,
-    w: &QMatrix,
-    ids: &DeviceBuf,
-    n: usize,
-    s: &Stream,
-) -> Result<()> {
-    if n == 0 {
-        return Ok(());
-    }
-    out.check_len::<f32>(n * w.cols)?;
-    ids.check_len::<u32>(n)?;
-    let f = k.function("quant", names(w.ty).expect("checked at upload")[2])?;
-    let (nn, nc, rb) = (n as u32, w.cols as u32, w.row_bytes as u32);
-    let mut b = s.inner.launch_builder(&f);
-    b.arg(out.raw_mut()).arg(w.data.raw()).arg(ids.raw());
-    b.arg(&nn).arg(&nc).arg(&rb);
-    // SAFETY: matches `gather_*(float*, const u8*, const uint*, uint n, uint cols,
-    // uint row_bytes)`; `out` holds `n × cols` f32 and `ids` n u32 (checked); the caller checks
-    // every id against `w.rows` on the host before uploading them.
-    unsafe { b.launch(k.grid_1d(n * w.cols / 32)) }?;
     Ok(())
 }
 

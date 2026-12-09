@@ -53,7 +53,7 @@ struct Layer<'m, B: Backend + 'm> {
 pub struct Model<'m, B: Backend + 'm> {
     pub dims: Dims,
     backend: B,
-    tok_embd: B::Matrix<'m>,
+    tok_embd: B::Embedding<'m>,
     layers: Vec<Layer<'m, B>>,
     engram: Option<(usize, EngramParams, B::Engram<'m>)>,
     head_mix: B::HcMix<'m>,
@@ -126,7 +126,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             _ => None,
         };
         Ok(Self {
-            tok_embd: b.prepare_matrix(&v.tok_embd).map_err(be)?,
+            tok_embd: b.prepare_embedding(&v.tok_embd).map_err(be)?,
             layers,
             engram,
             head_mix: b.prepare_hc_mix(&d.hc, &v.head_mix).map_err(be)?,
