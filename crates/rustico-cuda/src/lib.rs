@@ -6,6 +6,7 @@
 
 mod backend;
 mod device;
+mod experts;
 pub mod hwbench;
 mod kernels;
 pub mod ops;
@@ -14,12 +15,15 @@ pub mod quant;
 
 pub use backend::{
     AttentionState, AttentionWeights, CudaBackend, DeltaNetState, DeltaNetWeights, EngramState,
-    EngramWeights, HcMixWeights, MoeWeights, SharedExpertWeights,
+    EngramWeights, HcMixWeights, MoeProfile, MoeWeights, SharedExpertWeights,
 };
 pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
+pub use experts::{CudaOptions, ExpertPlacement};
 pub use kernels::{KernelBuild, Kernels, kernel_build};
 pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};
 pub use quant::{ARENA_ALIGN, ARENA_CHUNK, ARENA_OWN_MIN, Blas, QMatrix, WeightArena};
+pub use rustico_cpu::kernels::experts::HostOptions;
+pub use rustico_moe::CacheStats;
 
 /// Errors returned by the CUDA backend.
 #[derive(Debug, thiserror::Error)]

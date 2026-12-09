@@ -424,3 +424,117 @@ fn engram_matches() {
         close(&format!("engram batch {i}"), &down(&g, &rg, n * w), &rc);
     }
 }
+
+/// Random IQ3_S blocks with sane f16 scales (every grid index and sign pattern is valid).
+fn iq3s_bytes(blocks: usize, seed: u32) -> Vec<u8> {
+    let mut b: Vec<u8> = vals(blocks * 110 / 4 + 1, seed, 1.0)
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .take(blocks * 110)
+        .collect();
+    for (i, blk) in b.chunks_exact_mut(110).enumerate() {
+        // f16 in [2^-8, 2^-7)
+        let h: u16 = (7 << 10) | ((i as u16).wrapping_mul(37) & 0x3ff);
+        blk[0..2].copy_from_slice(&h.to_le_bytes());
+    }
+    b
+}
+
+/// The hybrid MoE: experts on the CPU (Q8_K activations, compared with the reference emulating
+/// ggml's rounding), experts in the VRAM cache once uploaded (compared with the all-VRAM
+/// backend), experts uploaded for a prefill batch.
+#[test]
+fn hybrid_moe_matches() {
+    use rustico_cuda::{CudaOptions, ExpertPlacement};
+    if Device::count() == 0 {
+        return;
+    }
+    let c = CpuBackend::new();
+    let d = MoeDims {
+        n_expert: 8,
+        n_used: 3,
+    };
+    let (ne, ff) = (256, 256);
+    let router = bytes(ne * d.n_expert, 1, 0.5);
+    let blocks = ne * ff * d.n_expert / 256;
+    let (up, gate, dn) = (
+        iq3s_bytes(blocks, 2),
+        iq3s_bytes(blocks, 3),
+        iq3s_bytes(blocks, 4),
+    );
+    let q = |name: &'static str, data: &'static [u8], shape| {
+        QTensor::new(name, GgmlType::IQ3_S, shape, data).unwrap()
+    };
+    let (up, gate, dn): (&'static [u8], &'static [u8], &'static [u8]) = (
+        Box::leak(up.into_boxed_slice()),
+        Box::leak(gate.into_boxed_slice()),
+        Box::leak(dn.into_boxed_slice()),
+    );
+    let v = MoeViews {
+        router: view("router", &router, [ne, d.n_expert, 1]),
+        up: q("blk.0.ffn_up_exps.weight", up, [ne, ff, d.n_expert]),
+        gate: q("blk.0.ffn_gate_exps.weight", gate, [ne, ff, d.n_expert]),
+        down: q("blk.0.ffn_down_exps.weight", dn, [ff, ne, d.n_expert]),
+        shared: None,
+    };
+    let hybrid = |slots: usize| {
+        let mut o = CudaOptions::new(1 << 30);
+        o.experts = ExpertPlacement::Hybrid {
+            slots_per_layer: slots,
+        };
+        o.cpu_threads = 3;
+        o.max_uploads_per_layer = 8;
+        CudaBackend::with_options(0, o).unwrap()
+    };
+    let wc = c.prepare_moe(&d, &v).unwrap();
+    let run_cpu = |x: &[f32], n: usize, round: bool| {
+        rustico_cpu::reference::ggml_round::set_enabled(round);
+        let mut y = c.alloc(n * ne).unwrap();
+        c.moe_ffn(&d, &wc, &x.to_vec(), &mut y, n).unwrap();
+        rustico_cpu::reference::ggml_round::set_enabled(false);
+        y
+    };
+    let run_gpu = |g: &CudaBackend, w, x: &[f32], n: usize| {
+        let (_, xg) = both(g, x);
+        let mut y = g.alloc(n * ne).unwrap();
+        g.moe_ffn(&d, w, &xg, &mut y, n).unwrap();
+        down(g, &y, n * ne)
+    };
+
+    // No slots: every expert on the CPU.
+    let g0 = hybrid(0);
+    let w0 = g0.prepare_moe(&d, &v).unwrap();
+    for n in [1usize, 6] {
+        let x = vals(n * ne, 10 + n as u32, 1.0);
+        close(
+            &format!("hybrid CPU × {n}"),
+            &run_gpu(&g0, &w0, &x, n),
+            &run_cpu(&x, n, true),
+        );
+    }
+    // Prefill batch: experts uploaded and run on the GPU in f32.
+    let x = vals(40 * ne, 50, 1.0);
+    close(
+        "hybrid prefill × 40",
+        &run_gpu(&g0, &w0, &x, 40),
+        &run_cpu(&x, 40, false),
+    );
+
+    // Every expert cached once uploaded: then the result is the all-VRAM one.
+    let g1 = hybrid(8);
+    let w1 = g1.prepare_moe(&d, &v).unwrap();
+    let gv = CudaBackend::new(0, 1 << 30).unwrap();
+    let wv = gv.prepare_moe(&d, &v).unwrap();
+    for i in 0..20 {
+        run_gpu(&g1, &w1, &vals(6 * ne, 100 + i, 1.0), 6);
+        g1.synchronize().unwrap();
+    }
+    let st = g1.expert_stats().unwrap();
+    assert_eq!(st.uploads, 8, "{st:?}");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let x = vals(6 * ne, 7, 1.0);
+    let (a, b) = (run_gpu(&g1, &w1, &x, 6), run_gpu(&gv, &wv, &x, 6));
+    close("hybrid all cached × 6", &a, &b);
+    let st2 = g1.expert_stats().unwrap();
+    assert_eq!(st2.misses, st.misses, "no miss once every expert is cached");
+}

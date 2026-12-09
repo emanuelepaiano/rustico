@@ -1,5 +1,7 @@
 //! MoE router, expert placement, VRAM expert cache and CPU/GPU split.
 
+pub mod cache;
 pub mod plan;
 
+pub use cache::{Admission, CachePolicy, CacheStats};
 pub use plan::{Place, Plan, PlanError, PlanOptions, parse_size, plan};

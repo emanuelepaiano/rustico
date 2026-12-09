@@ -157,6 +157,25 @@ impl WeightArena {
     }
 }
 
+/// Bytes per row of `cols` values of `ty`, checking that the kernels support the shape.
+fn row_bytes_of(ty: GgmlType, cols: usize) -> Result<usize> {
+    if names(ty).is_none() {
+        return Err(CudaError::Kernel(format!(
+            "no CUDA kernels for {}",
+            ty.name()
+        )));
+    }
+    if cols % 32 != 0 {
+        return Err(CudaError::Kernel(format!(
+            "{cols} columns: the kernels need a multiple of 32"
+        )));
+    }
+    Ok(ty
+        .row_bytes(cols as u64)
+        .ok_or_else(|| CudaError::Kernel(format!("{cols} columns of {}", ty.name())))?
+        as usize)
+}
+
 /// Rows of a [`QMatrix`] as a device view.
 pub(crate) struct WView<'a> {
     pub ty: GgmlType,
@@ -180,6 +199,25 @@ impl QMatrix {
         Self::upload_to(None, pool, s, ty, cols, rows, bytes)
     }
 
+    /// A matrix over `data`, which holds (or will hold, once an upload completes) the GGUF bytes
+    /// of `rows` rows of `cols` values of type `ty`.
+    pub fn from_buffer(ty: GgmlType, cols: usize, rows: usize, data: DeviceBuf) -> Result<Self> {
+        let row_bytes = row_bytes_of(ty, cols)?;
+        if data.bytes() < rows * row_bytes {
+            return Err(CudaError::Size {
+                need: rows * row_bytes,
+                have: data.bytes(),
+            });
+        }
+        Ok(Self {
+            ty,
+            rows,
+            cols,
+            row_bytes,
+            data: Storage::Own(data),
+        })
+    }
+
     /// As [`QMatrix::upload`], into `arena` when given.
     pub fn upload_to(
         arena: Option<&WeightArena>,
@@ -190,21 +228,7 @@ impl QMatrix {
         rows: usize,
         bytes: &[u8],
     ) -> Result<Self> {
-        if names(ty).is_none() {
-            return Err(CudaError::Kernel(format!(
-                "no CUDA kernels for {}",
-                ty.name()
-            )));
-        }
-        if cols % 32 != 0 {
-            return Err(CudaError::Kernel(format!(
-                "{cols} columns: the kernels need a multiple of 32"
-            )));
-        }
-        let row_bytes = ty
-            .row_bytes(cols as u64)
-            .ok_or_else(|| CudaError::Kernel(format!("{cols} columns of {}", ty.name())))?
-            as usize;
+        let row_bytes = row_bytes_of(ty, cols)?;
         if bytes.len() != rows * row_bytes {
             return Err(CudaError::Size {
                 need: rows * row_bytes,

@@ -13,9 +13,9 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-backend = { path = "../rustico-backend" }
 rustico-quant = { path = "../rustico-quant" }
+rustico-cpu = { path = "../rustico-cpu" }
+rustico-moe = { path = "../rustico-moe" }
 thiserror.workspace = true
 
 [dev-dependencies]
-rustico-cpu = { path = "../rustico-cpu" }
 rustico-model = { path = "../rustico-model" }
-rustico-moe = { path = "../rustico-moe" }

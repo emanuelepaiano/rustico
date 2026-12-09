@@ -1,4 +1,5 @@
 mod bench_experts;
+mod gpu;
 mod inspect;
 mod load;
 mod perplexity;

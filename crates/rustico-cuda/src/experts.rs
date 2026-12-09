@@ -1,0 +1,239 @@
+//! Routed experts of the hybrid MoE (APP.md §5): the experts stay in host memory (the model's
+//! mmap or a hugepage copy), a VRAM cache holds the hot ones, the rest run on the CPU.
+//!
+//! - Decode (fewer than `prefill_gpu_min_tokens` tokens): experts in the cache run on the GPU,
+//!   the missed ones on the CPU (`rustico_cpu::kernels::experts`) at the same time; the CPU
+//!   outputs are uploaded and summed with the others on the GPU.
+//! - Prefill: every expert used by the batch that is not in the cache is uploaded for the layer
+//!   and run on the GPU.
+//! - Cache: per-layer slots (`rustico_moe::CachePolicy`, LFU with decay); a missed expert that
+//!   now scores above the weakest resident is copied into a pinned staging buffer and uploaded
+//!   on a dedicated stream, and used once the upload has completed.
+
+use std::path::Path;
+
+use rustico_cpu::kernels::experts::{ExpertLayer, ExpertTensor, HostBytes, HostOptions};
+use rustico_gguf::GgmlType;
+use rustico_moe::{CachePolicy, CacheStats};
+
+use crate::Result;
+use crate::device::{Device, Event, PinnedBuf, Stream};
+use crate::pool::MemPool;
+use crate::quant::QMatrix;
+
+/// Where the routed experts live.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExpertPlacement {
+    /// All in VRAM (models that fit, tests).
+    Vram,
+    /// In host memory, with `slots_per_layer` experts of each layer cached in VRAM.
+    Hybrid { slots_per_layer: usize },
+}
+
+#[derive(Clone, Debug)]
+pub struct CudaOptions {
+    pub vram_budget: usize,
+    pub experts: ExpertPlacement,
+    /// CPU threads for the missed experts (pinned to physical cores).
+    pub cpu_threads: usize,
+    pub host: HostOptions,
+    /// From this batch size on, the experts of a layer are uploaded and run on the GPU.
+    pub prefill_gpu_min_tokens: usize,
+    /// Half-life of the cache scores, in tokens.
+    pub half_life: f32,
+    /// Score margin a missed expert needs over the weakest resident to replace it.
+    pub admit_margin: f32,
+    /// Uploads started per layer and step at most.
+    pub max_uploads_per_layer: usize,
+}
+
+impl CudaOptions {
+    pub fn new(vram_budget: usize) -> Self {
+        Self {
+            vram_budget,
+            experts: ExpertPlacement::Vram,
+            cpu_threads: 8,
+            host: HostOptions::default(),
+            prefill_gpu_min_tokens: 32,
+            half_life: 256.0,
+            admit_margin: 1.0,
+            max_uploads_per_layer: 1,
+        }
+    }
+}
+
+/// One expert tensor of a layer in host memory.
+pub(crate) struct HostTensor<'m> {
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+    pub bytes: HostBytes<'m>,
+}
+
+impl HostTensor<'_> {
+    pub fn view(&self) -> ExpertTensor<'_> {
+        ExpertTensor {
+            ty: self.ty,
+            rows: self.rows,
+            cols: self.cols,
+            data: self.bytes.bytes(),
+        }
+    }
+    fn expert(&self, e: usize) -> &[u8] {
+        let b = self.view().expert_bytes();
+        &self.bytes.bytes()[e * b..(e + 1) * b]
+    }
+}
+
+/// The routed experts of one layer, in host memory.
+pub struct HostExperts<'m> {
+    pub(crate) layer: usize,
+    pub(crate) gate: HostTensor<'m>,
+    pub(crate) up: HostTensor<'m>,
+    pub(crate) down: HostTensor<'m>,
+}
+
+impl HostExperts<'_> {
+    pub(crate) fn view(&self) -> ExpertLayer<'_> {
+        ExpertLayer {
+            gate: self.gate.view(),
+            up: self.up.view(),
+            down: self.down.view(),
+        }
+    }
+
+    pub(crate) fn tensors(&self) -> [&HostTensor<'_>; 3] {
+        [&self.gate, &self.up, &self.down]
+    }
+
+    /// The three matrices of expert `e` uploaded synchronously (prefill).
+    pub(crate) fn upload(&self, e: usize, pool: &MemPool, s: &Stream) -> Result<[QMatrix; 3]> {
+        let up = |t: &HostTensor<'_>| QMatrix::upload(pool, s, t.ty, t.cols, t.rows, t.expert(e));
+        Ok([up(&self.gate)?, up(&self.up)?, up(&self.down)?])
+    }
+}
+
+/// An expert in a VRAM slot: gate, up, down.
+pub(crate) struct Slot {
+    pub mats: [QMatrix; 3],
+    /// Recorded on the upload stream after the copies; the slot is used once it completed.
+    pub ready: Event,
+    pub done: bool,
+}
+
+/// A pinned staging buffer and the event of its last upload.
+struct Staging {
+    buf: PinnedBuf<u8>,
+    last: Option<Event>,
+}
+
+pub(crate) struct ExpertCache {
+    pub policy: CachePolicy,
+    /// Per layer, per slot.
+    pub slots: Vec<Vec<Option<Slot>>>,
+    staging: Vec<Staging>,
+    next: usize,
+    pub upload_stream: Stream,
+}
+
+/// Staging buffers in flight at most.
+const STAGING: usize = 4;
+
+impl ExpertCache {
+    pub fn new(device: &Device, half_life: f32) -> Result<Self> {
+        Ok(Self {
+            policy: CachePolicy::new(0, &[], &[], half_life),
+            slots: Vec::new(),
+            staging: Vec::new(),
+            next: 0,
+            upload_stream: device.new_stream()?,
+        })
+    }
+
+    /// Registers a layer of `n_expert` experts with `slots` VRAM slots.
+    pub fn add_layer(&mut self, h: &HostExperts<'_>, n_expert: usize, slots: usize) {
+        let bytes = h.view().expert_bytes() as u64;
+        self.policy.set_layer(h.layer, n_expert, slots, bytes);
+        while self.slots.len() <= h.layer {
+            self.slots.push(Vec::new());
+        }
+        self.slots[h.layer] = (0..slots).map(|_| None).collect();
+    }
+
+    /// The matrices of `expert` if it is resident and uploaded.
+    pub fn ready(&mut self, layer: usize, expert: u32) -> Option<u32> {
+        let s = self.policy.lookup(layer, expert)?;
+        let slot = self.slots[layer][s as usize].as_mut()?;
+        if !slot.done {
+            slot.done = slot.ready.is_complete().unwrap_or(false);
+        }
+        slot.done.then_some(s)
+    }
+
+    /// Uploads `expert` of `h` into `slot` asynchronously (through a pinned staging buffer).
+    pub fn start_upload(
+        &mut self,
+        device: &Device,
+        pool: &MemPool,
+        h: &HostExperts<'_>,
+        expert: usize,
+        slot: u32,
+    ) -> Result<()> {
+        let sizes = h.tensors().map(|t| t.view().expert_bytes());
+        let total: usize = sizes.iter().sum();
+        if self.staging.len() < STAGING {
+            self.staging.push(Staging {
+                buf: device.alloc_pinned::<u8>(total)?,
+                last: None,
+            });
+            self.next = self.staging.len() - 1;
+        }
+        let i = self.next;
+        self.next = (self.next + 1) % STAGING;
+        let st = &mut self.staging[i];
+        if let Some(e) = st.last.take() {
+            e.synchronize()?;
+        }
+        if st.buf.len() < total {
+            st.buf = device.alloc_pinned::<u8>(total)?;
+        }
+        let host = st.buf.as_mut_slice()?;
+        let mut off = 0;
+        for (t, &n) in h.tensors().iter().zip(&sizes) {
+            host[off..off + n].copy_from_slice(t.expert(expert));
+            off += n;
+        }
+        let s = &self.upload_stream;
+        let mut mats = Vec::with_capacity(3);
+        let mut off = 0;
+        let host = st.buf.as_slice()?;
+        for (t, &n) in h.tensors().iter().zip(&sizes) {
+            let mut b = pool.alloc(n, s)?;
+            // SAFETY: the staging buffer is page-locked and is not written again before the
+            // event recorded below has completed (checked when the buffer is reused).
+            unsafe { b.upload_async_raw(&host[off..off + n], s)? };
+            mats.push(QMatrix::from_buffer(t.ty, t.cols, t.rows, b)?);
+            off += n;
+        }
+        let ev = device.new_event(false)?;
+        s.record(&ev)?;
+        let done_ev = device.new_event(false)?;
+        s.record(&done_ev)?;
+        st.last = Some(ev);
+        let mats: [QMatrix; 3] = mats.try_into().ok().expect("three matrices");
+        self.slots[h.layer][slot as usize] = Some(Slot {
+            mats,
+            ready: done_ev,
+            done: false,
+        });
+        Ok(())
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        self.policy.stats
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.policy.save(path)
+    }
+}

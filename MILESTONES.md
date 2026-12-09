@@ -96,14 +96,14 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 ## M4 — MoE offloading ibrido (CPU RAM + VRAM)
 - [x] Planner di placement: dato `--vram-budget`, decide residenti, cache esperti, KV — `rustico_moe::plan`, `rustico inspect --vram-budget … --ctx …`; validato sulla VRAM misurata (pesi esatti, dinamico +10%) `docs/bench/2026-12-09-memory-plan.md`
 - [x] Arena unica per i pesi residenti in VRAM (prima ogni tensore era arrotondato a 2 MiB dal pool: ~0.5 GiB persi) e token embedding in RAM — `WeightArena`, `Backend::prepare_embedding`; cache esperti pianificata 1.86 → 2.29 GiB (gli esperti escono dalla VRAM con il MoE ibrido)
-- [ ] Esperti in RAM (mmap) + staging pinned; opzione `mlock`
+- [x] Esperti in RAM (mmap) + staging pinned; opzione `mlock` — `HostBytes`, staging pinned a 4 buffer per gli upload in cache
 - [x] Kernel CPU ottimizzati: matvec quantizzato AVX2 sui blocchi GGUF con prefetch software, thread pool pinnato — `rustico_cpu::kernels` (Q8_K, 7 tipi, AVX2 bit-identico allo scalare), `threads::ThreadPool`, `CpuExperts`; **obiettivo 80% non raggiunto: ~50% della banda (9–10 GB/s), limite di calcolo** come llama.cpp (`docs/bench/2026-12-10-cpu-experts.md`)
 - [ ] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda
 - [x] Esperti in memoria anonima con hugepages (THP/hugetlbfs) copiati all'avvio; confronto con mmap 4 KB — `HostBytes`/`HostOptions`; nessuna differenza misurabile (kernel limitato dal calcolo): default mmap
 - [x] Calibrazione n° thread CPU (core fisici che saturano la banda) — `calibrate_threads` (meno thread entro il 5% del migliore); misurato: 7–8 core fisici, hyperthread peggiorano
-- [ ] Decode: router su GPU → split esperti cached(GPU) / cold(CPU) in parallelo → merge
-- [ ] Cache esperti in VRAM: slab per layer, LFU con decadimento, upload asincrono su stream dedicato
-- [ ] Persistenza statistiche di frequenza esperti e warm-up all'avvio
+- [x] Decode: router su GPU → split esperti cached(GPU) / cold(CPU) in parallelo → merge — `moe_ffn` ibrido; op esatta (3e-7 contro il riferimento con arrotondamento ggml), golden 4 layer ok, modello intero 18.8 tok/s (`docs/bench/2026-12-10-hybrid-moe.md`)
+- [x] Cache esperti in VRAM: slab per layer, LFU con decadimento, upload asincrono su stream dedicato — `rustico_moe::CachePolicy` + slot per layer (un buffer del pool per matrice, < 1 MiB: nessuno spreco), stesso numero di slot per layer dal piano
+- [x] Persistenza statistiche di frequenza esperti e warm-up all'avvio — `--expert-stats FILE`; hit rate 56.6% a freddo → 87.5% con warm-up
 - [ ] Prefill: streaming esperti layer-per-layer su GPU con double buffering + grouped GEMM
 - [ ] Auto-calibrazione soglie (CPU vs upload, `prefill_gpu_min_tokens`) all'avvio o via `bench`
 - [ ] Prefetch esperti layer successivo (sperimentale, dietro flag)

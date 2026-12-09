@@ -19,7 +19,14 @@ use rustico_backend::blocks::{
 };
 use rustico_backend::{Backend, QTensor, host};
 
+use std::path::Path;
+
+use rustico_cpu::kernels::experts::{CpuExperts, HostBytes, Pair};
+use rustico_cpu::threads::{ThreadPool, physical_cores};
+use rustico_moe::CacheStats;
+
 use crate::device::{Device, Stream};
+use crate::experts::{CudaOptions, ExpertCache, ExpertPlacement, HostExperts, HostTensor};
 use crate::kernels::Kernels;
 use crate::ops;
 use crate::pool::{DeviceBuf, MemPool, PoolStats};
@@ -35,6 +42,24 @@ pub struct CudaBackend {
     blas: Mutex<Blas>,
     /// Resident weights (D-025).
     arena: WeightArena,
+    opts: CudaOptions,
+    /// Hybrid MoE: the VRAM expert cache and the CPU workers for the missed experts.
+    cache: Option<Mutex<ExpertCache>>,
+    cpu: Option<CpuExperts>,
+    /// Time counters of the MoE (ns): waiting for the router logits, CPU experts, the rest.
+    prof: [std::sync::atomic::AtomicU64; 4],
+}
+
+/// Where the MoE time goes (seconds, summed over the calls).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeProfile {
+    pub calls: u64,
+    /// Waiting for the GPU to deliver the router logits (includes all GPU work queued before).
+    pub router_wait: f64,
+    /// CPU experts (the GPU runs the cached ones meanwhile).
+    pub cpu_experts: f64,
+    /// Everything else in `moe_ffn` on the host (routing, uploads, launches).
+    pub other: f64,
 }
 
 pub struct HcMixWeights {
@@ -74,14 +99,28 @@ pub struct SharedExpertWeights {
     gate_inp: QMatrix,
 }
 
-pub struct MoeWeights {
+pub struct MoeWeights<'m> {
     router: QMatrix,
-    /// All experts stacked: expert `e` is rows `e·ff ..` (`e·n_embd ..` for `down`).
-    up: QMatrix,
-    gate: QMatrix,
-    down: QMatrix,
+    routed: Routed<'m>,
     ff: usize,
     shared: Option<SharedExpertWeights>,
+}
+
+enum Routed<'m> {
+    /// All experts stacked in VRAM: expert `e` is rows `e·ff ..` (`e·n_embd ..` for `down`).
+    Vram {
+        up: QMatrix,
+        gate: QMatrix,
+        down: QMatrix,
+    },
+    /// In host memory (hybrid MoE).
+    Host(HostExperts<'m>),
+}
+
+/// The matrices of one expert on the GPU: gate, up, down and the expert's first row in each.
+struct GpuExpert<'a> {
+    mats: [&'a QMatrix; 3],
+    r0: [usize; 3],
 }
 
 pub struct EngramWeights<'m> {
@@ -132,6 +171,15 @@ impl AttentionState {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The layer index in a tensor name `blk.N.…`.
+fn layer_of(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
 fn invalid(msg: impl Into<String>) -> CudaError {
     CudaError::Kernel(msg.into())
 }
@@ -160,12 +208,29 @@ const ATTEND_SMEM: usize = 48 << 10;
 
 impl CudaBackend {
     /// The backend on device `ordinal`, allocating at most `vram_budget` bytes.
+    /// Every weight in VRAM.
     pub fn new(ordinal: usize, vram_budget: usize) -> Result<Self> {
+        Self::with_options(ordinal, CudaOptions::new(vram_budget))
+    }
+
+    pub fn with_options(ordinal: usize, opts: CudaOptions) -> Result<Self> {
         let device = Device::new(ordinal)?;
         let stream = device.new_stream()?;
         let k = Kernels::load(&device)?;
-        let pool = MemPool::new(&device, vram_budget);
+        let pool = MemPool::new(&device, opts.vram_budget);
         let blas = Mutex::new(Blas::new(&pool, &stream)?);
+        let (cache, cpu) = match opts.experts {
+            ExpertPlacement::Vram => (None, None),
+            ExpertPlacement::Hybrid { .. } => {
+                let cores = physical_cores();
+                let t = opts.cpu_threads.max(1);
+                let pin = (t <= cores.len()).then_some(&cores[..]);
+                (
+                    Some(Mutex::new(ExpertCache::new(&device, opts.half_life)?)),
+                    Some(CpuExperts::new(ThreadPool::new(t, pin))),
+                )
+            }
+        };
         Ok(Self {
             device,
             stream,
@@ -173,7 +238,68 @@ impl CudaBackend {
             pool,
             blas,
             arena: WeightArena::default(),
+            opts,
+            cache,
+            cpu,
+            prof: Default::default(),
         })
+    }
+
+    pub fn moe_profile(&self) -> MoeProfile {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = |i: usize| self.prof[i].load(Relaxed) as f64 * 1e-9;
+        MoeProfile {
+            calls: self.prof[3].load(Relaxed),
+            router_wait: ns(0),
+            cpu_experts: ns(1),
+            other: ns(2) - ns(0) - ns(1),
+        }
+    }
+
+    pub fn options(&self) -> &CudaOptions {
+        &self.opts
+    }
+
+    /// Hit and upload counters of the VRAM expert cache (hybrid MoE).
+    pub fn expert_stats(&self) -> Option<CacheStats> {
+        self.cache.as_ref().map(|c| lock(c).stats())
+    }
+
+    /// Saves the expert frequency scores (warm-up of later runs).
+    pub fn save_expert_stats(&self, path: &Path) -> std::io::Result<()> {
+        match &self.cache {
+            Some(c) => lock(c).save(path),
+            None => Ok(()),
+        }
+    }
+
+    /// Loads saved scores and fills every layer's slots with its hottest experts (synchronous).
+    /// Returns the experts uploaded, 0 if the file does not match this model.
+    pub fn warm_up_experts<'a, 'm: 'a>(
+        &self,
+        path: &Path,
+        layers: impl IntoIterator<Item = &'a MoeWeights<'m>>,
+    ) -> Result<usize> {
+        let Some(c) = &self.cache else { return Ok(0) };
+        let mut c = lock(c);
+        match c.policy.load(path) {
+            Ok(true) => {}
+            _ => return Ok(0),
+        }
+        let mut n = 0;
+        for w in layers {
+            let Routed::Host(h) = &w.routed else { continue };
+            let hot = c.policy.hottest(h.layer, c.policy.slots(h.layer));
+            for e in hot {
+                if let Some(a) = c.policy.admit(h.layer, e, f32::NEG_INFINITY) {
+                    c.start_upload(&self.device, &self.pool, h, e as usize, a.slot)?;
+                    n += 1;
+                }
+            }
+        }
+        c.policy.stats = CacheStats::default();
+        c.upload_stream.synchronize()?;
+        Ok(n)
     }
 
     pub fn device(&self) -> &Device {
@@ -187,6 +313,11 @@ impl CudaBackend {
     /// Waits for every enqueued op.
     pub fn synchronize(&self) -> Result<()> {
         self.stream.synchronize()
+    }
+
+    fn tick(&self, i: usize, since: std::time::Instant) {
+        let ns = since.elapsed().as_nanos() as u64;
+        self.prof[i].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn f(&self, name: &'static str) -> Result<CudaFunction> {
@@ -304,7 +435,7 @@ impl Backend for CudaBackend {
     type HcMix<'m> = HcMixWeights;
     type DeltaNet<'m> = DeltaNetWeights;
     type Attention<'m> = AttentionWeights;
-    type Moe<'m> = MoeWeights;
+    type Moe<'m> = MoeWeights<'m>;
     type Engram<'m> = EngramWeights<'m>;
 
     type DeltaNetState = DeltaNetState;
@@ -422,7 +553,7 @@ impl Backend for CudaBackend {
         })
     }
 
-    fn prepare_moe<'m>(&self, _: &MoeDims, v: &MoeViews<'m>) -> Result<MoeWeights> {
+    fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<MoeWeights<'m>> {
         let shared = match &v.shared {
             Some(s) => Some(SharedExpertWeights {
                 up: self.matrix(&s.up)?,
@@ -432,11 +563,42 @@ impl Backend for CudaBackend {
             }),
             None => None,
         };
+        let routed = match self.opts.experts {
+            ExpertPlacement::Vram => Routed::Vram {
+                up: self.matrix(&v.up)?,
+                gate: self.matrix(&v.gate)?,
+                down: self.matrix(&v.down)?,
+            },
+            ExpertPlacement::Hybrid { slots_per_layer } => {
+                let layer = layer_of(v.up.name)
+                    .ok_or_else(|| invalid(format!("{}: no layer index", v.up.name)))?;
+                let host = |t: &QTensor<'m>| -> Result<HostTensor<'m>> {
+                    Ok(HostTensor {
+                        ty: t.ty,
+                        rows: t.rows,
+                        cols: t.cols,
+                        bytes: HostBytes::new(t.data(), self.opts.host)
+                            .map_err(|e| invalid(format!("{}: {e}", t.name)))?,
+                    })
+                };
+                let h = HostExperts {
+                    layer,
+                    gate: host(&v.gate)?,
+                    up: host(&v.up)?,
+                    down: host(&v.down)?,
+                };
+                h.view()
+                    .check()
+                    .map_err(|e| invalid(format!("{}: {e}", v.up.name)))?;
+                let c = self.cache.as_ref().expect("hybrid backend has a cache");
+                let slots = slots_per_layer.min(d.n_expert);
+                lock(c).add_layer(&h, d.n_expert, slots);
+                Routed::Host(h)
+            }
+        };
         Ok(MoeWeights {
             router: self.matrix(&v.router)?,
-            up: self.matrix(&v.up)?,
-            gate: self.matrix(&v.gate)?,
-            down: self.matrix(&v.down)?,
+            routed,
             ff: v.up.rows,
             shared,
         })
@@ -926,7 +1088,7 @@ impl Backend for CudaBackend {
     fn moe_ffn(
         &self,
         d: &MoeDims,
-        w: &MoeWeights,
+        w: &MoeWeights<'_>,
         x: &DeviceBuf,
         y: &mut DeviceBuf,
         n: usize,
@@ -934,14 +1096,26 @@ impl Backend for CudaBackend {
         if n == 0 {
             return Ok(());
         }
+        let t_all = std::time::Instant::now();
         let s = &self.stream;
         let (ne, nu, ff, width) = (d.n_expert, d.n_used, w.ff, w.router.cols);
         let mut logits = self.scratch(n * ne)?;
         self.mm(&w.router, x, &mut logits, n)?;
         let mut lg = vec![0.0f32; n * ne];
+        let t0 = std::time::Instant::now();
         logits.download(&mut lg, s)?;
+        self.tick(0, t0);
+        let hybrid = matches!(w.routed, Routed::Host(_));
+        // The CPU experts need the tokens on the host (decode path only).
+        let xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
+            let mut v = vec![0.0f32; n * width];
+            x.download(&mut v, s)?;
+            Some(v)
+        } else {
+            None
+        };
 
-        // Routing on the host; (token, rank) pairs grouped by expert.
+        // Routing on the host.
         let mut sel = Vec::with_capacity(n);
         let mut wts = vec![0.0f32; n * nu];
         for t in 0..n {
@@ -949,30 +1123,126 @@ impl Backend for CudaBackend {
             wts[t * nu..(t + 1) * nu].copy_from_slice(&wt);
             sel.push(e);
         }
-        let mut ids = Vec::with_capacity(n * nu);
-        let mut slot = vec![0u32; n * nu];
-        let mut segments = Vec::new();
-        for e in 0..ne {
-            let start = ids.len();
-            for (t, es) in sel.iter().enumerate() {
-                if let Some(r) = es.iter().position(|&x| x == e) {
-                    slot[t * nu + r] = ids.len() as u32;
-                    ids.push(t as u32);
+        // Experts used, in order, with their (token, rank) pairs.
+        let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
+        for (t, es) in sel.iter().enumerate() {
+            for (r, &e) in es.iter().enumerate() {
+                users[e].push((t, r));
+            }
+        }
+
+        // Where each used expert runs.
+        let mut cache = self.cache.as_ref().map(lock);
+        let mut temp: Vec<(usize, [QMatrix; 3])> = Vec::new();
+        let mut on_cpu: Vec<usize> = Vec::new();
+        let mut admit: Vec<(usize, u32)> = Vec::new();
+        let mut gpu: Vec<(usize, Option<u32>)> = Vec::new(); // (expert, cache slot)
+        match &w.routed {
+            Routed::Vram { .. } => {
+                gpu.extend((0..ne).filter(|&e| !users[e].is_empty()).map(|e| (e, None)));
+            }
+            Routed::Host(h) => {
+                let c = cache.as_mut().expect("hybrid backend has a cache");
+                for es in &sel {
+                    c.policy.step(h.layer);
+                    for &e in es {
+                        c.policy.touch(h.layer, e as u32);
+                    }
+                }
+                for e in (0..ne).filter(|&e| !users[e].is_empty()) {
+                    match c.ready(h.layer, e as u32) {
+                        Some(slot) => gpu.push((e, Some(slot))),
+                        None if xh.is_none() => {
+                            // Prefill: upload for this layer.
+                            temp.push((e, h.upload(e, &self.pool, s)?));
+                        }
+                        None => {
+                            on_cpu.push(e);
+                            if admit.len() < self.opts.max_uploads_per_layer
+                                && c.policy.lookup(h.layer, e as u32).is_none()
+                            {
+                                if let Some(a) =
+                                    c.policy.admit(h.layer, e as u32, self.opts.admit_margin)
+                                {
+                                    admit.push((e, a.slot));
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if ids.len() > start {
-                segments.push((e, start, ids.len() - start));
+        }
+
+        // Pair order: GPU experts (cached or VRAM), uploaded experts, then the CPU ones.
+        let mut ids = Vec::with_capacity(n * nu);
+        let mut slot_of = vec![0u32; n * nu];
+        let mut segments: Vec<(GpuExpert<'_>, usize, usize)> = Vec::new();
+        let mut push_users = |e: usize, ids: &mut Vec<u32>| {
+            let start = ids.len();
+            for &(t, r) in &users[e] {
+                slot_of[t * nu + r] = ids.len() as u32;
+                ids.push(t as u32);
             }
+            (start, ids.len() - start)
+        };
+        for &(e, slot) in &gpu {
+            let (start, cnt) = push_users(e, &mut ids);
+            let ge = match (&w.routed, slot) {
+                (Routed::Vram { up, gate, down }, _) => GpuExpert {
+                    mats: [gate, up, down],
+                    r0: [e * ff, e * ff, e * width],
+                },
+                (Routed::Host(h), Some(sl)) => {
+                    let c = cache.as_ref().expect("cache");
+                    let m = &c.slots[h.layer][sl as usize]
+                        .as_ref()
+                        .expect("ready slot")
+                        .mats;
+                    // Borrows the slot while the cache lock is held (until the admissions).
+                    GpuExpert {
+                        mats: [&m[0], &m[1], &m[2]],
+                        r0: [0, 0, 0],
+                    }
+                }
+                _ => unreachable!("cached experts have a slot"),
+            };
+            segments.push((ge, start, cnt));
+        }
+        for (e, m) in &temp {
+            let (start, cnt) = push_users(*e, &mut ids);
+            segments.push((
+                GpuExpert {
+                    mats: [&m[0], &m[1], &m[2]],
+                    r0: [0, 0, 0],
+                },
+                start,
+                cnt,
+            ));
+        }
+        let n_gpu = ids.len();
+        let mut cpu_pairs = Vec::new();
+        for &e in &on_cpu {
+            let (start, cnt) = push_users(e, &mut ids);
+            for (k, &(t, _)) in users[e].iter().enumerate() {
+                cpu_pairs.push(Pair {
+                    expert: e as u32,
+                    token: t as u32,
+                    slot: (start + k - n_gpu) as u32,
+                });
+            }
+            debug_assert_eq!(cnt, users[e].len());
         }
         let np = ids.len();
         let ids_d = self.upload_new(&ids)?;
-        let slot_d = self.upload_new(&slot)?;
+        let slot_d = self.upload_new(&slot_of)?;
         let wts_d = self.upload_new(&wts)?;
+        let mut eo = self.scratch(np * width)?;
 
-        let mut xg = self.scratch(np * width)?;
-        {
+        // GPU experts (enqueued first, so they overlap the CPU ones).
+        if n_gpu > 0 {
+            let mut xg = self.scratch(n_gpu * width)?;
             let f = self.f("gather_rows_f32")?;
-            let (wu, tot) = (u32_of(width)?, (np * width) as u64);
+            let (wu, tot) = (u32_of(width)?, (n_gpu * width) as u64);
             let mut b = s.inner.launch_builder(&f);
             b.arg(xg.raw_mut())
                 .arg(x.raw())
@@ -980,21 +1250,21 @@ impl Backend for CudaBackend {
                 .arg(&wu)
                 .arg(&tot);
             // SAFETY: matches `gather_rows_f32(float*, const float*, const uint*, uint, u64)`;
-            // xg holds np × width, every id is a token < n of x (n × width).
-            unsafe { b.launch(self.k.grid_1d(np * width)) }?;
+            // xg holds n_gpu × width, the first n_gpu ids are tokens < n of x (n × width).
+            unsafe { b.launch(self.k.grid_1d(n_gpu * width)) }?;
+            let (mut up, mut gate) = (self.scratch(n_gpu * ff)?, self.scratch(n_gpu * ff)?);
+            for (g, start, cnt) in &segments {
+                self.mm_rows(g.mats[1], g.r0[1], ff, &xg, *start, &mut up, *start, *cnt)?;
+                self.mm_rows(g.mats[0], g.r0[0], ff, &xg, *start, &mut gate, *start, *cnt)?;
+            }
+            let mut act = self.scratch(n_gpu * ff)?;
+            ops::swiglu_f32(&self.k, &mut act, &gate, &up, n_gpu * ff, s)?;
+            for (g, start, cnt) in &segments {
+                self.mm_rows(
+                    g.mats[2], g.r0[2], width, &act, *start, &mut eo, *start, *cnt,
+                )?;
+            }
         }
-        let (mut up, mut gate) = (self.scratch(np * ff)?, self.scratch(np * ff)?);
-        for &(e, start, cnt) in &segments {
-            self.mm_rows(&w.up, e * ff, ff, &xg, start, &mut up, start, cnt)?;
-            self.mm_rows(&w.gate, e * ff, ff, &xg, start, &mut gate, start, cnt)?;
-        }
-        let mut act = self.scratch(np * ff)?;
-        ops::swiglu_f32(&self.k, &mut act, &gate, &up, np * ff, s)?;
-        let mut eo = self.scratch(np * width)?;
-        for &(e, start, cnt) in &segments {
-            self.mm_rows(&w.down, e * width, width, &act, start, &mut eo, start, cnt)?;
-        }
-
         let shared = match &w.shared {
             Some(sw) => {
                 let sff = sw.up.rows;
@@ -1011,6 +1281,29 @@ impl Backend for CudaBackend {
             }
             None => None,
         };
+
+        // CPU experts, while the GPU works; their outputs go to the last rows of `eo`.
+        if let (Routed::Host(h), false) = (&w.routed, cpu_pairs.is_empty()) {
+            let cpu = self.cpu.as_ref().expect("hybrid backend has CPU workers");
+            let xh = xh.as_ref().expect("decode path downloaded x");
+            let mut out = vec![0.0f32; (np - n_gpu) * width];
+            let t0 = std::time::Instant::now();
+            cpu.run(&h.view(), xh, &cpu_pairs, &mut out);
+            self.tick(1, t0);
+            let mut co = self.scratch(out.len())?;
+            co.upload(&out, s)?;
+            eo.copy_f32_range(n_gpu * width, &co, 0, out.len(), s)?;
+        }
+        // Cache admissions: uploads on their own stream, used from a later step.
+        if let (Routed::Host(h), Some(c)) = (&w.routed, cache.as_mut()) {
+            for &(e, slot) in &admit {
+                if let Err(err) = c.start_upload(&self.device, &self.pool, h, e, slot) {
+                    c.policy.release(h.layer, slot);
+                    return Err(err);
+                }
+            }
+        }
+
         y.check_len::<f32>(n * width)?;
         let f = self.f("moe_combine")?;
         let (nuu, wu, tot) = (u32_of(nu)?, u32_of(width)?, (n * width) as u64);
@@ -1033,6 +1326,8 @@ impl Backend for CudaBackend {
         // uint, const float*, const float*, u64)`; y holds n × width, eo np × width with every
         // slot < np, wts n × n_used; the shared outputs (if any) n × width and n f32.
         unsafe { b.launch(self.k.grid_1d(n * width)) }?;
+        self.tick(2, t_all);
+        self.prof[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 

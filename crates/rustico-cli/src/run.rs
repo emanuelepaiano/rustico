@@ -1,14 +1,19 @@
-//! `rustico run`: one-shot generation on the production graph (`CpuBackend` for now).
+//! `rustico run`: one-shot generation on the production graph: on the GPU with the hybrid MoE
+//! (placement from `rustico_moe::plan` under `--vram-budget`), or on the CPU reference backend
+//! (`--cpu`).
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use rustico_backend::Backend;
 use rustico_cpu::CpuBackend;
 use rustico_engine::{Sampler, SamplerParams, sampler::SEED_RANDOM};
 use rustico_model::qwen4exp::{Logits, Model};
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
+
+use crate::gpu::GpuArgs;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -50,6 +55,11 @@ pub struct Args {
     /// Print the generated token ids at the end.
     #[arg(long)]
     ids: bool,
+    /// Run on the CPU reference backend (slow) instead of the GPU.
+    #[arg(long)]
+    cpu: bool,
+    #[command(flatten)]
+    gpu: GpuArgs,
 }
 
 /// Prompt tokens per forward pass.
@@ -64,9 +74,31 @@ pub fn run(a: &Args) -> Result<()> {
 
     let t_load = Instant::now();
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
-    let tok = Tokenizer::from_gguf(m.header())?;
-    let model = Model::load(CpuBackend::new(), &m, &cfg)?;
+    if a.cpu {
+        let model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        return generate(a, &m, &model, t_load);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let r = generate(a, &m, &model, t_load);
+        crate::gpu::finish(&a.gpu, &model, &m)?;
+        r
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: use --cpu")
+}
 
+fn generate<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    model: &Model<'_, B>,
+    t_load: Instant,
+) -> Result<()>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let tok = Tokenizer::from_gguf(m.header())?;
     let prompt = if a.chat {
         let ct =
             ChatTemplate::from_gguf(m.header(), &tok)?.context("model has no chat template")?;
@@ -95,8 +127,9 @@ pub fn run(a: &Args) -> Result<()> {
     };
     let mut sampler = Sampler::new(sparams);
     eprintln!(
-        "loaded in {:.1} s; {} prompt tokens; {threads} threads; seed {}",
+        "loaded in {:.1} s on {}; {} prompt tokens; seed {}",
         t_load.elapsed().as_secs_f64(),
+        model.backend().name(),
         input.len(),
         sampler.seed()
     );

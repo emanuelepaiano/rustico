@@ -331,3 +331,72 @@ fn plan_matches_measured_vram() {
         "plan overestimates the dynamic VRAM by more than 50%"
     );
 }
+
+/// The hybrid MoE (experts in host memory, a few cached in VRAM, the missed ones on the CPU with
+/// Q8_K activations; the 40-token batch uploads the experts) against the CPU graph.
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a GPU"]
+fn hybrid_moe_matches_cpu() {
+    use rustico_cuda::{CudaOptions, ExpertPlacement};
+    let _g = gpu_lock();
+    if Device::count() == 0 {
+        return;
+    }
+    const BASE: [u32; 8] = [33075, 888, 279, 15217, 5388, 13, 561, 3841];
+    let prompt: Vec<u32> = BASE.iter().cycle().take(48).copied().collect();
+    let batches = [3, 3, 2, 40];
+    const DECODE: usize = 24;
+    rustico_cpu::reference::set_threads(std::thread::available_parallelism().unwrap().get());
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let v = truncated(&m, &cfg);
+
+    let mut o = CudaOptions::new(3 << 30);
+    o.experts = ExpertPlacement::Hybrid {
+        slots_per_layer: 24,
+    };
+    o.half_life = 8.0;
+    let gpu = Model::new(CudaBackend::with_options(0, o).unwrap(), &v).unwrap();
+    let in_vram = gpu.backend().pool_stats().in_use;
+    let got = run(&gpu, &prompt, &batches, DECODE);
+    let st = gpu.backend().expert_stats().unwrap();
+    eprintln!(
+        "hybrid: {:.2} GB in VRAM after load; cache: {} hits, {} misses, byte hit rate {:.1}%, \
+         {} uploads",
+        in_vram as f64 / 1e9,
+        st.hits,
+        st.misses,
+        100.0 * st.byte_hit_rate(),
+        st.uploads
+    );
+    assert!(st.uploads > 0 && st.hits > 0, "the cache was exercised");
+
+    let cpu = Model::new(CpuBackend::new(), &v).unwrap();
+    let want = run(&cpu, &prompt, &batches, DECODE);
+    // Only the prompt rows: the decode steps feed back each run's own greedy token, so after a
+    // near-tie they no longer see the same input.
+    let mut worst = 0f64;
+    let mut same = 0;
+    for (a, b) in got.iter().zip(&want).take(prompt.len()) {
+        let scale = b.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
+        let err = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f64 - *y as f64).abs())
+            .fold(0f64, f64::max)
+            / scale;
+        worst = worst.max(err);
+        same += (argmax(a) == argmax(b)) as usize;
+    }
+    eprintln!(
+        "{} prompt rows: worst max-abs error / max |logit| = {worst:.1e}, same top-1 in {same}",
+        prompt.len()
+    );
+    // Q8_K activations on the CPU experts (as llama.cpp computes them) instead of f32: the op
+    // itself matches the reference emulating that rounding to 3e-7 (`backend_ops`).
+    assert!(worst < 3e-2, "worst relative error {worst:.1e}");
+    assert!(
+        same * 10 >= prompt.len() * 9,
+        "top-1 differs in more than 10% of the rows"
+    );
+}

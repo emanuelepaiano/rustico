@@ -253,6 +253,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rustico-backend",
  "rustico-cpu",
  "rustico-cuda",
  "rustico-engine",

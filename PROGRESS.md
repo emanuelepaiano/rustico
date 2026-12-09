@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M4 — MoE offloading ibrido** (M3 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M4: MoE ibrido (cache esperti VRAM + esperti mancati su CPU) |
+| Prossima voce | M4: decode GPU veloce (mmvq, workspace, sync) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 108 test verdi (19 su GPU) + 20 golden sul modello reale (2 su GPU); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -37,6 +37,41 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M4: MoE ibrido (cache esperti VRAM + esperti mancati su CPU)
+- Fatto:
+  - `rustico_moe::CachePolicy`: slot per layer, LFU con decadimento (emivita in token),
+    ammissione solo se il punteggio supera quello dell'esperto da scartare, statistiche salvate e
+    ricaricate (`RUSTEXP1`), ordine di warm-up.
+  - `CudaBackend::with_options(CudaOptions)`: `ExpertPlacement::{Vram, Hybrid{slots_per_layer}}`.
+    Nel modo ibrido gli esperti restano in host (`HostBytes`); `moe_ffn` divide gli esperti tra
+    slot pronti (GPU), esperti mancati (CPU, `CpuExperts`, in parallelo alla GPU, output caricato
+    nelle ultime righe di `eo`) e, sopra `prefill_gpu_min_tokens`, esperti caricati per il layer.
+  - Ammissioni: copia in staging pinned e upload asincrono su uno stream dedicato, usate a upload
+    completato (evento).
+  - `warm_up_experts`, `save_expert_stats`, `expert_stats`, `moe_profile`.
+  - `rustico run` sulla GPU (default; `--cpu` per il riferimento): piano → slot per layer,
+    calibrazione dei thread, warm-up. Nuove opzioni `--vram-budget --ctx --expert-cache
+    --cpu-threads --expert-stats --hugepages --mlock --prefill-gpu-min-tokens`.
+- File:
+  - `crates/rustico-moe/src/cache.rs`;
+  - `crates/rustico-cuda/src/{experts.rs,backend.rs,quant.rs,pool.rs,lib.rs}`;
+  - `crates/rustico-cli/src/{gpu.rs,run.rs}`;
+  - `crates/rustico-model/src/qwen4exp/graph.rs` (`moe_layers`);
+  - `docs/bench/2026-12-10-hybrid-moe.md`.
+- Test:
+  - `backend_ops::hybrid_moe_matches`:
+    - tutto su CPU contro il riferimento con arrotondamento ggml: 3e-7;
+    - prefill con upload: 2e-7;
+    - tutto in cache identico al backend tutto-VRAM: 0.
+  - golden `hybrid_moe_matches_cpu` (4 layer): righe del prompt 2.2e-2 (attivazioni Q8_K come
+    llama.cpp), top-1 46/48.
+  - 2 test della policy.
+- Bench, modello intero 5.8 GiB / ctx 4096 / 65 slot per layer:
+  - decode 15.2 tok/s a freddo, 18.8 con warm-up;
+  - hit rate in byte 87.5%;
+  - per token ~19 ms di GPU, ~10 ms di overhead host nel MoE, ~8 ms di CPU.
+- Prossimo passo: decode GPU veloce (mmvq, workspace, meno sync) e overhead host del MoE.
 
 ### 2026-12-10 — M4: kernel CPU degli esperti, thread pool, hugepages, calibrazione
 - Fatto: `rustico_cpu::kernels`.
@@ -929,6 +964,12 @@
   f32: è l'unico modo di leggere i blocchi IQ alla velocità della RAM. Default: esperti letti dal
   mmap (la copia con hugepages non dà guadagni misurabili e costerebbe 11.5 GB di RAM in più).
   Thread pool proprio (APP.md §5.4) con worker pinnati e chiamante in attesa.
+
+- **D-027 (2026-12-10)** — Cache esperti con lo stesso numero di slot in ogni layer (slab per layer
+  di APP.md §5.1) e un buffer del pool per matrice (le matrici degli esperti sono < 1 MiB: il pool
+  arrotonda a 512 B, e ogni slot ha il suo tracciamento cudarc degli stream). Gli esperti mancati
+  in decode vanno alla CPU; dal batch `prefill_gpu_min_tokens` (32) gli esperti usati vengono
+  caricati per il layer (streaming semplice, senza double buffering per ora).
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).

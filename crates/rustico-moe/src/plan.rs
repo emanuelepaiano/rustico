@@ -168,6 +168,16 @@ impl Plan {
         (self.expert_cache as f64 / self.experts.mean().max(1.0)) as usize
     }
 
+    /// Cache slots per layer when every layer gets the same number (the CUDA backend's
+    /// per-layer slabs): the cache bytes over the bytes of one expert of every layer.
+    pub fn slots_per_layer(&self) -> usize {
+        let one_each: u64 = self.experts.per_layer.iter().sum();
+        if one_each == 0 {
+            return 0;
+        }
+        ((self.expert_cache / one_each) as usize).min(self.experts.n_expert)
+    }
+
     /// Share of the routed experts' bytes the cache holds.
     pub fn cached_fraction(&self) -> f64 {
         self.expert_cache as f64 / self.experts.total.max(1) as f64

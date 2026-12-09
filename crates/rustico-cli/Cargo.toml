@@ -16,6 +16,7 @@ cuda = ["dep:rustico-cuda"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-engine = { path = "../rustico-engine" }
 rustico-gguf = { path = "../rustico-gguf" }

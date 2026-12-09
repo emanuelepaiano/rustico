@@ -312,6 +312,28 @@ impl DeviceBuf {
         stream.synchronize()
     }
 
+    /// Enqueues a copy of `src` to the start of the buffer on `stream` and returns at once.
+    ///
+    /// # Safety
+    /// `src` must stay valid and unchanged until the copy completes (wait for an event recorded
+    /// on `stream` after this call), and should be page-locked memory: from pageable memory the
+    /// driver copies synchronously.
+    pub unsafe fn upload_async_raw(&mut self, src: &[u8], stream: &Stream) -> Result<()> {
+        use cudarc::driver::DevicePtrMut;
+        self.fits::<u8>(src.len())?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let s = &stream.inner;
+        let (ptr, guard) = self.block().device_ptr_mut(s);
+        // SAFETY: the destination is this block (≥ src.len() bytes, checked); `device_ptr_mut`
+        // made `stream` wait for earlier users of the block and records this write; the caller
+        // keeps `src` alive until the copy is done.
+        unsafe { cudarc::driver::result::memcpy_htod_async(ptr, src, s.cu_stream())? };
+        drop(guard);
+        Ok(())
+    }
+
     /// Copies `len` f32 from `src` at f32 offset `src_off` to this buffer at `dst_off`.
     pub fn copy_f32_range(
         &mut self,

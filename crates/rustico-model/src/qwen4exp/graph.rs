@@ -136,6 +136,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
+    /// The MoE blocks, layer by layer.
+    pub fn moe_layers(&self) -> impl Iterator<Item = &B::Moe<'m>> {
+        self.layers.iter().map(|l| &l.ffn)
+    }
+
     pub fn backend(&self) -> &B {
         &self.backend
     }
