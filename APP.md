@@ -388,10 +388,19 @@ rustico perplexity --model … --file wiki.test.raw
 
 ## 10. Qualità e validazione
 
-- **Correttezza numerica**: confronto con llama.cpp (stesso GGUF, stesso prompt):
-  - top-1 identico sul 99%+ dei token in greedy su prompt di test;
-  - KL divergenza media dei logit < 0.01 (soglia da tarare in M2);
+- **Correttezza numerica**: confronto con llama.cpp (stesso GGUF, stesso prompt), a due livelli:
+  - *blocchi*: ogni blocco (norme, DeltaNet, sparse attention, hyper-connections, Engram, MoE, MTP)
+    e ogni layer, partendo dalle attivazioni di llama.cpp, coincide entro tolleranze documentate
+    nei test (≈1e-7 emulando l'arrotondamento delle attivazioni di ggml);
+  - *logit end to end* sul corpus `tests/golden/logits` contro llama.cpp CPU (KV f32): le soglie
+    sono **relative alla variabilità fra due implementazioni corrette**, misurata sullo stesso
+    corpus come llama.cpp CUDA contro llama.cpp CPU (D-017): top-1 identico ≥ quello di llama.cpp
+    CUDA − 2 punti (e comunque ≥ 90%), KL media ≤ 2× quella di llama.cpp CUDA. Soglie assolute
+    (top-1 99%, KL < 0.01) non sono raggiungibili su questo modello nemmeno da llama.cpp contro se
+    stesso (94.7% e 0.019 sul corpus, 2026-12-09);
   - perplexity su wikitext-2 entro ±1% di llama.cpp.
+  - I backend (CUDA, offload) si confrontano anche con i logit del riferimento CPU, con lo stesso
+    criterio relativo.
 - **Test unitari** per ogni kernel: confronto con implementazione CPU di riferimento in f32.
 - **Benchmark** riproducibili (`rustico bench`) salvati in `docs/bench/` con data e commit.
 - Modelli piccoli per test veloci (un MoE piccolo GGUF + modelli sintetici generati dai test).

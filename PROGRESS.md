@@ -38,6 +38,12 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-09 — APP.md §10 aggiornato (D-017)
+- L'utente ha confermato il criterio relativo di D-017: APP.md §10 ora distingue golden per blocco
+  e logit end to end, con soglie relative a llama.cpp CUDA contro CPU sullo stesso corpus; lo
+  stesso criterio vale per i backend contro il riferimento CPU. Nessun codice toccato.
+- Prossimo passo: M2 — perplexity su wikitext-2 (subset) contro llama.cpp.
+
 ### 2026-12-09 — M2: harness golden dei logit
 - Fatto: corpus `tests/golden/logits/prompts` (7 prompt, 491 token: italiano, inglese, Rust, chat
   con ragionamento, numeri, più lingue/script, confini `<|endoftext|>`), con README.
@@ -577,16 +583,15 @@
   `rustico_cpu::reference::model` accanto ai blocchi; `rustico-cpu` dipende quindi da `rustico-model`
   (che dipende solo da `rustico-gguf`: nessun ciclo). Il grafo di produzione sopra il trait `Backend`
   resta in `rustico-model` come da APP.md; il riferimento ne sarà il golden.
-- **D-017 (2026-12-09, aggiornata con l'harness golden)** — Le soglie assolute di APP.md §10
+- **D-017 (2026-12-09, confermata dall'utente e riportata in APP.md §10)** — Le soglie assolute di APP.md §10
   (top-1 identico ≥ 99%, KL media < 0.01) **non sono raggiungibili su questo modello nemmeno da
   llama.cpp contro se stesso**: sul corpus golden (491 token) llama.cpp CUDA contro llama.cpp CPU ha
   top-1 94.7% e KL media 0.019 (`docs/bench/2026-12-09-golden-logits.md`). Il modello IQ3_XXS con
   ricorrenze DeltaNet amplifica differenze di arrotondamento minime (i blocchi presi da soli
   coincidono con llama.cpp a ~1e-7 con l'arrotondamento di ggml emulato). Criterio adottato
-  nell'harness (proposta: confermare e riportare in APP.md §10 alla prossima revisione; APP.md non
-  è stato modificato): rispetto a llama.cpp CPU, il riferimento deve avere top-1 ≥ quello di
+  nell'harness: rispetto a llama.cpp CPU, il riferimento deve avere top-1 ≥ quello di
   llama.cpp CUDA − 2 punti (e comunque ≥ 90%), KL media ≤ 2× quella di llama.cpp CUDA, entrambe
-  misurate sullo stesso corpus. Oggi: 94.1% (CUDA 94.7%), KL 0.027 (1.43× CUDA). La correttezza
+  misurate sullo stesso corpus (proposta confermata dall'utente; APP.md §10 aggiornato). Oggi: 94.1% (CUDA 94.7%), KL 0.027 (1.43× CUDA). La correttezza
   fine resta garantita dai golden per blocco. Il criterio di perplexity (±1%) va verificato nella
   voce perplexity.
 
@@ -601,6 +606,6 @@
 - [x] Disco: Micron 3400 NVMe 1 TB, 771 GB liberi.
 - [ ] Misurare banda PCIe reale del laptop (determina le soglie CPU vs upload).
 - [x] CUDA Toolkit 13.2 compatibile con il driver 595.x (installato). Compatibilità con `cudarc` da verificare quando `rustico-cuda` userà NVRTC/cuBLAS.
-- [ ] APP.md §10: soglie assolute top-1/KL irraggiungibili anche per llama.cpp CUDA vs CPU; criterio relativo proposto in D-017, da confermare con l'utente prima di riscrivere APP.md.
+- [x] APP.md §10: soglie assolute top-1/KL irraggiungibili anche per llama.cpp CUDA vs CPU; criterio relativo di D-017 confermato e riportato in APP.md.
 - [ ] Licenza del progetto da scegliere (MIT / Apache-2.0).
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.
