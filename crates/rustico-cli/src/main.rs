@@ -1,0 +1,110 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "rustico",
+    version,
+    about = "MoE-offloading LLM inference engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Hardware micro-benchmarks: RAM read bandwidth, PCIe and VRAM bandwidth.
+    Hw {
+        /// RAM buffer size in GiB.
+        #[arg(long, default_value_t = 4)]
+        ram_gib: usize,
+        /// Transfer size in MiB for PCIe tests.
+        #[arg(long, default_value_t = 512)]
+        xfer_mib: usize,
+        /// Repetitions (best is reported).
+        #[arg(long, default_value_t = 5)]
+        iters: usize,
+        /// Skip GPU tests.
+        #[arg(long)]
+        no_gpu: bool,
+        /// Instead of the normal run, allocate N GiB and report bandwidth per 1 GiB slice
+        /// (detects asymmetric "flex mode" DIMM configurations).
+        #[arg(long)]
+        scan_gib: Option<usize>,
+        /// Threads used by --scan-gib.
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+    },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Hw {
+            scan_gib: Some(n),
+            threads,
+            iters,
+            ..
+        } => scan(n, threads, iters),
+        Cmd::Hw {
+            ram_gib,
+            xfer_mib,
+            iters,
+            no_gpu,
+            ..
+        } => hw(ram_gib, xfer_mib, iters, no_gpu),
+    }
+}
+
+fn scan(gib: usize, threads: usize, iters: usize) -> Result<()> {
+    use rustico_cpu::hwbench::{HostBuffer, Pages, read_bandwidth_range};
+    let buf = HostBuffer::new(gib << 30, Pages::Small)?;
+    println!("| slice (GiB) | GB/s ({threads} threads) |");
+    println!("|---:|---:|");
+    for i in 0..gib {
+        let bw = read_bandwidth_range(&buf, i << 30, 1 << 30, threads, iters);
+        println!("| {i} | {bw:.1} |");
+    }
+    Ok(())
+}
+
+fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()> {
+    use rustico_cpu::hwbench::{HostBuffer, Pages, read_bandwidth};
+
+    let ncpu = std::thread::available_parallelism()?.get();
+    println!("## RAM read bandwidth ({ram_gib} GiB buffer, best of {iters})\n");
+    println!("| threads | 4 KiB pages (GB/s) | THP (GB/s) |");
+    println!("|---:|---:|---:|");
+    let small = HostBuffer::new(ram_gib << 30, Pages::Small)?;
+    let huge = HostBuffer::new(ram_gib << 30, Pages::Huge)?;
+    let mut t = 1;
+    while t <= ncpu {
+        let a = read_bandwidth(&small, t, iters);
+        let b = read_bandwidth(&huge, t, iters);
+        println!("| {t} | {a:.1} | {b:.1} |");
+        t = if t < 8 { t + 1 } else { t + 4 };
+    }
+    drop((small, huge));
+
+    #[cfg(feature = "cuda")]
+    if !no_gpu {
+        use rustico_cuda::hwbench::{device_summary, transfer_bandwidth};
+        let d = device_summary(0)?;
+        println!(
+            "\n## GPU: {} — {:.2} GiB total, {:.2} GiB free\n",
+            d.name,
+            d.total_mem as f64 / (1u64 << 30) as f64,
+            d.free_mem as f64 / (1u64 << 30) as f64
+        );
+        let r = transfer_bandwidth(0, xfer_mib << 20, iters)?;
+        println!("| transfer ({xfer_mib} MiB) | GB/s |");
+        println!("|---|---:|");
+        println!("| H2D pinned | {:.1} |", r.h2d_pinned);
+        println!("| D2H pinned | {:.1} |", r.d2h_pinned);
+        println!("| H2D pageable | {:.1} |", r.h2d_pageable);
+        println!("| D2D copy (read+write) | {:.1} |", r.d2d);
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (xfer_mib, no_gpu);
+    Ok(())
+}

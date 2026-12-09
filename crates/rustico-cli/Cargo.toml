@@ -1,0 +1,20 @@
+[package]
+name = "rustico-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustico"
+path = "src/main.rs"
+
+[features]
+default = ["cuda"]
+cuda = ["dep:rustico-cuda"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rustico-cpu = { path = "../rustico-cpu" }
+rustico-cuda = { path = "../rustico-cuda", optional = true }

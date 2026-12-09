@@ -1,0 +1,196 @@
+# MILESTONES.md — Piano di sviluppo di `rustico`
+
+Legenda: `[ ]` da fare · `[~]` in corso · `[x]` fatto · `[-]` scartato (motivare in PROGRESS.md).
+Ogni milestone ha un **criterio di uscita** (Definition of Done). Non si passa alla successiva
+finché il criterio non è verificato e registrato in `PROGRESS.md`.
+
+Ordine logico: prima **corretto**, poi **veloce**, poi **comodo**.
+
+```
+M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base ─► M4 MoE offload
+                                                                         │
+             M9 Router ◄─ M8 Dashboard ◄─ M7 Speculative ◄─ M6 Cache ◄─ M5 Engine+API+Long ctx
+                │
+                └─► M10 Docker & release ─► M11 Multi-backend prep
+```
+
+---
+
+## M0 — Setup, ricognizione e baseline
+- [x] Installare Rust con `rustup` (stable 1.100.1); `cmake` già presente
+- [ ] Installare CUDA Toolkit (`nvcc`) — richiede sudo, a cura dell'utente
+- [x] Inizializzare repo git, `.gitignore` (target/, modelli, cache)
+- [ ] Scegliere la licenza (provvisorio nel Cargo.toml: `MIT OR Apache-2.0`) e aggiungere i file LICENSE
+- [x] Creare workspace Cargo con i crate vuoti di APP.md §4.1 (`cargo fmt`, `clippy -D warnings`, `test` verdi)
+- [ ] Script CI locale (`scripts/check.sh`)
+- [ ] Scaricare `unsloth/Qwen4-35B-A3B-GGUF` UD-Q4_K_M (35.2 GB), UD-Q4_K_S (34.2 GB, fallback) + file `mtp-*` Q6_K + un MoE piccolo per i test
+- [ ] Verificare spazio e tipo di disco (NVMe?) per la tabella Engram su disco
+- [ ] Compilare llama.cpp (versione con supporto `qwen4exp`) con CUDA come **riferimento** (golden output + benchmark)
+- [ ] Dump completo dei metadata e dell'elenco tensori del modello target → `docs/model-qwen4-35b-a3b.md`
+- [ ] Studiare l'implementazione di riferimento (transformers `qwen4_moe`, llama.cpp `qwen4exp`) e documentare in `docs/arch-qwen4.md`: Engram (hashing, head, conv, gating), hyper-connections (4 rami, low-rank 256), indexer + sparse attention, mRoPE interleaved parziale, output gate, MTP multi-step
+- [ ] Verificare APP.md §3 contro i metadata GGUF (nomi tensori, tipi quant per tensore, dove sta Engram, MTP nel file principale o separato)
+- [ ] Misurare distribuzione accessi Engram e esperti su un corpus (con llama.cpp o con il riferimento CPU in M2)
+- [x] Misurare: banda PCIe H2D/D2H (pinned e pageable), banda RAM multi-thread con curva banda/n° thread, banda VRAM → `docs/bench/hw.md` (RAM ~19 GB/s, PCIe 6.3 GB/s, VRAM 314 GB/s)
+- [ ] Confermare configurazione RAM asimmetrica (`dmidecode` Size/Locator)
+- [ ] Indagare PCIe a 6.3 GB/s: test con IOMMU passthrough (`iommu=pt`) e profilo energetico Performance
+- [ ] Verificare se il BIOS permette di portare la RAM a 3200 MT/s (moduli da 3200, configurati a 2933): +9% banda
+- [ ] Baseline llama.cpp: `llama-bench` con `--n-cpu-moe` / `-ot exps=CPU` a ctx 4k, 32k, 64k, con e senza MTP → `docs/bench/baseline-llamacpp.md`
+- [ ] Ricalcolare il budget per token di APP.md §10 con le misure reali e confermare/correggere il target O9 (40 tok/s @ 64k)
+- [ ] ADR-001: scelte di stack (cudarc + kernel .cu, niente candle/burn come dipendenza core)
+
+**Uscita:** workspace compila, documento modello e baseline llama.cpp presenti.
+
+## M1 — GGUF loader, quantizzazioni, tokenizer
+- [ ] Parser GGUF v2/v3 (header, KV metadata tipizzati, tensor info, allineamento) su `mmap`
+- [ ] Accessor tipizzato per metadata per-architettura (`ModelConfig` da metadata, nessun hardcode)
+- [ ] `rustico inspect`: stampa metadata, tensori, dimensioni, stima memoria
+- [ ] Tipi blocco quantizzati: F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q8_K, IQ4_XS, IQ4_NL + quelli usati dai quant UD (IQ3_XXS, IQ3_S, IQ2_*) secondo il dump di M0
+- [ ] Caricamento di più file GGUF (principale + `mtp-*`, file split `-0000N-of-…`)
+- [ ] Dequantizzazione di riferimento (scalare, f32) con test su vettori noti
+- [ ] Tokenizer BPE byte-level da `tokenizer.ggml.*` (vocab, merges, pre-tokenizer regex Qwen, special tokens)
+- [ ] Test tokenizer: encode/decode identici a llama.cpp (`llama-tokenize`) su corpus di test (unicode, codice, emoji)
+- [ ] Chat template da `tokenizer.chat_template` con `minijinja` (+ tools / reasoning toggle)
+
+**Uscita:** `rustico inspect` funziona sul modello target; tokenizer 100% identico su corpus di test.
+
+## M2 — Implementazione di riferimento su CPU (lenta ma corretta)
+- [ ] Blocchi: RMSNorm, mRoPE interleaved parziale (64/256 dim), SwiGLU FFN
+- [ ] Gated DeltaNet (16 head QK / 32 head V, conv 4, stato f32) con stato ricorrente
+- [ ] Qwen Sparse Attention: GQA 16/2 head dim 256, output gate sigmoid, indexer (MQA 4/1, compress 4, top 2048 token)
+- [ ] Hyper-connections (gated residual a 4 rami, low-rank 256)
+- [ ] Engram: hashing bigrammi/trigrammi, lookup tabella, conv e iniezione al layer 2
+- [ ] MoE: router top-8 su 256, normalizzazione pesi, shared expert
+- [ ] Layer MTP (forward singolo, usato in M7)
+- [ ] Grafo del modello composto dai blocchi in base a `ModelConfig`
+- [ ] Sampler base (greedy, temperature, top-k, top-p, min-p, seed)
+- [ ] `rustico run` su CPU: generazione coerente sul modello target
+- [ ] Harness golden: dump logit da llama.cpp, confronto top-1 / KL → `tests/golden/`
+- [ ] Perplexity su wikitext-2 (subset) vs llama.cpp
+
+**Uscita:** criteri numerici di APP.md §10 rispettati in modalità CPU.
+
+## M3 — Backend CUDA di base
+- [ ] Trait `Backend` + implementazione CPU che lo soddisfa (refactor di M2)
+- [ ] `rustico-cuda`: device init, stream, eventi, memory pool (caching allocator), pinned host buffer
+- [ ] `build.rs`: compilazione `.cu` → PTX/cubin con `CUDA_ARCHS`, fallback NVRTC opzionale
+- [ ] Kernel: RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather
+- [ ] Matvec quantizzato (decode) per Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS (porting ggml mmvq)
+- [ ] Matmul quantizzato per prefill (mmq porting o dequant→cuBLAS come primo passo)
+- [ ] Attention decode e prefill (prima versione semplice, poi flash in M5)
+- [ ] Kernel Gated DeltaNet (chunked per prefill, ricorrente per decode)
+- [ ] Kernel indexer (score sulle chiavi compresse + top-k blocchi) e sparse attention su blocchi selezionati
+- [ ] Kernel fusi hyper-connections + RMSNorm + residual
+- [ ] Test di ogni kernel vs riferimento CPU (tolleranze documentate)
+- [ ] Modello denso piccolo interamente su GPU end-to-end + golden test
+
+**Uscita:** modello piccolo full-GPU corretto; kernel testati; nessun tipo CUDA fuori dal crate.
+
+## M4 — MoE offloading ibrido (CPU RAM + VRAM)
+- [ ] Planner di placement: dato `--vram-budget`, decide residenti, cache esperti, KV
+- [ ] Esperti in RAM (mmap) + staging pinned; opzione `mlock`
+- [ ] Kernel CPU ottimizzati: matvec quantizzato AVX2 sui blocchi GGUF con prefetch software, thread pool pinnato; obiettivo ≥ 80% della banda RAM misurata in M0
+- [ ] Esperti in memoria anonima con hugepages (THP/hugetlbfs) copiati all'avvio; confronto con mmap 4 KB
+- [ ] Calibrazione n° thread CPU (core fisici che saturano la banda)
+- [ ] Decode: router su GPU → split esperti cached(GPU) / cold(CPU) in parallelo → merge
+- [ ] Cache esperti in VRAM: slab per layer, LFU con decadimento, upload asincrono su stream dedicato
+- [ ] Persistenza statistiche di frequenza esperti e warm-up all'avvio
+- [ ] Prefill: streaming esperti layer-per-layer su GPU con double buffering + grouped GEMM
+- [ ] Auto-calibrazione soglie (CPU vs upload, `prefill_gpu_min_tokens`) all'avvio o via `bench`
+- [ ] Prefetch esperti layer successivo (sperimentale, dietro flag)
+- [ ] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer
+- [ ] Engram su disco: tabella letta via mmap/`pread` dal GGUF, cache LRU in RAM con budget, prefetch appena il token è campionato (necessario: UD-Q4_K_M non sta in RAM)
+- [ ] `rustico bench` (pp/tg, JSON + markdown) e confronto con baseline M0
+
+**Uscita:** Qwen4-35B-A3B UD-Q4_K_M gira in ≤ 6 GB VRAM a 64k; golden test ok; decode ≥ 35 tok/s @ 64k senza speculative (≥ baseline llama.cpp).
+
+## M5 — Engine, API e contesti lunghi
+- [ ] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
+- [ ] Paged KV cache con blocchi allineati all'indexer (4 token), allocazione on-demand, statistiche
+- [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V)
+- [ ] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata
+- [ ] Stati DeltaNet gestiti per sessione
+- [ ] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, blocchi KV in RAM pinned, upload dei soli blocchi selezionati + cache dei blocchi recenti (`--kv-offload ram`)
+- [ ] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k
+- [ ] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props`
+- [ ] Sampling completo + penalità + stop sequences + logit bias
+- [ ] Test di stress: 64k token su 6 GB senza OOM con cache esperti ≥ 2.5 GB; needle-in-a-haystack a 16k/32k/64k
+- [ ] Bench decode/prefill a 4k/16k/32k/64k → `docs/bench/`
+
+**Uscita:** 64k di contesto stabile in VRAM sulla macchina di riferimento, decode @ 64k ≥ 35 tok/s; API compatibile con client OpenAI.
+
+## M6 — Cache in RAM e su disco
+- [ ] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico
+- [ ] Tier L1 RAM con eviction LRU e budget configurabile
+- [ ] Tier L2 disco: formato versionato (header con hash modello, tipo KV, versione), zstd opzionale
+- [ ] Checkpoint degli stati DeltaNet allineati ai blocchi (riuso del prefisso solo nei punti di checkpoint)
+- [ ] Engram: statistiche di accesso persistite e warm-up della cache RAM all'avvio; tier VRAM opzionale per le righe più calde
+- [ ] API slot save/restore (stile llama.cpp)
+- [ ] N-gram cache: contesto / dinamica (RAM) / statica (disco), persistenza periodica
+- [ ] Tool CLI per costruire una n-gram cache statica da un corpus
+- [ ] Metriche hit-rate per ogni tier
+
+**Uscita:** TTFT ridotto drasticamente su prompt con prefisso già visto (anche dopo riavvio).
+
+## M7 — Speculative decoding (n-gram + MTP)
+- [ ] Forward di verifica batch (k token draft) con logit per ogni posizione
+- [ ] Accept/reject greedy e speculative sampling per temperature > 0
+- [ ] Rollback KV (troncamento) e stati ricorrenti (stati intermedi dal kernel verify)
+- [ ] Drafter n-gram (usa cache M6)
+- [ ] Drafter MTP: layer MTP da file `mtp-*` applicato multi-step, esperti MTP nello stesso schema di offload
+- [ ] Draft adattivo (lunghezza in base all'acceptance rate e al costo MoE del batch)
+- [ ] Test: output greedy identico con e senza speculative
+- [ ] Bench su codice/chat: speedup e acceptance rate
+
+**Uscita:** output identico in greedy; speedup ≥ 15% medio e ≥ 30% su codice; **decode @ 64k con MTP ≥ 40 tok/s (obiettivo O9)**.
+
+## M8 — Dashboard web e playground
+- [ ] Endpoint `/metrics` (Prometheus) e `/api/stats/stream` (SSE)
+- [ ] Dashboard embedded (`rust-embed`): grafici live decode/prefill tok/s, TTFT, ITL
+- [ ] Pannello memoria (VRAM/RAM/pinned/KV) e heatmap esperti (residenza + frequenza)
+- [ ] Pannello cache (prefix tier hit, n-gram) e speculative (acceptance)
+- [ ] Playground: chat + completion, parametri sampling, streaming, tok/s per richiesta, top-n prob
+- [ ] Storico richieste recenti con tempi
+
+**Uscita:** dashboard usabile da browser servita dal binario, nessun build step Node obbligatorio.
+
+## M9 — Router verso altri motori
+- [ ] Config `router.toml`: upstreams (llama.cpp, vLLM, Ollama, OpenAI-compatibile), alias, pesi
+- [ ] Instradamento per `model`, fallback ordinato, timeout, retry su errori idempotenti
+- [ ] Proxy SSE trasparente
+- [ ] Health check periodico + circuit breaker
+- [ ] `/v1/models` aggregato
+- [ ] Metriche per upstream + selezione upstream nel playground
+- [ ] Test d'integrazione con mock server HTTP
+
+**Uscita:** un client OpenAI può usare indifferentemente il modello locale o un upstream.
+
+## M10 — Docker, packaging e release
+- [ ] `docker/Dockerfile` multi-stage (devel → runtime), `cargo-chef`, `CUDA_ARCHS` build-arg
+- [ ] Utente non root, volumi `/models` e `/cache`, `HEALTHCHECK`
+- [ ] `docker/compose.yaml` d'esempio (+ upstream llama.cpp per il router)
+- [ ] README con quickstart, tabella flag, esempi
+- [ ] Versioning semver, changelog, `THIRD_PARTY.md` (attribuzioni ggml/llama.cpp)
+
+**Uscita:** `docker compose up` avvia server + dashboard con GPU.
+
+## M11 — Preparazione multi-backend
+- [ ] Audit del trait `Backend`: nessuna assunzione CUDA-specifica (warp size, stream semantics)
+- [ ] Feature flag `cuda` / `cpu-only`; build e test CPU-only in CI
+- [ ] Spike ROCm/HIP: hipify dei kernel principali, compilazione condizionale
+- [ ] Spike Vulkan: matvec quantizzato in compute shader
+- [ ] ADR con decisione sul secondo backend
+
+**Uscita:** documento di decisione e almeno un kernel funzionante su un secondo backend.
+
+---
+
+## Backlog (non pianificato)
+- [ ] Grammar / JSON schema constrained decoding
+- [ ] Embeddings / reranking endpoint
+- [ ] Multi-GPU (pipeline per layer, esperti distribuiti)
+- [ ] Supporto altre architetture MoE (DeepSeek, GLM, gpt-oss, Mixtral)
+- [ ] Quantizzazione on-the-fly degli esperti (es. ricompressione per la cache VRAM)
+- [ ] Placement "channel-aware": misurare la banda di ogni hugepage da 2 MB e mettere gli esperti più usati nelle pagine in zona dual channel (utile solo con DIMM asimmetriche)
+- [ ] LoRA a runtime
+- [ ] Multimodale: vision encoder di Qwen4 da `mmproj-*.gguf` (27 layer, posizioni mRoPE 3D)
+- [ ] Livelli di reasoning effort (xhigh/high/low/off) via chat template

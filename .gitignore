@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+*.gguf
+/models/
+/.rustico/
+/cache/
+*.prof
+perf.data*
+flamegraph*.svg
+.env
+.claude/settings.local.json
