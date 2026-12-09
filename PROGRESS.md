@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M0: CUDA Toolkit, build llama.cpp, baseline (utente/sudo). In parallelo M1: file split + `ModelConfig` |
+| Prossima voce | M0: build llama.cpp con CUDA e baseline. In parallelo M1: file split + `ModelConfig` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 14 unit test verdi (`rustico-gguf` 12, `rustico-cli` 2); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/hw.md` (2026-12-09): RAM ~19 GB/s, PCIe 6.3 GB/s, VRAM 314 GB/s |
@@ -37,6 +37,17 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M0: CUDA Toolkit 13.2
+- Fatto: aggiunto il repo apt NVIDIA (`cuda-keyring` ubuntu2404) e installato solo `cuda-toolkit-13-2`
+  (versione allineata al driver 595.104.02, che supporta CUDA ≤ 13.2). Driver Pop!_OS non toccato.
+  Toolkit in `/usr/local/cuda-13.2` (symlink `/usr/local/cuda`); `nvcc` **non è nel PATH**.
+- Test: `nvcc` 13.2.86 compila ed esegue un kernel di prova `sm_86` (gcc 13.3, nessun workaround);
+  `scripts/check.sh` verde; `rustico hw` (release): H2D pinned 6.8 GB/s, D2H 6.7, D2D 313.5 GB/s
+  (coerente con `docs/bench/hw.md`).
+- Problemi: il repo NVIDIA ha pin 600 e contiene anche pacchetti driver: non usare `apt install cuda`
+  o `cuda-drivers` (sostituirebbero il driver Pop). Aggiungere `/usr/local/cuda/bin` al PATH.
+- Prossimo passo: build llama.cpp con CUDA (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`) e baseline.
 
 ### 2026-12-09 — M0/M1: parser GGUF, `rustico inspect`, dump del modello
 - Fatto: parser GGUF v2/v3 su mmap con validazione completa (magic, versione, big-endian, tipi, rank,
@@ -152,5 +163,5 @@
 - [ ] PCIe a 6.3 GB/s invece di ~24: verificare IOMMU (`iommu=pt`) e profilo energetico.
 - [x] Disco: Micron 3400 NVMe 1 TB, 771 GB liberi.
 - [ ] Misurare banda PCIe reale del laptop (determina le soglie CPU vs upload).
-- [ ] Verificare quale versione di CUDA Toolkit è compatibile con il driver 595.x e con `cudarc`.
+- [x] CUDA Toolkit 13.2 compatibile con il driver 595.x (installato). Compatibilità con `cudarc` da verificare quando `rustico-cuda` userà NVRTC/cuBLAS.
 - [ ] Licenza del progetto da scegliere (MIT / Apache-2.0).

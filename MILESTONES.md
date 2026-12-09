@@ -18,7 +18,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 
 ## M0 — Setup, ricognizione e baseline
 - [x] Installare Rust con `rustup` (stable 1.100.1); `cmake` già presente
-- [ ] Installare CUDA Toolkit (`nvcc`) — richiede sudo, a cura dell'utente
+- [x] Installare CUDA Toolkit (`nvcc`): CUDA 13.2 dal repo apt NVIDIA (`cuda-toolkit-13-2`), driver Pop 595 invariato
 - [x] Inizializzare repo git, `.gitignore` (target/, modelli, cache)
 - [ ] Scegliere la licenza (provvisorio nel Cargo.toml: `MIT OR Apache-2.0`) e aggiungere i file LICENSE
 - [x] Creare workspace Cargo con i crate vuoti di APP.md §4.1 (`cargo fmt`, `clippy -D warnings`, `test` verdi)
