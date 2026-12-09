@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rustico_gguf::{GgmlType, GgufFile, TensorInfo, Value};
+use rustico_gguf::{GgmlType, GgufFile, GgufModel, TensorInfo, Value};
+use rustico_model::{LayerKind, ModelConfig};
 
 pub struct Options {
     pub max_array: usize,
@@ -149,6 +150,124 @@ pub fn run(path: &Path, o: &Options) -> Result<()> {
                 t.n_bytes()
             );
         }
+    }
+    Ok(())
+}
+
+/// `rustico inspect --config`: load all splits, build ModelConfig, check tensor shapes.
+pub fn config(path: &Path, extra: &[std::path::PathBuf]) -> Result<()> {
+    let m = if extra.is_empty() {
+        GgufModel::open(path)
+    } else {
+        let mut all = vec![path.to_path_buf()];
+        all.extend_from_slice(extra);
+        GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", path.display()))?;
+    let c = ModelConfig::from_header(m.header())?;
+    c.validate_tensors(&m)?;
+
+    let files: Vec<String> = m
+        .files()
+        .iter()
+        .map(|f| f.path.display().to_string())
+        .collect();
+    println!(
+        "# ModelConfig — {}
+",
+        c.name.as_deref().unwrap_or(&c.arch)
+    );
+    println!(
+        "files: {} ({} tensors, shapes ok)
+",
+        files.join(", "),
+        m.n_tensors()
+    );
+    println!("| field | value |\n|---|---|");
+    let row = |k: &str, v: String| println!("| {k} | {v} |");
+    row("arch", c.arch.clone());
+    row(
+        "layers (main + MTP)",
+        format!("{} + {}", c.n_layer(), c.n_nextn),
+    );
+    row(
+        "n_embd / hyper-conn. stream",
+        format!(
+            "{} / {} ({} × low rank {})",
+            c.n_embd,
+            c.n_embd_hc(),
+            c.hyper_conn.count,
+            c.hyper_conn.low_rank
+        ),
+    );
+    row(
+        "vocab / train ctx",
+        format!("{} / {}", c.n_vocab, c.n_ctx_train),
+    );
+    row(
+        "heads q / kv, dim k / v",
+        format!(
+            "{} / {}, {} / {}",
+            c.n_head, c.n_head_kv, c.head_dim_k, c.head_dim_v
+        ),
+    );
+    row("rms eps", format!("{:e}", c.rms_eps));
+    row(
+        "rope",
+        format!(
+            "θ {}, {} dims, sections {:?}",
+            c.rope.freq_base, c.rope.n_dims, c.rope.sections
+        ),
+    );
+    let ff: std::collections::BTreeSet<u32> = c.moe.ff_expert.iter().copied().collect();
+    row(
+        "MoE",
+        format!(
+            "{} experts, {} used, ff {:?}, shared ff {}",
+            c.moe.n_expert, c.moe.n_expert_used, ff, c.moe.ff_shared
+        ),
+    );
+    row(
+        "DeltaNet",
+        format!(
+            "conv {}, inner {}, state {}, dt rank {}, groups {}",
+            c.ssm.conv_kernel,
+            c.ssm.inner_size,
+            c.ssm.state_size,
+            c.ssm.time_step_rank,
+            c.ssm.group_count
+        ),
+    );
+    row(
+        "indexer",
+        format!(
+            "{} heads × {}, top {}, compress {}",
+            c.indexer.n_head, c.indexer.head_dim, c.indexer.top_k, c.indexer.kpool
+        ),
+    );
+    let attn: Vec<String> = c
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| matches!(l, LayerKind::SparseAttention { .. }))
+        .map(|(i, _)| i.to_string())
+        .collect();
+    row("sparse-attention layers", attn.join(", "));
+    match &c.engram {
+        Some(e) => row(
+            "Engram",
+            format!(
+                "layer {}, {}-gram, {} heads × {} dim, {} rows, conv {}, pad token {}",
+                e.layer,
+                e.ngram_size,
+                e.n_heads,
+                e.head_dim,
+                e.n_rows(),
+                e.conv_kernel,
+                e.embd_token()
+            ),
+        ),
+        None => row("Engram", "—".into()),
     }
     Ok(())
 }

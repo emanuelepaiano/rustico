@@ -193,6 +193,7 @@ dependencies = [
  "rustico-cpu",
  "rustico-cuda",
  "rustico-gguf",
+ "rustico-model",
 ]
 
 [[package]]
@@ -229,6 +230,10 @@ version = "0.1.0"
 [[package]]
 name = "rustico-model"
 version = "0.1.0"
+dependencies = [
+ "rustico-gguf",
+ "thiserror",
+]
 
 [[package]]
 name = "rustico-moe"

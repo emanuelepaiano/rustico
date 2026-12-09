@@ -54,6 +54,12 @@ enum Cmd {
         /// Also list every tensor.
         #[arg(long)]
         tensors: bool,
+        /// Print the parsed ModelConfig instead, loading all splits and checking tensor shapes.
+        #[arg(long)]
+        config: bool,
+        /// Extra split files with non-standard names (with --config).
+        #[arg(long = "split", value_name = "FILE")]
+        splits: Vec<PathBuf>,
     },
 }
 
@@ -74,9 +80,16 @@ fn main() -> Result<()> {
         } => hw(ram_gib, xfer_mib, iters, no_gpu),
         Cmd::Inspect {
             model,
+            config: true,
+            splits,
+            ..
+        } => inspect::config(&model, &splits),
+        Cmd::Inspect {
+            model,
             max_array,
             max_str,
             tensors,
+            ..
         } => inspect::run(
             &model,
             &inspect::Options {

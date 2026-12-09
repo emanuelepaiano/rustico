@@ -6,3 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rustico-gguf = { path = "../rustico-gguf" }
+thiserror.workspace = true
+
+[features]
+# Tests that need the real model files in $RUSTICO_MODELS.
+golden = []

@@ -5,16 +5,16 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M1: caricamento file split + `ModelConfig` da metadata |
+| Prossima voce | M1: tipi blocco quantizzati + dequantizzazione di riferimento |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 14 unit test verdi (`rustico-gguf` 12, `rustico-cli` 2); `scripts/check.sh` ok |
+| Test | 22 unit test verdi + 1 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
-| M1 GGUF + tokenizer | 🔄 parser + inspect fatti |
+| M1 GGUF + tokenizer | 🔄 parser, inspect, split, ModelConfig fatti |
 | M2 CPU reference | — |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
@@ -37,6 +37,23 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M1: file split e `ModelConfig`
+- Fatto: `GgufModel` in `rustico-gguf` (split con nomi standard trovati dal primo file, oppure elenco
+  esplicito in qualsiasi ordine; controlli su `split.no/count/tensors.count`, tensori duplicati, file
+  mancanti). `ModelConfig` in `rustico-model` per `qwen4exp` (tutti gli iperparametri da metadata,
+  stesse validazioni di llama.cpp, tipi di layer da `recurrent_layers` o da `full_attention_interval`,
+  config Engram) + `validate_tensors` sulle forme. `rustico inspect --config [--split FILE]`.
+  Aggiunto `THIRD_PARTY.md`.
+- File: `crates/rustico-gguf/src/split.rs`, `crates/rustico-model/src/{lib,config,tests}.rs`,
+  `crates/rustico-cli/src/{main,inspect}.rs`, `THIRD_PARTY.md`.
+- Test: `scripts/check.sh` verde; 16 test `rustico-gguf` (4 nuovi sugli split), 4 test `rustico-model`;
+  golden `real_qwen4_35b_a3b` (`--features golden -- --ignored`, `RUSTICO_MODELS=~/Modelli`) ok: 40+1
+  layer, attention a 3,7,…,39,40, Engram layer 1, forme di tutti i tensori coerenti su entrambi gli split.
+- Scoperta: la tabella Engram ha 160 003 584 righe ma le head ne indirizzano 160 003 086: il
+  convertitore aggiunge padding (llama.cpp accetta righe ≥ necessarie; fatto lo stesso).
+- Prossimo passo: M1 — tipi blocco quantizzati e dequantizzazione di riferimento (quelli del quant
+  GSQ-RCO: IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F32).
 
 ### 2026-12-09 — M0: rivalutazione D-013 (quant di riferimento)
 - Fatto: elenco file del repo unsloth via API HF; scaricati solo i primi 16 MiB di

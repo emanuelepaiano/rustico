@@ -11,6 +11,7 @@
 //! tensor data (offsets are relative to here, each aligned)
 //! ```
 
+pub mod split;
 mod types;
 mod value;
 pub mod writer;
@@ -19,6 +20,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+pub use split::GgufModel;
 pub use types::GgmlType;
 pub use value::{Value, ValueType};
 

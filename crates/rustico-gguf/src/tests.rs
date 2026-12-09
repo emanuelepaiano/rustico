@@ -189,3 +189,108 @@ fn value_display() {
     assert_eq!(v.display(0), "[u32; 10 items]");
     assert_eq!(Value::String("hi".into()).display(3), "\"hi\"");
 }
+
+mod split_tests {
+    use super::*;
+    use crate::split::{GgufModel, parse_split_path, split_path};
+    use std::path::{Path, PathBuf};
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rustico-split-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn part(no: u16, count: u16, total: i32, tensors: &[&str], with_model_kv: bool) -> Vec<u8> {
+        let mut w = GgufWriter::new();
+        if with_model_kv {
+            w.add_kv("general.architecture", Value::String("toy".into()));
+        }
+        w.add_kv("split.no", Value::U16(no))
+            .add_kv("split.count", Value::U16(count))
+            .add_kv("split.tensors.count", Value::I32(total));
+        for (i, t) in tensors.iter().enumerate() {
+            let data: Vec<u8> = (0..4)
+                .flat_map(|_| (i as f32 + no as f32).to_le_bytes())
+                .collect();
+            w.add_tensor(*t, &[4], GgmlType::F32, data).unwrap();
+        }
+        w.to_bytes()
+    }
+
+    #[test]
+    fn split_names() {
+        let p = Path::new("/m/Qwen-IQ3-00002-of-00003.gguf");
+        assert_eq!(
+            parse_split_path(p),
+            Some((PathBuf::from("/m/Qwen-IQ3"), 2, 3))
+        );
+        assert_eq!(parse_split_path(Path::new("/m/model.gguf")), None);
+        assert_eq!(
+            split_path(Path::new("/m/Qwen-IQ3"), 1, 2),
+            PathBuf::from("/m/Qwen-IQ3-00001-of-00002.gguf")
+        );
+    }
+
+    #[test]
+    fn open_by_first_split_and_explicit_files() {
+        let d = tmpdir("ok");
+        let p1 = split_path(&d.join("toy"), 1, 2);
+        let p2 = split_path(&d.join("toy"), 2, 2);
+        std::fs::write(&p1, part(0, 2, 3, &["a", "b"], true)).unwrap();
+        std::fs::write(&p2, part(1, 2, 3, &["c"], false)).unwrap();
+
+        let m = GgufModel::open(&p1).unwrap();
+        assert_eq!(m.n_tensors(), 3);
+        assert_eq!(m.header().architecture(), Some("toy"));
+        let c = m.tensor_data("c").unwrap();
+        assert_eq!(f32::from_le_bytes(c[..4].try_into().unwrap()), 1.0);
+        assert_eq!(m.tensors().count(), 3);
+
+        // Explicit list with a non-standard name, in reverse order.
+        let odd = d.join("engram.gguf");
+        std::fs::copy(&p2, &odd).unwrap();
+        let m = GgufModel::open_files(&[&odd, &p1]).unwrap();
+        assert_eq!(m.files()[0].path, p1);
+        assert!(m.tensor("c").is_some());
+
+        // Opening a later split is refused.
+        assert!(GgufModel::open(&p2).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn inconsistent_splits_rejected() {
+        let d = tmpdir("bad");
+        let p1 = split_path(&d.join("toy"), 1, 2);
+        let p2 = split_path(&d.join("toy"), 2, 2);
+        // Wrong total tensor count.
+        std::fs::write(&p1, part(0, 2, 5, &["a"], true)).unwrap();
+        std::fs::write(&p2, part(1, 2, 5, &["b"], false)).unwrap();
+        assert!(GgufModel::open(&p1).is_err());
+        // Duplicate tensor across files.
+        std::fs::write(&p1, part(0, 2, 2, &["a"], true)).unwrap();
+        std::fs::write(&p2, part(1, 2, 2, &["a"], false)).unwrap();
+        assert!(matches!(
+            GgufModel::open(&p1),
+            Err(GgufError::DuplicateTensor(_))
+        ));
+        // Missing second file.
+        std::fs::remove_file(&p2).unwrap();
+        assert!(matches!(GgufModel::open(&p1), Err(GgufError::Io { .. })));
+        // Same split twice.
+        std::fs::write(&p2, part(0, 2, 2, &["b"], false)).unwrap();
+        assert!(GgufModel::open_files(&[&p1, &p2]).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn single_file_model() {
+        let d = tmpdir("single");
+        let p = d.join("one.gguf");
+        std::fs::write(&p, sample().to_bytes()).unwrap();
+        let m = GgufModel::open(&p).unwrap();
+        assert_eq!(m.n_tensors(), 3);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
