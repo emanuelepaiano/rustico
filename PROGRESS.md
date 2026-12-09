@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: sampler base |
+| Prossima voce | M2: `rustico run` sul riferimento CPU |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 74 test verdi + 13 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 78 test verdi + 14 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; mancano sampler, `rustico run`, harness golden, perplexity |
+| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; mancano `rustico run`, harness golden, perplexity |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,27 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: sampler base
+- Fatto: `rustico_engine::sampler` — `SamplerParams` (default di llama.cpp: temp 0.8, top-k 40,
+  top-p 0.95, min-p 0.05, seed casuale) e `Sampler::sample(&logits)`. Stessa catena di
+  `common/sampling.cpp` (top-k → top-p → min-p → temperatura → estrazione; greedy con temp 0) e
+  stesse formule e percorsi di llama.cpp (top-p con prefisso ordinato da 256, min-p non ordinato,
+  softmax in f32, cumulata in f64). Generatore `Mt19937` identico a `std::mt19937` più il
+  `uniform_real_distribution<double>` di libstdc++: a parità di seed e logit escono gli stessi token.
+  Il buffer dei candidati è riusato (nessuna allocazione dopo il primo token).
+- Nuovo `tools/sampler-ref` (C++ su libllama): applica la catena di llama.cpp ai logit reali di p1
+  per 8 configurazioni (default, vocabolario intero, top-p/min-p su candidati non ordinati,
+  min_keep, top-p oltre il prefisso di 256, greedy, temperatura negativa) e scrive i token estratti
+  in `~/.cache/rustico/act/p1/sampler.txt`.
+- File: `crates/rustico-engine/{Cargo.toml,src/lib.rs,src/sampler.rs,tests/golden_sampler.rs}`,
+  `tools/sampler-ref/{sampler_ref.cpp,build.sh}`, `.gitignore`, THIRD_PARTY.md.
+- Test: 4 unit test (valore di riferimento di mt19937 dallo standard C++, greedy, filtri,
+  distribuzione e riproducibilità del seed); golden `sampler_matches_llama_cpp`: **2400/2400
+  estrazioni identiche** a llama.cpp (8 config × 300). `scripts/check.sh` verde (78 test).
+- Nota: a parità di logit i pareggi sono ordinati per id del token; in llama.cpp l'ordine dei
+  pareggi non è specificato (mai incontrati sui logit reali).
+- Prossimo passo: M2 — `rustico run` sul riferimento CPU (generazione greedy end to end).
 
 ### 2026-12-09 — M2: grafo completo di riferimento
 - Fatto: `rustico_cpu::reference::model` (D-016). `Dims::from_config` ricava da `ModelConfig` le

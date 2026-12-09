@@ -66,7 +66,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] MoE: router top-8 su 256, normalizzazione pesi, shared expert — `reference::moe`, top-8 identico a llama.cpp su 3177 token
 - [x] Layer MTP (forward singolo, usato in M7) — `reference::mtp`, confrontato con il contesto MTP di llama.cpp
 - [x] Grafo del modello composto dai blocchi in base a `ModelConfig` — `reference::model`, top-1 identico a llama.cpp su p1 (KL da tarare con l'harness golden)
-- [ ] Sampler base (greedy, temperature, top-k, top-p, min-p, seed)
+- [x] Sampler base (greedy, temperature, top-k, top-p, min-p, seed) — `rustico_engine::sampler`, estrazioni identiche a llama.cpp a parità di seed
 - [ ] `rustico run` su CPU: generazione coerente sul modello target
 - [ ] Harness golden: dump logit da llama.cpp, confronto top-1 / KL → `tests/golden/` (fatto lo strumento: `tools/act-dump` estrae attivazioni intermedie e logit)
 - [ ] Perplexity su wikitext-2 (subset) vs llama.cpp

@@ -1,0 +1,412 @@
+//! Token sampling: greedy, or top-k → top-p → min-p → temperature → seeded draw.
+//!
+//! Same chain, formulas and random stream as llama.cpp's default sampler (`common/sampling.cpp`
+//! with `src/llama-sampler.cpp`, MIT, commit 5c28615b8): with the same seed and logits the same
+//! token is drawn (`std::mt19937` + libstdc++'s `uniform_real_distribution<double>`). The
+//! candidates keep llama.cpp's order (descending once a step has sorted them, vocabulary order
+//! otherwise), since the draw walks them in that order. Ties in the logits are sorted by
+//! token id; llama.cpp leaves their order unspecified.
+
+/// Sampling parameters; the defaults are llama.cpp's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplerParams {
+    /// `0` = greedy; `< 0` keeps only the most likely token (still drawing once, as llama.cpp).
+    pub temperature: f32,
+    /// `<= 0` = off.
+    pub top_k: i32,
+    /// `>= 1` = off.
+    pub top_p: f32,
+    /// `<= 0` = off.
+    pub min_p: f32,
+    /// Fewest candidates top-p and min-p keep.
+    pub min_keep: usize,
+    /// [`SEED_RANDOM`] picks one from the clock.
+    pub seed: u32,
+}
+
+/// llama.cpp's `LLAMA_DEFAULT_SEED`: choose a seed at random.
+pub const SEED_RANDOM: u32 = u32::MAX;
+
+impl Default for SamplerParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.05,
+            min_keep: 0,
+            seed: SEED_RANDOM,
+        }
+    }
+}
+
+impl SamplerParams {
+    pub fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cand {
+    id: u32,
+    logit: f32,
+    p: f32,
+}
+
+/// Descending logit, then ascending id.
+fn by_logit(a: &Cand, b: &Cand) -> std::cmp::Ordering {
+    b.logit.total_cmp(&a.logit).then(a.id.cmp(&b.id))
+}
+
+pub struct Sampler {
+    params: SamplerParams,
+    rng: Mt19937,
+    seed: u32,
+    cand: Vec<Cand>,
+    sorted: bool,
+}
+
+impl Sampler {
+    pub fn new(params: SamplerParams) -> Self {
+        let seed = if params.seed == SEED_RANDOM {
+            clock_seed()
+        } else {
+            params.seed
+        };
+        Self {
+            params,
+            rng: Mt19937::new(seed),
+            seed,
+            cand: Vec::new(),
+            sorted: false,
+        }
+    }
+
+    pub fn params(&self) -> &SamplerParams {
+        &self.params
+    }
+
+    /// The seed in use (the chosen one when [`SEED_RANDOM`] was asked for).
+    pub fn seed(&self) -> u32 {
+        self.seed
+    }
+
+    /// Restarts the random stream from the seed.
+    pub fn reset(&mut self) {
+        self.rng = Mt19937::new(self.seed);
+    }
+
+    /// Picks the next token from the logits of the whole vocabulary.
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        assert!(!logits.is_empty());
+        let p = self.params;
+        self.cand.clear();
+        self.cand
+            .extend(logits.iter().enumerate().map(|(i, &logit)| Cand {
+                id: i as u32,
+                logit,
+                p: 0.0,
+            }));
+        self.sorted = false;
+        self.top_k(p.top_k);
+        self.top_p(p.top_p, p.min_keep);
+        self.min_p(p.min_p, p.min_keep);
+        if p.temperature == 0.0 {
+            // greedy: first maximum in the current order
+            let mut best = 0;
+            for (i, c) in self.cand.iter().enumerate().skip(1) {
+                if c.logit > self.cand[best].logit {
+                    best = i;
+                }
+            }
+            return self.cand[best].id;
+        }
+        self.temperature(p.temperature);
+        self.dist()
+    }
+
+    fn sort_prefix(&mut self, k: usize) {
+        let k = k.min(self.cand.len());
+        if k == 0 {
+            return;
+        }
+        if k < self.cand.len() {
+            self.cand.select_nth_unstable_by(k - 1, by_logit);
+        }
+        self.cand[..k].sort_unstable_by(by_logit);
+    }
+
+    fn top_k(&mut self, k: i32) {
+        if k <= 0 {
+            return;
+        }
+        let k = (k as usize).min(self.cand.len());
+        if !self.sorted {
+            self.sort_prefix(k);
+            self.sorted = true;
+        }
+        self.cand.truncate(k);
+    }
+
+    /// Probabilities of the current candidates (f32 sum, as llama.cpp's softmax).
+    fn softmax(&mut self) {
+        let max = self
+            .cand
+            .iter()
+            .fold(f32::NEG_INFINITY, |m, c| m.max(c.logit));
+        let mut sum = 0.0f32;
+        for c in &mut self.cand {
+            c.p = (c.logit - max).exp();
+            sum += c.p;
+        }
+        for c in &mut self.cand {
+            c.p /= sum;
+        }
+    }
+
+    fn top_p(&mut self, top_p: f32, min_keep: usize) {
+        if top_p >= 1.0 {
+            return;
+        }
+        self.softmax();
+        if !self.sorted {
+            // llama.cpp sorts a 256 prefix and widens to all when the mass is not reached;
+            // the resulting order is the same as a full descending sort.
+            self.sort_prefix(256.min(self.cand.len()));
+            let mut cum = 0.0f32;
+            let reached = self.cand[..256.min(self.cand.len())]
+                .iter()
+                .enumerate()
+                .any(|(i, c)| {
+                    cum += c.p;
+                    cum >= top_p && i + 1 >= min_keep
+                });
+            if !reached {
+                self.sort_prefix(self.cand.len());
+            }
+            self.sorted = true;
+        }
+        let mut cum = 0.0f32;
+        let mut last = self.cand.len();
+        for (i, c) in self.cand.iter().enumerate() {
+            cum += c.p;
+            if cum >= top_p && i + 1 >= min_keep {
+                last = i + 1;
+                break;
+            }
+        }
+        self.cand.truncate(last);
+    }
+
+    fn min_p(&mut self, min_p: f32, min_keep: usize) {
+        if min_p <= 0.0 || self.cand.is_empty() {
+            return;
+        }
+        if !self.sorted {
+            let max = self.cand.iter().fold(-f32::MAX, |m, c| m.max(c.logit));
+            let min_logit = max + min_p.ln();
+            let kept = self.cand.iter().filter(|c| c.logit >= min_logit).count();
+            if kept > 0 && kept >= min_keep {
+                self.cand.retain(|c| c.logit >= min_logit);
+                return;
+            }
+            self.sort_prefix(self.cand.len());
+            self.sorted = true;
+        }
+        let min_logit = self.cand[0].logit + min_p.ln();
+        let mut i = 1;
+        while i < self.cand.len() {
+            if self.cand[i].logit < min_logit && i >= min_keep {
+                break;
+            }
+            i += 1;
+        }
+        self.cand.truncate(i);
+    }
+
+    fn temperature(&mut self, t: f32) {
+        if t <= 0.0 {
+            // only the first maximum survives
+            let mut best = 0;
+            for i in 1..self.cand.len() {
+                if self.cand[i].logit > self.cand[best].logit {
+                    self.cand[best].logit = f32::NEG_INFINITY;
+                    best = i;
+                } else {
+                    self.cand[i].logit = f32::NEG_INFINITY;
+                }
+            }
+            return;
+        }
+        for c in &mut self.cand {
+            c.logit /= t;
+        }
+    }
+
+    /// llama.cpp's `llama_sampler_dist_apply`: one uniform draw, cumulative walk.
+    fn dist(&mut self) -> u32 {
+        let rnd = self.rng.uniform_f64();
+        if self.cand.len() == 1 {
+            return self.cand[0].id;
+        }
+        let max = self
+            .cand
+            .iter()
+            .fold(self.cand[0].logit, |m, c| m.max(c.logit));
+        let mut sum = 0.0f64;
+        for c in &mut self.cand {
+            c.p = (c.logit - max).exp();
+            sum += c.p as f64;
+        }
+        let target = sum * rnd;
+        let mut run = 0.0f64;
+        for c in &self.cand {
+            run += c.p as f64;
+            if run >= target {
+                return c.id;
+            }
+        }
+        self.cand[self.cand.len() - 1].id
+    }
+}
+
+fn clock_seed() -> u32 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    (t ^ (t >> 32) ^ (t >> 64)) as u32
+}
+
+/// The 32-bit Mersenne Twister of `std::mt19937`.
+#[derive(Clone)]
+pub struct Mt19937 {
+    mt: [u32; 624],
+    idx: usize,
+}
+
+impl Mt19937 {
+    pub fn new(seed: u32) -> Self {
+        let mut mt = [0u32; 624];
+        mt[0] = seed;
+        for i in 1..624 {
+            mt[i] = 1812433253u32
+                .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 30))
+                .wrapping_add(i as u32);
+        }
+        Self { mt, idx: 624 }
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        if self.idx >= 624 {
+            for i in 0..624 {
+                let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i + 1) % 624] & 0x7fff_ffff);
+                let mut v = self.mt[(i + 397) % 624] ^ (y >> 1);
+                if y & 1 != 0 {
+                    v ^= 0x9908_b0df;
+                }
+                self.mt[i] = v;
+            }
+            self.idx = 0;
+        }
+        let mut y = self.mt[self.idx];
+        self.idx += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^ (y >> 18)
+    }
+
+    /// libstdc++'s `generate_canonical<double, 53>`: two draws, `(a + b·2³²) / 2⁶⁴`, below 1.
+    pub fn uniform_f64(&mut self) -> f64 {
+        let a = self.next_u32() as f64;
+        let b = self.next_u32() as f64;
+        let r = (a + b * 4294967296.0) / 18446744073709551616.0;
+        if r >= 1.0 {
+            1.0 - f64::EPSILON / 2.0
+        } else {
+            r
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt19937_reference_value() {
+        // C++ standard [rand.predef]: the 10000th output of a default-constructed mt19937
+        let mut r = Mt19937::new(5489);
+        let mut v = 0;
+        for _ in 0..10000 {
+            v = r.next_u32();
+        }
+        assert_eq!(v, 4123659995);
+    }
+
+    #[test]
+    fn greedy_takes_first_maximum() {
+        let mut s = Sampler::new(SamplerParams::greedy());
+        assert_eq!(s.sample(&[0.0, 3.0, 1.0, 3.0]), 1);
+    }
+
+    #[test]
+    fn filters_keep_expected_sets() {
+        let logits = [2.0f32, 1.0, 0.0, -1.0, -5.0];
+        let mut s = Sampler::new(SamplerParams {
+            top_k: 2,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 1,
+            ..SamplerParams::default()
+        });
+        for _ in 0..100 {
+            assert!(s.sample(&logits) <= 1);
+        }
+        // min_p 0.2: keeps logits >= 2 + ln 0.2 ≈ 0.39 → tokens 0 and 1
+        let mut s = Sampler::new(SamplerParams {
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.2,
+            seed: 2,
+            ..SamplerParams::default()
+        });
+        for _ in 0..100 {
+            assert!(s.sample(&logits) <= 1);
+        }
+        // top_p 0.5: p(0) = 0.64 alone reaches it
+        let mut s = Sampler::new(SamplerParams {
+            top_k: 0,
+            top_p: 0.5,
+            min_p: 0.0,
+            seed: 3,
+            ..SamplerParams::default()
+        });
+        for _ in 0..100 {
+            assert_eq!(s.sample(&logits), 0);
+        }
+    }
+
+    #[test]
+    fn draw_follows_distribution_and_seed() {
+        let logits = [0.0f32, (3.0f32).ln()]; // p = 1/4, 3/4
+        let params = SamplerParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            min_keep: 0,
+            seed: 42,
+        };
+        let mut s = Sampler::new(params);
+        let a: Vec<u32> = (0..4000).map(|_| s.sample(&logits)).collect();
+        let ones = a.iter().filter(|&&t| t == 1).count() as f64 / 4000.0;
+        assert!((ones - 0.75).abs() < 0.03, "{ones}");
+        s.reset();
+        let b: Vec<u32> = (0..4000).map(|_| s.sample(&logits)).collect();
+        assert_eq!(a, b);
+    }
+}

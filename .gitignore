@@ -15,3 +15,4 @@ tools/dequant-ref/dequant_ref
 tools/tokenizer-ref/tokenize_ref
 tools/chat-template-ref/render_ref
 tools/act-dump/act_dump
+tools/sampler-ref/sampler_ref
