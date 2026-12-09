@@ -4,7 +4,10 @@
 // Usage: act_dump <model.gguf> <out_dir> <prompt> <name> [<name> ...]
 // A name matches a tensor whose name equals it; repeated names (e.g. hc_mixed for the attention
 // and the FFN mixer of one layer) are numbered in evaluation order: <name>#<k>.bin.
-// File format: "RXA1", u32 n_dims (=4), i64 ne[4], f32 data (ne[0] fastest).
+// File format: "RXA1", u32 n_dims (=4), i64 ne[4], f32 data (ne[0] fastest); I32 tensors are
+// converted to f32. A prompt "@file" is read from that file. The KV cache is f32 and flash
+// attention is off, so the reference can be compared without f16 rounding. Logits are written
+// for every token of prompts up to 64 tokens, else for the last one only.
 // tokens.bin: "RXT1", u32 n, i32 tokens[n].
 #include "llama.h"
 #include "ggml.h"
@@ -30,12 +33,20 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * ud) {
     if (!st->want.count(name)) return !ask ? true : false;
     if (ask) return true;
     const int k = st->seen[name]++;
-    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+    if ((t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32) || !ggml_is_contiguous(t)) {
         fprintf(stderr, "skip %s#%d: type %s contiguous %d\n", name.c_str(), k, ggml_type_name(t->type), ggml_is_contiguous(t));
         return true;
     }
     st->buf.resize(ggml_nelements(t));
     ggml_backend_tensor_get(t, st->buf.data(), 0, ggml_nbytes(t));
+    if (t->type == GGML_TYPE_I32) {
+        // I32 values (indices) are stored as f32, exact below 2^24
+        for (auto & v : st->buf) {
+            int32_t i;
+            memcpy(&i, &v, 4);
+            v = (float) i;
+        }
+    }
     const std::string path = st->dir + "/" + name + "#" + std::to_string(k) + ".bin";
     FILE * f = fopen(path.c_str(), "wb");
     if (!f) { perror(path.c_str()); return false; }
@@ -66,16 +77,30 @@ int main(int argc, char ** argv) {
     if (!model) return 1;
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
-    const std::string prompt = argv[3];
+    std::string prompt = argv[3];
+    if (!prompt.empty() && prompt[0] == '@') {
+        FILE * pf = fopen(prompt.c_str() + 1, "rb");
+        if (!pf) { perror(prompt.c_str() + 1); return 1; }
+        prompt.clear();
+        char tmp[4096];
+        size_t r;
+        while ((r = fread(tmp, 1, sizeof(tmp), pf)) > 0) prompt.append(tmp, r);
+        fclose(pf);
+    }
     std::vector<llama_token> toks(prompt.size() + 8);
     const int n = llama_tokenize(vocab, prompt.data(), (int32_t) prompt.size(), toks.data(), (int32_t) toks.size(), true, true);
     if (n < 0) return 1;
     toks.resize(n);
 
     auto cp = llama_context_default_params();
-    cp.n_ctx = 512;
-    cp.n_batch = 512;
-    cp.n_ubatch = 512;
+    // one ubatch for the whole prompt, so every dumped tensor covers all tokens
+    const uint32_t n_ctx = ((uint32_t) n + 255) / 256 * 256;
+    cp.n_ctx = n_ctx;
+    cp.n_batch = n_ctx;
+    cp.n_ubatch = n_ctx;
+    cp.type_k = GGML_TYPE_F32;
+    cp.type_v = GGML_TYPE_F32;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.n_threads = cp.n_threads_batch = 16;
     cp.offload_kqv = false;
     cp.op_offload = false;
@@ -90,7 +115,7 @@ int main(int argc, char ** argv) {
         batch.pos[i] = i;
         batch.n_seq_id[i] = 1;
         batch.seq_id[i][0] = 0;
-        batch.logits[i] = 1;
+        batch.logits[i] = n <= 64 || i == n - 1;
     }
     batch.n_tokens = n;
     if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
@@ -103,10 +128,11 @@ int main(int argc, char ** argv) {
     fclose(f);
 
     // final logits as one more tensor
-    st.buf.assign(llama_get_logits(ctx), llama_get_logits(ctx) + (size_t) n * llama_vocab_n_tokens(vocab));
+    const int n_out = n <= 64 ? n : 1;
+    st.buf.assign(llama_get_logits(ctx), llama_get_logits(ctx) + (size_t) n_out * llama_vocab_n_tokens(vocab));
     f = fopen((st.dir + "/logits#0.bin").c_str(), "wb");
     const uint32_t nd = 4;
-    const int64_t ne[4] = { llama_vocab_n_tokens(vocab), n, 1, 1 };
+    const int64_t ne[4] = { llama_vocab_n_tokens(vocab), n_out, 1, 1 };
     fwrite("RXA1", 1, 4, f);
     fwrite(&nd, 4, 1, f);
     fwrite(ne, sizeof(int64_t), 4, f);

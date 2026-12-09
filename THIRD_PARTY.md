@@ -15,7 +15,9 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-tokenizer/src/unicode_tables.rs` | Categorie Unicode N/L/M e spazi bianchi ridotti da `src/unicode-data.cpp` con `scripts/gen-unicode-flags.py` |
 | `tools/tokenizer-ref/` | Generatore delle fixture `tests/golden/tokenizer/` (si collega a libllama) |
 | `tools/chat-template-ref/` | Generatore delle fixture `tests/golden/chat-template/` (si collega a libllama-common, motore `common/jinja`) |
-| `crates/rustico-cpu/src/reference.rs` | Semantica delle op CPU di ggml (`ggml/src/ggml-cpu/ops.cpp`: rms_norm, rope/mrope, silu) e struttura dei blocchi di `src/models/qwen4exp.cpp` |
+| `crates/rustico-cpu/src/reference/mod.rs` | Semantica delle op CPU di ggml (`ggml/src/ggml-cpu/ops.cpp`: rms_norm, rope/mrope, silu) e struttura dei blocchi di `src/models/qwen4exp.cpp` |
+| `crates/rustico-cpu/src/reference/deltanet.rs` | `build_layer_attn_linear` di `qwen4exp.cpp`, op CPU `ssm_conv` e `gated_delta_net` |
+| `crates/rustico-cpu/src/reference/qsa.rs` | `build_layer_attn`, `build_qsa_sel`, `build_attn_qsa` di `qwen4exp.cpp`; k-pool di `llama-memory-hybrid-idx.cpp` (`set_input_kpool`); op CPU `lightning_indexer` |
 | `tools/act-dump/` | Estrattore di attivazioni intermedie (callback `cb_eval` di libllama) |
 | `crates/rustico-model/src/config.rs` | Chiavi di metadata e regole di validazione di `qwen4exp` (`src/models/qwen4exp.cpp`) |
 | `tools/expert-trace/` | Strumento di misura che si collega a libllama (non distribuito con rustico) |

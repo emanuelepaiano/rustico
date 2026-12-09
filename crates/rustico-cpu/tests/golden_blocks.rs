@@ -14,17 +14,22 @@ struct Act {
     data: Vec<f32>,
 }
 
-fn act_dir() -> PathBuf {
+fn act_dir(prompt: &str) -> PathBuf {
     std::env::var("RUSTICO_ACT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/rustico/act")
         })
-        .join("p1")
+        .join(prompt)
 }
 
+/// A tensor of the 12-token prompt `p1`.
 fn load(name: &str) -> Act {
-    let p = act_dir().join(format!("{name}.bin"));
+    load_from("p1", name)
+}
+
+fn load_from(prompt: &str, name: &str) -> Act {
+    let p = act_dir(prompt).join(format!("{name}.bin"));
     let b = std::fs::read(&p)
         .unwrap_or_else(|e| panic!("{}: {e} (run tools/act-dump/dump-m2.sh)", p.display()));
     assert_eq!(&b[..4], b"RXA1");
@@ -406,6 +411,271 @@ fn deltanet_matches_llama_cpp() {
         "state end to end",
         &st.ssm,
         &load("new_state-0#0").data,
+        5e-2,
+    );
+}
+
+/// What ggml feeds a BF16 dot product: `x` rounded to bf16 (`ggml_compute_fp32_to_bf16`).
+fn bf16_roundtrip(x: &[f32]) -> Vec<f32> {
+    x.iter()
+        .map(|&v| {
+            let u = v.to_bits();
+            f32::from_bits(((u + (0x7fff + ((u >> 16) & 1))) >> 16) << 16)
+        })
+        .collect()
+}
+
+fn qsa_setup(m: &GgufModel) -> (rustico_cpu::reference::qsa::QsaDims, ModelConfig) {
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let d = rustico_cpu::reference::qsa::QsaDims {
+        n_head: cfg.n_head as usize,
+        n_head_kv: cfg.n_head_kv as usize,
+        head_dim: cfg.head_dim_k as usize,
+        eps: cfg.rms_eps,
+        rope: Rope {
+            n_dims: cfg.rope.n_dims as usize,
+            freq_base: cfg.rope.freq_base,
+            sections: cfg.rope.sections,
+            interleaved: true,
+        },
+        idx_n_head: cfg.indexer.n_head as usize,
+        idx_head_dim: cfg.indexer.head_dim as usize,
+        kpool: cfg.indexer.kpool as usize,
+        top_k: cfg.indexer.top_k as usize,
+    };
+    (d, cfg)
+}
+
+/// Row `t` of a tensor whose last used dimension is the token.
+fn row(a: &Act, n_tok: usize, t: usize) -> &[f32] {
+    let n = a.data.len() / n_tok;
+    &a.data[t * n..(t + 1) * n]
+}
+
+/// Indexer, selection and masked attention of layer 3, each from llama.cpp's own inputs.
+fn qsa_stages(prompt: &str, d: &rustico_cpu::reference::qsa::QsaDims) -> usize {
+    use rustico_cpu::reference::qsa::*;
+    let l = |n: &str| load_from(prompt, n);
+    let raw = l("indexer_k_raw-3#0");
+    let n_tok = raw.ne[1];
+    let ihd = d.idx_head_dim;
+    let n_blocks = n_tok / d.kpool;
+    eprintln!("-- {prompt}: {n_tok} tokens, {n_blocks} complete blocks");
+
+    // Pooled keys: ggml pools only the blocks this ubatch completes (all of them here).
+    let m = model();
+    let norm = f32_vec(&m, "blk.3.indexer.k_norm.weight");
+    let mut pooled = vec![0.0; n_blocks * ihd];
+    for (b, out) in pooled.chunks_mut(ihd).enumerate() {
+        pool_key(
+            d,
+            &raw.data[b * d.kpool * ihd..],
+            &norm,
+            (b * d.kpool) as i32,
+            out,
+        );
+    }
+    let gk = l("indexer_k-3#0");
+    compare("pooled keys", &pooled, &gk.data[..n_blocks * ihd], 1e-6);
+
+    // Block scores of the visible blocks, from ggml's query and pooled keys.
+    let iq = l("indexer_q-3#0");
+    let gs = l("indexer_score-3#0");
+    let n_pool = gs.ne[0];
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    let mut all_scores = Vec::with_capacity(n_tok);
+    for t in 0..n_tok {
+        let nv = (t + 1) / d.kpool;
+        let s = block_scores(d, row(&iq, n_tok, t), &gk.data, nv);
+        let g = &gs.data[t * n_pool..(t + 1) * n_pool];
+        assert!(
+            g[nv..].iter().all(|v| *v == f32::NEG_INFINITY),
+            "{prompt} t={t}: visibility"
+        );
+        got.extend_from_slice(&s);
+        want.extend_from_slice(&g[..nv]);
+        all_scores.push(g[..nv].to_vec());
+    }
+    compare("block scores", &got, &want, 1e-6);
+
+    // Selection from ggml's scores: same block set as ggml's top_k (live picks only).
+    let gt = l("indexer_top_k-3#0");
+    let n_top = gt.ne[0];
+    let mut cells_all = Vec::with_capacity(n_tok);
+    let mut differ = 0;
+    let mut sparse = 0;
+    for (t, sc) in all_scores.iter().enumerate() {
+        let cells = select_positions(d, t, sc);
+        let mut mine: Vec<usize> = cells[..cells.len() - (t + 1) % d.kpool]
+            .iter()
+            .step_by(d.kpool)
+            .map(|c| c / d.kpool)
+            .collect();
+        let mut theirs: Vec<usize> = gt.data[t * n_top..(t + 1) * n_top]
+            .iter()
+            .map(|&b| b as usize)
+            .filter(|&b| b < sc.len())
+            .collect();
+        mine.sort_unstable();
+        theirs.sort_unstable();
+        if sc.len() > d.top_k / d.kpool {
+            sparse += 1;
+        }
+        if mine != theirs {
+            // Only a tie at the cut may differ; the kept scores must then be the same multiset.
+            let mut a: Vec<f32> = mine.iter().map(|&b| sc[b]).collect();
+            let mut b: Vec<f32> = theirs.iter().map(|&b| sc[b]).collect();
+            a.sort_by(f32::total_cmp);
+            b.sort_by(f32::total_cmp);
+            assert_eq!(a, b, "{prompt} t={t}: selection");
+            differ += 1;
+        }
+        cells_all.push(cells);
+    }
+    eprintln!("selection: {sparse} tokens sparse, {differ} differ only by tied blocks");
+
+    // Attention over the selection, with ggml's rotated q, k and v.
+    let (q, k, v) = (l("Qcur-3#0"), l("Kcur-3#1"), l("Vcur-3#0"));
+    let cache = QsaCache {
+        k: k.data,
+        v: v.data,
+        len: n_tok,
+        ..Default::default()
+    };
+    let qd = d.q_dim();
+    let mut o = vec![0.0f32; qd * n_tok];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let per = n_tok.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (i, chunk) in o.chunks_mut(per * qd).enumerate() {
+            let (q, cache, cells_all) = (&q, &cache, &cells_all);
+            sc.spawn(move || {
+                for (j, out) in chunk.chunks_mut(qd).enumerate() {
+                    let t = i * per + j;
+                    attend(d, row(q, n_tok, t), cache, &cells_all[t], out);
+                }
+            });
+        }
+    });
+    compare("sparse attention", &o, &l("attn_pregate-3#0").data, 1e-5);
+    if sparse > 0 {
+        // The selection matters: dense causal attention misses llama.cpp on the last token.
+        let t = n_tok - 1;
+        let all: Vec<usize> = (0..n_tok).collect();
+        let mut dense = vec![0.0; qd];
+        attend(d, row(&q, n_tok, t), &cache, &all, &mut dense);
+        let want = &o[t * qd..(t + 1) * qd];
+        let diff = dense
+            .iter()
+            .zip(want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        eprintln!(
+            "dense instead of sparse, last token: max rel diff {:.2e}",
+            diff / scale
+        );
+        assert!(diff / scale > 1e-3);
+    }
+    differ
+}
+
+#[test]
+#[ignore]
+fn qsa_matches_llama_cpp() {
+    use rustico_cpu::reference::qsa::*;
+    let m = model();
+    let (d, cfg) = qsa_setup(&m);
+    let w = QsaWeights::from_model(&m, 3, &d).unwrap();
+    let n_embd = cfg.n_embd as usize;
+
+    // Projections of the 12-token prompt, emulating ggml's activation rounding.
+    let x = load("hc_mixed-3#0");
+    let n_tok = x.ne[1];
+    let proj = |mat: &Matrix, bf16: bool| -> Vec<f32> {
+        let mut y = vec![0.0; mat.rows * n_tok];
+        for t in 0..n_tok {
+            let xt = row(&x, n_tok, t);
+            let xq = if bf16 {
+                bf16_roundtrip(xt)
+            } else {
+                q8_k_roundtrip(xt)
+            };
+            mat.matvec(&xq, &mut y[t * mat.rows..(t + 1) * mat.rows])
+                .unwrap();
+        }
+        y
+    };
+    compare(
+        "q|gate proj. (IQ4_XS)",
+        &proj(&w.q, false),
+        &load("Qcur_full-3#0").data,
+        1e-4,
+    );
+    compare(
+        "k proj. (BF16)",
+        &proj(&w.k, true),
+        &load("Kcur-3#0").data,
+        1e-5,
+    );
+    compare(
+        "v proj. (BF16)",
+        &proj(&w.v, true),
+        &load("Vcur-3#0").data,
+        1e-5,
+    );
+    compare(
+        "indexer k proj.",
+        &proj(&w.idx_k, true),
+        &load("indexer_k_raw-3#0").data,
+        1e-5,
+    );
+
+    qsa_stages("p1", &d);
+    let differ = qsa_stages("p2", &d);
+    assert!(differ < 8, "too many tie differences: {differ}");
+
+    // Gate and output projection from ggml's attention output.
+    let pre = load("attn_pregate-3#0");
+    let qf = load("Qcur_full-3#0");
+    let hd = d.head_dim;
+    let mut y = vec![0.0; n_embd * n_tok];
+    for t in 0..n_tok {
+        let g = row(&qf, n_tok, t);
+        let gated: Vec<f32> = row(&pre, n_tok, t)
+            .iter()
+            .enumerate()
+            .map(|(i, &o)| o * sigmoid(g[(i / hd) * 2 * hd + hd + i % hd]))
+            .collect();
+        w.o.matvec(
+            &q8_k_roundtrip(&gated),
+            &mut y[t * n_embd..(t + 1) * n_embd],
+        )
+        .unwrap();
+    }
+    compare(
+        "gate + out proj. (Q5_K)",
+        &y,
+        &load("attn_output-3#0").data,
+        1e-4,
+    );
+
+    // End to end, one token at a time with the cache.
+    let mut cache = QsaCache::default();
+    let mut y = vec![0.0; n_embd * n_tok];
+    for t in 0..n_tok {
+        forward_token(
+            &d,
+            &w,
+            row(&x, n_tok, t),
+            &mut cache,
+            &mut y[t * n_embd..(t + 1) * n_embd],
+        )
+        .unwrap();
+    }
+    compare(
+        "layer 3 end to end",
+        &y,
+        &load("attn_output-3#0").data,
         5e-2,
     );
 }

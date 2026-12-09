@@ -60,7 +60,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 ## M2 — Implementazione di riferimento su CPU (lenta ma corretta)
 - [x] Blocchi: RMSNorm, mRoPE interleaved parziale (64/256 dim), SwiGLU FFN — `rustico_cpu::reference`, confrontati con le attivazioni di llama.cpp
 - [x] Gated DeltaNet (16 head QK / 32 head V, conv 4, stato f32) con stato ricorrente — `reference::deltanet`, stadi identici a llama.cpp
-- [ ] Qwen Sparse Attention: GQA 16/2 head dim 256, output gate sigmoid, indexer (MQA 4/1, compress 4, top 2048 token)
+- [x] Qwen Sparse Attention: GQA 16/2 head dim 256, output gate sigmoid, indexer (MQA 4/1, compress 4, top 2048 token) — `reference::qsa`, selezione identica a llama.cpp su 3177 token
 - [ ] Hyper-connections (gated residual a 4 rami, low-rank 256)
 - [ ] Engram: hashing bigrammi/trigrammi, lookup tabella, conv e iniezione al layer 2
 - [ ] MoE: router top-8 su 256, normalizzazione pesi, shared expert

@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: Qwen Sparse Attention di riferimento |
+| Prossima voce | M2: hyper-connections di riferimento |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 63 test verdi + 7 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 66 test verdi + 8 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet fatti |
+| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention fatti |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,31 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: Qwen Sparse Attention di riferimento
+- Fatto: `rustico_cpu::reference::qsa`, un token alla volta con `QsaCache` (K/V ruotati, chiavi
+  grezze dell'indexer, una chiave pooled per blocco completo di `kpool` posizioni). Stadi esposti:
+  `pool_key` (media dei membri, RMSNorm, RoPE alla prima posizione del blocco), `block_scores`
+  (Σ_h relu(q_h·k)/√128, come il `lightning_indexer` con pesi tutti uguali), `select_positions`
+  (i `top_k/kpool` blocchi visibili migliori + la coda incompleta), `attend` (GQA softmax),
+  `forward_token` (q|gate fuso, norme per head, IMRoPE, gate sigmoid, `attn_output`). Tutte le
+  dimensioni da `ModelConfig` (`indexer.*`, `n_head`, `n_head_kv`, `head_dim_k`, `rope`).
+- Pareggi: un blocco è visibile se finisce entro la posizione del token; a parità di punteggio
+  vince il blocco con indice minore (ggml usa `std::partial_sort`, ordine dei pareggi non
+  specificato). Sul prompt lungo non c'è nessun pareggio al taglio.
+- `act_dump`: cache KV f32 e flash attention spenta (niente arrotondamento f16 nel confronto),
+  dump dei tensori I32 (indici top-k), prompt da file con `@file`, un solo ubatch grande quanto il
+  prompt. `dump-m2.sh` produce anche `p2`: i primi 9500 caratteri di APP.md (3177 token, ~380 MB).
+- File: `crates/rustico-cpu/src/reference/qsa.rs`, `crates/rustico-cpu/tests/golden_blocks.rs`,
+  `tools/act-dump/{act_dump.cpp,dump-m2.sh}`, THIRD_PARTY.md.
+- Test: `scripts/check.sh` verde (66 test; 3 nuovi). Golden layer 3 (feature golden, 5.8 s):
+  proiezioni q|gate IQ4_XS 7.6e-8 (attivazioni Q8_K emulate), k/v/indexer-k BF16 ≤ 2.7e-7
+  (attivazioni bf16 emulate); chiavi pooled 7.1e-8, punteggi dei blocchi 4.0e-7; **selezione
+  identica** su tutti i 3177 token, di cui 1126 effettivamente sparsi (> 512 blocchi visibili);
+  attenzione sparsa 4.8e-6 (l'attenzione densa sull'ultimo token sbaglia di 2.8e-2, quindi il test
+  distingue); gate + `attn_output` Q5_K 1.1e-7; layer intero dal suo ingresso (12 token) 7.9e-3,
+  coseno 0.99986.
+- Prossimo passo: M2 — hyper-connections (hc_init, mix e combine a 4 stream) per collegare i layer.
 
 ### 2026-12-09 — M2: Gated DeltaNet di riferimento
 - Fatto: `rustico_cpu::reference::deltanet` (porting di `build_layer_attn_linear`, `ggml_ssm_conv`
