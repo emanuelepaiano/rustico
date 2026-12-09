@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: perplexity su wikitext-2 (subset) |
+| Prossima voce | M2: qualità dei quant (servono i GGUF UD-Q4_K_M e Q8_0) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 79 test verdi + 16 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 83 test verdi + 17 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); mancano, perplexity |
+| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; manca la qualità dei quant |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,25 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: perplexity su wikitext-2
+- Fatto: `rustico_engine::perplexity` (metodo di `llama-perplexity`: blocchi da contesto vuoto,
+  punteggio sulla seconda metà, stessa log-softmax e stesso "±"); comando `rustico perplexity`
+  (`-f`, `-c`, `--chunks`, `-t`; blocchi in parallelo che si dividono i thread). Caricamento del
+  modello in comune fra i comandi (`crates/rustico-cli/src/load.rs`); `rustico tokenize` accetta
+  `@file`.
+- Dati: wikitext-2-raw-v1 scaricato (con permesso dell'utente) in `~/.cache/rustico/data/`.
+  Tokenizzazione dell'intero `wiki.test.raw` (297 193 token) identica a `llama-tokenize`.
+- Risultati (`docs/bench/2026-12-09-perplexity.md`): `-c 512 --chunks 4` → rustico **5.6346**,
+  llama.cpp CPU 5.6537 (**−0.34%**), llama.cpp CUDA 5.6742 (+0.36%). Criterio ±1% di APP.md §10
+  rispettato. A `-c 128` (252 token) rustico −0.72%, llama.cpp CUDA −1.25%.
+- Test: 4 unit test (`perplexity`); nuovo golden `golden_perplexity` (128×4, 9 min, valori di
+  llama.cpp nel test; tolleranza ±1% o 2× lo scarto di CUDA, D-017). `scripts/check.sh` verde
+  (83 test).
+- Prestazioni: 512×4 in 37 min col riferimento (llama.cpp CPU: 33 s); per perplexity su tutto
+  wikitext servono i kernel di M3.
+- Prossimo passo: M2 — qualità dei quant (KL e perplexity di IQ3_XXS e UD-Q4_K_M rispetto a Q8_0);
+  richiede i file UD-Q4_K_M e Q8_0, che non sono sul PC.
 
 ### 2026-12-09 — APP.md §10 aggiornato (D-017)
 - L'utente ha confermato il criterio relativo di D-017: APP.md §10 ora distingue golden per blocco

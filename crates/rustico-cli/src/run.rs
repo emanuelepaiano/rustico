@@ -7,8 +7,6 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use rustico_cpu::reference::model::Model;
 use rustico_engine::{Sampler, SamplerParams, sampler::SEED_RANDOM};
-use rustico_gguf::GgufModel;
-use rustico_model::ModelConfig;
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 
 #[derive(clap::Args)]
@@ -61,16 +59,7 @@ pub fn run(a: &Args) -> Result<()> {
     rustico_cpu::reference::set_threads(threads);
 
     let t_load = Instant::now();
-    let m = if a.splits.is_empty() {
-        GgufModel::open(&a.model)
-    } else {
-        let mut all = vec![a.model.clone()];
-        all.extend_from_slice(&a.splits);
-        GgufModel::open_files(&all)
-    }
-    .with_context(|| format!("opening {}", a.model.display()))?;
-    let cfg = ModelConfig::from_header(m.header())?;
-    cfg.validate_tensors(&m)?;
+    let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     let tok = Tokenizer::from_gguf(m.header())?;
     let model = Model::from_model(&m, &cfg)?;
 

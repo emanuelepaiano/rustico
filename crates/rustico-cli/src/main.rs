@@ -1,4 +1,6 @@
 mod inspect;
+mod load;
+mod perplexity;
 mod run;
 
 use std::path::PathBuf;
@@ -57,10 +59,13 @@ enum Cmd {
         /// Reasoning effort passed to the chat template (with --chat).
         #[arg(long)]
         reasoning_effort: Option<String>,
+        /// Text to tokenize; `@path` reads a file.
         text: String,
     },
     /// Generate text from a prompt (CPU reference graph: correct but slow, no CUDA yet).
     Run(run::Args),
+    /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
+    Perplexity(perplexity::Args),
     /// Print GGUF metadata, tensor layout and memory breakdown (Markdown).
     Inspect {
         /// Path to a .gguf file.
@@ -109,8 +114,16 @@ fn main() -> Result<()> {
             chat,
             reasoning_effort,
             text,
-        } => tokenize(&model, &text, special, ids, chat, reasoning_effort),
+        } => tokenize(
+            &model,
+            &load::text_arg(&text)?,
+            special,
+            ids,
+            chat,
+            reasoning_effort,
+        ),
         Cmd::Run(a) => run::run(&a),
+        Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {
             model,
             chat_template: true,

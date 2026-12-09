@@ -17,4 +17,5 @@ golden = []
 
 
 [dev-dependencies]
+rustico-engine = { path = "../rustico-engine" }
 rustico-tokenizer = { path = "../rustico-tokenizer" }

@@ -20,6 +20,7 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-cpu/src/reference/engram.rs` | `llm_graph_input_qwen4exp_ple::set_input` (hash degli n-grammi), `build_inp_ple`, `build_ple` di `qwen4exp.cpp` |
 | `crates/rustico-cpu/src/reference/hc.rs` | `build_hc_mix`, `build_hc_combine` e `hc_init` di `qwen4exp.cpp` (percorso non fuso, come sulla CPU); op CPU `dsv4_hc_post` |
 | `crates/rustico-tokenizer/src/lib.rs` (`EOG_TEXTS`) | testi dei token di fine generazione da `llama_vocab::impl::load` (`src/llama-vocab.cpp`) |
+| `crates/rustico-engine/src/perplexity.rs` | metodo e formule di `tools/perplexity/perplexity.cpp` (`perplexity`, `log_softmax`) |
 | `crates/rustico-engine/src/sampler.rs` | catena di default di `common/sampling.cpp` e campionatori di `src/llama-sampler.cpp` (top-k, top-p, min-p, temp, greedy, dist); Mersenne Twister e `generate_canonical` come `std::mt19937` / libstdc++ |
 | `crates/rustico-cpu/src/reference/model.rs` | grafo principale di `llama_model_qwen4exp::graph` (`qwen4exp.cpp`) |
 | `crates/rustico-cpu/src/reference/ggml_round.rs` | arrotondamento delle attivazioni di ggml-cpu: `quantize_row_q8_0` (percorso AVX2), `quantize_row_q8_K_ref`, `GGML_FP32_TO_BF16` |

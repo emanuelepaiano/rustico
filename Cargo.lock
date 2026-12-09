@@ -263,6 +263,7 @@ name = "rustico-cpu"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustico-engine",
  "rustico-gguf",
  "rustico-model",
  "rustico-quant",
