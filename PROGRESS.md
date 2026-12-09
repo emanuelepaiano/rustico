@@ -5,16 +5,16 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M1: tipi blocco quantizzati + dequantizzazione di riferimento |
+| Prossima voce | M1: tokenizer BPE da metadata GGUF |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 22 unit test verdi + 1 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 44 test verdi + 2 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
-| M1 GGUF + tokenizer | 🔄 parser, inspect, split, ModelConfig fatti |
+| M1 GGUF + tokenizer | 🔄 parser, inspect, split, ModelConfig, dequantizzazione fatti |
 | M2 CPU reference | — |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
@@ -37,6 +37,24 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M1: tipi quantizzati e dequantizzazione di riferimento
+- Fatto: `rustico-quant` con `dequantize(ty, src, dst)` scalare f32 per F32, F16, BF16, Q4_0, Q8_0,
+  Q4_K, Q5_K, Q6_K, Q8_K, IQ1_S, IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL, IQ4_XS (porting di
+  `dequantize_row_*` di ggml, blocchi letti come in GGUF, nessun repacking). Conversione f16 esatta
+  (subnormali, inf, NaN). Tabelle IQ generate da `ggml-common.h` con `scripts/gen-iq-tables.py`.
+  Fixture di riferimento prodotte da ggml stesso (`tools/dequant-ref/`, `to_float` su blocchi
+  pseudo-casuali a seme fisso) in `tests/golden/dequant/` (156 KB).
+- File: `crates/rustico-quant/{Cargo.toml,src/lib.rs,src/tables.rs,src/tests.rs,tests/golden_dequant.rs,tests/golden_model.rs}`,
+  `scripts/gen-iq-tables.py`, `tools/dequant-ref/{dequant_ref.c,build.sh}`, `tests/golden/dequant/`, `THIRD_PARTY.md`.
+- Test: `scripts/check.sh` verde (44 test). 6 unit test (f16 su tutti i 65 536 valori, Q8_0, IQ4_NL,
+  errori) + 16 fixture ggml: **tutti i valori identici bit per bit** a ggml (tolleranza ammessa 1e-6
+  relativa per eventuali FMA, mai usata). Golden sul modello reale (`--features golden -- --ignored`):
+  prima e ultima riga di tutti i 912 tensori decodificate, tutte finite; rms plausibili
+  (esperti IQ ~0.027, Q8_0 0.056, norme F32 1.40).
+- Limiti: Q8_K non ha `to_float` in ggml, quindi niente fixture (implementazione banale, coperta solo
+  dalla lettura del codice); Q2_K/Q3_K/TQ* non supportati (non usati dai quant di riferimento).
+- Prossimo passo: M1 — tokenizer (BPE da metadata `tokenizer.ggml.*`) con test contro `llama-tokenize`.
 
 ### 2026-12-09 — M1: file split e `ModelConfig`
 - Fatto: `GgufModel` in `rustico-gguf` (split con nomi standard trovati dal primo file, oppure elenco

@@ -6,3 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rustico-gguf = { path = "../rustico-gguf" }
+thiserror.workspace = true
+
+[features]
+golden = []

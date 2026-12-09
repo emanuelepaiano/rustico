@@ -242,6 +242,10 @@ version = "0.1.0"
 [[package]]
 name = "rustico-quant"
 version = "0.1.0"
+dependencies = [
+ "rustico-gguf",
+ "thiserror",
+]
 
 [[package]]
 name = "rustico-server"

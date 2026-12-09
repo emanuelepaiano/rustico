@@ -11,3 +11,4 @@ flamegraph*.svg
 .claude/settings.local.json
 tools/expert-trace/expert_trace
 tools/expert-sim/target
+tools/dequant-ref/dequant_ref

@@ -47,10 +47,10 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Parser GGUF v2/v3 (header, KV metadata tipizzati, tensor info, allineamento) su `mmap` (+ writer in memoria per i test)
 - [x] Accessor tipizzato per metadata per-architettura (`ModelConfig` da metadata, nessun hardcode) — `qwen4exp`, validazioni come llama.cpp, controllo forme dei tensori
 - [x] `rustico inspect`: stampa metadata, tensori, dimensioni, stima memoria (per tipo, ruolo e pattern di layer)
-- [ ] Tipi blocco quantizzati: F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q8_K, IQ4_XS, IQ4_NL + quelli usati dai quant UD (IQ3_XXS, IQ3_S, IQ2_*) secondo il dump di M0
+- [x] Tipi blocco quantizzati: F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q8_K, IQ4_XS, IQ4_NL, IQ3_XXS, IQ3_S, IQ2_XXS/XS/S, IQ1_S, IQ1_M (tutti i tipi dei quant GSQ-RCO e UD) — `rustico-quant`
 - [x] Caricamento di più file GGUF (file split `-0000N-of-…` automatici o elenco esplicito con nomi qualsiasi) — `GgufModel`
 - [ ] Caricamento di un file MTP separato (`mtp-*`, opzionale: nel quant di riferimento è già incluso)
-- [ ] Dequantizzazione di riferimento (scalare, f32) con test su vettori noti
+- [x] Dequantizzazione di riferimento (scalare, f32) con test su vettori noti — fixture generate da ggml, identiche bit per bit; tutti i tensori del modello reale decodificati
 - [ ] Tokenizer BPE byte-level da `tokenizer.ggml.*` (vocab, merges, pre-tokenizer regex Qwen, special tokens)
 - [ ] Test tokenizer: encode/decode identici a llama.cpp (`llama-tokenize`) su corpus di test (unicode, codice, emoji)
 - [ ] Chat template da `tokenizer.chat_template` con `minijinja` (+ tools / reasoning toggle)
