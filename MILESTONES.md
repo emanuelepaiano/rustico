@@ -58,7 +58,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 **Uscita:** `rustico inspect` funziona sul modello target; tokenizer 100% identico su corpus di test.
 
 ## M2 — Implementazione di riferimento su CPU (lenta ma corretta)
-- [ ] Blocchi: RMSNorm, mRoPE interleaved parziale (64/256 dim), SwiGLU FFN
+- [x] Blocchi: RMSNorm, mRoPE interleaved parziale (64/256 dim), SwiGLU FFN — `rustico_cpu::reference`, confrontati con le attivazioni di llama.cpp
 - [ ] Gated DeltaNet (16 head QK / 32 head V, conv 4, stato f32) con stato ricorrente
 - [ ] Qwen Sparse Attention: GQA 16/2 head dim 256, output gate sigmoid, indexer (MQA 4/1, compress 4, top 2048 token)
 - [ ] Hyper-connections (gated residual a 4 rami, low-rank 256)
@@ -68,7 +68,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Grafo del modello composto dai blocchi in base a `ModelConfig`
 - [ ] Sampler base (greedy, temperature, top-k, top-p, min-p, seed)
 - [ ] `rustico run` su CPU: generazione coerente sul modello target
-- [ ] Harness golden: dump logit da llama.cpp, confronto top-1 / KL → `tests/golden/`
+- [ ] Harness golden: dump logit da llama.cpp, confronto top-1 / KL → `tests/golden/` (fatto lo strumento: `tools/act-dump` estrae attivazioni intermedie e logit)
 - [ ] Perplexity su wikitext-2 (subset) vs llama.cpp
 - [ ] Qualità dei quant: KL e perplexity di GSQ-RCO-IQ3_XXS e UD-Q4_K_M rispetto a Q8_0 (decide la conferma di D-013)
 

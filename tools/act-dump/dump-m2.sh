@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Dumps the activations used by crates/rustico-cpu/tests/golden_blocks.rs into $RUSTICO_ACT/p1
+# (default ~/.cache/rustico/act/p1). CPU only, ~2 s.
+set -euo pipefail
+cd "$(dirname "$0")"
+[ -x act_dump ] || ./build.sh
+M=${RUSTICO_MODELS:?set RUSTICO_MODELS}/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+A=${RUSTICO_ACT:-$HOME/.cache/rustico/act}/p1
+mkdir -p "$A"
+CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A" "La capitale d'Italia è Roma. The quick brown fox" \
+    model.input_embed hc_init hc_norm-0 hc_gate-0 hc_mixed-0 \
+    ffn_shexp-0 shared_expert_gate-0 ffn_shexp_gated-0 ffn_moe_out-0 ffn_out-0 \
+    Qcur_full-3 Qcur_normed-3 Qcur-3 Kcur-3 Kcur_normed-3 Vcur-3 attn_pregate-3 attn_output-3 \
+    2>&1 | grep -E "^(dump|skip)"

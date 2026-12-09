@@ -262,6 +262,10 @@ name = "rustico-cpu"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustico-gguf",
+ "rustico-model",
+ "rustico-quant",
+ "thiserror",
 ]
 
 [[package]]

@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: riferimento CPU (prima voce della milestone) |
+| Prossima voce | M2: Gated DeltaNet di riferimento |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 54 test verdi + 5 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 59 test verdi + 6 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | — |
+| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU fatti |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,31 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: RMSNorm, IMRoPE, SwiGLU di riferimento
+- Fatto: `rustico_cpu::reference` (f32 scalare): `rms_norm` / `rms_norm_groups` (somma in f64 come
+  ggml), `Rope` (cache cos/sin con la stessa ricorrenza dell'angolo di ggml; NeoX, M-RoPE e IMRoPE
+  interleaved; dimensioni oltre `n_dims` invariate), `sigmoid`, `silu`, `Matrix` (peso GGUF di
+  qualsiasi tipo supportato, `row`/`to_f32`/`matvec` con accumulo f64), `swiglu_ffn`.
+  Strumento `tools/act-dump/` (`act_dump.cpp` + `dump-m2.sh`): esegue un prompt con llama.cpp su
+  CPU e salva i tensori intermedi per nome (`cb_eval`) e i logit in `~/.cache/rustico/act/` (fuori
+  dal repo: grandi e derivati dai pesi).
+- Studio del grafo `qwen4exp` (llama.cpp): niente norme pre-blocco, al loro posto le
+  hyper-connections (RMSNorm per stream con peso [n_embd·4], down/up low-rank, gate sigmoid,
+  media dei 4 stream; combine `res + 2·sigmoid(inject)·out`); attention con proiezione q+gate fusa,
+  norme per head su q/k, IMRoPE solo sulle prime 64 dim, gate sigmoid sull'output; FFN = MoE +
+  shared expert con gate sigmoid scalare. Il quant GSQ-RCO **non** usa rotazioni di Hadamard
+  (`prism.hadamard.*`) né scale per peso: matmul semplici.
+- File: `crates/rustico-cpu/{Cargo.toml,src/lib.rs,src/reference.rs,tests/golden_blocks.rs}`,
+  `tools/act-dump/{act_dump.cpp,build.sh,dump-m2.sh}`, `THIRD_PARTY.md`.
+- Test: `scripts/check.sh` verde (59 test; 5 nuovi). Golden sulle attivazioni reali (prompt di 12
+  token, `RUSTICO_MODELS=~/Modelli cargo test --release -p rustico-cpu --features golden -- --ignored`):
+  RMSNorm hc layer 0 e norme q/k layer 3 **identiche bit per bit**; IMRoPE q/k max diff relativa
+  4.5e-8; gate shared expert 1.5e-7; SwiGLU shared expert 6.9e-3 (coseno 0.99999), che scende a
+  **6.7e-8** emulando la quantizzazione Q8_0 delle attivazioni che ggml fa prima del dot: la
+  differenza è di ggml, il riferimento è più preciso.
+- Prossimo passo: M2 — Gated DeltaNet (16/32 head, conv 4, stato f32) contro le attivazioni dei
+  layer ricorrenti (0–2).
 
 ### 2026-12-09 — M1: chat template
 - Fatto: `rustico_tokenizer::chat::ChatTemplate` con `minijinja` 3.1. Aggiunge ciò che l'ambiente

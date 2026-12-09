@@ -7,3 +7,12 @@ rust-version.workspace = true
 
 [dependencies]
 libc = "0.2"
+rustico-gguf = { path = "../rustico-gguf" }
+rustico-quant = { path = "../rustico-quant" }
+thiserror.workspace = true
+
+[features]
+golden = []
+
+[dev-dependencies]
+rustico-model = { path = "../rustico-model" }
