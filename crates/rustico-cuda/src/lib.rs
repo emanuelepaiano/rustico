@@ -1,14 +1,30 @@
-//! CUDA backend: device memory pool, streams, kernels compiled from .cu sources.
+//! CUDA backend: device, streams, events, pinned memory, a device memory pool under a VRAM budget
+//! and (next) kernels compiled from .cu sources.
 //!
 //! No `cudarc` type may appear in this crate's public API (see AGENTS.md).
 
+mod device;
 pub mod hwbench;
+mod pool;
+
+pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
+pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};
 
 /// Errors returned by the CUDA backend.
 #[derive(Debug, thiserror::Error)]
 pub enum CudaError {
     #[error("CUDA driver error: {0}")]
     Driver(String),
+    #[error("no CUDA device {0}")]
+    NoDevice(usize),
+    #[error("VRAM budget exceeded: {requested} more bytes with {in_use} in use, budget {budget}")]
+    OutOfBudget {
+        requested: usize,
+        in_use: usize,
+        budget: usize,
+    },
+    #[error("buffer too small: {need} bytes needed, {have} available")]
+    Size { need: usize, have: usize },
 }
 
 impl From<cudarc::driver::DriverError> for CudaError {

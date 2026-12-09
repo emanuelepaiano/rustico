@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M3: `rustico-cuda` — device init, stream, eventi, memory pool, pinned host buffer |
+| Prossima voce | M3: `build.rs` — compilazione `.cu` → PTX/cubin con `CUDA_ARCHS` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 85 test verdi + 18 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 90 test verdi (4 su GPU) + 18 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -37,6 +37,25 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M3: `rustico-cuda` device, stream, eventi, pool, pinned
+- Fatto: in `rustico-cuda`, sopra `cudarc` (D-001) e senza tipi `cudarc` nell'API pubblica:
+  `Device` (contesto primario, `DeviceInfo` con compute capability e numero di SM, `count()` che
+  non va in panic senza driver), `Stream` (record/wait/join/synchronize), `Event` (completamento,
+  timing), `PinnedBuf<T>` (memoria page-locked azzerata; l'accesso attende i trasferimenti), trait
+  sigillato `Scalar` per i tipi ammessi. `MemPool`: caching allocator con **budget VRAM** (classi
+  da 512 B fino a 1 MiB, poi multipli di 2 MiB; riuso fino a 2× di spreco; oltre il budget libera
+  la cache, poi `OutOfBudget`), statistiche (riservato, in uso, picco, cache, hit/miss).
+  `DeviceBuf`: upload/download pageable e pinned (asincroni), zero, copia device→device, con
+  controllo delle dimensioni. Il pool è condiviso fra stream: i blocchi `cudarc` hanno event
+  tracking, quindi il riuso su un altro stream è ordinato dopo il lavoro precedente.
+- File: `crates/rustico-cuda/src/{lib,device,pool}.rs`, `crates/rustico-cuda/tests/device.rs`,
+  `docs/bench/2026-12-09-cuda-pool.md`.
+- Test: `scripts/check.sh` verde (90 test, di cui 4 su GPU: info, trasferimenti, stream+eventi,
+  pool e budget; saltati senza GPU). Bench: allocazione dal cache 0.09–0.10 µs contro 1.2–1.3 µs
+  del driver; H2D pinned 64 MB 6.6 GB/s.
+- Prossimo passo: M3 — `build.rs` che compila i `.cu` in PTX/cubin con `CUDA_ARCHS` (nvcc in
+  `/usr/local/cuda/bin`, non nel PATH).
 
 ### 2026-12-09 — M3: grafo di produzione generico su `Backend` (terza sotto-voce, voce chiusa)
 - Fatto: `rustico_model::qwen4exp::{Model, State, Workspace, Logits}` (`qwen4exp/graph.rs`):

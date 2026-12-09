@@ -79,7 +79,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
   - [x] Viste dei pesi (`QTensor`) e dimensioni dei blocchi in `rustico-backend`; caricatori per nome in `rustico-model`; riferimento CPU sulle viste comuni (golden invariati)
   - [x] Trait `Backend` (buffer, stati, op di blocco) + `CpuBackend` sopra il riferimento
   - [x] Grafo di produzione `rustico_model::qwen4exp` generico su `B: Backend`, identico al riferimento; `rustico run`/`perplexity` lo usano
-- [ ] `rustico-cuda`: device init, stream, eventi, memory pool (caching allocator), pinned host buffer
+- [x] `rustico-cuda`: device init, stream, eventi, memory pool (caching allocator), pinned host buffer — pool con budget VRAM (`docs/bench/2026-12-09-cuda-pool.md`)
 - [ ] `build.rs`: compilazione `.cu` → PTX/cubin con `CUDA_ARCHS`, fallback NVRTC opzionale
 - [ ] Kernel: RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather
 - [ ] Matvec quantizzato (decode) per Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS (porting ggml mmvq)

@@ -1,0 +1,302 @@
+//! Caching allocator for device memory under a VRAM budget (`--vram-budget`, AGENTS.md §7).
+//!
+//! Freed buffers go back to a free list by size class instead of to the driver, so steady-state
+//! decode allocates nothing. Every byte taken from the driver (in use or cached) counts against
+//! the budget; when a new block would exceed it, the cached blocks are released first, and if that
+//! is not enough the allocation fails with [`CudaError::OutOfBudget`] instead of overcommitting.
+//!
+//! Blocks are `cudarc` slices with event tracking: a block freed after work on one stream and
+//! reused on another is ordered after that work, so the pool can be shared by every stream.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use cudarc::driver::CudaSlice;
+
+use crate::device::{Device, PinnedBuf, Scalar, Stream};
+use crate::{CudaError, Result};
+
+/// Small blocks are rounded to this many bytes...
+const SMALL_ROUND: usize = 512;
+/// ...up to this size; larger ones to multiples of [`LARGE_ROUND`].
+const SMALL_MAX: usize = 1 << 20;
+const LARGE_ROUND: usize = 2 << 20;
+
+/// Bytes actually taken from the driver for a request of `bytes`.
+pub fn size_class(bytes: usize) -> usize {
+    let r = if bytes <= SMALL_MAX {
+        SMALL_ROUND
+    } else {
+        LARGE_ROUND
+    };
+    bytes.max(1).div_ceil(r) * r
+}
+
+/// Largest cached block that may serve a request of class `class` (limits waste to 2×; small
+/// blocks are only reused within the small range).
+fn reuse_limit(class: usize) -> usize {
+    if class <= SMALL_MAX {
+        (2 * class).min(SMALL_MAX)
+    } else {
+        2 * class
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub budget: usize,
+    /// Bytes taken from the driver: in use plus cached.
+    pub reserved: usize,
+    pub in_use: usize,
+    pub peak_in_use: usize,
+    pub cached: usize,
+    /// Allocations served from the cache / from the driver.
+    pub hits: u64,
+    pub misses: u64,
+}
+
+struct State {
+    stats: PoolStats,
+    /// Cached blocks by size.
+    free: BTreeMap<usize, Vec<CudaSlice<u8>>>,
+}
+
+impl State {
+    fn trim(&mut self) {
+        self.free.clear();
+        self.stats.reserved -= self.stats.cached;
+        self.stats.cached = 0;
+    }
+}
+
+/// Device memory pool with a budget. Cheap to clone (same pool).
+#[derive(Clone)]
+pub struct MemPool {
+    device: Device,
+    state: Arc<Mutex<State>>,
+}
+
+impl MemPool {
+    /// A pool that never holds more than `budget` bytes of device memory.
+    pub fn new(device: &Device, budget: usize) -> Self {
+        Self {
+            device: device.clone(),
+            state: Arc::new(Mutex::new(State {
+                stats: PoolStats {
+                    budget,
+                    ..PoolStats::default()
+                },
+                free: BTreeMap::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A panic while holding the lock leaves the counters consistent (no partial updates
+        // across an await or a fallible call), so a poisoned lock is still usable.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        self.lock().stats
+    }
+
+    /// Returns every cached block to the driver.
+    pub fn trim(&self) {
+        self.lock().trim();
+    }
+
+    /// A buffer of `bytes` bytes for work on `stream`. Its contents are unspecified (see
+    /// [`DeviceBuf::zero`]).
+    pub fn alloc(&self, bytes: usize, stream: &Stream) -> Result<DeviceBuf> {
+        let class = size_class(bytes);
+        let mut st = self.lock();
+        let cached = st
+            .free
+            .range_mut(class..=reuse_limit(class))
+            .find_map(|(&size, v)| v.pop().map(|b| (size, b)));
+        let (size, block) = match cached {
+            Some((size, block)) => {
+                if st.free.get(&size).is_some_and(Vec::is_empty) {
+                    st.free.remove(&size);
+                }
+                st.stats.cached -= size;
+                st.stats.hits += 1;
+                (size, block)
+            }
+            None => {
+                if st.stats.reserved + class > st.stats.budget {
+                    st.trim();
+                }
+                if st.stats.reserved + class > st.stats.budget {
+                    return Err(CudaError::OutOfBudget {
+                        requested: class,
+                        in_use: st.stats.in_use,
+                        budget: st.stats.budget,
+                    });
+                }
+                // SAFETY: the block is uninitialized; `DeviceBuf` documents its contents as
+                // unspecified until written, and only plain-old-data types are ever copied out.
+                let block = unsafe { stream.inner.alloc::<u8>(class)? };
+                st.stats.reserved += class;
+                st.stats.misses += 1;
+                (class, block)
+            }
+        };
+        st.stats.in_use += size;
+        st.stats.peak_in_use = st.stats.peak_in_use.max(st.stats.in_use);
+        Ok(DeviceBuf {
+            block: Some(block),
+            bytes,
+            size,
+            pool: self.state.clone(),
+        })
+    }
+
+    /// A zeroed buffer of `len` elements of `T`.
+    pub fn alloc_zeros<T: Scalar>(&self, len: usize, stream: &Stream) -> Result<DeviceBuf> {
+        let mut b = self.alloc(len * std::mem::size_of::<T>(), stream)?;
+        b.zero(stream)?;
+        Ok(b)
+    }
+}
+
+/// Device memory from a [`MemPool`]; goes back to the pool's cache when dropped.
+pub struct DeviceBuf {
+    block: Option<CudaSlice<u8>>,
+    /// Bytes requested (the usable length).
+    bytes: usize,
+    /// Bytes of the block (its size class).
+    size: usize,
+    pool: Arc<Mutex<State>>,
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        if let Some(b) = self.block.take() {
+            let mut st = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            st.stats.in_use -= self.size;
+            st.stats.cached += self.size;
+            st.free.entry(self.size).or_default().push(b);
+        }
+    }
+}
+
+impl DeviceBuf {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Elements of `T` the buffer holds.
+    pub fn len_of<T: Scalar>(&self) -> usize {
+        self.bytes / std::mem::size_of::<T>()
+    }
+
+    fn block(&mut self) -> &mut CudaSlice<u8> {
+        self.block.as_mut().expect("block present until drop")
+    }
+
+    /// Checks that `len` elements of `T` fit in the buffer.
+    fn fits<T: Scalar>(&self, len: usize) -> Result<()> {
+        let need = len * std::mem::size_of::<T>();
+        if need > self.bytes {
+            return Err(CudaError::Size {
+                need,
+                have: self.bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Zeroes the whole buffer (asynchronous on `stream`).
+    pub fn zero(&mut self, stream: &Stream) -> Result<()> {
+        let n = self.bytes;
+        let mut v = self.block().slice_mut(..n);
+        stream.inner.memset_zeros(&mut v)?;
+        Ok(())
+    }
+
+    /// Copies `src` to the start of the buffer. From pageable memory the call returns once the
+    /// data has been staged; prefer [`Self::upload_pinned`] for overlap.
+    pub fn upload<T: Scalar>(&mut self, src: &[T], stream: &Stream) -> Result<()> {
+        self.fits::<T>(src.len())?;
+        let n = src.len();
+        // SAFETY: the block holds at least `n` elements of `T` (checked above), device
+        // allocations are 256-byte aligned, and `T` is plain old data.
+        let mut v = unsafe { self.block().transmute_mut::<T>(n) }.expect("size checked");
+        stream.inner.memcpy_htod(src, &mut v)?;
+        Ok(())
+    }
+
+    /// Asynchronous copy of all of `src` to the start of the buffer.
+    pub fn upload_pinned<T: Scalar>(&mut self, src: &PinnedBuf<T>, stream: &Stream) -> Result<()> {
+        let n = src.len();
+        self.fits::<T>(n)?;
+        // SAFETY: as in `upload`.
+        let mut v = unsafe { self.block().transmute_mut::<T>(n) }.expect("size checked");
+        stream.inner.memcpy_htod(&src.inner, &mut v)?;
+        Ok(())
+    }
+
+    /// Copies the start of the buffer into `dst` (all of it); waits for the copy.
+    pub fn download<T: Scalar>(&self, dst: &mut [T], stream: &Stream) -> Result<()> {
+        let n = dst.len();
+        self.fits::<T>(n)?;
+        let b = self.block.as_ref().expect("block present until drop");
+        // SAFETY: as in `upload`.
+        let v = unsafe { b.transmute::<T>(n) }.expect("size checked");
+        stream.inner.memcpy_dtoh(&v, dst)?;
+        stream.synchronize()
+    }
+
+    /// Asynchronous copy of the start of the buffer into all of `dst`; reading `dst` waits for it.
+    pub fn download_pinned<T: Scalar>(
+        &self,
+        dst: &mut PinnedBuf<T>,
+        stream: &Stream,
+    ) -> Result<()> {
+        let n = dst.len();
+        self.fits::<T>(n)?;
+        let b = self.block.as_ref().expect("block present until drop");
+        // SAFETY: as in `upload`.
+        let v = unsafe { b.transmute::<T>(n) }.expect("size checked");
+        stream.inner.memcpy_dtoh(&v, &mut dst.inner)?;
+        Ok(())
+    }
+
+    /// Copies `bytes` bytes from the start of `src` to the start of this buffer.
+    pub fn copy_from(&mut self, src: &DeviceBuf, bytes: usize, stream: &Stream) -> Result<()> {
+        self.fits::<u8>(bytes)?;
+        src.fits::<u8>(bytes)?;
+        let s = src
+            .block
+            .as_ref()
+            .expect("block present until drop")
+            .slice(..bytes);
+        let mut d = self.block().slice_mut(..bytes);
+        stream.inner.memcpy_dtod(&s, &mut d)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_classes() {
+        assert_eq!(size_class(0), 512);
+        assert_eq!(size_class(1), 512);
+        assert_eq!(size_class(513), 1024);
+        assert_eq!(size_class(1 << 20), 1 << 20);
+        assert_eq!(size_class((1 << 20) + 1), 2 << 20);
+        assert_eq!(size_class((5 << 20) + 7), 6 << 20);
+        assert_eq!(reuse_limit(512), 1024);
+        assert_eq!(reuse_limit(1 << 20), 1 << 20);
+        assert_eq!(reuse_limit(4 << 20), 8 << 20);
+    }
+}
