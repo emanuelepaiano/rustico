@@ -97,9 +97,10 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Planner di placement: dato `--vram-budget`, decide residenti, cache esperti, KV — `rustico_moe::plan`, `rustico inspect --vram-budget … --ctx …`; validato sulla VRAM misurata (pesi esatti, dinamico +10%) `docs/bench/2026-12-09-memory-plan.md`
 - [x] Arena unica per i pesi residenti in VRAM (prima ogni tensore era arrotondato a 2 MiB dal pool: ~0.5 GiB persi) e token embedding in RAM — `WeightArena`, `Backend::prepare_embedding`; cache esperti pianificata 1.86 → 2.29 GiB (gli esperti escono dalla VRAM con il MoE ibrido)
 - [ ] Esperti in RAM (mmap) + staging pinned; opzione `mlock`
-- [ ] Kernel CPU ottimizzati: matvec quantizzato AVX2 sui blocchi GGUF con prefetch software, thread pool pinnato; obiettivo ≥ 80% della banda RAM misurata in M0
-- [ ] Esperti in memoria anonima con hugepages (THP/hugetlbfs) copiati all'avvio; confronto con mmap 4 KB
-- [ ] Calibrazione n° thread CPU (core fisici che saturano la banda)
+- [x] Kernel CPU ottimizzati: matvec quantizzato AVX2 sui blocchi GGUF con prefetch software, thread pool pinnato — `rustico_cpu::kernels` (Q8_K, 7 tipi, AVX2 bit-identico allo scalare), `threads::ThreadPool`, `CpuExperts`; **obiettivo 80% non raggiunto: ~50% della banda (9–10 GB/s), limite di calcolo** come llama.cpp (`docs/bench/2026-12-10-cpu-experts.md`)
+- [ ] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda
+- [x] Esperti in memoria anonima con hugepages (THP/hugetlbfs) copiati all'avvio; confronto con mmap 4 KB — `HostBytes`/`HostOptions`; nessuna differenza misurabile (kernel limitato dal calcolo): default mmap
+- [x] Calibrazione n° thread CPU (core fisici che saturano la banda) — `calibrate_threads` (meno thread entro il 5% del migliore); misurato: 7–8 core fisici, hyperthread peggiorano
 - [ ] Decode: router su GPU → split esperti cached(GPU) / cold(CPU) in parallelo → merge
 - [ ] Cache esperti in VRAM: slab per layer, LFU con decadimento, upload asincrono su stream dedicato
 - [ ] Persistenza statistiche di frequenza esperti e warm-up all'avvio

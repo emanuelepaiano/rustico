@@ -1,0 +1,233 @@
+//! A pool of pinned worker threads for the hot path (APP.md §5.4): no global rayon, a job is a
+//! borrowed closure run by every thread at once, workers spin briefly before parking so a decode
+//! step wakes them in microseconds.
+
+use std::cell::UnsafeCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// A job: called once per thread with `(thread index, thread count)`.
+type Job = dyn Fn(usize, usize) + Sync;
+
+struct Shared {
+    /// Bumped by [`ThreadPool::run`] for every job; workers run a job when it changes.
+    generation: AtomicU64,
+    /// Workers still running the current job.
+    pending: AtomicUsize,
+    /// The current job, valid while `pending > 0`.
+    job: UnsafeCell<Option<*const Job>>,
+    stop: AtomicBool,
+    /// Per worker: parked (waiting for an unpark).
+    parked: Vec<AtomicBool>,
+    /// How long a worker spins after a job before parking.
+    spin: Duration,
+}
+
+// SAFETY: `job` is written only by `run` while no worker reads it (pending == 0, before the
+// generation bump publishes it with Release) and read by workers only between that bump and their
+// `pending` decrement; the pointee is `Sync`.
+unsafe impl Sync for Shared {}
+// SAFETY: as above; the raw pointer is only dereferenced under that protocol.
+unsafe impl Send for Shared {}
+
+pub struct ThreadPool {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    /// Serializes `run` (one job at a time).
+    busy: std::sync::Mutex<()>,
+    cpus: Vec<usize>,
+}
+
+impl ThreadPool {
+    /// `n` worker threads, pinned to `cpus` (worker `i` to `cpus[i]`) when given. The caller of
+    /// [`ThreadPool::run`] only waits (spinning), so no worker shares a core with it when the
+    /// workers sit on distinct physical cores. `n = 1` runs jobs on the caller.
+    pub fn new(n: usize, cpus: Option<&[usize]>) -> Self {
+        let n = n.max(1);
+        let shared = Arc::new(Shared {
+            generation: AtomicU64::new(0),
+            pending: AtomicUsize::new(0),
+            job: UnsafeCell::new(None),
+            stop: AtomicBool::new(false),
+            parked: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            spin: Duration::from_micros(200),
+        });
+        let cpus = cpus.map(<[usize]>::to_vec).unwrap_or_default();
+        let spawn = if n == 1 { 0 } else { n };
+        let workers = (0..spawn)
+            .map(|i| {
+                let sh = shared.clone();
+                let cpu = cpus.get(i).copied();
+                std::thread::Builder::new()
+                    .name(format!("rustico-cpu-{i}"))
+                    .spawn(move || {
+                        if let Some(c) = cpu {
+                            pin_to(c);
+                        }
+                        worker(&sh, i, n)
+                    })
+                    .expect("spawn worker thread")
+            })
+            .collect();
+        Self {
+            shared,
+            workers,
+            busy: std::sync::Mutex::new(()),
+            cpus,
+        }
+    }
+
+    /// Threads that run each job.
+    pub fn threads(&self) -> usize {
+        self.workers.len().max(1)
+    }
+
+    pub fn cpus(&self) -> &[usize] {
+        &self.cpus
+    }
+
+    /// Runs `f(i, n)` on every worker and returns when all are done.
+    pub fn run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
+        let n = self.threads();
+        if n == 1 {
+            f(0, 1);
+            return;
+        }
+        let _g = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: no worker is running a job (the previous `run` waited for pending == 0) and the
+        // lifetime is erased only for the duration of this call, which waits for every worker to
+        // finish with the pointer before returning.
+        unsafe {
+            let p = std::mem::transmute::<*const (dyn Fn(usize, usize) + Sync + '_), *const Job>(
+                f as *const _,
+            );
+            *self.shared.job.get() = Some(p);
+        }
+        self.shared.pending.store(n, Ordering::Relaxed);
+        self.shared.generation.fetch_add(1, Ordering::Release);
+        for (i, p) in self.shared.parked.iter().enumerate() {
+            if p.load(Ordering::Acquire) {
+                self.workers[i].thread().unpark();
+            }
+        }
+        while self.shared.pending.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn worker(sh: &Shared, i: usize, n: usize) {
+    let mut seen = 0u64;
+    loop {
+        let start = Instant::now();
+        let mut spins = 0u32;
+        let g = loop {
+            let g = sh.generation.load(Ordering::Acquire);
+            if g != seen || sh.stop.load(Ordering::Relaxed) {
+                break g;
+            }
+            spins = spins.wrapping_add(1);
+            if spins % 1024 == 0 && start.elapsed() > sh.spin {
+                sh.parked[i].store(true, Ordering::Release);
+                // Re-check after announcing: `run` unparks only threads marked parked.
+                if sh.generation.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Relaxed)
+                {
+                    std::thread::park_timeout(Duration::from_millis(50));
+                }
+                sh.parked[i].store(false, Ordering::Release);
+            } else {
+                std::hint::spin_loop();
+            }
+        };
+        if sh.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        seen = g;
+        // SAFETY: the generation changed, so `run` published a job and waits for this worker's
+        // `pending` decrement before invalidating it.
+        let job = unsafe { (*sh.job.get()).expect("published job") };
+        // SAFETY: as above, the closure outlives this call.
+        unsafe { (*job)(i, n) };
+        sh.pending.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        for w in &self.workers {
+            w.thread().unpark();
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+/// Pins the calling thread to logical CPU `cpu` (best effort).
+pub fn pin_to(cpu: usize) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `set` is a plain bitmask initialized by CPU_ZERO; sched_setaffinity reads
+    // size_of::<cpu_set_t>() bytes of it.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpu;
+}
+
+/// One logical CPU per physical core (the first sibling of each), in order.
+pub fn physical_cores() -> Vec<usize> {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for c in 0..n {
+        let p = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
+        let key = std::fs::read_to_string(p).unwrap_or_else(|_| c.to_string());
+        if seen.insert(key.trim().to_string()) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Splits `0..len` into `n` near-equal ranges; part `i`.
+pub fn part(len: usize, i: usize, n: usize) -> std::ops::Range<usize> {
+    (len * i / n)..(len * (i + 1) / n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_every_thread_once_per_job() {
+        let pool = ThreadPool::new(4, Some(&physical_cores()));
+        let hits: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+        for _ in 0..1000 {
+            pool.run(&|i, n| {
+                assert_eq!(n, 4);
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        // Let the workers park, then run again.
+        std::thread::sleep(Duration::from_millis(5));
+        pool.run(&|i, _| {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1001));
+    }
+
+    #[test]
+    fn parts_cover_the_range() {
+        let r: Vec<_> = (0..3).map(|i| part(10, i, 3)).collect();
+        assert_eq!(r, vec![0..3, 3..6, 6..10]);
+        assert!(!physical_cores().is_empty());
+        assert_eq!(ThreadPool::new(1, None).threads(), 1);
+    }
+}

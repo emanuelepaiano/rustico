@@ -67,6 +67,32 @@ impl HostBuffer {
         self.len == 0
     }
 
+    /// A buffer of `pages` holding a copy of `src` (the tail up to 2 MiB stays filled with 1s).
+    pub fn copy_of(src: &[u8], pages: Pages) -> std::io::Result<Self> {
+        let mut b = Self::new(src.len().max(1), pages)?;
+        b.as_mut_bytes()[..src.len()].copy_from_slice(src);
+        Ok(b)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: the mapping holds `len` initialized bytes and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
+        // SAFETY: as `as_bytes`, and `&mut self` makes the access exclusive.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    /// Locks the pages in RAM (`mlock`): they are never swapped out.
+    pub fn lock(&self) -> std::io::Result<()> {
+        // SAFETY: the range is this live mapping.
+        if unsafe { libc::mlock(self.ptr.cast(), self.len) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn as_u64(&self) -> &[u64] {
         // SAFETY: mapping is 2 MiB aligned, initialized, and lives as long as `self`.
         unsafe { std::slice::from_raw_parts(self.ptr.cast(), self.len / 8) }

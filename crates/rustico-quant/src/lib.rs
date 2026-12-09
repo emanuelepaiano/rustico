@@ -9,7 +9,7 @@
 // Index loops mirror the C code line by line, which keeps the port auditable against ggml.
 #![allow(clippy::needless_range_loop)]
 
-mod tables;
+pub mod tables;
 
 use rustico_gguf::GgmlType;
 use tables::*;

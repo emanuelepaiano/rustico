@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M4 — MoE offloading ibrido** (M3 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M4: kernel CPU AVX2 per gli esperti |
+| Prossima voce | M4: MoE ibrido (cache esperti VRAM + esperti mancati su CPU) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 108 test verdi (19 su GPU) + 20 golden sul modello reale (2 su GPU); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -37,6 +37,29 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M4: kernel CPU degli esperti, thread pool, hugepages, calibrazione
+- Fatto: `rustico_cpu::kernels`.
+  - Quantizzazione Q8_K delle attivazioni e prodotti scalari interi sui blocchi GGUF per i 7 tipi
+    degli esperti del modello (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M, Q4_K): riferimento
+    scalare (porting dei `_generic` di ggml) + AVX2 bit-identico (gather delle griglie, segni con
+    shuffle), scelta a runtime.
+  - `threads::ThreadPool`: worker pinnati su core fisici distinti, spin 200 µs poi park; il
+    chiamante attende.
+  - `kernels::experts::CpuExperts`: FFN degli esperti per coppie (esperto, token), righe divise tra
+    i thread in due fasi.
+  - `HostBytes` (mmap o copia con THP, `mlock` opzionale), `calibrate_threads`.
+  - CLI `rustico bench-experts` (thread, pagine, `--hot`, `--skip`).
+- File: `crates/rustico-cpu/src/{kernels/{mod,scalar,avx2,experts,tests}.rs,threads.rs,hwbench.rs}`,
+  `crates/rustico-quant/src/lib.rs` (tabelle pubbliche), `crates/rustico-cli/src/bench_experts.rs`,
+  `docs/bench/2026-12-10-cpu-experts.md`, THIRD_PARTY.
+- Test: 8 nuovi test (Q8_K = arrotondamento ggml, scalare vs dot f64 dei pesi dequantizzati < 1e-5,
+  AVX2 bit-identico su 140 casi, FFN parallela = seriale bit per bit con 1/3/8 thread, pool, store,
+  calibrazione).
+- Bench: decode con tutti gli esperti mancati 9–10 GB/s a 7–8 thread (~50% della banda RAM),
+  limitato dal calcolo come llama.cpp; hugepages e prefetch software senza effetto misurabile.
+  CPU a 83–96 °C.
+- Prossimo passo: MoE ibrido nel backend CUDA (cache esperti VRAM + esperti mancati su CPU).
 
 ### 2026-12-10 — M4: arena dei pesi residenti, token embedding in RAM
 - Fatto: `rustico_cuda::WeightArena` impacchetta i pesi residenti piccoli (< 16 MiB) in blocchi
@@ -901,6 +924,12 @@
   entra mai in VRAM: `Backend::Embedding` separato da `Matrix`, così ogni backend sceglie dove
   tenerlo; il CUDA dequantizza le righe sull'host (n righe da 2048 valori per batch).
 
+- **D-026 (2026-12-10)** — Esperti su CPU con attivazioni quantizzate Q8_K e prodotti interi come
+  llama.cpp (stessi risultati di ggml a meno dell'ordine delle somme float), non dequantizzazione in
+  f32: è l'unico modo di leggere i blocchi IQ alla velocità della RAM. Default: esperti letti dal
+  mmap (la copia con hugepages non dà guadagni misurabili e costerebbe 11.5 GB di RAM in più).
+  Thread pool proprio (APP.md §5.4) con worker pinnati e chiamante in attesa.
+
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
@@ -920,4 +949,6 @@
   ~10 lanci per blocco. Da chiudere in M4 con mmvq, workspace pre-allocati e CUDA graphs.
 - [ ] Il backend CUDA fa crescere la KV per raddoppio (fino a 2× il necessario): va pre-allocata a
   `ctx` secondo il piano.
+- [ ] Kernel CPU degli esperti al ~50% della banda RAM (limite di calcolo dei tipi IQ con AVX2);
+  leva: AVX-512 VNNI/VBMI (voce M4). IQ1_M (layer 0) ancora a 0.4 GB/s.
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.

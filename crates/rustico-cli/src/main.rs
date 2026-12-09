@@ -1,3 +1,4 @@
+mod bench_experts;
 mod inspect;
 mod load;
 mod perplexity;
@@ -43,6 +44,8 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         threads: usize,
     },
+    /// Bandwidth of the CPU expert kernels on the model's experts (decode, all cache misses).
+    BenchExperts(bench_experts::Args),
     /// Tokenize text with the model's tokenizer and print ids and pieces.
     Tokenize {
         #[arg(long)]
@@ -131,6 +134,7 @@ fn main() -> Result<()> {
             no_gpu,
             ..
         } => hw(ram_gib, xfer_mib, iters, no_gpu),
+        Cmd::BenchExperts(a) => bench_experts::run(&a),
         Cmd::Tokenize {
             model,
             special,

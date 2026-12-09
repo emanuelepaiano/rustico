@@ -2,6 +2,8 @@
 
 mod backend;
 pub mod hwbench;
+pub mod kernels;
 pub mod reference;
+pub mod threads;
 
 pub use backend::CpuBackend;
