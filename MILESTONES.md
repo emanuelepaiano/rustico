@@ -24,7 +24,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Creare workspace Cargo con i crate vuoti di APP.md §4.1 (`cargo fmt`, `clippy -D warnings`, `test` verdi)
 - [x] Script CI locale (`scripts/check.sh`, opzione `--cpu`)
 - [x] Modello di riferimento presente in locale: GSQ-RCO-IQ3_XXS (2 split, MTP incluso) — D-013
-- [ ] Scaricare un MoE piccolo per i test (e, opzionale, UD-Q4_K_M come quant di qualità)
+- [ ] Scaricare un MoE piccolo per i test (e, opzionale, UD-Q4_K_M come quant di qualità) — UD-Q4_K_M e UD-Q8_K_XL scaricati (2026-12-09); manca il MoE piccolo
 - [x] Verificare spazio e tipo di disco: modelli su `/mnt/data` (`nvme1n1`, 234 GB, 187 liberi); root su Micron 3400 NVMe
 - [x] Compilare llama.cpp (versione con supporto `qwen4exp`) con CUDA come **riferimento** (golden output + benchmark) — `llama.cpp/build-cuda` @ 5c28615b8
 - [x] Dump completo dei metadata e dell'elenco tensori del modello target → `docs/model-qwen4-35b-a3b.md` (quant locale GSQ-RCO-IQ3_XXS)

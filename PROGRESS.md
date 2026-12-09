@@ -4,8 +4,8 @@
 
 | Campo | Valore |
 |-------|--------|
-| Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | decisione D-013 (quant di riferimento), poi M3: trait `Backend` + CPU |
+| Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
+| Prossima voce | M3: trait `Backend` + implementazione CPU (refactor di M2) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 83 test verdi + 17 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
+| M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,15 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — D-013 confermata, M2 chiusa
+- L'utente ha confermato GSQ-RCO-IQ3_XXS come quant di riferimento dopo la misura di qualità;
+  APP.md §3.3 riporta le misure (PPL +1.85%, KL 0.152 contro UD-Q8_K_XL). Tutte le voci di M2 sono
+  spuntate; criteri di uscita (APP.md §10 aggiornato, D-017) rispettati in modalità CPU: golden per
+  blocco, harness dei logit (top-1 94.1% contro 94.7% di llama.cpp CUDA), perplexity −0.34%.
+- Restano aperte voci di M0 non bloccanti (licenza, MoE piccolo per i test, `docs/arch-qwen4.md`,
+  misure hardware RAM/PCIe/BIOS, accessi Engram).
+- Prossimo passo: M3 — trait `Backend` + implementazione CPU che lo soddisfa (refactor di M2).
 
 ### 2026-12-09 — M2: qualità dei quant
 - Modelli scaricati dall'utente in `/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b/{Q4,Q8}`:
@@ -602,7 +611,8 @@
   **Misura di qualità (2026-12-09, `docs/bench/2026-12-09-quant-quality.md`)**: contro UD-Q8_K_XL,
   GSQ-RCO-IQ3_XXS ha PPL +1.85% e KL media 0.152 (top-1 uguale 85%); UD-Q4_K_M +0.31% e 0.048
   (91%). Il costo di qualità di IQ3_XXS è reale ma moderato, a fronte di un tetto di velocità ~2×.
-  In attesa della decisione dell'utente.
+  **Confermata definitivamente dall'utente dopo la misura (2026-12-09)**: GSQ-RCO-IQ3_XXS resta il
+  quant di riferimento, UD-Q4_K_M il quant di qualità; APP.md §3.3 aggiornato con le misure.
 - **D-010 (2026-12-09)** — Misure hardware: la banda RAM effettiva (~19 GB/s, DIMM asimmetriche) rende
   O9 dipendente da MTP o da un upgrade a 2 moduli uguali. O9 resta l'obiettivo; il minimo senza
   speculative scende a ~28 tok/s finché la RAM resta questa. D-002 confermata (PCIe 6.3 GB/s ≪ RAM).

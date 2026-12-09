@@ -95,8 +95,11 @@ layer, resto BF16/Q8_0/Q4_K–Q6_K, MTP incluso come `blk.40`) + split 2 con la 
 (20.27 GiB). Dump in `docs/model-qwen4-35b-a3b.md`. Motivo (rivalutato con l'header reale di
 UD-Q4_K_M e l'hit rate misurato, `docs/budget-decode.md` §6): tetto teorico @64k 68–83 tok/s per
 GSQ-RCO contro 35–42 per UD-Q4_K_M (esperti 630 MB/token a ~5 bpw, pesi VRAM 2.56 GB, meno cache).
-UD-Q4_K_M resta il quant "di qualità" con target relativo (≥ +25% su llama.cpp). La qualità di
-GSQ-RCO (esperti ~3 bpw) va misurata in M2 (KL/perplexity vs UD-Q4_K_M e Q8_0).
+UD-Q4_K_M resta il quant "di qualità" con target relativo (≥ +25% su llama.cpp). Qualità misurata
+in M2 contro UD-Q8_K_XL (wikitext-2, 25 500 token, `docs/bench/2026-12-09-quant-quality.md`):
+GSQ-RCO-IQ3_XXS PPL +1.85%, KL media 0.152, top-1 uguale 85%; UD-Q4_K_M +0.31%, 0.048, 91%.
+Costo di qualità accettato per il tetto di velocità ~2× (D-013 confermata dopo la misura). Nel file
+UD-Q4_K_M la tabella Engram è IQ4_NL (10.7 GiB).
 Il testo sotto sui quant unsloth è la stima originale, mantenuta per confronto. Sulla macchina di riferimento (~32 GB di RAM libera)
 **nessuno dei due sta tutto in RAM**: la tabella Engram va lasciata su disco (mmap) con una
 cache LRU in RAM.
