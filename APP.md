@@ -15,7 +15,7 @@
 | O3 | Backend CUDA ottimizzato, architettura pronta per altri backend (ROCm/HIP, Vulkan, Metal) | Trait `Backend` senza tipi CUDA nelle API pubbliche |
 | O4 | Cache in RAM e su disco: prefix/KV cache + n-gram cache; speculative decoding n-gram e MTP | Speedup misurabile in decode su prompt ripetitivi / codice |
 | O5 | Contesto lungo su hardware limitato: **64k** sulla GPU da 6 GB (oltre solo con KV in RAM, opzionale) | 64k token su GPU 6 GB senza OOM con cache esperti ≥ 2.5 GB |
-| O9 | **Decode ≥ 40 tok/s @ 64k** su UD-Q4_K_M (UD-Q4_K_S come fallback) sulla macchina di riferimento | `rustico bench` batch 1: ≥ 40 tok/s con MTP, ≥ 35 tok/s senza speculative |
+| O9 | **Decode ≥ 40 tok/s @ 64k** sul quant di riferimento **GSQ-RCO-IQ3_XXS** (D-013) sulla macchina di riferimento | `rustico bench` batch 1, profilo Performance: ≥ 40 tok/s con MTP, ≥ 35 tok/s senza speculative (baseline llama.cpp: 30.1) |
 | O6 | Dashboard web: decode tok/s, prefill tok/s, memoria, cache hit, playground | Pagina servita dal binario stesso, aggiornamento live |
 | O7 | Routing verso altri motori (llama.cpp, vLLM, Ollama, API OpenAI-compatibili) | Richieste instradate per nome modello/regole, con fallback |
 | O8 | Dockerfile | Immagine multi-stage CUDA, `docker run --gpus all` funzionante |
@@ -33,9 +33,9 @@
 | Risorsa | Valore |
 |---------|--------|
 | GPU | NVIDIA GeForce RTX 3060 Laptop, **6 GB** VRAM, Ampere sm_86, driver 595.x |
-| RAM | ~38 GB **DDR4 dual channel, 2933 MT/s configurati** (moduli da 3200): ~47 GB/s teorici, ~30–35 GB/s effettivi stimati (da misurare in M0) |
+| RAM | ~38 GB DDR4 2933 MT/s (moduli da 3200, probabilmente asimmetrici): ~47 GB/s teorici, **~19 GB/s misurati** in lettura, **~14.6 GB/s effettivi** sugli esperti in llama.cpp (`docs/bench/hw.md`, `docs/budget-decode.md`) |
 | CPU | 16 thread (AVX2 garantito; AVX-512 da rilevare a runtime) |
-| Bus | PCIe laptop (stima 8–16 GB/s effettivi host→device, da misurare in M0) |
+| Bus | PCIe laptop: **6.3–6.8 GB/s** H2D pinned misurati |
 
 Tutte le scelte di design devono funzionare **su questa macchina**. Configurazioni più
 grandi (24 GB VRAM, 128 GB RAM) sono un caso facile dello stesso design.
@@ -90,12 +90,20 @@ la tabella serve per dimensionare il design.
 Dimensioni dei quant unsloth (file principale, include Engram; MTP separato):
 UD-IQ2_M 26.6 GB · UD-Q3_K_XL 30.9 GB · UD-IQ4_XS 32 GB · **UD-Q4_K_S 34.2 GB** · **UD-Q4_K_M 35.2 GB** · Q8_0 60 GB.
 
-Quant di riferimento: **UD-Q4_K_M** (qualità); **UD-Q4_K_S** come fallback (esperti ~3–5% più
-leggeri → ~3–5% di decode in più). Sulla macchina di riferimento (~32 GB di RAM libera)
+Quant di riferimento (D-013): **GSQ-RCO-IQ3_XXS** — split 1 da 14.47 GiB (esperti IQ1_M…IQ3_S per
+layer, resto BF16/Q8_0/Q4_K–Q6_K, MTP incluso come `blk.40`) + split 2 con la tabella Engram Q8_0
+(20.27 GiB). Dump in `docs/model-qwen4-35b-a3b.md`. Motivo: con la banda RAM reale UD-Q4_K_M
+(esperti ~1.6× più pesanti) resterebbe a ~25–29 tok/s @ 64k (`docs/budget-decode.md`). UD-Q4_K_M
+resta supportato come quant "di qualità" senza target di velocità.
+Il testo sotto sui quant unsloth è la stima originale, mantenuta per confronto. Sulla macchina di riferimento (~32 GB di RAM libera)
 **nessuno dei due sta tutto in RAM**: la tabella Engram va lasciata su disco (mmap) con una
 cache LRU in RAM.
 
-Stime per UD-Q4_K_M a **64k di contesto** (da verificare con `rustico inspect` in M0):
+Budget reale per GSQ-RCO-IQ3_XXS a **64k** (da `rustico inspect`, vedi `docs/budget-decode.md`):
+esperti routed 11.3 GiB (+0.45 MTP) in RAM; Engram 20.3 GiB su disco; `token_embd` BF16 0.95 GiB in
+RAM; pesi in VRAM ~1.9 GB; KV q8_0 ~0.65 GB; **cache esperti ~2.3 GB** (~20% dei byte degli esperti).
+
+Stima originale per UD-Q4_K_M a 64k (superata):
 
 | Componente | Dove | Stima |
 |------------|------|-------|
@@ -235,8 +243,8 @@ e la soglia CPU-vs-upload resta un parametro auto-calibrato.
 - CUDA graphs per il decode quando la forma è stabile.
 
 ### 5.5 Leve per l'obiettivo 40 tok/s su DDR4 (in ordine di impatto)
-Con DDR4-2933 la parte CPU vale ~55–65% del tempo per token: ogni punto di efficienza della
-banda RAM si traduce quasi direttamente in tok/s.
+Misurato su llama.cpp: la parte CPU vale **~79%** del tempo per token: ogni punto di efficienza
+della banda RAM si traduce quasi direttamente in tok/s.
 1. **Kernel CPU ≥ 80% della banda RAM misurata** (llama.cpp tipicamente 65–75%): matvec Q4_K/Q6_K
    AVX2 con prefetch software, tiling per esperto, riduzione senza false sharing.
 2. **Esperti in memoria anonima con hugepages** (THP `MADV_HUGEPAGE` o hugetlbfs), copiati dal
@@ -361,8 +369,8 @@ iniettata al layer 2. È consultata solo per lookup → non serve in VRAM.
 ## 9. Configurazione e CLI
 
 ```
-rustico serve  --model Qwen4-35B-A3B-UD-Q4_K_M.gguf --mtp mtp-Qwen4-35B-A3B-Q6_K.gguf --ctx 65536 \
-               --vram-budget 5.5G --expert-cache 2.8G --cache-type-k q8_0 --cache-type-v q8_0 \
+rustico serve  --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --ctx 65536 \
+               --vram-budget 5.5G --expert-cache 2.3G --cache-type-k q8_0 --cache-type-v q8_0 \
                --engram-ram-cache 4G --cpu-threads auto \
                --spec ngram,mtp --draft-max 8 --kv-disk-cache ~/.cache/rustico/kv \
                --router router.toml --host 0.0.0.0 --port 8080
@@ -388,36 +396,38 @@ rustico perplexity --model … --file wiki.test.raw
 
 ### Modello di stima del decode (batch 1)
 
-```
-t_token ≈ (W_gpu + KV_letta) / BW_vram  +  (1 − hit) · W_esperti / BW_ram  +  N_layer · t_sync
-```
-- `W_esperti` ≈ 8 × 40 × 1.9 MB ≈ **600 MB/token** (Q4); `W_gpu` ≈ 1.3–1.7 GB/token.
-- `KV_letta` ≈ 2048 token × 10 layer (sparse) + chiavi indexer → ~40–60 MB a 64k.
-- `BW_vram` ≈ 270 GB/s effettivi; `BW_ram` ≈ **30–35 GB/s** effettivi (DDR4-2933 dual channel,
-  ~47 GB/s teorici) — da misurare in M0.
-- `hit` = hit rate cache esperti VRAM (stima 30–40% con ~3 GB di cache a 64k).
-- Il decode è dominato dalla parte CPU (55–65% del tempo): le leve sono quelle di §5.5.
+Calibrato su llama.cpp (errore 0.1% su una misura indipendente); dettagli in `docs/budget-decode.md`.
 
-Budget per token a 64k (UD-Q4_K_M, DDR4-2933):
+```
+t_token ≈ G + ctx(d) + sync + (1 − hit) · W_esperti / BW_cpu
+```
+- `W_esperti` = **378 MB/token** (GSQ-RCO-IQ3_XXS, layer 0–39); UD-Q4_K_M ~610 MB.
+- `G` ≈ 6.1 ms: 1.9 GB di pesi in VRAM a 314 GB/s.
+- `ctx(64k)`: 4.5 ms in llama.cpp; obiettivo ~1 ms con sparse attention vera (~60 MB letti).
+- `BW_cpu`: 14.6 GB/s in llama.cpp; obiettivo 15–17 GB/s (≥ 80% dei 19 GB/s misurati).
+- `hit`: hit rate della cache esperti in VRAM (~2.3 GB a 64k), stima 25–35% — **da misurare**.
+
+Budget per token a 64k (GSQ-RCO-IQ3_XXS, hit 30%, BW_cpu 16 GB/s):
 
 | Parte | Stima |
 |-------|-------|
-| GPU: pesi fissi + KV sparse | ~6–7 ms |
-| CPU: esperti non in cache (~360–420 MB) | ~11–14 ms |
-| Sync GPU↔CPU (40 layer) | ~1.2–2 ms |
+| GPU: pesi fissi | ~6.1 ms |
+| GPU: KV sparse + indexer | ~1 ms |
+| CPU: esperti non in cache (~265 MB) | ~16.5 ms |
+| Sync GPU↔CPU (40 layer) | ~1.2 ms |
 | Lookup Engram | nascosti dal prefetch |
-| **Totale** | **~19–23 ms → 43–52 tok/s di tetto** |
+| **Totale** | **~24.8 ms → ~40 tok/s (forchetta 37–44)** |
 
-### Target di prestazione (RTX 3060 Laptop 6 GB, UD-Q4_K_M, DDR4-2933, batch 1)
+### Target di prestazione (RTX 3060 Laptop 6 GB, GSQ-RCO-IQ3_XXS, DDR4-2933, batch 1, profilo Performance)
 | Metrica | Minimo | Obiettivo |
 |---------|--------|-----------|
 | Decode @ 64k, senza speculative | ≥ 35 tok/s | ≥ 40 tok/s |
 | **Decode @ 64k, con MTP** | **≥ 40 tok/s** | ≥ 48 tok/s |
 | Decode @ 4k | ≥ decode @ 64k | +5% |
-| Baseline llama.cpp `--n-cpu-moe` @ 64k (riferimento, stima) | 20–28 tok/s | — |
-| Prefill | ≥ llama.cpp equivalente | +20% |
+| Baseline llama.cpp @ 64k (misurata, miglior config `-ncmoe 34`) | 30.1 tok/s | — |
+| Prefill | ≥ llama.cpp equivalente (~430 tok/s @ 64k) | +20% |
 | Speculative (codice, n-gram+MTP) | +15% decode | +35% (fino a +50% su testo molto ripetitivo) |
-| UD-Q4_K_S vs UD-Q4_K_M | — | +3–5% decode |
+| UD-Q4_K_M (quant di qualità) | ≥ llama.cpp stesso quant | stima 25–29 tok/s senza speculative |
 
 Lo speculative rende meno che sui modelli densi: verificare k token attiva quasi k insiemi di
 esperti diversi (256 esperti, poca sovrapposizione), quindi la parte CPU cresce quasi linearmente.
@@ -463,11 +473,11 @@ Metal fuori scope Linux.
 | Rischio | Impatto | Mitigazione |
 |---------|---------|-------------|
 | Componenti nuovi poco documentati (Engram, hyper-connections, indexer sparse attention) | Alto | Porting fedele dall'implementazione di riferimento (transformers / llama.cpp `qwen4exp`), golden test per blocco |
-| UD-Q4_K_M (35.2 GB) supera la RAM libera | Alto | Engram su disco con cache RAM; in alternativa UD-IQ4_XS / UD-Q3_K_XL |
+| Modello (14.5 GiB + Engram 20.3 GiB) supera la RAM libera | Alto | Engram su disco con cache RAM |
 | Latenza NVMe sui lookup Engram | Medio | Prefetch appena il token è noto, cache RAM, letture parallele |
 | Kernel quantizzati lenti rispetto a ggml | Alto | Porting dei kernel ggml come baseline, poi ottimizzazione |
 | Rollback stati ricorrenti in speculative | Medio | Salvataggio stati intermedi nel kernel verify |
 | PCIe laptop lento | Medio | Calcolo esperti cold su CPU, cache LFU persistente |
-| 40 tok/s non raggiunti su DDR4 senza speculative | Medio | Leve §5.5, MTP di default, UD-Q4_K_S come fallback; misurare BW RAM reale in M0 |
-| Throttling termico del laptop | Medio | Thread CPU limitati ai core che saturano la banda; bench lunghi (≥ 2 min) per misure stabili |
+| 40 tok/s non raggiunti su DDR4 | Medio | Leve §5.5, MTP di default; hit rate cache esperti da misurare (incertezza principale); stima 37–44 senza speculative |
+| Throttling termico del laptop | **Alto** (misurato fino a −55% sul decode) | Profilo Performance; bench con `scripts/bench-llamacpp.sh` (pause, alternanza A/B); thread limitati ai core che saturano la banda |
 | Scope creep (router, dashboard) | Medio | Arrivano dopo motore corretto e veloce |

@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M0: ricalcolo budget APP.md §10; M1: file split + `ModelConfig` |
+| Prossima voce | M0: distribuzione accessi esperti (hit rate cache); M1: file split + `ModelConfig` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 14 unit test verdi (`rustico-gguf` 12, `rustico-cli` 2); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -37,6 +37,17 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M0: ricalcolo del budget di decode
+- Fatto: `docs/budget-decode.md`. Modello `t = G + E·W_cpu + ctx` calibrato su llama.cpp: banda
+  effettiva esperti su CPU **14.6 GB/s** (non 30–35 come in APP.md §10), esperti CPU = 79% del token,
+  costo contesto 64k in llama.cpp 4.5 ms. Verifica: predetti 33.26 ms per `-ncmoe 34 @64k`,
+  misurati 33.22.
+- Proiezione rustico @64k senza speculative: **IQ3_XXS 37–44 tok/s** (llama.cpp 30.1);
+  **UD-Q4_K_M 25–29 tok/s** → O9 non raggiungibile su UD-Q4_K_M con questa RAM.
+- Decisione: D-013 accettata (quant di riferimento GSQ-RCO-IQ3_XXS, O9 invariato); APP.md aggiornato.
+- Prossimo passo: misura della distribuzione degli accessi agli esperti (determina l'hit rate,
+  incertezza principale).
 
 ### 2026-12-09 — M0: baseline llama.cpp con protocollo termico
 - Fatto: `scripts/bench-llamacpp.sh` (pause di 180 s, configurazioni alternate, temperatura annotata,
@@ -180,6 +191,11 @@
   Engram = `ple` in GGUF, tabella in split separato e in Q8_0 (~20 GiB, non 10–12); MTP nel file
   principale come ultimo blocco; layer di attention da `attention.recurrent_layers`; layer di
   iniezione Engram indicizzato 0-based (`ple.layers = [1]`).
+- **D-013 (2026-12-09, accettata dall'utente)** — Quant di riferimento **GSQ-RCO-IQ3_XXS** (quello
+  in locale) al posto di UD-Q4_K_M; O9 resta **≥ 40 tok/s @ 64k** (con MTP; ≥ 35 senza speculative).
+  Motivo: con BW esperti effettiva ~15 GB/s, UD-Q4_K_M si fermerebbe a ~25–29 tok/s; GSQ-RCO stima
+  37–44 senza speculative (`docs/budget-decode.md`). UD-Q4_K_M resta supportato come quant di qualità.
+  Aggiornati APP.md §1 (O9), §2, §3.3, §5.5, §9, §10, §13 e MILESTONES (M0, M4).
 - **D-010 (2026-12-09)** — Misure hardware: la banda RAM effettiva (~19 GB/s, DIMM asimmetriche) rende
   O9 dipendente da MTP o da un upgrade a 2 moduli uguali. O9 resta l'obiettivo; il minimo senza
   speculative scende a ~28 tok/s finché la RAM resta questa. D-002 confermata (PCIe 6.3 GB/s ≪ RAM).

@@ -23,11 +23,12 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Scegliere la licenza (provvisorio nel Cargo.toml: `MIT OR Apache-2.0`) e aggiungere i file LICENSE
 - [x] Creare workspace Cargo con i crate vuoti di APP.md §4.1 (`cargo fmt`, `clippy -D warnings`, `test` verdi)
 - [x] Script CI locale (`scripts/check.sh`, opzione `--cpu`)
-- [ ] Scaricare `unsloth/Qwen4-35B-A3B-GGUF` UD-Q4_K_M (35.2 GB), UD-Q4_K_S (34.2 GB, fallback) + file `mtp-*` Q6_K + un MoE piccolo per i test
+- [x] Modello di riferimento presente in locale: GSQ-RCO-IQ3_XXS (2 split, MTP incluso) — D-013
+- [ ] Scaricare un MoE piccolo per i test (e, opzionale, UD-Q4_K_M come quant di qualità)
 - [x] Verificare spazio e tipo di disco: modelli su `/mnt/data` (`nvme1n1`, 234 GB, 187 liberi); root su Micron 3400 NVMe
 - [x] Compilare llama.cpp (versione con supporto `qwen4exp`) con CUDA come **riferimento** (golden output + benchmark) — `llama.cpp/build-cuda` @ 5c28615b8
 - [x] Dump completo dei metadata e dell'elenco tensori del modello target → `docs/model-qwen4-35b-a3b.md` (quant locale GSQ-RCO-IQ3_XXS)
-- [ ] Ripetere il dump su UD-Q4_K_M quando scaricato (tipo della tabella Engram, dimensioni reali)
+- [ ] (Opzionale) Ripetere il dump su UD-Q4_K_M se scaricato
 - [ ] Studiare l'implementazione di riferimento (transformers `qwen4_moe`, llama.cpp `qwen4exp`) e documentare in `docs/arch-qwen4.md`: Engram (hashing, head, conv, gating), hyper-connections (4 rami, low-rank 256), indexer + sparse attention, mRoPE interleaved parziale, output gate, MTP multi-step
 - [x] Verificare APP.md §3 contro i metadata GGUF (nomi tensori, tipi quant per tensore, dove sta Engram, MTP nel file principale o separato) — vedi tabella "Scoperte" in `docs/model-qwen4-35b-a3b.md`
 - [ ] Misurare distribuzione accessi Engram e esperti su un corpus (con llama.cpp o con il riferimento CPU in M2)
@@ -35,8 +36,8 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Confermare configurazione RAM asimmetrica (`dmidecode` Size/Locator)
 - [ ] Indagare PCIe a 6.3 GB/s: test con IOMMU passthrough (`iommu=pt`) e profilo energetico Performance
 - [ ] Verificare se il BIOS permette di portare la RAM a 3200 MT/s (moduli da 3200, configurati a 2933): +9% banda
-- [~] Baseline llama.cpp: `llama-bench` con `--n-cpu-moe` / `-ot exps=CPU` a ctx 4k, 32k, 64k, con e senza MTP → `docs/bench/baseline-llamacpp.md` (fatta su IQ3_XXS senza MTP con protocollo termico: 30.1 tok/s @ 64k; mancano UD-Q4_K_M e MTP)
-- [ ] Ricalcolare il budget per token di APP.md §10 con le misure reali e confermare/correggere il target O9 (40 tok/s @ 64k)
+- [~] Baseline llama.cpp: `llama-bench` con `--n-cpu-moe` / `-ot exps=CPU` a ctx 4k, 32k, 64k, con e senza MTP → `docs/bench/baseline-llamacpp.md` (GSQ-RCO-IQ3_XXS, protocollo termico: 30.1 tok/s @ 64k senza MTP; manca la misura con MTP)
+- [x] Ricalcolare il budget per token di APP.md §10 con le misure reali e confermare/correggere il target O9 (40 tok/s @ 64k) — `docs/budget-decode.md`; O9 confermato sul quant GSQ-RCO-IQ3_XXS (D-013)
 - [x] ADR-001: scelte di stack (cudarc + kernel .cu, niente candle/burn come dipendenza core)
 
 **Uscita:** workspace compila, documento modello e baseline llama.cpp presenti.
@@ -99,10 +100,10 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Auto-calibrazione soglie (CPU vs upload, `prefill_gpu_min_tokens`) all'avvio o via `bench`
 - [ ] Prefetch esperti layer successivo (sperimentale, dietro flag)
 - [ ] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer
-- [ ] Engram su disco: tabella letta via mmap/`pread` dal GGUF, cache LRU in RAM con budget, prefetch appena il token è campionato (necessario: UD-Q4_K_M non sta in RAM)
+- [ ] Engram su disco: tabella letta via mmap/`pread` dal GGUF, cache LRU in RAM con budget, prefetch appena il token è campionato (necessario: modello + Engram 34.8 GiB non stanno in RAM)
 - [ ] `rustico bench` (pp/tg, JSON + markdown) e confronto con baseline M0
 
-**Uscita:** Qwen4-35B-A3B UD-Q4_K_M gira in ≤ 6 GB VRAM a 64k; golden test ok; decode ≥ 35 tok/s @ 64k senza speculative (≥ baseline llama.cpp).
+**Uscita:** Qwen4-35B-A3B GSQ-RCO-IQ3_XXS gira in ≤ 6 GB VRAM a 64k; golden test ok; decode ≥ 35 tok/s @ 64k senza speculative (baseline llama.cpp 30.1, profilo Performance).
 
 ## M5 — Engine, API e contesti lunghi
 - [ ] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
