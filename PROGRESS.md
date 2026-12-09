@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: harness golden (top-1 e KL su più prompt) |
+| Prossima voce | M2: perplexity su wikitext-2 (subset) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 79 test verdi + 15 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 79 test verdi + 16 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; mancano harness golden, perplexity |
+| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); mancano, perplexity |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,24 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: harness golden dei logit
+- Fatto: corpus `tests/golden/logits/prompts` (7 prompt, 491 token: italiano, inglese, Rust, chat
+  con ragionamento, numeri, più lingue/script, confini `<|endoftext|>`), con README.
+  `tools/logit-dump` (C++ su libllama): logit di ogni token in formato RXL1, modo `cpu` (KV f32,
+  niente flash attention) e `cuda` (esperti in RAM); `dump-golden.sh` li scrive in
+  `~/.cache/rustico/golden/{cpu,cuda}` (930 MB, 40 s).
+  Test `crates/rustico-cpu/tests/golden_logits.rs`: verifica che il nostro tokenizer dia gli stessi
+  token, esegue il riferimento su ogni prompt (in parallelo), confronta top-1 e KL con llama.cpp CPU
+  e riporta CUDA contro CPU come termine di paragone; elenca ogni top-1 diverso con il margine di
+  llama.cpp e il comportamento di CUDA; salva i nostri logit in `~/.cache/rustico/golden/ref/`
+  (golden per i backend di M3).
+- `act_dump`: logit e tensori di tutti i token fino a 256 token (prima 64).
+- Risultati (`docs/bench/2026-12-09-golden-logits.md`): riferimento top-1 94.1%, KL media 0.027;
+  llama.cpp CUDA contro CPU 94.7%, KL 0.019. Differenze quasi tutte su quasi-pareggi e correlate con
+  quelle di CUDA; l'unico caso isolato (01-it-prosa pos 57) analizzato: layer per layer corretto,
+  instabilità del modello. Soglie: D-017 aggiornata (criteri relativi a CUDA). Test verde.
+- Prossimo passo: M2 — perplexity su wikitext-2 (subset) contro llama.cpp.
 
 ### 2026-12-09 — M2: `rustico run` su CPU
 - Fatto: nuovo comando `rustico run` (`crates/rustico-cli/src/run.rs`): carica modello e split,
@@ -559,27 +577,30 @@
   `rustico_cpu::reference::model` accanto ai blocchi; `rustico-cpu` dipende quindi da `rustico-model`
   (che dipende solo da `rustico-gguf`: nessun ciclo). Il grafo di produzione sopra il trait `Backend`
   resta in `rustico-model` come da APP.md; il riferimento ne sarà il golden.
-- **D-017 (2026-12-09, proposta)** — Soglia KL di APP.md §10 ("media < 0.01, da tarare in M2"). Sul
-  prompt di 12 token il riferimento f32 esatto ha top-1 identico a llama.cpp su 12/12, ma KL media
-  0.015 (max 0.053). Ogni layer preso da solo è corretto (coseno ≥ 0.9995 in f32 esatto; ≥ 0.99999
-  emulando l'arrotondamento delle attivazioni di ggml, 16/40 layer entro 1e-6): la distanza finale
-  viene dall'amplificazione lungo 40 layer di differenze minime (scalini di quantizzazione delle
-  attivazioni che cambiano per l'ordine delle somme). Emulare l'arrotondamento non avvicina i logit
-  (KL media 0.024). Proposta: tarare la soglia sull'harness golden e sulla perplexity (molti più
-  token), confrontando anche llama.cpp con se stesso (CPU vs CUDA) per avere la variabilità
-  naturale fra due implementazioni corrette; fino ad allora il test chiede top-1 identico e KL media
-  < 0.05. APP.md non è stato modificato.
+- **D-017 (2026-12-09, aggiornata con l'harness golden)** — Le soglie assolute di APP.md §10
+  (top-1 identico ≥ 99%, KL media < 0.01) **non sono raggiungibili su questo modello nemmeno da
+  llama.cpp contro se stesso**: sul corpus golden (491 token) llama.cpp CUDA contro llama.cpp CPU ha
+  top-1 94.7% e KL media 0.019 (`docs/bench/2026-12-09-golden-logits.md`). Il modello IQ3_XXS con
+  ricorrenze DeltaNet amplifica differenze di arrotondamento minime (i blocchi presi da soli
+  coincidono con llama.cpp a ~1e-7 con l'arrotondamento di ggml emulato). Criterio adottato
+  nell'harness (proposta: confermare e riportare in APP.md §10 alla prossima revisione; APP.md non
+  è stato modificato): rispetto a llama.cpp CPU, il riferimento deve avere top-1 ≥ quello di
+  llama.cpp CUDA − 2 punti (e comunque ≥ 90%), KL media ≤ 2× quella di llama.cpp CUDA, entrambe
+  misurate sullo stesso corpus. Oggi: 94.1% (CUDA 94.7%), KL 0.027 (1.43× CUDA). La correttezza
+  fine resta garantita dai golden per blocco. Il criterio di perplexity (±1%) va verificato nella
+  voce perplexity.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
 - [x] MTP: nel quant locale è integrato (`blk.40`, `nextn_predict_layers = 1`). Da ricontrollare su UD-Q4_K_M e sui file `mtp-*`.
 - [ ] Quale tipo quant usa la tabella Engram nel file UD-Q4_K_M (nel quant locale: Q8_0, 20.27 GiB, riga 136 B).
-- [ ] Dettagli hashing Engram: `ple.layer_multipliers`, `head_offsets`, `head_vocab_sizes` → leggere `src/models/qwen4exp.cpp` in llama.cpp.
+- [x] Dettagli hashing Engram: `ple.layer_multipliers`, `head_offsets`, `head_vocab_sizes` → portati in `reference::engram` da `qwen4exp.cpp`, verificati con i golden.
 - [x] RAM: DDR4 2933 MT/s (moduli 3200), 2 moduli **probabilmente asimmetrici** (banda misurata ~19 GB/s). Confermare taglie con dmidecode; valutare 2 moduli uguali (es. 2×32 GB).
 - [ ] PCIe a 6.3 GB/s invece di ~24: verificare IOMMU (`iommu=pt`) e profilo energetico.
 - [x] Disco: Micron 3400 NVMe 1 TB, 771 GB liberi.
 - [ ] Misurare banda PCIe reale del laptop (determina le soglie CPU vs upload).
 - [x] CUDA Toolkit 13.2 compatibile con il driver 595.x (installato). Compatibilità con `cudarc` da verificare quando `rustico-cuda` userà NVRTC/cuBLAS.
+- [ ] APP.md §10: soglie assolute top-1/KL irraggiungibili anche per llama.cpp CUDA vs CPU; criterio relativo proposto in D-017, da confermare con l'utente prima di riscrivere APP.md.
 - [ ] Licenza del progetto da scegliere (MIT / Apache-2.0).
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.

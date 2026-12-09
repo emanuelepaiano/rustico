@@ -1,0 +1,11 @@
+/// Returns the index of the largest element, or `None` for an empty slice.
+fn argmax(v: &[f32]) -> Option<usize> {
+    let mut best = None;
+    for (i, &x) in v.iter().enumerate() {
+        match best {
+            Some((_, b)) if b >= x => {}
+            _ => best = Some((i, x)),
+        }
+    }
+    best.map(|(i, _)| i)
+}

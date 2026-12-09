@@ -1,0 +1,8 @@
+<|im_start|>system
+Reasoning effort is set to low.<|im_end|>
+<|im_start|>user
+Quanti giorni ci sono in un anno bisestile?<|im_end|>
+<|im_start|>assistant
+<think>The user asks how many days are in a leap year. Answer: 366.</think>
+
+Un anno bisestile ha **366 giorni**: febbraio ne conta 29 invece di 28.

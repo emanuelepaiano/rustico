@@ -7,7 +7,7 @@
 // File format: "RXA1", u32 n_dims (=4), i64 ne[4], f32 data (ne[0] fastest); I32 tensors are
 // converted to f32. A prompt "@file" is read from that file. The KV cache is f32 and flash
 // attention is off, so the reference can be compared without f16 rounding. Logits are written
-// for every token of prompts up to 64 tokens, else for the last one only.
+// for every token of prompts up to 256 tokens, else for the last one only.
 // tokens.bin: "RXT1", u32 n, i32 tokens[n].
 #include "llama.h"
 #include <sys/stat.h>
@@ -134,7 +134,7 @@ int main(int argc, char ** argv) {
         batch.pos[i] = i;
         batch.n_seq_id[i] = 1;
         batch.seq_id[i][0] = 0;
-        batch.logits[i] = n <= 64 || i == n - 1;
+        batch.logits[i] = n <= 256 || i == n - 1;
     }
     batch.n_tokens = n;
     if (mtp) llama_set_embeddings_nextn(ctx, true, false);
@@ -148,7 +148,7 @@ int main(int argc, char ** argv) {
     fclose(f);
 
     // final logits as one more tensor
-    const int n_out = n <= 64 ? n : 1;
+    const int n_out = n <= 256 ? n : 1;
     st.buf.assign(llama_get_logits(ctx), llama_get_logits(ctx) + (size_t) n_out * llama_vocab_n_tokens(vocab));
     f = fopen((st.dir + "/logits#0.bin").c_str(), "wb");
     const uint32_t nd = 4;
@@ -184,7 +184,7 @@ int main(int argc, char ** argv) {
             llama_batch_ext_set_pos(b, idx, &pos);
             const float * row = k == 0 ? zeros.data() : h.data() + (size_t) (k - 1) * n_h;
             llama_batch_ext_set_embd_state(b, idx, { row, 1, (size_t) n_h });
-            llama_batch_ext_set_output_logits(b, idx, n <= 64 || k == n - 1);
+            llama_batch_ext_set_output_logits(b, idx, n <= 256 || k == n - 1);
         }
         if (llama_process(dft, LLAMA_PROCESS_TYPE_DECODE, b) != 0) { fprintf(stderr, "MTP decode failed\n"); return 1; }
         st.buf.assign(llama_get_logits(dft), llama_get_logits(dft) + (size_t) n_out * llama_vocab_n_tokens(vocab));

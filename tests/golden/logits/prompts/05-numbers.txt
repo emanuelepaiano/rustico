@@ -1,0 +1,1 @@
+Tabella dei quadrati: 1, 4, 9, 16, 25, 36, 49, 64, 81, 100. La somma dei primi dieci numeri dispari è 100, e 12 × 12 = 144. In binario, 255 si scrive 11111111 e 256 si scrive 100000000.
