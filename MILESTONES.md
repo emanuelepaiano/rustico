@@ -25,7 +25,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Script CI locale (`scripts/check.sh`, opzione `--cpu`)
 - [ ] Scaricare `unsloth/Qwen4-35B-A3B-GGUF` UD-Q4_K_M (35.2 GB), UD-Q4_K_S (34.2 GB, fallback) + file `mtp-*` Q6_K + un MoE piccolo per i test
 - [x] Verificare spazio e tipo di disco: modelli su `/mnt/data` (`nvme1n1`, 234 GB, 187 liberi); root su Micron 3400 NVMe
-- [ ] Compilare llama.cpp (versione con supporto `qwen4exp`) con CUDA come **riferimento** (golden output + benchmark)
+- [x] Compilare llama.cpp (versione con supporto `qwen4exp`) con CUDA come **riferimento** (golden output + benchmark) — `llama.cpp/build-cuda` @ 5c28615b8
 - [x] Dump completo dei metadata e dell'elenco tensori del modello target → `docs/model-qwen4-35b-a3b.md` (quant locale GSQ-RCO-IQ3_XXS)
 - [ ] Ripetere il dump su UD-Q4_K_M quando scaricato (tipo della tabella Engram, dimensioni reali)
 - [ ] Studiare l'implementazione di riferimento (transformers `qwen4_moe`, llama.cpp `qwen4exp`) e documentare in `docs/arch-qwen4.md`: Engram (hashing, head, conv, gating), hyper-connections (4 rami, low-rank 256), indexer + sparse attention, mRoPE interleaved parziale, output gate, MTP multi-step
@@ -35,7 +35,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Confermare configurazione RAM asimmetrica (`dmidecode` Size/Locator)
 - [ ] Indagare PCIe a 6.3 GB/s: test con IOMMU passthrough (`iommu=pt`) e profilo energetico Performance
 - [ ] Verificare se il BIOS permette di portare la RAM a 3200 MT/s (moduli da 3200, configurati a 2933): +9% banda
-- [ ] Baseline llama.cpp: `llama-bench` con `--n-cpu-moe` / `-ot exps=CPU` a ctx 4k, 32k, 64k, con e senza MTP → `docs/bench/baseline-llamacpp.md`
+- [~] Baseline llama.cpp: `llama-bench` con `--n-cpu-moe` / `-ot exps=CPU` a ctx 4k, 32k, 64k, con e senza MTP → `docs/bench/baseline-llamacpp.md` (fatta su IQ3_XXS senza MTP con protocollo termico: 30.1 tok/s @ 64k; mancano UD-Q4_K_M e MTP)
 - [ ] Ricalcolare il budget per token di APP.md §10 con le misure reali e confermare/correggere il target O9 (40 tok/s @ 64k)
 - [x] ADR-001: scelte di stack (cudarc + kernel .cu, niente candle/burn come dipendenza core)
 

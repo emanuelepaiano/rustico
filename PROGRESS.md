@@ -5,10 +5,10 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M0: build llama.cpp con CUDA e baseline. In parallelo M1: file split + `ModelConfig` |
+| Prossima voce | M0: ricalcolo budget APP.md §10; M1: file split + `ModelConfig` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 14 unit test verdi (`rustico-gguf` 12, `rustico-cli` 2); `scripts/check.sh` ok |
-| Ultimo benchmark | `docs/bench/hw.md` (2026-12-09): RAM ~19 GB/s, PCIe 6.3 GB/s, VRAM 314 GB/s |
+| Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -37,6 +37,39 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M0: baseline llama.cpp con protocollo termico
+- Fatto: `scripts/bench-llamacpp.sh` (pause di 180 s, configurazioni alternate, temperatura annotata,
+  output JSONL); seconda passata con profilo **Performance** → `docs/bench/baseline-llamacpp.md` riscritto.
+- Numeri (decode tg128, tok/s): esperti su CPU **30.5** @0, 30.6 @4k, 28.4 @32k, **26.8 @64k**;
+  10 layer di esperti in VRAM (`-ncmoe 31`) **37.4** @0, 36.2 @4k, OOM da 32k; a 64k entra al massimo
+  `-ncmoe 34` → **30.1 tok/s** (prefill 426). Baseline per il criterio M4: **≥ 30 tok/s @ 64k** (IQ3_XXS).
+- Correzione: il calo del 52% a 64k della prima passata era termico; il calo reale è del 12%.
+- Prossimo passo: ricalcolo budget APP.md §10 con questi numeri; M1 file split + `ModelConfig`.
+
+### 2026-12-09 — M0: baseline llama.cpp (prima passata)
+- Fatto: `llama-bench` su GSQ-RCO-IQ3_XXS, `-ngl 99 -fa on` KV q8_0 → `docs/bench/baseline-llamacpp.md`.
+- Numeri (tok/s, decode tg128): esperti su CPU, contesto vuoto **22.6** (8 thread; 4 thread 19.4);
+  @4k 20.9, @32k 14.4, **@64k 10.8**; prefill pp512 360–420. A freddo 26.2; con 10 layer di esperti in
+  VRAM (`-ncmoe 31`) **29.1** (+11%).
+- Scoperte: (1) **forte sensibilità termica** — stessa config da 26.2 (68 °C) a 13.6 tok/s (85 °C)
+  dopo ~30 min di run; profilo energetico Balanced. (2) In llama.cpp il decode cala del 52% da 0 a 64k
+  nonostante la sparse attention: probabile attention/indexer su tutto il contesto → la sparse
+  attention vera è la leva principale per O9 a 64k.
+- Problemi: misure a 32k/64k fatte a CPU calda; manca il confronto con MTP e su UD-Q4_K_M.
+- Prossimo passo: ripetere la baseline con il protocollo del doc (profilo Performance, pause,
+  alternanza A/B); poi ricalcolo del budget APP.md §10.
+
+### 2026-12-09 — M0: build llama.cpp di riferimento
+- Fatto: llama.cpp @ 5c28615b8 compilato con CUDA 13.2 (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`)
+  in `../llama.cpp/build-cuda`. llama.cpp cerca lo split 2 col nome standard: creati symlink in
+  `~/Modelli/Qwen4-35b-a3b/` (`…-00001-of-00002.gguf` e `…-00002-of-00002.gguf` → file `ngram/`).
+  Usare questa cartella come `RUSTICO_MODELS`.
+- Test: `llama-tokenize` ok (`"Ciao, mondo! fn main() {}"` → `[34, 21817, 11, 67348, 0, 5003, 1822, 363, 4535]`).
+  `llama-completion` greedy, `-ngl 99 --n-cpu-moe 99 -c 4096`: risposta coerente; **decode 24.8 tok/s**
+  (47 token, singola esecuzione, quant GSQ-RCO-IQ3_XXS, tutti gli esperti su CPU). Solo un primo
+  segnale: la baseline formale con `llama-bench` va ancora fatta.
+- Prossimo passo: baseline `llama-bench` a 4k/32k/64k → `docs/bench/baseline-llamacpp.md`.
 
 ### 2026-12-09 — M0: CUDA Toolkit 13.2
 - Fatto: aggiunto il repo apt NVIDIA (`cuda-keyring` ubuntu2404) e installato solo `cuda-toolkit-13-2`
@@ -165,3 +198,4 @@
 - [ ] Misurare banda PCIe reale del laptop (determina le soglie CPU vs upload).
 - [x] CUDA Toolkit 13.2 compatibile con il driver 595.x (installato). Compatibilità con `cudarc` da verificare quando `rustico-cuda` userà NVRTC/cuBLAS.
 - [ ] Licenza del progetto da scegliere (MIT / Apache-2.0).
+- [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.
