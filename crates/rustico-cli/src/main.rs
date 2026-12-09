@@ -50,6 +50,12 @@ enum Cmd {
         /// Only print the ids.
         #[arg(long)]
         ids: bool,
+        /// Wrap the text as a user message with the model's chat template (implies --special).
+        #[arg(long)]
+        chat: bool,
+        /// Reasoning effort passed to the chat template (with --chat).
+        #[arg(long)]
+        reasoning_effort: Option<String>,
         text: String,
     },
     /// Print GGUF metadata, tensor layout and memory breakdown (Markdown).
@@ -72,6 +78,9 @@ enum Cmd {
         /// Extra split files with non-standard names (with --config).
         #[arg(long = "split", value_name = "FILE")]
         splits: Vec<PathBuf>,
+        /// Print the raw `tokenizer.chat_template` and exit.
+        #[arg(long)]
+        chat_template: bool,
     },
 }
 
@@ -94,8 +103,23 @@ fn main() -> Result<()> {
             model,
             special,
             ids,
+            chat,
+            reasoning_effort,
             text,
-        } => tokenize(&model, &text, special, ids),
+        } => tokenize(&model, &text, special, ids, chat, reasoning_effort),
+        Cmd::Inspect {
+            model,
+            chat_template: true,
+            ..
+        } => {
+            let f = rustico_gguf::GgufFile::open(&model)?;
+            let t = f
+                .header
+                .get_str("tokenizer.chat_template")
+                .ok_or_else(|| anyhow::anyhow!("no tokenizer.chat_template"))?;
+            print!("{t}");
+            Ok(())
+        }
         Cmd::Inspect {
             model,
             config: true,
@@ -172,10 +196,34 @@ fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()>
     Ok(())
 }
 
-fn tokenize(model: &std::path::Path, text: &str, special: bool, ids_only: bool) -> Result<()> {
+fn tokenize(
+    model: &std::path::Path,
+    text: &str,
+    special: bool,
+    ids_only: bool,
+    chat: bool,
+    reasoning_effort: Option<String>,
+) -> Result<()> {
     let f = rustico_gguf::GgufFile::open(model)?;
     let t = rustico_tokenizer::Tokenizer::from_gguf(&f.header)?;
-    let ids = t.encode(text, true, special);
+    let ids = if chat {
+        let ct = rustico_tokenizer::ChatTemplate::from_gguf(&f.header, &t)?
+            .ok_or_else(|| anyhow::anyhow!("model has no chat template"))?;
+        let mut vars = serde_json::json!({
+            "messages": [{"role": "user", "content": text}],
+            "add_generation_prompt": true,
+        });
+        if let Some(e) = reasoning_effort {
+            vars["reasoning_effort"] = e.into();
+        }
+        let prompt = ct.render(&vars)?;
+        if !ids_only {
+            println!("{prompt}\n---");
+        }
+        t.encode(&prompt, true, true)
+    } else {
+        t.encode(text, true, special)
+    };
     if ids_only {
         let s: Vec<String> = ids.iter().map(u32::to_string).collect();
         println!("{}", s.join(" "));

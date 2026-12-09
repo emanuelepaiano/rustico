@@ -14,7 +14,19 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-tokenizer/src/{lib,pretok}.rs` | Tokenizer BPE, partizione dei token speciali e pre-tokenizer Qwen3.5 (`src/llama-vocab.cpp`, `unicode_regex_split_custom_qwen35` in `src/unicode.cpp`) |
 | `crates/rustico-tokenizer/src/unicode_tables.rs` | Categorie Unicode N/L/M e spazi bianchi ridotti da `src/unicode-data.cpp` con `scripts/gen-unicode-flags.py` |
 | `tools/tokenizer-ref/` | Generatore delle fixture `tests/golden/tokenizer/` (si collega a libllama) |
+| `tools/chat-template-ref/` | Generatore delle fixture `tests/golden/chat-template/` (si collega a libllama-common, motore `common/jinja`) |
 | `crates/rustico-model/src/config.rs` | Chiavi di metadata e regole di validazione di `qwen4exp` (`src/models/qwen4exp.cpp`) |
 | `tools/expert-trace/` | Strumento di misura che si collega a libllama (non distribuito con rustico) |
 
 Il testo della licenza MIT di llama.cpp si trova nel file `LICENSE` del repository originale.
+
+## Chat template di Qwen4-35B-A3B
+
+`tests/golden/chat-template/qwen4.jinja` è il template `tokenizer.chat_template` copiato senza
+modifiche dal file GGUF del modello, usato solo come fixture di test. Appartiene agli autori del modello
+e segue la licenza del modello.
+
+## Dipendenze Rust
+
+Le crate da crates.io (`minijinja`, `minijinja-contrib`, `serde_json`, `memmap2`, `clap`, `thiserror`,
+`anyhow`) hanno licenza MIT o Apache-2.0; l'elenco completo è in `Cargo.lock`.

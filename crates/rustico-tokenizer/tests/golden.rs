@@ -95,3 +95,28 @@ fn token_attributes_match_llama_cpp() {
         assert_eq!(got, w, "token {id} {:?}", t.token_text(id as u32));
     }
 }
+
+#[test]
+#[ignore]
+fn chat_template_fixture_is_the_model_template() {
+    let dir = std::env::var("RUSTICO_MODELS").expect("RUSTICO_MODELS not set");
+    let p = format!("{dir}/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    let f = GgufFile::open(Path::new(&p)).unwrap();
+    let fixture =
+        std::fs::read_to_string(golden_dir().join("../chat-template/qwen4.jinja")).unwrap();
+    assert_eq!(
+        f.header.get_str("tokenizer.chat_template"),
+        Some(fixture.as_str())
+    );
+    let t = Tokenizer::from_gguf(&f.header).unwrap();
+    let ct = rustico_tokenizer::ChatTemplate::from_gguf(&f.header, &t)
+        .unwrap()
+        .unwrap();
+    let out = ct
+        .render(&serde_json::json!({"messages": [{"role": "user", "content": "Ciao"}], "add_generation_prompt": true}))
+        .unwrap();
+    assert_eq!(
+        out,
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nCiao<|im_end|>\n<|im_start|>assistant\n<think>"
+    );
+}

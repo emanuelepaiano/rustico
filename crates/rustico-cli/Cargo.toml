@@ -21,3 +21,4 @@ rustico-gguf = { path = "../rustico-gguf" }
 rustico-model = { path = "../rustico-model" }
 rustico-tokenizer = { path = "../rustico-tokenizer" }
 rustico-cuda = { path = "../rustico-cuda", optional = true }
+serde_json = "1.0.157"

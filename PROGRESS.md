@@ -5,16 +5,16 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M1: chat template (`minijinja`) |
+| Prossima voce | M2: riferimento CPU (prima voce della milestone) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 49 test verdi + 4 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 54 test verdi + 5 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
-| M1 GGUF + tokenizer | 🔄 parser, inspect, split, ModelConfig, dequantizzazione, tokenizer fatti; manca chat template |
+| M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
 | M2 CPU reference | — |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
@@ -37,6 +37,32 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M1: chat template
+- Fatto: `rustico_tokenizer::chat::ChatTemplate` con `minijinja` 3.1. Aggiunge ciò che l'ambiente
+  Jinja di HuggingFace offre oltre allo standard: metodi Python (`dict.get`, `str.strip`, … via
+  `minijinja-contrib` pycompat), `raise_exception` (errore dedicato `ChatTemplateError::Raised` col
+  messaggio del template), `tojson` formattato come `json.dumps(ensure_ascii=False)` (separatori
+  `", "`/`": "`, ordine delle chiavi, float come `repr` di Python), blocco `{% generation %}` reso
+  trasparente. `ChatTemplate::from_gguf` prende BOS/EOS dal tokenizer. CLI:
+  `rustico tokenize --chat [--reasoning-effort E]` e `rustico inspect --chat-template`.
+- Dipendenze nuove (D-014): `minijinja` + `minijinja-contrib` (Apache-2.0; già previste da APP.md
+  per i template, motore Jinja maturo senza dipendenze pesanti), `serde_json` (MIT/Apache; variabili
+  del template in JSON come nelle API OpenAI, servirà al server).
+- File: `crates/rustico-tokenizer/{Cargo.toml,src/chat.rs,src/lib.rs,tests/chat_template.rs,tests/golden.rs}`,
+  `crates/rustico-cli/{Cargo.toml,src/main.rs}`, `tools/chat-template-ref/{render_ref.cpp,gen_cases.py,build.sh}`,
+  `tests/golden/chat-template/` (template, 432 casi, atteso; 436 KB), `THIRD_PARTY.md`.
+- Test: `scripts/check.sh` verde (54 test). Confronto col motore Jinja di llama.cpp (`common/jinja`,
+  senza post-processing): 432 casi (13 conversazioni: system/developer, multi-turno, ragionamento
+  stringa e a parti, multimodale, tool con risultati da riordinare, irrisolti, a parti, formato piatto,
+  contenuto JSON, vuota × generation prompt × enable_thinking × reasoning_effort × preserve_thinking +
+  6 errori voluti) → **316 rendering identici, 116 errori con lo stesso messaggio, 0 differenze**.
+  Golden sul modello reale: la fixture coincide col template nel GGUF; render di un messaggio ok.
+- Problema aperto (per il server, M8): il prompt renderizzato va tokenizzato con `parse_special`, quindi
+  un `<|im_start|>` scritto dall'utente diventerebbe un token di controllo (lo stesso fa llama.cpp; il
+  template lo dichiara). Soluzione prevista: tokenizzare il contenuto dei messaggi senza token speciali.
+- Prossimo passo: M1 è completa salvo "MTP separato" (opzionale) → criterio d'uscita verificato; si passa
+  a M2 (riferimento CPU).
 
 ### 2026-12-09 — M1: tokenizer BPE
 - Fatto: `rustico-tokenizer` costruito da `tokenizer.ggml.*` (modello `gpt2`, pre-tokenizer
@@ -289,6 +315,11 @@
   speculative scende a ~28 tok/s finché la RAM resta questa. D-002 confermata (PCIe 6.3 GB/s ≪ RAM).
 
 ---
+
+- **D-014 (2026-12-09)** — Chat template con `minijinja` 3 + `minijinja-contrib` (pycompat) e
+  `serde_json` per le variabili. Compatibilità con l'ambiente HF ottenuta con estensioni locali
+  (`raise_exception`, `tojson` stile Python, `{% generation %}` trasparente) e verificata contro il
+  motore Jinja di llama.cpp. Alternativa scartata: portare il motore Jinja di llama.cpp (molto più codice).
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).

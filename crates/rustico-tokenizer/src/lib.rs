@@ -6,6 +6,7 @@
 //! byte-encoded (GPT-2 mapping) and merged with BPE by merge rank (leftmost on ties). With
 //! `ignore_merges` (`qwen4`) a word that is already a vocabulary entry becomes one token.
 
+pub mod chat;
 mod pretok;
 mod unicode;
 mod unicode_tables;
@@ -14,6 +15,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use rustico_gguf::{GgufHeader, Value};
 
+pub use chat::{ChatTemplate, ChatTemplateError};
 pub use pretok::split_qwen35;
 
 pub type TokenId = u32;
