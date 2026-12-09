@@ -86,3 +86,31 @@ Valori in tok/s. Baseline llama.cpp sullo stesso quant IQ3_XXS: **30.1 @64k**.
 5. Incertezza maggiore: l'hit rate della cache esperti. Va misurato (distribuzione degli accessi agli
    esperti su un corpus) prima di fissare i target.
 6. La termica (fino a −55% a regime in Balanced) va considerata nel decode sostenuto.
+
+## 5. Aggiornamento: hit rate misurato (stesso giorno)
+
+La misura della distribuzione degli accessi (`docs/bench/expert-access.md`) dà, con 2.3 GiB di cache
+e politica LFU con decadimento, un hit rate in byte del **78–84%** (non 25–35%), con 6–7.5 MB/token di
+upload PCIe asincrono (~1.1 ms). Con questo valore la parte CPU non domina più:
+
+```
+t = G (6.1) + ctx (1.0) + sync (1.2–2.5) + max(CPU, GPU esperti in cache)
+CPU   = 378 MB × (0.16–0.22) / 16 GB/s = 3.8–5.2 ms
+GPU   = 378 MB × 0.8 / 314 GB/s       ≈ 1.0 ms (in parallelo alla CPU)
+```
+
+| Quant | hit (2.3 GiB) | t (ms) | tetto teorico (tok/s) |
+|-------|--------------:|-------:|----------------------:|
+| GSQ-RCO-IQ3_XXS | 78–84% | 12.1–14.8 | **68–83** |
+| UD-Q4_K_M (stima: 2.3 GiB ≈ 12.6% dei byte → hit ~66–74%) | 66–74% | 18.2–22.6 | **44–55** |
+
+Conseguenze:
+- Il tetto teorico sale molto sopra O9; i margini ora servono a coprire inefficienze reali
+  (sincronizzazioni, kernel, termica) che il modello non vede. **O9 (40 tok/s) è raggiungibile anche
+  senza speculative** se la cache LFU funziona come in simulazione.
+- **Il collo di bottiglia diventa la GPU**: i pesi fissi (1.9 GB, in parte BF16 in questo quant)
+  valgono ~6 ms, circa metà del token. Kernel matvec GPU efficienti e CUDA graphs diventano prioritari.
+- Le sincronizzazioni CPU↔GPU per layer (40 per token) pesano quanto la parte CPU: l'obiettivo
+  < 30 µs per layer di M4 è importante.
+- Anche **UD-Q4_K_M** rientrerebbe sopra 40 tok/s (stima più incerta): la motivazione di D-013 va
+  rivalutata.

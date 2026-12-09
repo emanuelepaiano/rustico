@@ -31,7 +31,8 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] (Opzionale) Ripetere il dump su UD-Q4_K_M se scaricato
 - [ ] Studiare l'implementazione di riferimento (transformers `qwen4_moe`, llama.cpp `qwen4exp`) e documentare in `docs/arch-qwen4.md`: Engram (hashing, head, conv, gating), hyper-connections (4 rami, low-rank 256), indexer + sparse attention, mRoPE interleaved parziale, output gate, MTP multi-step
 - [x] Verificare APP.md §3 contro i metadata GGUF (nomi tensori, tipi quant per tensore, dove sta Engram, MTP nel file principale o separato) — vedi tabella "Scoperte" in `docs/model-qwen4-35b-a3b.md`
-- [ ] Misurare distribuzione accessi Engram e esperti su un corpus (con llama.cpp o con il riferimento CPU in M2)
+- [x] Misurare distribuzione accessi esperti su un corpus (llama.cpp + `tools/expert-trace`, `tools/expert-sim`) → `docs/bench/expert-access.md`: LFU-decay 2.3 GiB → hit 78–84%
+- [ ] Misurare distribuzione accessi Engram (righe per head, riuso) — con il riferimento CPU in M2
 - [x] Misurare: banda PCIe H2D/D2H (pinned e pageable), banda RAM multi-thread con curva banda/n° thread, banda VRAM → `docs/bench/hw.md` (RAM ~19 GB/s, PCIe 6.3 GB/s, VRAM 314 GB/s)
 - [ ] Confermare configurazione RAM asimmetrica (`dmidecode` Size/Locator)
 - [ ] Indagare PCIe a 6.3 GB/s: test con IOMMU passthrough (`iommu=pt`) e profilo energetico Performance

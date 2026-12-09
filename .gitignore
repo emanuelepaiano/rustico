@@ -9,3 +9,5 @@ perf.data*
 flamegraph*.svg
 .env
 .claude/settings.local.json
+tools/expert-trace/expert_trace
+tools/expert-sim/target

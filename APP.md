@@ -405,18 +405,20 @@ t_token ≈ G + ctx(d) + sync + (1 − hit) · W_esperti / BW_cpu
 - `G` ≈ 6.1 ms: 1.9 GB di pesi in VRAM a 314 GB/s.
 - `ctx(64k)`: 4.5 ms in llama.cpp; obiettivo ~1 ms con sparse attention vera (~60 MB letti).
 - `BW_cpu`: 14.6 GB/s in llama.cpp; obiettivo 15–17 GB/s (≥ 80% dei 19 GB/s misurati).
-- `hit`: hit rate della cache esperti in VRAM (~2.3 GB a 64k), stima 25–35% — **da misurare**.
+- `hit`: hit rate in byte della cache esperti in VRAM (~2.3 GB a 64k): **78–84% misurato in simulazione**
+  con LFU a decadimento (`docs/bench/expert-access.md`); la stima precedente era 25–35%.
 
-Budget per token a 64k (GSQ-RCO-IQ3_XXS, hit 30%, BW_cpu 16 GB/s):
+Budget per token a 64k (GSQ-RCO-IQ3_XXS, hit 80%, BW_cpu 16 GB/s; la parte CPU e quella GPU degli esperti procedono in parallelo):
 
 | Parte | Stima |
 |-------|-------|
 | GPU: pesi fissi | ~6.1 ms |
 | GPU: KV sparse + indexer | ~1 ms |
-| CPU: esperti non in cache (~265 MB) | ~16.5 ms |
-| Sync GPU↔CPU (40 layer) | ~1.2 ms |
+| CPU: esperti non in cache (~76 MB) | ~4.7 ms |
+| GPU: esperti in cache (~300 MB, in parallelo alla CPU) | ~1.0 ms |
+| Sync GPU↔CPU (40 layer) | ~1.2–2.5 ms |
 | Lookup Engram | nascosti dal prefetch |
-| **Totale** | **~24.8 ms → ~40 tok/s (forchetta 37–44)** |
+| **Totale** | **~13–15 ms → tetto teorico 68–83 tok/s** (prima della misura dell'hit rate: 37–44) |
 
 ### Target di prestazione (RTX 3060 Laptop 6 GB, GSQ-RCO-IQ3_XXS, DDR4-2933, batch 1, profilo Performance)
 | Metrica | Minimo | Obiettivo |

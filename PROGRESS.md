@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M0: distribuzione accessi esperti (hit rate cache); M1: file split + `ModelConfig` |
+| Prossima voce | Rivalutare D-013 alla luce dell'hit rate; M1: file split + `ModelConfig` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 14 unit test verdi (`rustico-gguf` 12, `rustico-cli` 2); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -37,6 +37,22 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M0: distribuzione accessi esperti e hit rate della cache
+- Fatto: `tools/expert-trace` (C++ su libllama: eval callback su `ffn_moe_topk-*`, output per tutti i
+  token) e `tools/expert-sim` (Rust, usa `rustico-gguf`; politiche uniform/static/LRU/LFU-decay, hit
+  rate in byte, upload PCIe). Tracce su 116 774 token (italiano tecnico, codice C++/Rust, inglese
+  tecnico) → `docs/bench/expert-access.md`.
+- Numeri: top 10% esperti per layer = 47–63% degli accessi. Cache 2.3 GiB: static cross-domain 47–56%,
+  LRU 81–84% ma 62–71 MB/token di upload, **LFU-decay 78–84% con 6–7.5 MB/token**. Controllo
+  indipendente in Python dell'oracolo statico: identico (62.3%).
+- Impatto: stima precedente dell'hit rate (25–35%) molto pessimistica. Nuovo tetto teorico @64k
+  68–83 tok/s su GSQ-RCO (`docs/budget-decode.md` §5, APP.md §10 aggiornato con i valori misurati).
+  Il collo di bottiglia si sposta sulla GPU (pesi fissi ~6 ms) e sulle sincronizzazioni.
+- Dipendenze: nessuna nel workspace (i tool sono fuori dal workspace; `expert-sim` usa `anyhow`).
+- Problemi: tracce da prefill di testo esistente, non da output generato; corpus solo tecnici.
+  D-013 va rivalutata: anche UD-Q4_K_M stimato a 44–55 tok/s di tetto.
+- Prossimo passo: decidere se rivedere D-013; poi M1 (file split, `ModelConfig`).
 
 ### 2026-12-09 — M0: ricalcolo del budget di decode
 - Fatto: `docs/budget-decode.md`. Modello `t = G + E·W_cpu + ctx` calibrato su llama.cpp: banda

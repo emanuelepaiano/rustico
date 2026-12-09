@@ -1,0 +1,12 @@
+[package]
+name = "expert-sim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone measurement tool (M0): not a workspace member.
+[workspace]
+
+[dependencies]
+rustico-gguf = { path = "../../crates/rustico-gguf" }
+anyhow = "1"
