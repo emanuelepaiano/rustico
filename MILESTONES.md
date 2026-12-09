@@ -70,7 +70,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] `rustico run` su CPU: generazione coerente sul modello target — greedy identico a llama.cpp (16 token su p1, 40 su un prompt chat); ~0.6 tok/s con 16 thread
 - [x] Harness golden: dump logit da llama.cpp, confronto top-1 / KL → `tests/golden/logits` — 491 token, top-1 94.1% (llama.cpp CUDA vs CPU: 94.7%), soglie relative (D-017)
 - [x] Perplexity su wikitext-2 (subset) vs llama.cpp — `rustico perplexity`; 512×4: 5.6346 vs 5.6537 (−0.34%; llama.cpp CUDA +0.36%)
-- [ ] Qualità dei quant: KL e perplexity di GSQ-RCO-IQ3_XXS e UD-Q4_K_M rispetto a Q8_0 (decide la conferma di D-013)
+- [x] Qualità dei quant: KL e perplexity di GSQ-RCO-IQ3_XXS e UD-Q4_K_M rispetto a Q8_0 (decide la conferma di D-013) — base UD-Q8_K_XL; PPL +1.85% / +0.31%, KL 0.152 / 0.048 (`docs/bench/2026-12-09-quant-quality.md`)
 
 **Uscita:** criteri numerici di APP.md §10 rispettati in modalità CPU.
 

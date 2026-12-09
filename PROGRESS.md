@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: qualità dei quant (servono i GGUF UD-Q4_K_M e Q8_0) |
+| Prossima voce | decisione D-013 (quant di riferimento), poi M3: trait `Backend` + CPU |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 83 test verdi + 17 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; manca la qualità dei quant |
+| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,22 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: qualità dei quant
+- Modelli scaricati dall'utente in `/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b/{Q4,Q8}`:
+  UD-Q4_K_M (2 split, 35 GB) e UD-Q8_K_XL (2 split, 62 GB; esperti Q8_0, resto BF16). Entrambi
+  validati con `rustico inspect --config` (912 tensori, forme ok). La tabella Engram di UD-Q4_K_M è
+  **IQ4_NL** (10.7 GiB), quella di UD-Q8_K_XL Q8_0 (identica per dimensione al file `ngram` usato
+  da IQ3_XXS).
+- Misura con `llama-perplexity` (KL contro i logit di UD-Q8_K_XL, 100 blocchi da 512, 25 500
+  token): nuovo `scripts/quant-quality.sh`, risultati in `docs/bench/2026-12-09-quant-quality.md`.
+  UD-Q4_K_M: PPL ×1.0031 ± 0.0026, KL media 0.048, top-1 uguale 91.1%. GSQ-RCO-IQ3_XXS: PPL
+  ×1.0185 ± 0.0045, KL media 0.152, top-1 uguale 85.1%.
+- Nota: la misura usa llama.cpp, non il riferimento rustico (troppo lento per 25 500 token su un
+  modello che non entra in RAM); il riferimento è già allineato a llama.cpp (voci precedenti).
+- D-013: misura di qualità fatta, decisione finale all'utente (vedi Decisioni).
+- Prossimo passo: chiudere M2 (criteri di uscita: soddisfatti in modalità CPU con i criteri di
+  APP.md §10 aggiornati), poi M3 — trait `Backend` + implementazione CPU.
 
 ### 2026-12-09 — M2: perplexity su wikitext-2
 - Fatto: `rustico_engine::perplexity` (metodo di `llama-perplexity`: blocchi da contesto vuoto,
@@ -583,6 +599,10 @@
   GSQ-RCO 68–83 tok/s, UD-Q4_K_M 35–42 (esperti 630 MB/token, pesi VRAM 2.56 GB, cache 1.6 GiB).
   Confermata per la velocità; conferma definitiva dopo la misura di qualità in M2 (esperti GSQ ~3 bpw
   contro ~5 di UD).
+  **Misura di qualità (2026-12-09, `docs/bench/2026-12-09-quant-quality.md`)**: contro UD-Q8_K_XL,
+  GSQ-RCO-IQ3_XXS ha PPL +1.85% e KL media 0.152 (top-1 uguale 85%); UD-Q4_K_M +0.31% e 0.048
+  (91%). Il costo di qualità di IQ3_XXS è reale ma moderato, a fronte di un tetto di velocità ~2×.
+  In attesa della decisione dell'utente.
 - **D-010 (2026-12-09)** — Misure hardware: la banda RAM effettiva (~19 GB/s, DIMM asimmetriche) rende
   O9 dipendente da MTP o da un upgrade a 2 moduli uguali. O9 resta l'obiettivo; il minimo senza
   speculative scende a ~28 tok/s finché la RAM resta questa. D-002 confermata (PCIe 6.3 GB/s ≪ RAM).
@@ -618,7 +638,7 @@
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
 - [x] MTP: nel quant locale è integrato (`blk.40`, `nextn_predict_layers = 1`). Da ricontrollare su UD-Q4_K_M e sui file `mtp-*`.
-- [ ] Quale tipo quant usa la tabella Engram nel file UD-Q4_K_M (nel quant locale: Q8_0, 20.27 GiB, riga 136 B).
+- [x] Quale tipo quant usa la tabella Engram nel file UD-Q4_K_M: **IQ4_NL** (10.73 GiB); nel quant IQ3_XXS e in UD-Q8_K_XL è Q8_0 (20.27 GiB).
 - [x] Dettagli hashing Engram: `ple.layer_multipliers`, `head_offsets`, `head_vocab_sizes` → portati in `reference::engram` da `qwen4exp.cpp`, verificati con i golden.
 - [x] RAM: DDR4 2933 MT/s (moduli 3200), 2 moduli **probabilmente asimmetrici** (banda misurata ~19 GB/s). Confermare taglie con dmidecode; valutare 2 moduli uguali (es. 2×32 GB).
 - [ ] PCIe a 6.3 GB/s invece di ~24: verificare IOMMU (`iommu=pt`) e profilo energetico.
