@@ -96,6 +96,33 @@ fn q8_0_roundtrip(x: &[f32]) -> Vec<f32> {
     out
 }
 
+/// What ggml feeds a K-quant dot product: `x` quantized to Q8_K blocks of 256
+/// (`quantize_row_q8_K_ref`: f32 scale, `-127/max` with the sign of the largest value).
+fn q8_k_roundtrip(x: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    for b in x.chunks(256) {
+        let (mut amax, mut max) = (0f32, 0f32);
+        for &v in b {
+            if v.abs() > amax {
+                amax = v.abs();
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            out.extend(std::iter::repeat_n(0.0, b.len()));
+            continue;
+        }
+        let iscale = -127.0 / max;
+        let d = 1.0 / iscale;
+        // nearest_int in ggml rounds half to even (magic-number trick).
+        out.extend(
+            b.iter()
+                .map(|&v| ((iscale * v).round_ties_even().min(127.0)) * d),
+        );
+    }
+    out
+}
+
 #[test]
 #[ignore]
 fn norms_rope_swiglu_match_llama_cpp() {
@@ -222,5 +249,163 @@ fn norms_rope_swiglu_match_llama_cpp() {
         &gated,
         &load("ffn_shexp_gated-0#0").data,
         2e-2,
+    );
+}
+
+#[test]
+#[ignore]
+fn deltanet_matches_llama_cpp() {
+    use rustico_cpu::reference::deltanet::*;
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let d = DeltaNetDims {
+        n_k_heads: cfg.ssm.group_count as usize,
+        n_v_heads: cfg.ssm.time_step_rank as usize,
+        head_dim: cfg.ssm.state_size as usize,
+        conv_kernel: cfg.ssm.conv_kernel as usize,
+        eps: cfg.rms_eps,
+    };
+    let w = DeltaNetWeights::from_model(&m, 0, &d).unwrap();
+    let n_embd = cfg.n_embd as usize;
+    let (ch, nv, hd) = (d.conv_channels(), d.n_v_heads, d.head_dim);
+
+    // Each stage starts from llama.cpp's own input to that stage, so errors do not compound.
+    let qkvz = load("linear_attn_qkvz-0#0");
+    let n_tok = qkvz.ne[1];
+    let nz = qkvz.ne[0];
+    let tok = |a: &Act, t: usize| -> Vec<f32> {
+        let n = a.data.len() / n_tok;
+        a.data[t * n..(t + 1) * n].to_vec()
+    };
+
+    let mut st = DeltaNetState::new(&d);
+    let mut conv = vec![0.0; ch * n_tok];
+    for t in 0..n_tok {
+        let x = tok(&qkvz, t);
+        conv_step(
+            &x[..ch],
+            &w.conv1d,
+            d.conv_kernel,
+            &mut st.conv,
+            &mut conv[t * ch..(t + 1) * ch],
+        );
+    }
+    compare("conv (raw)", &conv, &load("conv_output_raw-0#0").data, 1e-6);
+
+    let ba = load("beta_alpha-0#0");
+    let (mut g_all, mut b_all) = (Vec::new(), Vec::new());
+    for t in 0..n_tok {
+        let (g, b) = gate_beta(&tok(&ba, t), &w, nv);
+        g_all.extend(g);
+        b_all.extend(b);
+    }
+    compare("gate g", &g_all, &load("gate-0#0").data, 1e-6);
+    compare("beta", &b_all, &load("beta_sigmoid-0#0").data, 1e-6);
+
+    let silu_out = load("conv_output_silu-0#0");
+    let (mut q_all, mut k_all) = (Vec::new(), Vec::new());
+    for t in 0..n_tok {
+        let mut x = tok(&silu_out, t);
+        for h in x[..2 * d.qk_dim()].chunks_mut(hd) {
+            l2_norm(h, d.eps);
+        }
+        q_all.extend_from_slice(&x[..d.qk_dim()]);
+        k_all.extend_from_slice(&x[d.qk_dim()..2 * d.qk_dim()]);
+    }
+    compare("q L2 norm", &q_all, &load("q_conv_predelta-0#0").data, 1e-6);
+    compare("k L2 norm", &k_all, &load("k_conv_predelta-0#0").data, 1e-6);
+
+    let (q, k) = (load("q_conv_predelta-0#0"), load("k_conv_predelta-0#0"));
+    let mut ssm = vec![0.0; nv * hd * hd];
+    let mut o = vec![0.0; nv * hd * n_tok];
+    for t in 0..n_tok {
+        let v = &tok(&silu_out, t)[2 * d.qk_dim()..];
+        delta_step(
+            &d,
+            &DeltaInputs {
+                q: &tok(&q, t),
+                k: &tok(&k, t),
+                v,
+                g: &g_all[t * nv..(t + 1) * nv],
+                beta: &b_all[t * nv..(t + 1) * nv],
+            },
+            &mut ssm,
+            &mut o[t * nv * hd..(t + 1) * nv * hd],
+        );
+    }
+    compare("delta output", &o, &load("attn_output-0#0").data, 1e-5);
+    compare(
+        "delta state after prompt",
+        &ssm,
+        &load("new_state-0#0").data,
+        1e-5,
+    );
+
+    let ao = load("attn_output-0#0");
+    let mut fo = vec![0.0; d.v_dim() * n_tok];
+    for t in 0..n_tok {
+        let z = &tok(&qkvz, t)[ch..nz];
+        norm_gated(
+            &tok(&ao, t),
+            z,
+            &w.norm,
+            hd,
+            d.eps,
+            &mut fo[t * d.v_dim()..(t + 1) * d.v_dim()],
+        );
+    }
+    compare("gated norm", &fo, &load("final_output-0#0").data, 1e-6);
+
+    let fin = load("final_output-0#0");
+    let mut y = vec![0.0; n_embd * n_tok];
+    for t in 0..n_tok {
+        w.out
+            .matvec(&tok(&fin, t), &mut y[t * n_embd..(t + 1) * n_embd])
+            .unwrap();
+    }
+    compare(
+        "out projection (Q6_K)",
+        &y,
+        &load("linear_attn_out-0#0").data,
+        2e-2,
+    );
+    for t in 0..n_tok {
+        let xq = q8_k_roundtrip(&tok(&fin, t));
+        w.out
+            .matvec(&xq, &mut y[t * n_embd..(t + 1) * n_embd])
+            .unwrap();
+    }
+    compare(
+        "out proj., ggml Q8_K emulated",
+        &y,
+        &load("linear_attn_out-0#0").data,
+        1e-4,
+    );
+
+    // End to end from the layer input, with the recurrent state carried token by token.
+    let x = load("hc_mixed-0#0");
+    let mut st = DeltaNetState::new(&d);
+    let mut y = vec![0.0; n_embd * n_tok];
+    for t in 0..n_tok {
+        forward_token(
+            &d,
+            &w,
+            &tok(&x, t),
+            &mut st,
+            &mut y[t * n_embd..(t + 1) * n_embd],
+        )
+        .unwrap();
+    }
+    compare(
+        "layer 0 end to end",
+        &y,
+        &load("linear_attn_out-0#0").data,
+        5e-2,
+    );
+    compare(
+        "state end to end",
+        &st.ssm,
+        &load("new_state-0#0").data,
+        5e-2,
     );
 }

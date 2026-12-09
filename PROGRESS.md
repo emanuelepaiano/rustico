@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: Gated DeltaNet di riferimento |
+| Prossima voce | M2: Qwen Sparse Attention di riferimento |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 59 test verdi + 6 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 63 test verdi + 7 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU fatti |
+| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet fatti |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,25 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: Gated DeltaNet di riferimento
+- Fatto: `rustico_cpu::reference::deltanet` (porting di `build_layer_attn_linear`, `ggml_ssm_conv`
+  e dell'op CPU `gated_delta_net`), un token alla volta con `DeltaNetState` (conv: ultimi 3
+  ingressi per canale; ssm: 32 matrici 128×128 nel layout di ggml). Stadi esposti separatamente
+  (`conv_step`, `gate_beta`, `l2_norm`, `delta_step`, `norm_gated`) + `forward_token` completo;
+  `DeltaNetWeights::from_model` legge e controlla le forme (`attn_qkv_gate` fuso q|k|v|z,
+  `ssm_beta_alpha` BF16, `ssm_conv1d`, `ssm_dt`, `ssm_a`, `ssm_norm`, `ssm_out`). Le 32 head V
+  usano la head K `h % 16` (ciclica, come ggml), non a blocchi.
+- `reference/` diventa una cartella di moduli; `dump-m2.sh` estrae anche gli stadi del layer 0.
+- File: `crates/rustico-cpu/src/reference/{mod,deltanet}.rs`, `crates/rustico-cpu/tests/golden_blocks.rs`,
+  `tools/act-dump/dump-m2.sh`.
+- Test: `scripts/check.sh` verde (63 test; 4 nuovi). Golden layer 0, prompt di 12 token, ogni stadio
+  partendo dall'ingresso di llama.cpp: convoluzione, g, beta, L2 norm di q/k, norma con gate
+  **identici bit per bit**; uscita delta 3.4e-7 e stato dopo il prompt 1.6e-7; proiezione d'uscita
+  Q6_K 8.9e-3 → **1.2e-7** emulando la quantizzazione Q8_K delle attivazioni di ggml. End to end dal
+  layer input con stato portato token per token: 1.4e-2 (coseno 0.99989), stato 3.8e-3 (coseno
+  0.99997): sono le differenze dei matmul quantizzati di ggml che si propagano.
+- Prossimo passo: M2 — Qwen Sparse Attention (GQA 16/2, gate sigmoid, indexer top-2048) sul layer 3.
 
 ### 2026-12-09 — M2: RMSNorm, IMRoPE, SwiGLU di riferimento
 - Fatto: `rustico_cpu::reference` (f32 scalare): `rms_norm` / `rms_norm_groups` (somma in f64 come

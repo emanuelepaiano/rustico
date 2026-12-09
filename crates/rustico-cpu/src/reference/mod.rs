@@ -6,6 +6,8 @@
 //! order of float operations where it is cheap to keep (RMSNorm sum in f64, RoPE angle
 //! recurrence), so the differences stay at rounding level.
 
+pub mod deltanet;
+
 use rustico_gguf::{GgmlType, GgufModel};
 use rustico_quant::{QuantError, dequantize};
 
