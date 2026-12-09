@@ -7,6 +7,7 @@
 //! recurrence), so the differences stay at rounding level.
 
 pub mod deltanet;
+pub mod hc;
 pub mod qsa;
 
 use rustico_gguf::{GgmlType, GgufModel};

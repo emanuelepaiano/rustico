@@ -679,3 +679,147 @@ fn qsa_matches_llama_cpp() {
         5e-2,
     );
 }
+
+/// Hyper-connection mixers and combines of layers 0 and 3 and the final mixer; each stage from
+/// llama.cpp's own inputs, matmul activations rounded as ggml does (Q8_0 or bf16).
+#[test]
+#[ignore]
+fn hyper_connections_match_llama_cpp() {
+    use rustico_cpu::reference::hc::*;
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let d = HcDims {
+        n_embd: cfg.n_embd as usize,
+        count: cfg.hyper_conn.count as usize,
+        low_rank: cfg.hyper_conn.low_rank as usize,
+        eps: cfg.rms_eps,
+    };
+    let (n, wd) = (d.n_embd, d.width());
+    let emb = load("model.input_embed#0");
+    let n_tok = emb.ne[1];
+    let mut init_all = Vec::new();
+    for t in 0..n_tok {
+        init_all.extend(init(&d, row(&emb, n_tok, t)));
+    }
+    compare("hc_init", &init_all, &load("hc_init#0").data, 0.0);
+
+    // Stages of one mixer; returns the inject logits (count per token), if any.
+    let check_mix = |w: &HcMixWeights, res: &Act, tag: &str, sfx: &str| -> Vec<f32> {
+        let round = |x: &[f32], ty: rustico_gguf::GgmlType| {
+            if ty == rustico_gguf::GgmlType::BF16 {
+                bf16_roundtrip(x)
+            } else {
+                q8_0_roundtrip(x)
+            }
+        };
+        let (gn, gg) = (
+            load(&format!("hc_norm{sfx}")),
+            load(&format!("hc_gate{sfx}")),
+        );
+        let mut xn = vec![0.0; wd * n_tok];
+        let mut gate = vec![0.0; wd * n_tok];
+        let mut mixed = vec![0.0; n * n_tok];
+        let mut mixed_plain = vec![0.0; n * n_tok];
+        let mut inject = Vec::new();
+        for t in 0..n_tok {
+            norm_streams(
+                &d,
+                &w.norm,
+                row(res, n_tok, t),
+                &mut xn[t * wd..(t + 1) * wd],
+            );
+            let mut lo = vec![0.0; w.down.rows];
+            w.down
+                .matvec(&round(row(&gn, n_tok, t), w.down.ty), &mut lo)
+                .unwrap();
+            let lo: Vec<f32> = lo.iter().map(|v| v * (1.0 / d.count as f32)).collect();
+            inject.extend_from_slice(&lo[d.low_rank..]);
+            let lo: Vec<f32> = lo[..d.low_rank].iter().map(|&v| silu(v)).collect();
+            w.up.matvec(&round(&lo, w.up.ty), &mut gate[t * wd..(t + 1) * wd])
+                .unwrap();
+            gated_mean(
+                &d,
+                row(&gn, n_tok, t),
+                row(&gg, n_tok, t),
+                &mut mixed[t * n..(t + 1) * n],
+            );
+            mix(
+                &d,
+                w,
+                row(res, n_tok, t),
+                &mut mixed_plain[t * n..(t + 1) * n],
+            )
+            .unwrap();
+        }
+        let gm = load(&format!(
+            "{}{sfx}",
+            if !sfx.starts_with('-') {
+                "result_norm"
+            } else {
+                "hc_mixed"
+            }
+        ));
+        compare(&format!("{tag} norm"), &xn, &gn.data, 1e-6);
+        // f32-ulp agreement, except where one low-rank value lands on the other side of a Q8_0
+        // rounding step (L0 ffn: one token of 12, 1.4e-5).
+        compare(&format!("{tag} gate"), &gate, &gg.data, 5e-5);
+        compare(&format!("{tag} mixed"), &mixed, &gm.data, 1e-6);
+        compare(
+            &format!("{tag} mix end to end"),
+            &mixed_plain,
+            &gm.data,
+            5e-2,
+        );
+        inject
+    };
+    let check_combine = |tag: &str, res: &Act, out: &Act, inject: &[f32], want: &Act| -> Act {
+        let mut r = res.data.clone();
+        for t in 0..n_tok {
+            combine(
+                &d,
+                &mut r[t * wd..(t + 1) * wd],
+                row(out, n_tok, t),
+                &inject[t * d.count..][..d.count],
+            );
+        }
+        compare(tag, &r, &want.data, 1e-5);
+        Act {
+            ne: res.ne,
+            data: r,
+        }
+    };
+
+    for (il, input, attn_out) in [
+        (0, "hc_init#0", "linear_attn_out-0#0"),
+        (3, "l_last-2#0", "attn_output-3#0"),
+    ] {
+        let wa = HcMixWeights::from_model(&m, &format!("blk.{il}.hc_attn"), &d).unwrap();
+        let wf = HcMixWeights::from_model(&m, &format!("blk.{il}.hc_ffn"), &d).unwrap();
+        let res = load(input);
+        let inj = check_mix(&wa, &res, &format!("L{il} attn"), &format!("-{il}#0"));
+        let want = load(&format!("hc_combine-{il}#0"));
+        check_combine(
+            &format!("L{il} attn combine"),
+            &res,
+            &load(attn_out),
+            &inj,
+            &want,
+        );
+        // The FFN mixer starts from llama.cpp's combine, so differences do not compound.
+        let res = want;
+        let inj = check_mix(&wf, &res, &format!("L{il} ffn"), &format!("-{il}#1"));
+        check_combine(
+            &format!("L{il} ffn combine"),
+            &res,
+            &load(&format!("ffn_out-{il}#0")),
+            &inj,
+            &load(&format!("l_last-{il}#0")),
+        );
+    }
+
+    let last = format!("l_last-{}#0", cfg.n_layer() - 1);
+    let wh = HcMixWeights::from_model(&m, "output_hc", &d).unwrap();
+    assert!(!wh.has_inject(&d));
+    let inj = check_mix(&wh, &load(&last), "final", "#0");
+    assert!(inj.is_empty());
+}

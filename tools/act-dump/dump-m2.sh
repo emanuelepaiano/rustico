@@ -15,6 +15,8 @@ CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A/p1" "La capitale d'Italia è Roma. The
     linear_attn_qkvz-0 beta_alpha-0 beta_sigmoid-0 a_softplus-0 gate-0 conv_output_raw-0 conv_output_silu-0 \
     q_conv_predelta-0 k_conv_predelta-0 v_conv_predelta-0 attn_output-0 new_state-0 final_output-0 linear_attn_out-0 \
     ffn_shexp-0 shared_expert_gate-0 ffn_shexp_gated-0 ffn_moe_out-0 ffn_out-0 $QSA \
+    hc_inject-0 hc_combine-0 l_last-0 l_last-2 hc_norm-3 hc_gate-3 hc_inject-3 hc_combine-3 ffn_out-3 l_last-3 \
+    l_last-39 hc_norm hc_gate result_norm \
     2>&1 | grep -E "^(dump|skip)"
 head -c 9500 ../../APP.md > "$A/p2/prompt.txt"
 CUDA_VISIBLE_DEVICES= ./act_dump "$M" "$A/p2" "@$A/p2/prompt.txt" $QSA 2>&1 | grep -E "^(dump|skip)"

@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: hyper-connections di riferimento |
+| Prossima voce | M2: Engram di riferimento |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 66 test verdi + 8 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 68 test verdi + 9 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention fatti |
+| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections fatti |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,29 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: hyper-connections di riferimento
+- Fatto: `rustico_cpu::reference::hc`. Il residuo è di `count` = 4 stream da `n_embd`:
+  `init` (4 copie dell'embedding), `mix` prima di ogni blocco (RMSNorm per stream, ciascuno con la
+  sua fetta del peso da 8192; `[lo | inject] = W_down·xn / 4`; `gate = W_up·silu(lo)`; ingresso del
+  blocco = media degli stream di `xn ⊙ σ(gate)`), `combine` dopo ogni blocco
+  (stream s += 2σ(inject[s])·uscita). Lo stesso `mix` senza righe di inject (`output_hc_*`) è la
+  norma finale: il modello non ne ha un'altra. Stadi pubblici `norm_streams` e `gated_mean`.
+  Dimensioni da `ModelConfig::hyper_conn`.
+- Sulla CPU llama.cpp non ha l'op fusa `dsv4_hc_pre_gated`: usa il percorso non fuso (somma
+  degli stream in ordine, poi scala per 1/4), che è quello portato.
+- `dump-m2.sh` estrae anche `hc_combine`, `l_last` (layer 0, 2, 3, 39), `ffn_out-3` e il mixer
+  finale (`hc_norm`, `hc_gate`, `result_norm`). `hc_inject` è una vista non contigua e non viene
+  estratto: lo verificano `hc_combine` e `l_last`.
+- File: `crates/rustico-cpu/src/reference/hc.rs`, `crates/rustico-cpu/tests/golden_blocks.rs`,
+  `tools/act-dump/dump-m2.sh`, THIRD_PARTY.md.
+- Test: `scripts/check.sh` verde (68 test; 2 nuovi). Golden (layer 0, 3 e mixer finale, attivazioni
+  dei matmul arrotondate come ggml: Q8_0 per i layer, bf16 per il finale): hc_init e norme per
+  stream identiche bit per bit; gate ≤ 1.8e-7, tranne il mixer FFN del layer 0 (1.4e-5: un solo
+  token su 12, dove un valore di `lo` cade dall'altra parte di un passo di arrotondamento Q8_0;
+  gli altri 11 sono a livello di ulp); media con gate ≤ 1.1e-7; combine ≤ 3.8e-6. Senza
+  emulazione, mixer completo 1.4e-2…4.1e-2 (coseno ≥ 0.99989); mixer finale 2.4e-4.
+- Prossimo passo: M2 — Engram (hashing di bigrammi/trigrammi, lookup, conv, iniezione al layer 1).
 
 ### 2026-12-09 — M2: Qwen Sparse Attention di riferimento
 - Fatto: `rustico_cpu::reference::qsa`, un token alla volta con `QsaCache` (K/V ruotati, chiavi
