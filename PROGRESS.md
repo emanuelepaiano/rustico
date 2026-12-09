@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M3: trait `Backend` (buffer, stati, op di blocco) + `CpuBackend` (ADR-002, sotto-voce 2) |
+| Prossima voce | M3: grafo di produzione `rustico_model::qwen4exp` generico su `B: Backend` (ADR-002, sotto-voce 3) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 84 test verdi + 17 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 85 test verdi + 18 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -37,6 +37,24 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M3: trait `Backend` + `CpuBackend` (seconda sotto-voce)
+- Fatto: `rustico_backend::Backend` (ADR-002): buffer (`alloc`/`upload`/`download`), pesi
+  preparati con tipi associati generici sul lifetime del mmap (`prepare_*`), stati per sequenza
+  (DeltaNet, attenzione, Engram) e op a livello di blocco su lotti di `n` token (`embed`, `matmul`,
+  `rms_norm`, `hc_init`, `hc_mix`, `hc_combine`, `delta_net`, `sparse_attention`, `moe_ffn`,
+  `engram`). `rustico_cpu::CpuBackend` lo implementa delegando al riferimento token per token,
+  con controllo delle dimensioni dei buffer (errore, non panic).
+- File: `crates/rustico-backend/src/backend.rs`, `crates/rustico-cpu/src/backend.rs`,
+  `crates/rustico-cpu/tests/golden_backend.rs`, ADR-002 (note di implementazione).
+- Test: `scripts/check.sh` verde (85 test; nuovo `batched_ops_equal_reference` con pesi sintetici).
+  Nuovo golden `golden_backend`: 8 token in un unico lotto, layer per layer, tramite il trait →
+  logit **identici bit a bit** al riferimento token per token su tutte le 8 posizioni (28 s).
+- Nota: `CpuBackend` alloca vettori temporanei per chiamata (eredità del riferimento); va bene come
+  base di correttezza, non per il decode di produzione.
+- Prossimo passo: M3 sotto-voce 3 — grafo di produzione `rustico_model::qwen4exp` generico su
+  `B: Backend` (con il codice del test golden come punto di partenza), usato da `rustico run` /
+  `perplexity`.
 
 ### 2026-12-09 — M3: viste dei pesi e caricatori comuni (prima sotto-voce del trait `Backend`)
 - Disegno: `docs/adr/ADR-002-backend-trait.md` (viste dei pesi e dimensioni dei blocchi in

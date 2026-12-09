@@ -19,10 +19,10 @@ Tre cose vanno separate, ognuna in un solo posto:
 
 1. **`rustico-backend` definisce i contratti dei blocchi**, senza calcolo:
    - `QTensor<'m>`: vista di un tensore GGUF (tipo, forma, byte presi dal mmap, zero-copy);
-   - `blocks`: le dimensioni di ogni blocco (`HcDims`, `DeltaNetDims`, `AttnDims` con `Rope`,
-     `MoeDims`, `EngramParams`) e le **viste dei pesi** per blocco (`HcMixViews`, `DeltaNetViews`,
-     `AttnViews`, `MoeViews`, `EngramViews`), fatte di `QTensor`;
-   - il trait `Backend` (sotto-voce successiva): buffer di attivazioni, stati per sequenza e
+   - `blocks`: le dimensioni di ogni blocco (`HcDims`, `DeltaNetDims`, `QsaDims` con `Rope`,
+     `MoeDims`, `EngramParams`, `MtpDims`) e le **viste dei pesi** per blocco (`HcMixViews`,
+     `DeltaNetViews`, `QsaViews`, `MoeViews`, `EngramViews`, `MtpViews`), fatte di `QTensor`;
+   - il trait `Backend`: buffer di attivazioni, stati per sequenza e
      **op a livello di blocco** (`hc_mix`, `hc_combine`, `delta_net`, `sparse_attention`, `moe_ffn`,
      `engram`, più `embed`, `rms_norm`, `matmul`), con lotti di `n` token. Ogni backend
      "prepara" le viste nel proprio formato (`prepare_*`: dequantizza i vettori piccoli, carica in
@@ -55,3 +55,11 @@ Tre cose vanno separate, ognuna in un solo posto:
 - **Il backend carica i pesi per nome**: duplicherebbe i nomi GGUF in ogni backend.
 - **Strutture di pesi generiche su `W` riempite con tensori del backend**: obbliga ogni backend a
   esporre un tipo tensore uniforme e sposta la preparazione (dequant dei vettori, upload) nel grafo.
+
+## Note di implementazione (2026-12-09)
+
+- Op del trait: `embed`, `matmul`, `rms_norm`, `hc_init`, `hc_mix` (con `inject` opzionale),
+  `hc_combine`, `delta_net`, `sparse_attention`, `moe_ffn`, `engram`; buffer `n × larghezza`
+  token dopo token; le op con stato avanzano la sequenza di `n` posizioni consecutive.
+- `CpuBackend` (`rustico_cpu::CpuBackend`) delega al riferimento token per token: è la base di
+  correttezza, non il backend CPU veloce (che arriva con l'offload MoE in M4).

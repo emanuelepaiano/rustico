@@ -1,0 +1,203 @@
+//! The `Backend` trait (ADR-002): activation buffers, per-sequence state and block-level ops.
+//!
+//! Conventions shared by every op:
+//! - activations are f32 buffers of `n` tokens laid out token after token (`n × width`); the op
+//!   is told `n`, and a buffer may be longer than `n × width` (workspaces sized for the largest
+//!   batch);
+//! - ops on a stateful block (DeltaNet, sparse attention, Engram) process the `n` tokens in order
+//!   as consecutive positions of one sequence, advancing its state;
+//! - weights are prepared once from the GGUF views (`prepare_*`) into the backend's own format and
+//!   borrow from the model's mmap for `'m`.
+//!
+//! Streams, events and pinned memory (APP.md §4.2) join the trait with the CUDA backend.
+
+use crate::QTensor;
+use crate::blocks::{
+    DeltaNetDims, DeltaNetViews, EngramParams, EngramViews, HcDims, HcMixViews, MoeDims, MoeViews,
+    QsaDims, QsaViews,
+};
+
+pub trait Backend {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// f32 activations in the backend's memory.
+    type Buffer;
+
+    /// A 1-D weight (norm scales and the like).
+    type Vector<'m>
+    where
+        Self: 'm;
+    /// A 2-D weight used as `y = W x` (embeddings: one row per token).
+    type Matrix<'m>
+    where
+        Self: 'm;
+    type HcMix<'m>
+    where
+        Self: 'm;
+    type DeltaNet<'m>
+    where
+        Self: 'm;
+    type Attention<'m>
+    where
+        Self: 'm;
+    type Moe<'m>
+    where
+        Self: 'm;
+    type Engram<'m>
+    where
+        Self: 'm;
+
+    /// Recurrent state of one DeltaNet layer for one sequence.
+    type DeltaNetState;
+    /// KV cache (and indexer keys) of one sparse-attention layer for one sequence.
+    type AttentionState;
+    /// N-gram window and conv history of the Engram block for one sequence.
+    type EngramState;
+
+    fn name(&self) -> &str;
+
+    // ---- buffers -------------------------------------------------------------------------------
+
+    /// A zeroed buffer of `len` f32.
+    fn alloc(&self, len: usize) -> Result<Self::Buffer, Self::Error>;
+    /// Copies `src` to the start of `dst`.
+    fn upload(&self, src: &[f32], dst: &mut Self::Buffer) -> Result<(), Self::Error>;
+    /// Copies the start of `src` into `dst` (all of `dst`).
+    fn download(&self, src: &Self::Buffer, dst: &mut [f32]) -> Result<(), Self::Error>;
+
+    // ---- weights ------------------------------------------------------------------------------
+
+    fn prepare_vector<'m>(&self, t: &QTensor<'m>) -> Result<Self::Vector<'m>, Self::Error>;
+    fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<Self::Matrix<'m>, Self::Error>;
+    fn prepare_hc_mix<'m>(
+        &self,
+        d: &HcDims,
+        v: &HcMixViews<'m>,
+    ) -> Result<Self::HcMix<'m>, Self::Error>;
+    fn prepare_delta_net<'m>(
+        &self,
+        d: &DeltaNetDims,
+        v: &DeltaNetViews<'m>,
+    ) -> Result<Self::DeltaNet<'m>, Self::Error>;
+    fn prepare_attention<'m>(
+        &self,
+        d: &QsaDims,
+        v: &QsaViews<'m>,
+    ) -> Result<Self::Attention<'m>, Self::Error>;
+    fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<Self::Moe<'m>, Self::Error>;
+    fn prepare_engram<'m>(
+        &self,
+        p: &EngramParams,
+        v: &EngramViews<'m>,
+    ) -> Result<Self::Engram<'m>, Self::Error>;
+
+    // ---- per-sequence state -------------------------------------------------------------------
+
+    fn new_delta_net_state(&self, d: &DeltaNetDims) -> Result<Self::DeltaNetState, Self::Error>;
+    fn new_attention_state(&self, d: &QsaDims) -> Result<Self::AttentionState, Self::Error>;
+    fn new_engram_state(&self, p: &EngramParams) -> Result<Self::EngramState, Self::Error>;
+
+    // ---- ops ----------------------------------------------------------------------------------
+
+    /// Rows `tokens` of the embedding `w` into `out` (`n × w.cols`).
+    fn embed(
+        &self,
+        w: &Self::Matrix<'_>,
+        tokens: &[u32],
+        out: &mut Self::Buffer,
+    ) -> Result<(), Self::Error>;
+
+    /// `y = W x` for `n` tokens (`x`: `n × cols`, `y`: `n × rows`).
+    fn matmul(
+        &self,
+        w: &Self::Matrix<'_>,
+        x: &Self::Buffer,
+        y: &mut Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// RMS norm with scale `w` of each `w.len()`-wide row of `x` (`n` tokens × `rows` rows each).
+    fn rms_norm(
+        &self,
+        w: &Self::Vector<'_>,
+        eps: f32,
+        x: &Self::Buffer,
+        y: &mut Self::Buffer,
+        rows: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// Hyper-connection residual start: `count` copies of each token's `x` (`n × n_embd`).
+    fn hc_init(
+        &self,
+        d: &HcDims,
+        x: &Self::Buffer,
+        res: &mut Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// Mixes the residual `res` (`n × count × n_embd`) into the block input `y` (`n × n_embd`);
+    /// with `inject`, also writes the scatter logits (`n × count`) of a layer mixer.
+    fn hc_mix(
+        &self,
+        d: &HcDims,
+        w: &Self::HcMix<'_>,
+        res: &Self::Buffer,
+        y: &mut Self::Buffer,
+        inject: Option<&mut Self::Buffer>,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// Adds the block output `out` (`n × n_embd`) to each stream of `res`, scaled by
+    /// `2σ(inject)`.
+    fn hc_combine(
+        &self,
+        d: &HcDims,
+        res: &mut Self::Buffer,
+        out: &Self::Buffer,
+        inject: &Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// Gated DeltaNet on `n` consecutive tokens (`x`, `y`: `n × n_embd`).
+    fn delta_net(
+        &self,
+        d: &DeltaNetDims,
+        w: &Self::DeltaNet<'_>,
+        x: &Self::Buffer,
+        state: &mut Self::DeltaNetState,
+        y: &mut Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// Sparse attention on `n` consecutive tokens (`x`, `y`: `n × n_embd`).
+    fn sparse_attention(
+        &self,
+        d: &QsaDims,
+        w: &Self::Attention<'_>,
+        x: &Self::Buffer,
+        state: &mut Self::AttentionState,
+        y: &mut Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// Routed experts plus the shared expert (`x`, `y`: `n × n_embd`).
+    fn moe_ffn(
+        &self,
+        d: &MoeDims,
+        w: &Self::Moe<'_>,
+        x: &Self::Buffer,
+        y: &mut Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
+    /// Engram on `n` consecutive `tokens`: adds the n-gram memory to the residual `res`
+    /// (`n × count × n_embd`).
+    fn engram(
+        &self,
+        p: &EngramParams,
+        w: &Self::Engram<'_>,
+        tokens: &[u32],
+        state: &mut Self::EngramState,
+        res: &mut Self::Buffer,
+    ) -> Result<(), Self::Error>;
+}
