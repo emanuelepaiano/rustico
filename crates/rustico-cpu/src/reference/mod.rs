@@ -8,7 +8,9 @@
 
 pub mod deltanet;
 pub mod engram;
+pub mod ggml_round;
 pub mod hc;
+pub mod model;
 pub mod moe;
 pub mod mtp;
 pub mod qsa;
@@ -254,6 +256,12 @@ impl<'a> Matrix<'a> {
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) -> Result<(), WeightError> {
         assert_eq!(x.len(), self.cols);
         assert_eq!(y.len(), self.rows);
+        let rounded = if ggml_round::enabled() {
+            ggml_round::for_weight(self.ty, x)
+        } else {
+            None
+        };
+        let x = rounded.as_deref().unwrap_or(x);
         let mut w = vec![0.0f32; self.cols];
         for (r, y) in y.iter_mut().enumerate() {
             self.row(r, &mut w)?;

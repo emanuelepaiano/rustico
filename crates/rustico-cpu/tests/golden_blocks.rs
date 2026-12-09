@@ -78,54 +78,14 @@ fn compare(what: &str, got: &[f32], want: &[f32], tol: f64) {
     assert!(rel <= tol, "{what}: max rel diff {rel:e} > {tol:e}");
 }
 
-/// f32 → f16 → f32 with round-to-nearest-even (normal range only, enough for block scales).
-fn round_f16(x: f32) -> f32 {
-    let b = x.to_bits();
-    let keep = b & !0x1fff;
-    let rem = b & 0x1fff;
-    let up = rem > 0x1000 || (rem == 0x1000 && (b & 0x2000) != 0);
-    f32::from_bits(if up { keep + 0x2000 } else { keep })
-}
-
-/// What ggml feeds a Q8_0 dot product: `x` quantized to Q8_0 blocks of 32
-/// (`quantize_row_q8_0_ref`) and dequantized back.
+/// What ggml feeds a Q8_0 dot product (`reference::ggml_round`).
 fn q8_0_roundtrip(x: &[f32]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(x.len());
-    for b in x.chunks(32) {
-        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        let dh = round_f16(d);
-        out.extend(b.iter().map(|&v| (v * id).round() * dh));
-    }
-    out
+    rustico_cpu::reference::ggml_round::q8_0(x)
 }
 
-/// What ggml feeds a K-quant dot product: `x` quantized to Q8_K blocks of 256
-/// (`quantize_row_q8_K_ref`: f32 scale, `-127/max` with the sign of the largest value).
+/// What ggml feeds a K-quant dot product (`reference::ggml_round`).
 fn q8_k_roundtrip(x: &[f32]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(x.len());
-    for b in x.chunks(256) {
-        let (mut amax, mut max) = (0f32, 0f32);
-        for &v in b {
-            if v.abs() > amax {
-                amax = v.abs();
-                max = v;
-            }
-        }
-        if amax == 0.0 {
-            out.extend(std::iter::repeat_n(0.0, b.len()));
-            continue;
-        }
-        let iscale = -127.0 / max;
-        let d = 1.0 / iscale;
-        // nearest_int in ggml rounds half to even (magic-number trick).
-        out.extend(
-            b.iter()
-                .map(|&v| ((iscale * v).round_ties_even().min(127.0)) * d),
-        );
-    }
-    out
+    rustico_cpu::reference::ggml_round::q8_k(x)
 }
 
 #[test]
@@ -415,14 +375,9 @@ fn deltanet_matches_llama_cpp() {
     );
 }
 
-/// What ggml feeds a BF16 dot product: `x` rounded to bf16 (`ggml_compute_fp32_to_bf16`).
+/// What ggml feeds a BF16 dot product (`reference::ggml_round`).
 fn bf16_roundtrip(x: &[f32]) -> Vec<f32> {
-    x.iter()
-        .map(|&v| {
-            let u = v.to_bits();
-            f32::from_bits(((u + (0x7fff + ((u >> 16) & 1))) >> 16) << 16)
-        })
-        .collect()
+    rustico_cpu::reference::ggml_round::bf16(x)
 }
 
 fn qsa_setup(m: &GgufModel) -> (rustico_cpu::reference::qsa::QsaDims, ModelConfig) {
@@ -1411,4 +1366,231 @@ fn mtp_matches_llama_cpp() {
         5e-2,
     );
     compare("MTP step end to end: norm", &norm, &rn.data, 5e-2);
+}
+
+/// Cosine similarity and max relative difference, without asserting.
+fn similarity(got: &[f32], want: &[f32]) -> (f64, f64) {
+    let scale = want.iter().fold(0f64, |m, &v| m.max(v.abs() as f64));
+    let diff = got
+        .iter()
+        .zip(want)
+        .fold(0f64, |m, (&a, &b)| m.max((a as f64 - b as f64).abs()));
+    let dot: f64 = got
+        .iter()
+        .zip(want)
+        .map(|(&a, &b)| a as f64 * b as f64)
+        .sum();
+    let na: f64 = got.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = want.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+    (dot / (na * nb), diff / scale)
+}
+
+/// KL(p_want ‖ p_got) of the softmax of two logit rows, in nats.
+fn kl(want: &[f32], got: &[f32]) -> f64 {
+    let lse = |v: &[f32]| {
+        let m = v.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
+        m + v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+    };
+    let (lw, lg) = (lse(want), lse(got));
+    want.iter()
+        .zip(got)
+        .map(|(&w, &g)| {
+            let pw = (w as f64 - lw).exp();
+            pw * ((w as f64 - lw) - (g as f64 - lg))
+        })
+        .sum()
+}
+
+/// The whole model on p1: every layer from llama.cpp's previous residual, then end to end
+/// from the tokens to the logits.
+#[test]
+#[ignore]
+fn model_matches_llama_cpp() {
+    use rustico_cpu::reference::model::*;
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let mdl = Model::from_model(&m, &cfg).unwrap();
+    let d = &mdl.dims;
+    let toks = load_tokens("p1");
+    let n_tok = toks.len();
+    let wd = d.hc.width();
+    let n_layer = d.layers.len();
+    let input = |il: usize| {
+        load(&if il == 0 {
+            "hc_init#0".to_string()
+        } else {
+            format!("l_last-{}#0", il - 1)
+        })
+    };
+
+    // 1. Each layer alone, from llama.cpp's input residual (layers in parallel), in exact f32
+    //    and with ggml's activation rounding emulated.
+    let per_layer = |emulate: bool| -> Vec<(f64, f64)> {
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..n_layer)
+                .map(|il| {
+                    let (mdl, toks) = (&mdl, &toks);
+                    sc.spawn(move || {
+                        rustico_cpu::reference::ggml_round::set_enabled(emulate);
+                        let x = input(il);
+                        let mut st = mdl.new_state();
+                        let mut out = x.data.clone();
+                        for (t, &tok) in toks.iter().enumerate() {
+                            let es = st.engram.as_mut();
+                            mdl.layer_step(
+                                il,
+                                &mut st.layers[il],
+                                es,
+                                tok,
+                                &mut out[t * wd..(t + 1) * wd],
+                            )
+                            .unwrap();
+                        }
+                        similarity(&out, &load(&format!("l_last-{il}#0")).data)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+    let t0 = std::time::Instant::now();
+    let (exact, emul) = (per_layer(false), per_layer(true));
+    for il in 0..n_layer {
+        let kind = format!("{:?}", d.layers[il]);
+        let kind = kind.split_whitespace().next().unwrap();
+        let ((c0, r0), (c1, r1)) = (exact[il], emul[il]);
+        eprintln!(
+            "layer {il:2} {kind:15} exact: rel {r0:.2e} cos {c0:.9} | ggml-rounded: rel {r1:.2e} cos {c1:.12}"
+        );
+    }
+    eprintln!("per-layer passes: {:.1} s", t0.elapsed().as_secs_f64());
+    // Each layer is right: exact f32 differs from ggml only by its activation rounding, and
+    // with that emulated most layers agree to float noise; the others differ by one rounding
+    // step flipped by summation order, which then propagates inside the layer.
+    for il in 0..n_layer {
+        assert!(
+            exact[il].0 > 0.9995,
+            "layer {il} exact: cosine {}",
+            exact[il].0
+        );
+        assert!(
+            emul[il].0 > 0.99999,
+            "layer {il} ggml-rounded: cosine {}",
+            emul[il].0
+        );
+    }
+    let tight = emul.iter().filter(|(_, r)| *r < 1e-6).count();
+    eprintln!("{tight}/{n_layer} layers within 1e-6 of llama.cpp with ggml rounding");
+    // Observed on p1: 16/40 within 1e-6, 26/40 within 1e-4, worst 2.0e-3 (layer 19).
+    assert!(tight * 4 >= n_layer, "only {tight} layers within 1e-6");
+
+    // 2. End to end from the tokens.
+    let t0 = std::time::Instant::now();
+    let mut st = mdl.new_state();
+    let mut res = vec![vec![0.0f32; wd * n_tok]; n_layer];
+    let (mut h, mut norm) = (vec![0.0; wd], vec![0.0; d.n_embd * n_tok]);
+    for (t, &tok) in toks.iter().enumerate() {
+        mdl.forward_token(
+            &mut st,
+            tok,
+            &mut h,
+            &mut norm[t * d.n_embd..(t + 1) * d.n_embd],
+            |il, r| res[il][t * wd..(t + 1) * wd].copy_from_slice(r),
+        )
+        .unwrap();
+    }
+    eprintln!(
+        "end to end, {n_tok} tokens: {:.1} s",
+        t0.elapsed().as_secs_f64()
+    );
+    for il in (0..n_layer).step_by(4).chain([n_layer - 1]) {
+        let (cos, rel) = similarity(&res[il], &load(&format!("l_last-{il}#0")).data);
+        eprintln!(
+            "end to end, residual after layer {il:2}: max rel diff {rel:.2e}  cosine {cos:.9}"
+        );
+    }
+    compare("final norm", &norm, &load("result_norm#0").data, 1.0);
+
+    let gl = load("logits#0");
+    let nv = d.n_vocab;
+    let mut logits = vec![0.0f32; nv * n_tok];
+    std::thread::scope(|sc| {
+        for (t, out) in logits.chunks_mut(nv).enumerate() {
+            let (mdl, norm) = (&mdl, &norm);
+            sc.spawn(move || {
+                mdl.logits(&norm[t * d.n_embd..(t + 1) * d.n_embd], out)
+                    .unwrap()
+            });
+        }
+    });
+    let argmax = |v: &[f32]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+
+    // 3. End to end again, rounding matmul activations as ggml does: what is left is float
+    //    summation order, so the logits must agree much more closely.
+    rustico_cpu::reference::ggml_round::set_enabled(true);
+    let mut st = mdl.new_state();
+    let mut norm_e = vec![0.0; d.n_embd * n_tok];
+    for (t, &tok) in toks.iter().enumerate() {
+        mdl.forward_token(
+            &mut st,
+            tok,
+            &mut h,
+            &mut norm_e[t * d.n_embd..(t + 1) * d.n_embd],
+            |_, _| {},
+        )
+        .unwrap();
+    }
+    rustico_cpu::reference::ggml_round::set_enabled(false);
+    let mut logits_e = vec![0.0f32; nv * n_tok];
+    std::thread::scope(|sc| {
+        for (t, out) in logits_e.chunks_mut(nv).enumerate() {
+            let (mdl, norm) = (&mdl, &norm_e);
+            sc.spawn(move || {
+                rustico_cpu::reference::ggml_round::set_enabled(true);
+                mdl.logits(&norm[t * d.n_embd..(t + 1) * d.n_embd], out)
+                    .unwrap()
+            });
+        }
+    });
+    let (mut same_e, mut kl_e_max, mut kl_e_sum) = (0, 0f64, 0f64);
+    for t in 0..n_tok {
+        let (a, b) = (
+            &logits_e[t * nv..(t + 1) * nv],
+            &gl.data[t * nv..(t + 1) * nv],
+        );
+        let k = kl(b, a);
+        kl_e_max = kl_e_max.max(k);
+        kl_e_sum += k;
+        same_e += (argmax(a) == argmax(b)) as usize;
+    }
+    let (cos_e, rel_e) = similarity(&logits_e, &gl.data);
+    eprintln!(
+        "ggml rounding emulated: logits max rel diff {rel_e:.2e}  cosine {cos_e:.9}; top-1 {same_e}/{n_tok}; KL mean {:.2e} max {kl_e_max:.2e}",
+        kl_e_sum / n_tok as f64
+    );
+
+    let mut same = 0;
+    let mut kl_max = 0f64;
+    let mut kl_sum = 0f64;
+    for t in 0..n_tok {
+        let (a, b) = (
+            &logits[t * nv..(t + 1) * nv],
+            &gl.data[t * nv..(t + 1) * nv],
+        );
+        let k = kl(b, a);
+        kl_max = kl_max.max(k);
+        kl_sum += k;
+        let (ta, tb) = (argmax(a), argmax(b));
+        same += (ta == tb) as usize;
+        eprintln!("token {t:2}: top-1 {ta:6} vs llama.cpp {tb:6}  KL {k:.2e}");
+    }
+    let (cos, rel) = similarity(&logits, &gl.data);
+    eprintln!(
+        "exact f32: logits max rel diff {rel:.2e}  cosine {cos:.9}; top-1 {same}/{n_tok}; KL mean {:.2e} max {kl_max:.2e}",
+        kl_sum / n_tok as f64
+    );
+    // APP.md §10: top-1 identical on 99%+ of the tokens. The KL threshold is calibrated on a
+    // larger corpus (golden harness / perplexity items): on 12 tokens it is only a sanity bound.
+    assert_eq!(same, n_tok, "top-1");
+    assert!(kl_sum / (n_tok as f64) < 5e-2, "mean KL");
 }

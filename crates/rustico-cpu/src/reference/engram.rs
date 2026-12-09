@@ -57,6 +57,8 @@ pub struct EngramWeights<'a> {
     pub norm_conv: Vec<f32>,
     /// `[channel][tap]`, `conv_kernel` taps per channel.
     pub conv1d: Vec<f32>,
+    /// Stored type of `conv1d` (ggml runs the conv as a matmul with it).
+    pub conv1d_ty: rustico_gguf::GgmlType,
 }
 
 impl<'a> EngramWeights<'a> {
@@ -74,6 +76,7 @@ impl<'a> EngramWeights<'a> {
             norm_query: t("norm_query")?.to_f32()?,
             norm_conv: t("norm_conv")?.to_f32()?,
             conv1d: t("conv1d")?.to_f32()?,
+            conv1d_ty: t("conv1d")?.ty,
         };
         let emb = p.n_heads() * p.head_dim;
         let rows_needed = (0..p.n_heads())
@@ -240,6 +243,11 @@ pub fn forward_token(
         );
     }
     let mut conv = vec![0.0; p.width()];
+    if super::ggml_round::enabled()
+        && let Some(r) = super::ggml_round::for_weight(w.conv1d_ty, &normed)
+    {
+        normed = r;
+    }
     conv_step(p, &w.conv1d, &mut state.conv, &normed, &mut conv);
     for ((r, &a), &b) in res.iter_mut().zip(&gated).zip(&conv) {
         *r += a + b;

@@ -19,6 +19,8 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-cpu/src/reference/deltanet.rs` | `build_layer_attn_linear` di `qwen4exp.cpp`, op CPU `ssm_conv` e `gated_delta_net` |
 | `crates/rustico-cpu/src/reference/engram.rs` | `llm_graph_input_qwen4exp_ple::set_input` (hash degli n-grammi), `build_inp_ple`, `build_ple` di `qwen4exp.cpp` |
 | `crates/rustico-cpu/src/reference/hc.rs` | `build_hc_mix`, `build_hc_combine` e `hc_init` di `qwen4exp.cpp` (percorso non fuso, come sulla CPU); op CPU `dsv4_hc_post` |
+| `crates/rustico-cpu/src/reference/model.rs` | grafo principale di `llama_model_qwen4exp::graph` (`qwen4exp.cpp`) |
+| `crates/rustico-cpu/src/reference/ggml_round.rs` | arrotondamento delle attivazioni di ggml-cpu: `quantize_row_q8_0` (percorso AVX2), `quantize_row_q8_K_ref`, `GGML_FP32_TO_BF16` |
 | `crates/rustico-cpu/src/reference/moe.rs` | `build_layer_ffn` di `qwen4exp.cpp`; percorso softmax di `llm_graph_context::build_moe_ffn` (`src/llama-graph.cpp`) |
 | `crates/rustico-cpu/src/reference/mtp.rs` | `llama_model_qwen4exp::graph_mtp` di `qwen4exp.cpp`; accoppiamento token/h di `common_speculative_impl_draft_mtp` (`common/speculative.cpp`) |
 | `crates/rustico-cpu/src/reference/qsa.rs` | `build_layer_attn`, `build_qsa_sel`, `build_attn_qsa` di `qwen4exp.cpp`; k-pool di `llama-memory-hybrid-idx.cpp` (`set_input_kpool`); op CPU `lightning_indexer` |

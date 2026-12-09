@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: grafo del modello completo |
+| Prossima voce | M2: sampler base |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 72 test verdi + 12 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 74 test verdi + 13 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 tutti i blocchi fatti (RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections, Engram, MoE, MTP) |
+| M2 CPU reference | 🔄 blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; mancano sampler, `rustico run`, harness golden, perplexity |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,33 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: grafo completo di riferimento
+- Fatto: `rustico_cpu::reference::model` (D-016). `Dims::from_config` ricava da `ModelConfig` le
+  dimensioni di tutti i blocchi (compress ratio per layer); `Model::from_model` carica i 40 layer
+  (DeltaNet o sparse attention secondo `LayerKind`, mixer HC, MoE), Engram, mixer finale e `output`;
+  `State` tiene lo stato di ogni layer e dell'Engram; `forward_token` (embedding → 4 copie →
+  layer → mixer finale) restituisce il residuo (l'h dell'MTP) e l'uscita normalizzata, con un
+  callback per layer; `layer_step` esegue un layer solo; `logits`.
+- Nuovo `reference::ggml_round`: emulazione opzionale, per thread, dell'arrotondamento che ggml-cpu
+  applica alle attivazioni dei matmul (Q8_0, Q8_K, bf16, f16 secondo il tipo del peso), usata da
+  `Matrix::matvec` e dalla conv BF16 dell'Engram. Le funzioni prima duplicate nei test ora sono qui;
+  conversione f32→f16 completa (subnormali, pari al più vicino) e Q8_0 come il percorso AVX2 di
+  ggml (`127/amax`, arrotondamento al pari).
+- `dump-m2.sh`: `l_last` di tutti i 40 layer su p1.
+- File: `crates/rustico-cpu/src/reference/{model,ggml_round,engram,mod}.rs`,
+  `crates/rustico-cpu/Cargo.toml`, `crates/rustico-cpu/tests/golden_blocks.rs`,
+  `tools/act-dump/dump-m2.sh`, THIRD_PARTY.md.
+- Test: `scripts/check.sh` verde (74 test; 2 nuovi). Golden `model_matches_llama_cpp` (p1, 12 token,
+  3 min 20 s): ogni layer da solo, dall'ingresso di llama.cpp: f32 esatto rel ≤ 2.8e-2, coseno ≥
+  0.99966; con arrotondamento ggml emulato coseno ≥ 0.999993, 16/40 layer entro 1e-6, 26/40 entro
+  1e-4, peggiore 2.0e-3 (layer 19). End to end dai token: deriva del residuo fino a coseno 0.984
+  (layer 32); logit coseno 0.9925, **top-1 identico 12/12**, KL media 1.5e-2, max 5.3e-2; con
+  emulazione top-1 11/12, KL media 2.4e-2 (vedi D-017). Gli 8 golden di `golden_blocks` passano.
+- Prestazioni del riferimento: 84 s per 12 token, ~7 s/token su un solo thread (matvec in f64 con
+  dequantizzazione per riga). Basta per i golden; per `rustico run` su CPU serviranno i kernel
+  veri (M3).
+- Prossimo passo: M2 — sampler base (greedy, temperature, top-k, top-p, min-p, seed).
 
 ### 2026-12-09 — M2: layer MTP di riferimento
 - Fatto: `rustico_cpu::reference::mtp` (porting di `graph_mtp`), composto dai blocchi già
@@ -480,6 +507,21 @@
   layer contato da 1. Nel GGUF `ple.layers = [1]` (0-based) e llama.cpp lo applica prima del mixer
   d'attenzione di `blk.1`; il codice usa sempre l'indice 0-based di `ModelConfig::engram.layer`.
   APP.md non è stato modificato; MILESTONES.md ora dice "layer 1 (0-based)".
+
+- **D-016 (2026-12-09)** — Il grafo di riferimento (f32, un token alla volta, senza `Backend`) vive in
+  `rustico_cpu::reference::model` accanto ai blocchi; `rustico-cpu` dipende quindi da `rustico-model`
+  (che dipende solo da `rustico-gguf`: nessun ciclo). Il grafo di produzione sopra il trait `Backend`
+  resta in `rustico-model` come da APP.md; il riferimento ne sarà il golden.
+- **D-017 (2026-12-09, proposta)** — Soglia KL di APP.md §10 ("media < 0.01, da tarare in M2"). Sul
+  prompt di 12 token il riferimento f32 esatto ha top-1 identico a llama.cpp su 12/12, ma KL media
+  0.015 (max 0.053). Ogni layer preso da solo è corretto (coseno ≥ 0.9995 in f32 esatto; ≥ 0.99999
+  emulando l'arrotondamento delle attivazioni di ggml, 16/40 layer entro 1e-6): la distanza finale
+  viene dall'amplificazione lungo 40 layer di differenze minime (scalini di quantizzazione delle
+  attivazioni che cambiano per l'ordine delle somme). Emulare l'arrotondamento non avvicina i logit
+  (KL media 0.024). Proposta: tarare la soglia sull'harness golden e sulla perplexity (molti più
+  token), confrontando anche llama.cpp con se stesso (CPU vs CUDA) per avere la variabilità
+  naturale fra due implementazioni corrette; fino ad allora il test chiede top-1 identico e KL media
+  < 0.05. APP.md non è stato modificato.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
