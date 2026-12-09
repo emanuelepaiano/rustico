@@ -1,0 +1,273 @@
+//! The production graph of `qwen4exp`, generic over the [`Backend`] (ADR-002).
+//!
+//! Port of the main graph of `llama_model_qwen4exp::graph` (llama.cpp `src/models/qwen4exp.cpp`,
+//! MIT, commit 5c28615b8), in the same order as the M2 reference (`rustico_cpu::reference::model`):
+//! the residual starts as `count` copies of the token embedding; each main layer runs Engram (on
+//! its layer), the attention mixer, Gated DeltaNet or sparse attention, combine, the FFN mixer,
+//! MoE, combine; the final mixer gives the normalized output and `output` the logits.
+//!
+//! A forward pass takes a batch of consecutive tokens of one sequence: every token goes through
+//! layer 0, then layer 1, and so on.
+
+use rustico_backend::blocks::{EngramParams, QsaDims};
+use rustico_backend::{Backend, ViewError};
+use rustico_gguf::GgufModel;
+
+use super::{Dims, MixerViews, ModelViews};
+use crate::ModelConfig;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GraphError<E: std::error::Error + 'static> {
+    #[error("backend: {0}")]
+    Backend(#[source] E),
+    #[error(transparent)]
+    View(#[from] ViewError),
+    #[error("{0}")]
+    Usage(String),
+}
+
+/// Which logits a forward pass returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Logits {
+    /// None (e.g. a prompt batch whose positions are not scored).
+    None,
+    /// The last token's (`n_vocab`).
+    Last,
+    /// Every token's (`n × n_vocab`).
+    All,
+}
+
+enum Mixer<'m, B: Backend + 'm> {
+    Recurrent(B::DeltaNet<'m>),
+    Sparse(QsaDims, B::Attention<'m>),
+}
+
+struct Layer<'m, B: Backend + 'm> {
+    attn_mix: B::HcMix<'m>,
+    mixer: Mixer<'m, B>,
+    ffn_mix: B::HcMix<'m>,
+    ffn: B::Moe<'m>,
+}
+
+/// The model's weights prepared by the backend `B`.
+pub struct Model<'m, B: Backend + 'm> {
+    pub dims: Dims,
+    backend: B,
+    tok_embd: B::Matrix<'m>,
+    layers: Vec<Layer<'m, B>>,
+    engram: Option<(usize, EngramParams, B::Engram<'m>)>,
+    head_mix: B::HcMix<'m>,
+    output: B::Matrix<'m>,
+}
+
+enum LayerState<B: Backend> {
+    Recurrent(B::DeltaNetState),
+    Sparse(B::AttentionState),
+}
+
+/// The state of one sequence.
+pub struct State<B: Backend> {
+    layers: Vec<LayerState<B>>,
+    engram: Option<B::EngramState>,
+    /// Tokens processed so far.
+    pub pos: usize,
+}
+
+/// Activation buffers for batches of at most `max_batch` tokens, allocated once.
+pub struct Workspace<B: Backend> {
+    max_batch: usize,
+    x: B::Buffer,
+    y: B::Buffer,
+    res: B::Buffer,
+    inject: B::Buffer,
+    last: B::Buffer,
+    logits: B::Buffer,
+}
+
+impl<B: Backend> Workspace<B> {
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+}
+
+impl<'m, B: Backend + 'm> Model<'m, B> {
+    /// Loads the views of `m` (checking names and shapes) and prepares them on `backend`.
+    pub fn load(
+        backend: B,
+        m: &'m GgufModel,
+        c: &ModelConfig,
+    ) -> Result<Self, GraphError<B::Error>> {
+        Self::new(backend, &super::load(m, c)?)
+    }
+
+    pub fn new(backend: B, v: &ModelViews<'m>) -> Result<Self, GraphError<B::Error>> {
+        let b = &backend;
+        let d = &v.dims;
+        let be = GraphError::Backend;
+        let mut layers = Vec::with_capacity(v.layers.len());
+        for l in &v.layers {
+            let mixer = match &l.mixer {
+                MixerViews::Recurrent(w) => {
+                    Mixer::Recurrent(b.prepare_delta_net(&d.delta, w).map_err(be)?)
+                }
+                MixerViews::Sparse(ad, w) => {
+                    Mixer::Sparse(*ad, b.prepare_attention(ad, w).map_err(be)?)
+                }
+            };
+            layers.push(Layer {
+                attn_mix: b.prepare_hc_mix(&d.hc, &l.attn_mix).map_err(be)?,
+                mixer,
+                ffn_mix: b.prepare_hc_mix(&d.hc, &l.ffn_mix).map_err(be)?,
+                ffn: b.prepare_moe(&d.moe, &l.ffn).map_err(be)?,
+            });
+        }
+        let engram = match (&d.engram, &v.engram) {
+            (Some((il, p)), Some(w)) => Some((*il, p.clone(), b.prepare_engram(p, w).map_err(be)?)),
+            _ => None,
+        };
+        Ok(Self {
+            tok_embd: b.prepare_matrix(&v.tok_embd).map_err(be)?,
+            layers,
+            engram,
+            head_mix: b.prepare_hc_mix(&d.hc, &v.head_mix).map_err(be)?,
+            output: b.prepare_matrix(&v.output).map_err(be)?,
+            dims: d.clone(),
+            backend,
+        })
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// An empty sequence.
+    pub fn new_state(&self) -> Result<State<B>, GraphError<B::Error>> {
+        let (b, d) = (&self.backend, &self.dims);
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                Mixer::Recurrent(_) => b.new_delta_net_state(&d.delta).map(LayerState::Recurrent),
+                Mixer::Sparse(ad, _) => b.new_attention_state(ad).map(LayerState::Sparse),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(GraphError::Backend)?;
+        let engram = match &self.engram {
+            Some((_, p, _)) => Some(b.new_engram_state(p).map_err(GraphError::Backend)?),
+            None => None,
+        };
+        Ok(State {
+            layers,
+            engram,
+            pos: 0,
+        })
+    }
+
+    /// Buffers for batches of up to `max_batch` tokens (logits included).
+    pub fn workspace(&self, max_batch: usize) -> Result<Workspace<B>, GraphError<B::Error>> {
+        if max_batch == 0 {
+            return Err(GraphError::Usage("max_batch must be at least 1".into()));
+        }
+        let (b, d) = (&self.backend, &self.dims);
+        let alloc = |len| b.alloc(len).map_err(GraphError::Backend);
+        Ok(Workspace {
+            max_batch,
+            x: alloc(max_batch * d.n_embd)?,
+            y: alloc(max_batch * d.n_embd)?,
+            res: alloc(max_batch * d.hc.width())?,
+            inject: alloc(max_batch * d.hc.count)?,
+            last: alloc(d.hc.width())?,
+            logits: alloc(max_batch * d.n_vocab)?,
+        })
+    }
+
+    /// Runs `tokens` (consecutive positions of the sequence `st`, at most the workspace's
+    /// `max_batch`) and writes the logits asked for into `out` (`n_vocab` for [`Logits::Last`],
+    /// `tokens.len() × n_vocab` for [`Logits::All`], nothing for [`Logits::None`]).
+    pub fn forward(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        tokens: &[u32],
+        logits: Logits,
+        out: &mut [f32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d) = (&self.backend, &self.dims);
+        let n = tokens.len();
+        if n == 0 || n > ws.max_batch {
+            return Err(GraphError::Usage(format!(
+                "batch of {n} tokens (workspace: 1..={})",
+                ws.max_batch
+            )));
+        }
+        let want = match logits {
+            Logits::None => 0,
+            Logits::Last => d.n_vocab,
+            Logits::All => n * d.n_vocab,
+        };
+        if out.len() != want {
+            return Err(GraphError::Usage(format!(
+                "{} logits for {logits:?} of {n} tokens, need {want}",
+                out.len()
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= d.n_vocab) {
+            return Err(GraphError::Usage(format!(
+                "token {t} ≥ n_vocab {}",
+                d.n_vocab
+            )));
+        }
+        let be = GraphError::Backend;
+        let hc = &d.hc;
+
+        b.embed(&self.tok_embd, tokens, &mut ws.x).map_err(be)?;
+        b.hc_init(hc, &ws.x, &mut ws.res, n).map_err(be)?;
+        for (il, (l, ls)) in self.layers.iter().zip(&mut st.layers).enumerate() {
+            if let (Some((el, p, w)), Some(es)) = (&self.engram, &mut st.engram)
+                && *el == il
+            {
+                b.engram(p, w, tokens, es, &mut ws.res).map_err(be)?;
+            }
+            b.hc_mix(hc, &l.attn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
+                .map_err(be)?;
+            match (&l.mixer, ls) {
+                (Mixer::Recurrent(w), LayerState::Recurrent(s)) => b
+                    .delta_net(&d.delta, w, &ws.x, s, &mut ws.y, n)
+                    .map_err(be)?,
+                (Mixer::Sparse(ad, w), LayerState::Sparse(s)) => b
+                    .sparse_attention(ad, w, &ws.x, s, &mut ws.y, n)
+                    .map_err(be)?,
+                _ => unreachable!("state built by new_state"),
+            }
+            b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
+                .map_err(be)?;
+            b.hc_mix(hc, &l.ffn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
+                .map_err(be)?;
+            b.moe_ffn(&d.moe, &l.ffn, &ws.x, &mut ws.y, n).map_err(be)?;
+            b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
+                .map_err(be)?;
+        }
+        st.pos += n;
+
+        match logits {
+            Logits::None => {}
+            Logits::Last => {
+                b.copy_rows(&ws.res, n - 1, &mut ws.last, 0, 1, hc.width())
+                    .map_err(be)?;
+                b.hc_mix(hc, &self.head_mix, &ws.last, &mut ws.x, None, 1)
+                    .map_err(be)?;
+                b.matmul(&self.output, &ws.x, &mut ws.logits, 1)
+                    .map_err(be)?;
+                b.download(&ws.logits, out).map_err(be)?;
+            }
+            Logits::All => {
+                b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)
+                    .map_err(be)?;
+                b.matmul(&self.output, &ws.x, &mut ws.logits, n)
+                    .map_err(be)?;
+                b.download(&ws.logits, out).map_err(be)?;
+            }
+        }
+        Ok(())
+    }
+}

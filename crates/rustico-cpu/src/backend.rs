@@ -81,6 +81,22 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn copy_rows(
+        &self,
+        src: &Vec<f32>,
+        src_row: usize,
+        dst: &mut Vec<f32>,
+        dst_row: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<(), WeightError> {
+        fits("copy_rows src", src, src_row + rows, width)?;
+        fits("copy_rows dst", dst, dst_row + rows, width)?;
+        let (a, b) = (src_row * width, dst_row * width);
+        dst[b..b + rows * width].copy_from_slice(&src[a..a + rows * width]);
+        Ok(())
+    }
+
     fn prepare_vector<'m>(&self, t: &QTensor<'m>) -> Result<Vec<f32>, WeightError> {
         Matrix::from_view(t)?.to_f32()
     }

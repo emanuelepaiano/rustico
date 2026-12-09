@@ -63,3 +63,8 @@ Tre cose vanno separate, ognuna in un solo posto:
   token dopo token; le op con stato avanzano la sequenza di `n` posizioni consecutive.
 - `CpuBackend` (`rustico_cpu::CpuBackend`) delega al riferimento token per token: è la base di
   correttezza, non il backend CPU veloce (che arriva con l'offload MoE in M4).
+- Il grafo (`rustico_model::qwen4exp::Model<'m, B>`) possiede il backend e i pesi preparati;
+  `State<B>` è una sequenza, `Workspace<B>` i buffer per lotti fino a `max_batch` token.
+  `forward(state, workspace, tokens, Logits::{None, Last, All}, out)`: per `Last` l'ultima riga del
+  residuo passa da `copy_rows` (op aggiunta al trait) così il mixer finale e `output` girano su un
+  token solo.

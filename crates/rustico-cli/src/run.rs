@@ -1,12 +1,13 @@
-//! `rustico run`: one-shot generation on the CPU reference graph.
+//! `rustico run`: one-shot generation on the production graph (`CpuBackend` for now).
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use rustico_cpu::reference::model::Model;
+use rustico_cpu::CpuBackend;
 use rustico_engine::{Sampler, SamplerParams, sampler::SEED_RANDOM};
+use rustico_model::qwen4exp::{Logits, Model};
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 
 #[derive(clap::Args)]
@@ -51,6 +52,9 @@ pub struct Args {
     ids: bool,
 }
 
+/// Prompt tokens per forward pass.
+const PROMPT_BATCH: usize = 32;
+
 pub fn run(a: &Args) -> Result<()> {
     let threads = match a.threads {
         Some(n) => n,
@@ -61,7 +65,7 @@ pub fn run(a: &Args) -> Result<()> {
     let t_load = Instant::now();
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     let tok = Tokenizer::from_gguf(m.header())?;
-    let model = Model::from_model(&m, &cfg)?;
+    let model = Model::load(CpuBackend::new(), &m, &cfg)?;
 
     let prompt = if a.chat {
         let ct =
@@ -97,19 +101,23 @@ pub fn run(a: &Args) -> Result<()> {
         sampler.seed()
     );
 
-    let d = &model.dims;
-    let mut state = model.new_state();
-    let mut h = vec![0.0; d.hc.width()];
-    let mut norm = vec![0.0; d.n_embd];
-    let mut logits = vec![0.0; d.n_vocab];
+    let mut state = model.new_state()?;
+    let mut ws = model.workspace(PROMPT_BATCH)?;
+    let mut logits = vec![0.0; model.dims.n_vocab];
 
     let mut out = std::io::stdout().lock();
     write!(out, "{prompt}")?;
     out.flush()?;
 
     let t_pp = Instant::now();
-    for &t in &input {
-        model.forward_token(&mut state, t, &mut h, &mut norm, |_, _| {})?;
+    let batches = input.chunks(PROMPT_BATCH);
+    let n_batches = batches.len();
+    for (i, batch) in batches.enumerate() {
+        if i + 1 == n_batches {
+            model.forward(&mut state, &mut ws, batch, Logits::Last, &mut logits)?;
+        } else {
+            model.forward(&mut state, &mut ws, batch, Logits::None, &mut [])?;
+        }
     }
     let pp = t_pp.elapsed().as_secs_f64();
 
@@ -119,7 +127,6 @@ pub fn run(a: &Args) -> Result<()> {
     let t_tg = Instant::now();
     let mut stop = "length";
     while generated.len() < a.n_predict {
-        model.logits(&norm, &mut logits)?;
         let next = sampler.sample(&logits);
         generated.push(next);
         if tok.is_eog(next) {
@@ -138,7 +145,7 @@ pub fn run(a: &Args) -> Result<()> {
             pending.drain(..valid);
         }
         if generated.len() < a.n_predict {
-            model.forward_token(&mut state, next, &mut h, &mut norm, |_, _| {})?;
+            model.forward(&mut state, &mut ws, &[next], Logits::Last, &mut logits)?;
         }
     }
     if !pending.is_empty() {

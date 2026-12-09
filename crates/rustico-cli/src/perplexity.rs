@@ -1,11 +1,12 @@
-//! `rustico perplexity`: llama-perplexity's method on the CPU reference graph.
+//! `rustico perplexity`: llama-perplexity's method on the production graph (`CpuBackend` for now).
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use rustico_cpu::reference::model::Model;
+use rustico_cpu::CpuBackend;
 use rustico_engine::perplexity::{Nll, n_chunks, scored_positions};
+use rustico_model::qwen4exp::{Logits, Model};
 use rustico_tokenizer::Tokenizer;
 
 #[derive(clap::Args)]
@@ -36,7 +37,7 @@ pub fn run(a: &Args) -> Result<()> {
     }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     let tok = Tokenizer::from_gguf(m.header())?;
-    let model = Model::from_model(&m, &cfg)?;
+    let model = Model::load(CpuBackend::new(), &m, &cfg)?;
     let text = std::fs::read_to_string(&a.file)?;
     let tokens = tok.encode(&text, true, false);
     let n_chunk = n_chunks(tokens.len(), a.ctx, a.chunks);
@@ -105,23 +106,32 @@ pub fn run(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Tokens per forward pass (each chunk running side by side has its own workspace).
+const BATCH: usize = 16;
+
 /// One chunk from an empty state; BOS replaces its first token when the model adds one.
-fn chunk_nll(model: &Model, tok: &Tokenizer, chunk: &[u32]) -> Result<Nll> {
-    let d = &model.dims;
-    let mut st = model.new_state();
-    let (mut h, mut norm) = (vec![0.0; d.hc.width()], vec![0.0; d.n_embd]);
-    let mut logits = vec![0.0f32; d.n_vocab];
+fn chunk_nll(model: &Model<CpuBackend>, tok: &Tokenizer, chunk: &[u32]) -> Result<Nll> {
+    let nv = model.dims.n_vocab;
+    let mut st = model.new_state()?;
+    let mut ws = model.workspace(BATCH)?;
+    let mut logits = vec![0.0f32; BATCH * nv];
     let scored = scored_positions(chunk.len());
+    let mut input = chunk.to_vec();
+    if let (true, Some(bos)) = (tok.add_bos, tok.bos) {
+        input[0] = bos;
+    }
     let mut nll = Nll::default();
-    for (p, &t) in chunk.iter().enumerate() {
-        let t = match (p, tok.add_bos, tok.bos) {
-            (0, true, Some(bos)) => bos,
-            _ => t,
-        };
-        model.forward_token(&mut st, t, &mut h, &mut norm, |_, _| {})?;
-        if scored.contains(&p) {
-            model.logits(&norm, &mut logits)?;
-            nll.add(&logits, chunk[p + 1]);
+    for (b, batch) in input.chunks(BATCH).enumerate() {
+        let first = b * BATCH;
+        let range = first..first + batch.len();
+        if scored.start >= range.end || scored.end <= range.start {
+            model.forward(&mut st, &mut ws, batch, Logits::None, &mut [])?;
+            continue;
+        }
+        let out = &mut logits[..batch.len() * nv];
+        model.forward(&mut st, &mut ws, batch, Logits::All, out)?;
+        for p in range.filter(|p| scored.contains(p)) {
+            nll.add(&out[(p - first) * nv..(p - first + 1) * nv], chunk[p + 1]);
         }
     }
     Ok(nll)

@@ -75,10 +75,10 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 **Uscita:** criteri numerici di APP.md §10 rispettati in modalità CPU.
 
 ## M3 — Backend CUDA di base
-- [ ] Trait `Backend` + implementazione CPU che lo soddisfa (refactor di M2) — disegno in `docs/adr/ADR-002-backend-trait.md`
+- [x] Trait `Backend` + implementazione CPU che lo soddisfa (refactor di M2) — disegno in `docs/adr/ADR-002-backend-trait.md`
   - [x] Viste dei pesi (`QTensor`) e dimensioni dei blocchi in `rustico-backend`; caricatori per nome in `rustico-model`; riferimento CPU sulle viste comuni (golden invariati)
   - [x] Trait `Backend` (buffer, stati, op di blocco) + `CpuBackend` sopra il riferimento
-  - [ ] Grafo di produzione `rustico_model::qwen4exp` generico su `B: Backend`, identico al riferimento; `rustico run`/`perplexity` lo usano
+  - [x] Grafo di produzione `rustico_model::qwen4exp` generico su `B: Backend`, identico al riferimento; `rustico run`/`perplexity` lo usano
 - [ ] `rustico-cuda`: device init, stream, eventi, memory pool (caching allocator), pinned host buffer
 - [ ] `build.rs`: compilazione `.cu` → PTX/cubin con `CUDA_ARCHS`, fallback NVRTC opzionale
 - [ ] Kernel: RMSNorm, RoPE, softmax, SwiGLU, add/residual, embedding gather

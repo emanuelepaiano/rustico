@@ -11,6 +11,9 @@ use rustico_gguf::GgufModel;
 
 use crate::{LayerKind, ModelConfig};
 
+mod graph;
+pub use graph::{GraphError, Logits, Model, State, Workspace};
+
 /// Block dimensions of the main layers, derived from the model's metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dims {

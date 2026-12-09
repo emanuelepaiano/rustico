@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M3 — Backend CUDA di base** (M2 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M3: grafo di produzione `rustico_model::qwen4exp` generico su `B: Backend` (ADR-002, sotto-voce 3) |
+| Prossima voce | M3: `rustico-cuda` — device init, stream, eventi, memory pool, pinned host buffer |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 85 test verdi + 18 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -37,6 +37,24 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M3: grafo di produzione generico su `Backend` (terza sotto-voce, voce chiusa)
+- Fatto: `rustico_model::qwen4exp::{Model, State, Workspace, Logits}` (`qwen4exp/graph.rs`):
+  il grafo di M2 generico su `B: Backend`, con i pesi preparati dal backend; `forward` prende un
+  lotto di token consecutivi e restituisce nessun logit, l'ultimo o tutti. Nuova op del trait
+  `copy_rows` (per calcolare mixer finale e `output` sul solo ultimo token). `rustico run`
+  (prompt a lotti di 32) e `rustico perplexity` (lotti di 16, logit solo dove servono) usano il
+  grafo su `CpuBackend`; il riferimento resta per i golden.
+- File: `crates/rustico-model/src/qwen4exp/{mod,graph}.rs` (da `qwen4exp.rs`),
+  `crates/rustico-backend/src/backend.rs`, `crates/rustico-cpu/src/backend.rs`,
+  `crates/rustico-cli/src/{run,perplexity}.rs`, `crates/rustico-cpu/tests/golden_backend.rs`, ADR-002.
+- Test: `scripts/check.sh` verde (85 test). `golden_backend` ora esercita il grafo (il ciclo
+  scritto a mano nel test è stato sostituito dal grafo, stessa asserzione): prompt di 8 token a
+  lotti 3+3+2 con tutti i logit, poi 2 passi greedy con l'ultimo → **identico bit a bit** al
+  riferimento token per token (36 s). CLI: `run` greedy dà gli stessi token di prima
+  (`4931 93595 2920`); `perplexity -c 128 --chunks 4` = **5.4520**, identico al valore registrato.
+  Tempo 883 s non confrontabile (girava insieme a `check.sh`; il dato precedente era del test golden).
+- Prossimo passo: M3 — `rustico-cuda`: device init, stream, eventi, memory pool, pinned host buffer.
 
 ### 2026-12-09 — M3: trait `Backend` + `CpuBackend` (seconda sotto-voce)
 - Fatto: `rustico_backend::Backend` (ADR-002): buffer (`alloc`/`upload`/`download`), pesi

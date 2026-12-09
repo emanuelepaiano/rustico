@@ -65,6 +65,17 @@ pub trait Backend {
     /// Copies the start of `src` into `dst` (all of `dst`).
     fn download(&self, src: &Self::Buffer, dst: &mut [f32]) -> Result<(), Self::Error>;
 
+    /// Copies `rows` rows of `width` f32 from row `src_row` of `src` to row `dst_row` of `dst`.
+    fn copy_rows(
+        &self,
+        src: &Self::Buffer,
+        src_row: usize,
+        dst: &mut Self::Buffer,
+        dst_row: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<(), Self::Error>;
+
     // ---- weights ------------------------------------------------------------------------------
 
     fn prepare_vector<'m>(&self, t: &QTensor<'m>) -> Result<Self::Vector<'m>, Self::Error>;
