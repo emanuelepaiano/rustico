@@ -1,0 +1,269 @@
+//! `rustico inspect`: print GGUF metadata, tensor layout and memory breakdown as Markdown.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rustico_gguf::{GgmlType, GgufFile, TensorInfo, Value};
+
+pub struct Options {
+    pub max_array: usize,
+    pub max_str: usize,
+    pub all_tensors: bool,
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+const MIB: f64 = (1u64 << 20) as f64;
+
+pub fn run(path: &Path, o: &Options) -> Result<()> {
+    let f = GgufFile::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let h = &f.header;
+
+    println!(
+        "# {}\n",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    println!("| field | value |\n|---|---|");
+    println!(
+        "| file size | {} ({:.2} GiB) |",
+        f.file_len(),
+        f.file_len() as f64 / GIB
+    );
+    println!("| GGUF version | {} |", h.version);
+    println!("| alignment | {} |", h.alignment);
+    println!(
+        "| data offset | {} ({:.1} MiB header) |",
+        h.data_offset,
+        h.data_offset as f64 / MIB
+    );
+    println!("| metadata keys | {} |", h.metadata().len());
+    println!("| tensors | {} |", h.tensors().len());
+    println!(
+        "| parameters | {} ({:.2} B) |",
+        h.tensors().iter().map(TensorInfo::n_elements).sum::<u64>(),
+        h.tensors().iter().map(TensorInfo::n_elements).sum::<u64>() as f64 / 1e9
+    );
+    println!(
+        "| tensor data | {:.2} GiB |",
+        h.tensor_data_bytes() as f64 / GIB
+    );
+
+    println!("\n## Metadata\n");
+    println!("| key | type | value |\n|---|---|---|");
+    for (k, v) in h.metadata() {
+        let ty = match v {
+            Value::Array(et, items) => format!("arr[{}; {}]", et.name(), items.len()),
+            _ => v.value_type().name().to_string(),
+        };
+        println!(
+            "| `{k}` | {ty} | {} |",
+            md_cell(&clip(&v.display(o.max_array), o.max_str))
+        );
+    }
+
+    println!("\n## Tensors by type\n");
+    let mut by_type: BTreeMap<GgmlType, (usize, u64, u64)> = BTreeMap::new();
+    for t in h.tensors() {
+        let e = by_type.entry(t.ty).or_default();
+        e.0 += 1;
+        e.1 += t.n_elements();
+        e.2 += t.n_bytes();
+    }
+    println!("| type | bpw | tensors | params (M) | GiB |\n|---|---:|---:|---:|---:|");
+    for (ty, (n, p, b)) in &by_type {
+        println!(
+            "| {ty} | {:.2} | {n} | {:.1} | {:.3} |",
+            ty.bits_per_weight(),
+            *p as f64 / 1e6,
+            *b as f64 / GIB
+        );
+    }
+
+    println!("\n## Tensors by role\n");
+    println!("| role | tensors | params (M) | GiB |\n|---|---:|---:|---:|");
+    let mut by_role: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
+    for t in h.tensors() {
+        let e = by_role.entry(role(&t.name)).or_default();
+        e.0 += 1;
+        e.1 += t.n_elements();
+        e.2 += t.n_bytes();
+    }
+    for (r, (n, p, b)) in &by_role {
+        println!(
+            "| {r} | {n} | {:.1} | {:.3} |",
+            *p as f64 / 1e6,
+            *b as f64 / GIB
+        );
+    }
+
+    println!("\n## Tensor patterns (`blk.N.` collapsed)\n");
+    println!(
+        "| pattern | layers | shape (ggml order) | types | MiB/layer (max) | GiB total |\n|---|---|---|---|---:|---:|"
+    );
+    // pattern -> (layers, shapes, types, max bytes, total bytes)
+    type Pat = (Vec<u64>, Vec<Vec<u64>>, Vec<GgmlType>, u64, u64);
+    let mut pats: BTreeMap<String, Pat> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for t in h.tensors() {
+        let (pat, layer) = collapse(&t.name);
+        let e = pats.entry(pat.clone()).or_insert_with(|| {
+            order.push(pat.clone());
+            Default::default()
+        });
+        if let Some(l) = layer {
+            e.0.push(l);
+        }
+        if !e.1.contains(&t.dims) {
+            e.1.push(t.dims.clone());
+        }
+        if !e.2.contains(&t.ty) {
+            e.2.push(t.ty);
+        }
+        e.3 = e.3.max(t.n_bytes());
+        e.4 += t.n_bytes();
+    }
+    for p in &order {
+        let (layers, shapes, types, max_b, tot_b) = &pats[p];
+        let shapes: Vec<String> = shapes.iter().map(|s| fmt_dims(s)).collect();
+        let types: Vec<&str> = types.iter().map(|t| t.name()).collect();
+        println!(
+            "| `{p}` | {} | {} | {} | {:.2} | {:.3} |",
+            ranges(layers),
+            shapes.join(" / "),
+            types.join(", "),
+            *max_b as f64 / MIB,
+            *tot_b as f64 / GIB
+        );
+    }
+
+    if o.all_tensors {
+        println!("\n## All tensors\n");
+        println!("| # | name | shape | type | offset | bytes |\n|---:|---|---|---|---:|---:|");
+        for (i, t) in h.tensors().iter().enumerate() {
+            println!(
+                "| {i} | `{}` | {} | {} | {} | {} |",
+                t.name,
+                fmt_dims(&t.dims),
+                t.ty,
+                t.offset,
+                t.n_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Coarse placement-oriented classification of a tensor by name.
+fn role(name: &str) -> &'static str {
+    let n = name.rsplit_once("blk.").map_or(name, |(_, rest)| rest);
+    if n.contains("_exps") {
+        "routed experts"
+    } else if n.contains("_shexp") {
+        "shared expert"
+    } else if n.contains("ffn_gate_inp") {
+        "router"
+    } else if name.starts_with("token_embd") {
+        "token embedding"
+    } else if name.starts_with("output") && !name.starts_with("output_norm") {
+        "lm head"
+    } else if name.starts_with("per_layer_token_embd") || n.contains(".ple_") {
+        // Engram n-gram embedding: llama.cpp calls it "ple" (per-layer embedding).
+        "engram"
+    } else if n.contains("norm") {
+        "norms"
+    } else if n.contains("attn") || n.contains("ssm") || n.contains("idx") || n.contains("indexer")
+    {
+        "attention / linear attention"
+    } else {
+        "other"
+    }
+}
+
+/// `blk.12.attn_q.weight` -> (`blk.*.attn_q.weight`, Some(12)).
+fn collapse(name: &str) -> (String, Option<u64>) {
+    let mut parts: Vec<&str> = name.split('.').collect();
+    if parts.len() > 2
+        && parts[0] == "blk"
+        && let Ok(l) = parts[1].parse::<u64>()
+    {
+        parts[1] = "*";
+        return (parts.join("."), Some(l));
+    }
+    (name.to_string(), None)
+}
+
+/// `[0,1,2,5,6]` -> `0-2, 5-6`.
+fn ranges(v: &[u64]) -> String {
+    if v.is_empty() {
+        return "—".into();
+    }
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    let mut out = Vec::new();
+    let mut start = v[0];
+    let mut prev = v[0];
+    for &x in &v[1..] {
+        if x != prev + 1 {
+            out.push(span(start, prev));
+            start = x;
+        }
+        prev = x;
+    }
+    out.push(span(start, prev));
+    out.join(", ")
+}
+
+fn span(a: u64, b: u64) -> String {
+    if a == b {
+        a.to_string()
+    } else {
+        format!("{a}-{b}")
+    }
+}
+
+fn fmt_dims(d: &[u64]) -> String {
+    let s: Vec<String> = d.iter().map(u64::to_string).collect();
+    s.join("×")
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut c: String = s.chars().take(max).collect();
+        c.push('…');
+        c
+    }
+}
+
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', "⏎").replace('\r', "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapse_and_ranges() {
+        assert_eq!(
+            collapse("blk.12.attn_q.weight"),
+            ("blk.*.attn_q.weight".into(), Some(12))
+        );
+        assert_eq!(collapse("output.weight"), ("output.weight".into(), None));
+        assert_eq!(ranges(&[0, 1, 2, 5, 6, 9]), "0-2, 5-6, 9");
+        assert_eq!(ranges(&[]), "—");
+    }
+
+    #[test]
+    fn roles() {
+        assert_eq!(role("blk.3.ffn_down_exps.weight"), "routed experts");
+        assert_eq!(role("blk.3.ffn_up_shexp.weight"), "shared expert");
+        assert_eq!(role("blk.3.ffn_gate_inp.weight"), "router");
+        assert_eq!(role("output.weight"), "lm head");
+        assert_eq!(role("output_norm.weight"), "norms");
+        assert_eq!(role("per_layer_token_embd.weight"), "engram");
+        assert_eq!(role("blk.1.ple_norm_key.weight"), "engram");
+    }
+}

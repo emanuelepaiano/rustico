@@ -1,3 +1,7 @@
+mod inspect;
+
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -36,6 +40,21 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         threads: usize,
     },
+    /// Print GGUF metadata, tensor layout and memory breakdown (Markdown).
+    Inspect {
+        /// Path to a .gguf file.
+        #[arg(long)]
+        model: PathBuf,
+        /// Array elements shown per metadata value.
+        #[arg(long, default_value_t = 8)]
+        max_array: usize,
+        /// Maximum characters shown per metadata value.
+        #[arg(long, default_value_t = 160)]
+        max_str: usize,
+        /// Also list every tensor.
+        #[arg(long)]
+        tensors: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -53,6 +72,19 @@ fn main() -> Result<()> {
             no_gpu,
             ..
         } => hw(ram_gib, xfer_mib, iters, no_gpu),
+        Cmd::Inspect {
+            model,
+            max_array,
+            max_str,
+            tensors,
+        } => inspect::run(
+            &model,
+            &inspect::Options {
+                max_array,
+                max_str,
+                all_tensors: tensors,
+            },
+        ),
     }
 }
 

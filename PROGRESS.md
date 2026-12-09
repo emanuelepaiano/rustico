@@ -5,16 +5,16 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | Installare CUDA Toolkit (utente, sudo); confermare config RAM; scaricare GGUF |
+| Prossima voce | M0: CUDA Toolkit, build llama.cpp, baseline (utente/sudo). In parallelo M1: file split + `ModelConfig` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | n/d |
+| Test | 14 unit test verdi (`rustico-gguf` 12, `rustico-cli` 2); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/hw.md` (2026-12-09): RAM ~19 GB/s, PCIe 6.3 GB/s, VRAM 314 GB/s |
 
 ### Avanzamento milestone
 | Milestone | Stato |
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
-| M1 GGUF + tokenizer | — |
+| M1 GGUF + tokenizer | 🔄 parser + inspect fatti |
 | M2 CPU reference | — |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
@@ -37,6 +37,31 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M0/M1: parser GGUF, `rustico inspect`, dump del modello
+- Fatto: parser GGUF v2/v3 su mmap con validazione completa (magic, versione, big-endian, tipi, rank,
+  allineamento, overflow, bound e sovrapposizioni dei tensori, chiavi/tensori duplicati) e writer in
+  memoria per i test; tabella tipi ggml (36 tipi, dimensioni blocco verificate con `sizeof` su
+  `ggml-common.h`); comando `rustico inspect` (Markdown: metadata, tipi, ruoli, pattern per layer,
+  `--tensors`); `scripts/check.sh`; ADR-001. Dump del modello locale → `docs/model-qwen4-35b-a3b.md`
+  (+ `-tensors.md`).
+- File: `crates/rustico-gguf/src/{lib,types,value,writer,tests}.rs`, `crates/rustico-cli/src/{main,inspect}.rs`,
+  `scripts/check.sh`, `docs/adr/ADR-001-stack.md`, `docs/model-qwen4-35b-a3b*.md`.
+- Dipendenze nuove: `memmap2` (mmap read-only, standard de facto, MIT/Apache) in `rustico-gguf`.
+- Test: `scripts/check.sh` verde (fmt, clippy -D warnings, test). 12 test in `rustico-gguf` (roundtrip,
+  mmap, allineamento custom, ogni troncamento → errore senza panic, array con count enorme senza
+  allocazione, duplicati), 2 in `rustico-cli`. Sul file reale: `inspect` in 0.05 s; data_offset + fine
+  dell'ultimo tensore = dimensione file esatta (15 537 914 144 B). Confronto con `gguf-py` non fatto
+  (numpy non installato).
+- Scoperte (dettagli nel doc modello): in locale c'è il quant **GSQ-RCO-IQ3_XXS** (non UD-Q4_K_M), split in
+  2 file: split 1 = 14.47 GiB (esperti 11.7 GiB, mix IQ1_M…IQ3_S), split 2 = **tabella Engram
+  `per_layer_token_embd` Q8_0 20.27 GiB** (128 × 160M righe). In llama.cpp Engram si chiama **`ple`**.
+  **MTP incluso** nel file principale come `blk.40` (`block_count = 41`). Layer di attention da
+  `attention.recurrent_layers`. Lettura esperti per token su questo quant ≈ 378 MB.
+- Problemi: il file `ngram/…` è in realtà lo split 2/2 con nome diverso: il loader multi-file dovrà
+  accettare percorsi espliciti, non solo il pattern `-0000N-of-…`.
+- Prossimo passo: M1 — caricamento multi-file (split) e `ModelConfig` da metadata `qwen4exp`; in
+  parallelo l'utente installa CUDA Toolkit / compila llama.cpp per la baseline M0.
 
 ### 2026-12-09 — M0: setup e misure hardware
 - Fatto: `git init` + `.gitignore`; Rust 1.100.1 via rustup; workspace Cargo con 13 crate
@@ -104,6 +129,13 @@
   libera ~1 GB per la cache esperti, necessario per l'obiettivo di decode. KV in RAM per > 64k diventa opzionale.
 - **D-009 (2026-12-09)** — Obiettivo **decode ≥ 40 tok/s @ 64k** (con MTP; ≥ 35 senza) su UD-Q4_K_M,
   DDR4-2933. Il target va riconfermato con le misure di M0.
+- **D-011 (2026-12-09)** — Avviate voci di M1 (parser GGUF, `inspect`) prima della chiusura di M0: le
+  voci M0 rimaste dipendono dall'utente (sudo per CUDA, download, BIOS) e il dump del modello di M0
+  richiede comunque il parser. M0 resta la milestone attiva finché la baseline llama.cpp non c'è.
+- **D-012 (2026-12-09)** — Proposta di aggiornamento APP.md §3 (non ancora applicata, serve conferma):
+  Engram = `ple` in GGUF, tabella in split separato e in Q8_0 (~20 GiB, non 10–12); MTP nel file
+  principale come ultimo blocco; layer di attention da `attention.recurrent_layers`; layer di
+  iniezione Engram indicizzato 0-based (`ple.layers = [1]`).
 - **D-010 (2026-12-09)** — Misure hardware: la banda RAM effettiva (~19 GB/s, DIMM asimmetriche) rende
   O9 dipendente da MTP o da un upgrade a 2 moduli uguali. O9 resta l'obiettivo; il minimo senza
   speculative scende a ~28 tok/s finché la RAM resta questa. D-002 confermata (PCIe 6.3 GB/s ≪ RAM).
@@ -113,8 +145,9 @@
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [ ] Dettagli implementativi di Engram, hyper-connections e indexer: ricavarli da transformers / llama.cpp `qwen4exp`.
-- [ ] La model card dice "MTP integrato in ogni quant", ma il repo ha anche file `mtp-*` separati: verificare con il dump dei tensori.
-- [ ] Quale tipo quant usa la tabella Engram nel file UD-Q4_K_M (determina spazio disco e dimensione delle righe).
+- [x] MTP: nel quant locale è integrato (`blk.40`, `nextn_predict_layers = 1`). Da ricontrollare su UD-Q4_K_M e sui file `mtp-*`.
+- [ ] Quale tipo quant usa la tabella Engram nel file UD-Q4_K_M (nel quant locale: Q8_0, 20.27 GiB, riga 136 B).
+- [ ] Dettagli hashing Engram: `ple.layer_multipliers`, `head_offsets`, `head_vocab_sizes` → leggere `src/models/qwen4exp.cpp` in llama.cpp.
 - [x] RAM: DDR4 2933 MT/s (moduli 3200), 2 moduli **probabilmente asimmetrici** (banda misurata ~19 GB/s). Confermare taglie con dmidecode; valutare 2 moduli uguali (es. 2×32 GB).
 - [ ] PCIe a 6.3 GB/s invece di ~24: verificare IOMMU (`iommu=pt`) e profilo energetico.
 - [x] Disco: Micron 3400 NVMe 1 TB, 771 GB liberi.

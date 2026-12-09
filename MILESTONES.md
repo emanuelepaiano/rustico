@@ -22,13 +22,14 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Inizializzare repo git, `.gitignore` (target/, modelli, cache)
 - [ ] Scegliere la licenza (provvisorio nel Cargo.toml: `MIT OR Apache-2.0`) e aggiungere i file LICENSE
 - [x] Creare workspace Cargo con i crate vuoti di APP.md §4.1 (`cargo fmt`, `clippy -D warnings`, `test` verdi)
-- [ ] Script CI locale (`scripts/check.sh`)
+- [x] Script CI locale (`scripts/check.sh`, opzione `--cpu`)
 - [ ] Scaricare `unsloth/Qwen4-35B-A3B-GGUF` UD-Q4_K_M (35.2 GB), UD-Q4_K_S (34.2 GB, fallback) + file `mtp-*` Q6_K + un MoE piccolo per i test
-- [ ] Verificare spazio e tipo di disco (NVMe?) per la tabella Engram su disco
+- [x] Verificare spazio e tipo di disco: modelli su `/mnt/data` (`nvme1n1`, 234 GB, 187 liberi); root su Micron 3400 NVMe
 - [ ] Compilare llama.cpp (versione con supporto `qwen4exp`) con CUDA come **riferimento** (golden output + benchmark)
-- [ ] Dump completo dei metadata e dell'elenco tensori del modello target → `docs/model-qwen4-35b-a3b.md`
+- [x] Dump completo dei metadata e dell'elenco tensori del modello target → `docs/model-qwen4-35b-a3b.md` (quant locale GSQ-RCO-IQ3_XXS)
+- [ ] Ripetere il dump su UD-Q4_K_M quando scaricato (tipo della tabella Engram, dimensioni reali)
 - [ ] Studiare l'implementazione di riferimento (transformers `qwen4_moe`, llama.cpp `qwen4exp`) e documentare in `docs/arch-qwen4.md`: Engram (hashing, head, conv, gating), hyper-connections (4 rami, low-rank 256), indexer + sparse attention, mRoPE interleaved parziale, output gate, MTP multi-step
-- [ ] Verificare APP.md §3 contro i metadata GGUF (nomi tensori, tipi quant per tensore, dove sta Engram, MTP nel file principale o separato)
+- [x] Verificare APP.md §3 contro i metadata GGUF (nomi tensori, tipi quant per tensore, dove sta Engram, MTP nel file principale o separato) — vedi tabella "Scoperte" in `docs/model-qwen4-35b-a3b.md`
 - [ ] Misurare distribuzione accessi Engram e esperti su un corpus (con llama.cpp o con il riferimento CPU in M2)
 - [x] Misurare: banda PCIe H2D/D2H (pinned e pageable), banda RAM multi-thread con curva banda/n° thread, banda VRAM → `docs/bench/hw.md` (RAM ~19 GB/s, PCIe 6.3 GB/s, VRAM 314 GB/s)
 - [ ] Confermare configurazione RAM asimmetrica (`dmidecode` Size/Locator)
@@ -36,14 +37,14 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] Verificare se il BIOS permette di portare la RAM a 3200 MT/s (moduli da 3200, configurati a 2933): +9% banda
 - [ ] Baseline llama.cpp: `llama-bench` con `--n-cpu-moe` / `-ot exps=CPU` a ctx 4k, 32k, 64k, con e senza MTP → `docs/bench/baseline-llamacpp.md`
 - [ ] Ricalcolare il budget per token di APP.md §10 con le misure reali e confermare/correggere il target O9 (40 tok/s @ 64k)
-- [ ] ADR-001: scelte di stack (cudarc + kernel .cu, niente candle/burn come dipendenza core)
+- [x] ADR-001: scelte di stack (cudarc + kernel .cu, niente candle/burn come dipendenza core)
 
 **Uscita:** workspace compila, documento modello e baseline llama.cpp presenti.
 
 ## M1 — GGUF loader, quantizzazioni, tokenizer
-- [ ] Parser GGUF v2/v3 (header, KV metadata tipizzati, tensor info, allineamento) su `mmap`
+- [x] Parser GGUF v2/v3 (header, KV metadata tipizzati, tensor info, allineamento) su `mmap` (+ writer in memoria per i test)
 - [ ] Accessor tipizzato per metadata per-architettura (`ModelConfig` da metadata, nessun hardcode)
-- [ ] `rustico inspect`: stampa metadata, tensori, dimensioni, stima memoria
+- [x] `rustico inspect`: stampa metadata, tensori, dimensioni, stima memoria (per tipo, ruolo e pattern di layer)
 - [ ] Tipi blocco quantizzati: F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q8_K, IQ4_XS, IQ4_NL + quelli usati dai quant UD (IQ3_XXS, IQ3_S, IQ2_*) secondo il dump di M0
 - [ ] Caricamento di più file GGUF (principale + `mtp-*`, file split `-0000N-of-…`)
 - [ ] Dequantizzazione di riferimento (scalare, f32) con test su vettori noti
