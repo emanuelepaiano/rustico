@@ -114,3 +114,25 @@ Conseguenze:
   < 30 µs per layer di M4 è importante.
 - Anche **UD-Q4_K_M** rientrerebbe sopra 40 tok/s (stima più incerta): la motivazione di D-013 va
   rivalutata.
+
+## 6. Rivalutazione di D-013 con i dati reali di UD-Q4_K_M
+
+Dall'header di UD-Q4_K_M (`docs/model-qwen4-35b-a3b.md`, sezione "Confronto"): esperti 630 MB/token,
+pesi in VRAM 2.56 GB (G = 8.2 ms), cache esperti ~1.6 GiB = 8.7% dei byte. La stessa frazione di
+byte in GSQ-RCO (~1.0 GiB) dà in simulazione 57–66% di hit con LFU-decay.
+
+| Quant | G (ms) | hit | CPU (ms) | t (ms) | tetto teorico @64k (tok/s) |
+|-------|-------:|----:|---------:|-------:|---------------------------:|
+| GSQ-RCO-IQ3_XXS | 6.1 | 78–84% | 3.8–5.2 | 12.1–14.8 | **68–83** |
+| UD-Q4_K_M | 8.2 | 57–66% | 13.4–16.9 | 23.7–28.6 | **35–42** |
+
+(ctx 1.0 ms, sync 1.2–2.5 ms, BW_cpu 16 GB/s.)
+
+- UD-Q4_K_M ha esperti a ~5.0 bpw contro ~3.0 di GSQ-RCO: qualità quasi certamente migliore, ma
+  costa il doppio del tempo per token. Il suo tetto teorico è appena intorno a O9: con le
+  inefficienze reali (fattore 1.3–1.5 tipico) resterebbe sotto 40 tok/s senza speculative.
+- GSQ-RCO ha un margine di ~1.7–2× su O9.
+- **Esito:** D-013 confermata per la velocità (O9 su GSQ-RCO). UD-Q4_K_M resta il quant "di qualità"
+  con target relativo (≥ +25% su llama.cpp sullo stesso quant). La scelta definitiva dipende dalla
+  **qualità**, che non è stata misurata: confronto KL/perplexity GSQ-RCO vs UD-Q4_K_M vs Q8_0 con
+  l'harness golden di M2.

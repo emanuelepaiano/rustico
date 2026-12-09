@@ -96,6 +96,26 @@ lettura degli esperti; il quant di riferimento UD-Q4_K_M sarà circa 1.5–1.7×
 | 39 | IQ3_S | IQ3_S |
 | 40 | Q4_K | Q4_K |
 
+## Confronto con UD-Q4_K_M (header letto da Hugging Face, 2026-12-09)
+
+Letti i primi 16 MiB di `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M/…-00001-of-00002.gguf` (richiesta HTTP
+Range) e analizzati con `rustico inspect` su un file sparso della lunghezza reale. Dimensioni degli
+split dall'API di Hugging Face.
+
+| | GSQ-RCO-IQ3_XXS (locale) | UD-Q4_K_M |
+|--|--:|--:|
+| Split 1 (tutto tranne Engram) | 15.54 GB | 23.66 GB |
+| Split 2: Engram (`per_layer_token_embd`) | 21.76 GB, Q8_0 | 11.52 GB, **Q4_K** |
+| MTP (`blk.40`) incluso | sì, 487 MB | sì, 594 MB |
+| Esperti routed, layer 0–39 | 11.28 GiB, **~3.0 bpw** (IQ1_M…IQ3_S) | 18.77 GiB, **~5.0 bpw** (gate/up Q4_K·IQ4_XS·Q5_K, down Q5_K·Q6_K) |
+| Esperti letti per token | 378 MB | 630 MB |
+| Pesi residenti in VRAM (attention, DeltaNet, `lm_head`, …) | 1.91 GB (BF16/Q4_K–Q6_K) | 2.56 GB (quasi tutto Q8_0) |
+| `token_embd` | BF16, 1.02 GB | Q5_K, 0.35 GB |
+| Cache esperti in VRAM disponibile @64k | ~2.3 GiB (20% dei byte) | ~1.6 GiB (8.7% dei byte) |
+
+Il file `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` ha la stessa dimensione dello split 2 dei quant
+unsloth Q8_0/UD-Q6_K/UD-Q8_K_XL: è probabilmente la stessa tabella Engram Q8_0.
+
 ## Dump: file principale (split 1/2)
 
 | field | value |

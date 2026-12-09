@@ -69,6 +69,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [ ] `rustico run` su CPU: generazione coerente sul modello target
 - [ ] Harness golden: dump logit da llama.cpp, confronto top-1 / KL → `tests/golden/`
 - [ ] Perplexity su wikitext-2 (subset) vs llama.cpp
+- [ ] Qualità dei quant: KL e perplexity di GSQ-RCO-IQ3_XXS e UD-Q4_K_M rispetto a Q8_0 (decide la conferma di D-013)
 
 **Uscita:** criteri numerici di APP.md §10 rispettati in modalità CPU.
 

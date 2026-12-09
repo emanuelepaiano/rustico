@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | Rivalutare D-013 alla luce dell'hit rate; M1: file split + `ModelConfig` |
+| Prossima voce | M1: caricamento file split + `ModelConfig` da metadata |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | 14 unit test verdi (`rustico-gguf` 12, `rustico-cli` 2); `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
@@ -37,6 +37,17 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M0: rivalutazione D-013 (quant di riferimento)
+- Fatto: elenco file del repo unsloth via API HF; scaricati solo i primi 16 MiB di
+  `UD-Q4_K_M-00001-of-00002.gguf` (HTTP Range, autorizzato dall'utente) e letti con `rustico inspect` su
+  un file sparso. Confronto in `docs/model-qwen4-35b-a3b.md` e `docs/budget-decode.md` §6.
+- Dati: UD-Q4_K_M split 1 23.66 GB + Engram **Q4_K** 11.52 GB; esperti 18.77 GiB (~5.0 bpw, 630
+  MB/token); pesi VRAM 2.56 GB (quasi tutto Q8_0); MTP incluso (`blk.40`). Il file `ngram/` locale
+  coincide in dimensione con lo split 2 Q8_0 di unsloth.
+- Esito: D-013 confermata per la velocità (tetto GSQ-RCO 68–83 vs UD-Q4_K_M 35–42 tok/s @64k);
+  UD-Q4_K_M con target relativo; aggiunta voce M2 per misurare la qualità.
+- Prossimo passo: M1 (file split + `ModelConfig`).
 
 ### 2026-12-09 — M0: distribuzione accessi esperti e hit rate della cache
 - Fatto: `tools/expert-trace` (C++ su libllama: eval callback su `ffn_moe_topk-*`, output per tutti i
@@ -212,6 +223,10 @@
   Motivo: con BW esperti effettiva ~15 GB/s, UD-Q4_K_M si fermerebbe a ~25–29 tok/s; GSQ-RCO stima
   37–44 senza speculative (`docs/budget-decode.md`). UD-Q4_K_M resta supportato come quant di qualità.
   Aggiornati APP.md §1 (O9), §2, §3.3, §5.5, §9, §10, §13 e MILESTONES (M0, M4).
+  **Rivalutata (2026-12-09)** con l'header reale di UD-Q4_K_M e l'hit rate misurato: tetto @64k
+  GSQ-RCO 68–83 tok/s, UD-Q4_K_M 35–42 (esperti 630 MB/token, pesi VRAM 2.56 GB, cache 1.6 GiB).
+  Confermata per la velocità; conferma definitiva dopo la misura di qualità in M2 (esperti GSQ ~3 bpw
+  contro ~5 di UD).
 - **D-010 (2026-12-09)** — Misure hardware: la banda RAM effettiva (~19 GB/s, DIMM asimmetriche) rende
   O9 dipendente da MTP o da un upgrade a 2 moduli uguali. O9 resta l'obiettivo; il minimo senza
   speculative scende a ~28 tok/s finché la RAM resta questa. D-002 confermata (PCIe 6.3 GB/s ≪ RAM).

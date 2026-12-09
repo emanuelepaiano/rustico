@@ -92,9 +92,11 @@ UD-IQ2_M 26.6 GB · UD-Q3_K_XL 30.9 GB · UD-IQ4_XS 32 GB · **UD-Q4_K_S 34.2 GB
 
 Quant di riferimento (D-013): **GSQ-RCO-IQ3_XXS** — split 1 da 14.47 GiB (esperti IQ1_M…IQ3_S per
 layer, resto BF16/Q8_0/Q4_K–Q6_K, MTP incluso come `blk.40`) + split 2 con la tabella Engram Q8_0
-(20.27 GiB). Dump in `docs/model-qwen4-35b-a3b.md`. Motivo: con la banda RAM reale UD-Q4_K_M
-(esperti ~1.6× più pesanti) resterebbe a ~25–29 tok/s @ 64k (`docs/budget-decode.md`). UD-Q4_K_M
-resta supportato come quant "di qualità" senza target di velocità.
+(20.27 GiB). Dump in `docs/model-qwen4-35b-a3b.md`. Motivo (rivalutato con l'header reale di
+UD-Q4_K_M e l'hit rate misurato, `docs/budget-decode.md` §6): tetto teorico @64k 68–83 tok/s per
+GSQ-RCO contro 35–42 per UD-Q4_K_M (esperti 630 MB/token a ~5 bpw, pesi VRAM 2.56 GB, meno cache).
+UD-Q4_K_M resta il quant "di qualità" con target relativo (≥ +25% su llama.cpp). La qualità di
+GSQ-RCO (esperti ~3 bpw) va misurata in M2 (KL/perplexity vs UD-Q4_K_M e Q8_0).
 Il testo sotto sui quant unsloth è la stima originale, mantenuta per confronto. Sulla macchina di riferimento (~32 GB di RAM libera)
 **nessuno dei due sta tutto in RAM**: la tabella Engram va lasciata su disco (mmap) con una
 cache LRU in RAM.
@@ -429,7 +431,7 @@ Budget per token a 64k (GSQ-RCO-IQ3_XXS, hit 80%, BW_cpu 16 GB/s; la parte CPU e
 | Baseline llama.cpp @ 64k (misurata, miglior config `-ncmoe 34`) | 30.1 tok/s | — |
 | Prefill | ≥ llama.cpp equivalente (~430 tok/s @ 64k) | +20% |
 | Speculative (codice, n-gram+MTP) | +15% decode | +35% (fino a +50% su testo molto ripetitivo) |
-| UD-Q4_K_M (quant di qualità) | ≥ llama.cpp stesso quant | stima 25–29 tok/s senza speculative |
+| UD-Q4_K_M (quant di qualità) | ≥ +25% su llama.cpp stesso quant | tetto teorico 35–42 tok/s @ 64k |
 
 Lo speculative rende meno che sui modelli densi: verificare k token attiva quasi k insiemi di
 esperti diversi (256 esperti, poca sovrapposizione), quindi la parte CPU cresce quasi linearmente.
