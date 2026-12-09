@@ -8,10 +8,12 @@ pub mod hwbench;
 mod kernels;
 pub mod ops;
 mod pool;
+pub mod quant;
 
 pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
 pub use kernels::{KernelBuild, Kernels, kernel_build};
 pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};
+pub use quant::{Blas, QMatrix};
 
 /// Errors returned by the CUDA backend.
 #[derive(Debug, thiserror::Error)]

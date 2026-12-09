@@ -30,6 +30,7 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `tools/act-dump/` | Estrattore di attivazioni intermedie (callback `cb_eval` di libllama) |
 | `crates/rustico-model/src/config.rs` | Chiavi di metadata e regole di validazione di `qwen4exp` (`src/models/qwen4exp.cpp`) |
 | `crates/rustico-cuda/kernels/{basic.cu,common.cuh}` | struttura delle riduzioni per riga di ggml-cuda (`ggml/src/ggml-cuda/norm.cu`, `softmax.cu`: un blocco per riga, shuffle di warp e memoria condivisa); semantica di rope/mrope di `rope.cu` |
+| `crates/rustico-cuda/kernels/{quant.cu,iq_tables.cuh}` | layout dei blocchi e aritmetica di `dequantize_row_*` (`ggml/src/ggml-quants.c`), tabelle IQ generate da `ggml-common.h` con `scripts/gen-iq-tables.py` |
 | `tools/expert-trace/` | Strumento di misura che si collega a libllama (non distribuito con rustico) |
 
 Il testo della licenza MIT di llama.cpp si trova nel file `LICENSE` del repository originale.
