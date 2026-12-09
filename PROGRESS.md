@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M0 — Setup, ricognizione e baseline** (in corso) |
-| Prossima voce | M2: Engram di riferimento |
+| Prossima voce | M2: MoE di riferimento |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 68 test verdi + 9 golden sul modello reale; `scripts/check.sh` ok |
+| Test | 70 test verdi + 10 golden sul modello reale; `scripts/check.sh` ok |
 | Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
 
 ### Avanzamento milestone
@@ -15,7 +15,7 @@
 |-----------|-------|
 | M0 Setup e baseline | 🔄 in corso |
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
-| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections fatti |
+| M2 CPU reference | 🔄 RMSNorm, IMRoPE, SwiGLU, Gated DeltaNet, Sparse Attention, hyper-connections, Engram fatti |
 | M3 CUDA base | — |
 | M4 MoE offload | — |
 | M5 Engine, API, long ctx | — |
@@ -37,6 +37,27 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-09 — M2: Engram di riferimento
+- Fatto: `rustico_cpu::reference::engram` (porting di `llm_graph_input_qwen4exp_ple::set_input`,
+  `build_inp_ple`, `build_ple`), un token alla volta con `EngramState` (ultimi 2 token per l'hash,
+  storia della conv di 9 ingressi per canale). Stadi: `hash_rows` (XOR di `token·moltiplicatore`
+  u64 per bigramma e trigramma, modulo le 8 dimensioni di vocabolario di ogni n-gramma + offset;
+  un EOS Engram (248044) o un predecessore mancante tagliano la finestra e si leggono come EOS,
+  l'EOS del token stesso no), `gather` (16 righe Q8_0 da 128 della tabella nello split 2),
+  `gates` (per stream: σ(sgn(x)·√max(|x|,1e-6)), x = norm(key)·norm(residuo)/√2048),
+  `conv_step` (depthwise causale, 4 tap con dilatazione 3, poi SiLU), `forward_token`
+  (`res += valore·gate + conv(norm(valore·gate))`). Tutti i parametri da `ModelConfig::engram`.
+- Engram è al layer 1 0-based (D-015).
+- `dump-m2.sh`: tensori `ple_*` su p1 e su un nuovo prompt p3 con tre `<|endoftext|>` (reset della
+  finestra), `ple_embd` su p2.
+- File: `crates/rustico-cpu/src/reference/engram.rs`, `crates/rustico-cpu/tests/golden_blocks.rs`,
+  `tools/act-dump/dump-m2.sh`, THIRD_PARTY.md, MILESTONES.md.
+- Test: `scripts/check.sh` verde (70 test; 2 nuovi). Golden: hash + lookup **identici bit per bit**
+  su p1, p2 (3177 token) e p3 (3 EOS); gate ≤ 1.5e-7, valore con gate ≤ 1.1e-7, conv dilatata
+  ≤ 1.5e-7 (attivazioni bf16 emulate); residuo dopo Engram, visto dalla norma per stream del mixer
+  successivo, identico bit per bit; end to end senza emulazione 1.3e-3 (coseno 0.9999995).
+- Prossimo passo: M2 — MoE (router top-8 su 256, normalizzazione dei pesi, shared expert).
 
 ### 2026-12-09 — M2: hyper-connections di riferimento
 - Fatto: `rustico_cpu::reference::hc`. Il residuo è di `count` = 4 stream da `n_embd`:
@@ -412,6 +433,10 @@
   `serde_json` per le variabili. Compatibilità con l'ambiente HF ottenuta con estensioni locali
   (`raise_exception`, `tojson` stile Python, `{% generation %}` trasparente) e verificata contro il
   motore Jinja di llama.cpp. Alternativa scartata: portare il motore Jinja di llama.cpp (molto più codice).
+- **D-015 (2026-12-09)** — Chiarimento su APP.md §2 ("Engram iniettato al **layer 2**"): è il secondo
+  layer contato da 1. Nel GGUF `ple.layers = [1]` (0-based) e llama.cpp lo applica prima del mixer
+  d'attenzione di `blk.1`; il codice usa sempre l'indice 0-based di `ModelConfig::engram.layer`.
+  APP.md non è stato modificato; MILESTONES.md ora dice "layer 1 (0-based)".
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).

@@ -7,6 +7,7 @@
 //! recurrence), so the differences stay at rounding level.
 
 pub mod deltanet;
+pub mod engram;
 pub mod hc;
 pub mod qsa;
 

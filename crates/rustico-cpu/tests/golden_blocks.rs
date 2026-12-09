@@ -823,3 +823,155 @@ fn hyper_connections_match_llama_cpp() {
     let inj = check_mix(&wh, &load(&last), "final", "#0");
     assert!(inj.is_empty());
 }
+
+fn load_tokens(prompt: &str) -> Vec<u32> {
+    let b = std::fs::read(act_dir(prompt).join("tokens.bin")).unwrap();
+    assert_eq!(&b[..4], b"RXT1");
+    let n = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+    let toks: Vec<u32> = b[8..]
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as u32)
+        .collect();
+    assert_eq!(toks.len(), n);
+    toks
+}
+
+/// Engram on layer 1: p1 (plain), p3 (EOS tokens reset the n-gram window), p2 (lookup only,
+/// 3177 tokens). Each stage from llama.cpp's own inputs; BF16 matmul activations rounded to bf16.
+#[test]
+#[ignore]
+fn engram_matches_llama_cpp() {
+    use rustico_cpu::reference::{engram::*, hc};
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let e = cfg.engram.as_ref().expect("model without Engram");
+    let il = e.layer as usize;
+    let p = EngramParams {
+        n_embd: cfg.n_embd as usize,
+        count: cfg.hyper_conn.count as usize,
+        eps: cfg.rms_eps,
+        ngram_size: e.ngram_size as usize,
+        heads_per_ngram: e.heads_per_ngram as usize,
+        head_dim: e.head_dim as usize,
+        conv_kernel: e.conv_kernel as usize,
+        eos: e.eos_token_id,
+        multipliers: e.layer_multipliers.clone(),
+        offsets: e.head_offsets.clone(),
+        vocab_sizes: e.head_vocab_sizes.clone(),
+    };
+    let w = EngramWeights::from_model(&m, il, &p).unwrap();
+    let hd = hc::HcDims {
+        n_embd: p.n_embd,
+        count: p.count,
+        low_rank: cfg.hyper_conn.low_rank as usize,
+        eps: p.eps,
+    };
+    let hc_norm = f32_vec(&m, &format!("blk.{il}.hc_attn_norm.weight"));
+    let (n, wd) = (p.n_embd, p.width());
+    let emb_dim = p.n_heads() * p.head_dim;
+
+    let lookup = |prompt: &str| -> Vec<f32> {
+        let toks = load_tokens(prompt);
+        let mut st = EngramState::new(&p);
+        let mut emb = vec![0.0; emb_dim * toks.len()];
+        for (t, &tok) in toks.iter().enumerate() {
+            let rows = hash_rows(&p, tok, &st.prev);
+            st.prev.rotate_right(1);
+            st.prev[0] = Some(tok);
+            gather(&w, &rows, &mut emb[t * emb_dim..(t + 1) * emb_dim]).unwrap();
+        }
+        let eos = toks.iter().filter(|&&t| t == p.eos).count();
+        eprintln!("-- {prompt}: {} tokens, {eos} Engram EOS", toks.len());
+        compare(
+            "n-gram hash + lookup",
+            &emb,
+            &load_from(prompt, "ple_embd#0").data,
+            0.0,
+        );
+        emb
+    };
+    lookup("p2");
+
+    for prompt in ["p1", "p3"] {
+        let l = |name: &str| load_from(prompt, name);
+        let emb = lookup(prompt);
+        let toks = load_tokens(prompt);
+        let n_tok = toks.len();
+        let res = l(&format!("l_last-{}#0", il - 1));
+        let (gg, gv, gc) = (
+            l(&format!("ple_gate-{il}#0")),
+            l(&format!("ple_gated_value-{il}#0")),
+            l(&format!("ple_conv_out-{il}#0")),
+        );
+
+        let (mut gate, mut gated, mut conv, mut normed_res) = (
+            Vec::new(),
+            vec![0.0; wd * n_tok],
+            vec![0.0; wd * n_tok],
+            vec![0.0; wd * n_tok],
+        );
+        let mut hist = vec![0.0; wd * p.history()];
+        for t in 0..n_tok {
+            let eb = bf16_roundtrip(&emb[t * emb_dim..(t + 1) * emb_dim]);
+            let mut key = vec![0.0; wd];
+            w.key.matvec(&eb, &mut key).unwrap();
+            let mut value = vec![0.0; n];
+            w.value.matvec(&eb, &mut value).unwrap();
+            gate.extend(gates(&p, &w, &key, row(&res, n_tok, t)));
+            // gated value from llama.cpp's gates
+            let g = row(&gg, n_tok, t);
+            for s in 0..p.count {
+                for i in 0..n {
+                    gated[t * wd + s * n + i] = value[i] * g[s];
+                }
+            }
+            // conv from llama.cpp's gated value; the BF16 conv weights round the input too
+            let gvt = row(&gv, n_tok, t);
+            let mut normed = vec![0.0; wd];
+            for s in 0..p.count {
+                let r = s * n..(s + 1) * n;
+                rustico_cpu::reference::rms_norm(
+                    &gvt[r.clone()],
+                    Some(&w.norm_conv[r.clone()]),
+                    p.eps,
+                    &mut normed[r],
+                );
+            }
+            conv_step(
+                &p,
+                &w.conv1d,
+                &mut hist,
+                &bf16_roundtrip(&normed),
+                &mut conv[t * wd..(t + 1) * wd],
+            );
+            // residual after the Engram, seen through the next mixer's per-stream norm
+            let after: Vec<f32> = row(&res, n_tok, t)
+                .iter()
+                .zip(gvt)
+                .zip(row(&gc, n_tok, t))
+                .map(|((r, a), b)| r + (a + b))
+                .collect();
+            hc::norm_streams(&hd, &hc_norm, &after, &mut normed_res[t * wd..(t + 1) * wd]);
+        }
+        compare("gates", &gate, &gg.data, 1e-6);
+        compare("gated value", &gated, &gv.data, 1e-6);
+        compare("dilated conv + silu", &conv, &gc.data, 1e-6);
+        let hn = l(&format!("hc_norm-{il}#0"));
+        compare(
+            "residual after Engram (normed)",
+            &normed_res,
+            &hn.data,
+            1e-6,
+        );
+
+        // End to end with state, no rounding emulation.
+        let mut st = EngramState::new(&p);
+        let mut out = vec![0.0; wd * n_tok];
+        for (t, &tok) in toks.iter().enumerate() {
+            let mut r = row(&res, n_tok, t).to_vec();
+            forward_token(&p, &w, tok, &mut st, &mut r).unwrap();
+            hc::norm_streams(&hd, &hc_norm, &r, &mut out[t * wd..(t + 1) * wd]);
+        }
+        compare("Engram end to end (normed)", &out, &hn.data, 1e-2);
+    }
+}
