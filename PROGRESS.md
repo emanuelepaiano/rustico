@@ -8,7 +8,7 @@
 | Prossima voce | M5: scheduler (slot/sessioni, continuous batching, chunked prefill) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `scripts/check.sh` ok (125 test); backend_ops 8 su GPU + 1 micro-benchmark ignorato; golden GPU ok |
-| Ultimo benchmark | `docs/bench/2026-12-10-kv-64k.md`: tg 42.96 @0, 40.13 @4k, 25.84 @64k (llama.cpp stesse condizioni 18.29); pp 127 @64k (llama.cpp 394); 5.7 GB di VRAM |
+| Ultimo benchmark | `docs/bench/2026-12-10-kv-64k.md` (ventole al massimo, senza throttling): tg 44.01 @0, 42.90 @4k, **39.97 @64k** (llama.cpp 29.11); pp 191 @64k (llama.cpp 433); 5.7 GB di VRAM |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -17,7 +17,7 @@
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
 | M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
-| M4 MoE offload | ✅ (D-029); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
+| M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | — |
 | M6 Cache RAM/disco | — |
 | M7 Speculative (n-gram, MTP) | — |
@@ -1024,6 +1024,8 @@
   di ciascuno, uno dopo l'altro), già soddisfatto: 26.1 contro 18.3 tok/s. Il numero assoluto resta
   l'obiettivo da avvicinare riducendo il lavoro GPU per token. Confermata: M4 chiusa, le voci
   non bloccanti rimaste (MMQ prefill, CUDA graphs, workspace, AVX-512) passano in M5.
+  Rimisurato poi con CPU in performance e ventole al massimo: nessun throttling, 39.97 tok/s a 64k
+  (llama.cpp 29.11): anche il criterio assoluto è soddisfatto. I bench lunghi vanno fatti così.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
@@ -1044,10 +1046,11 @@
   CUDA graphs.
 - [x] Il backend CUDA faceva crescere la KV per raddoppio: ora la alloca una volta a `--ctx`
   (`CudaOptions::max_ctx`).
-- [ ] Prefill GPU 3.7× più lento di llama.cpp a 64k (107 contro 394 tok/s): SGEMM su tile
+- [ ] Prefill GPU 2.3× più lento di llama.cpp a 64k (191 contro 433 tok/s, senza throttling): SGEMM su tile
   dequantizzati, un lancio per esperto. Leva: porting di ggml MMQ, esperti raggruppati.
-- [ ] Throttling termico della GPU (laptop): 86–89 °C e clock SM a 900 MHz dopo ~45 s di carico
-  (D-029). I benchmark lunghi vanno confrontati con llama.cpp nelle stesse condizioni.
+- [x] Throttling termico della GPU (laptop): 86–89 °C e clock SM a 900 MHz dopo ~45 s di carico
+  (D-029). Risolto per i benchmark con CPU in performance e ventole al massimo (74 °C, 1715 MHz,
+  nessun throttling); i bench lunghi vanno fatti in queste condizioni.
 - [ ] `qsa_attend_part`: ~40 µs per chiamata nel calcolo dei logit non spiegati dal conteggio
   delle istruzioni; servono i contatori hardware (`ncu`, richiede permessi di amministratore).
 - [ ] Kernel CPU degli esperti al ~50% della banda RAM (limite di calcolo dei tipi IQ con AVX2);

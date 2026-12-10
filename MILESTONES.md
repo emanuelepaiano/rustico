@@ -118,6 +118,8 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 M5 ("Prestazioni rimandate da M4"). Stato dell'uscita: ≤ 6 GB a 64k ✅ (device 5.7–5.9 GB); golden ✅; decode a 64k ≥
 llama.cpp nelle stesse condizioni ✅ (26.1 contro 18.3 tok/s); **35 tok/s assoluti a 64k ❌**: la
 GPU del laptop va in throttling termico (900 MHz) durante il riempimento, D-029: l'uscita è valutata contro llama.cpp nelle stesse condizioni.
+Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39.97 tok/s a 64k ✅**
+(llama.cpp 29.11), quindi anche il criterio assoluto è soddisfatto.
 
 ## M5 — Engine, API e contesti lunghi
 - [ ] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
