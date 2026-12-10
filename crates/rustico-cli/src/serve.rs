@@ -45,6 +45,9 @@ pub struct Args {
     /// would then be read again; the checkpoint is a ~63 MB host copy per request).
     #[arg(long)]
     no_prompt_checkpoints: bool,
+    /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
+    #[arg(long, default_value_t = 64)]
+    max_queue: usize,
     /// Threads for the reference CPU backend (default: all).
     #[arg(short, long)]
     threads: Option<usize>,
@@ -100,6 +103,7 @@ where
         n_ctx: a.gpu.slot_ctx(),
         prefill_chunk: a.batch,
         prompt_checkpoints: !a.no_prompt_checkpoints,
+        max_queue: a.max_queue,
     };
     let sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
     let name = a.alias.clone().unwrap_or_else(|| {

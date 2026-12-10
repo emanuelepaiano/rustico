@@ -61,6 +61,14 @@ where
         }
     }
 
+    fn forward_batch(
+        &mut self,
+        items: &mut [(&mut State<B>, &[u32])],
+        logits: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        self.model.forward_multi(items, &mut self.ws, logits)
+    }
+
     fn checkpoint(&mut self, st: &State<B>) -> Result<Checkpoint, Self::Error> {
         self.model.checkpoint(st)
     }

@@ -24,7 +24,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rustico_engine::scheduler::{Client, Event, FinishReason, Request};
+use rustico_engine::scheduler::{Client, Event, FinishReason, Request, SubmitError};
 use rustico_engine::{SamplerParams, StopMatcher};
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 use serde_json::{Value, json};
@@ -295,12 +295,13 @@ fn start(
     let req = Request {
         stop_tokens: st.eog.clone(),
         logit_bias: p.logit_bias.clone(),
+        priority: p.priority,
         ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
     };
-    let h = st
-        .client
-        .submit(req)
-        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    let h = st.client.submit(req).map_err(|e| match e {
+        SubmitError::QueueFull(_) => ApiError(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
+        SubmitError::Stopped => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    })?;
     let (tx, rx) = unbounded_channel();
     let st = st.clone();
     let stops = p.stop.clone();

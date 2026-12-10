@@ -118,6 +118,8 @@ pub struct Workspace<B: Backend> {
     inject: B::Buffer,
     last: B::Buffer,
     logits: B::Buffer,
+    /// One sequence's rows of x / y / res for [`Model::forward_multi`], made at its first use.
+    seq: Option<[B::Buffer; 3]>,
 }
 
 impl<B: Backend> Workspace<B> {
@@ -280,7 +282,148 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             inject: alloc(max_batch * d.hc.count)?,
             last: alloc(d.hc.width())?,
             logits: alloc(max_batch.min(LOGIT_ROWS) * d.n_vocab)?,
+            seq: None,
         })
+    }
+
+    /// Runs several sequences in one pass: `seqs[i]` is a state and its next tokens (at most the
+    /// workspace's `max_batch` in all). The rows of every sequence go through the shared ops
+    /// (embeddings, hyper-connections, MoE with its expert weights read once, output head)
+    /// together; the mixers (DeltaNet, sparse attention) and Engram, which carry per-sequence
+    /// state, run on each sequence's rows. Writes the logits of the last token of each sequence
+    /// into `out` (`seqs.len() × n_vocab`). The result per sequence is that of
+    /// [`Self::forward`] with its tokens alone.
+    ///
+    /// On an error the states may have advanced partly: drop them (as after a failed
+    /// [`Self::forward`]).
+    pub fn forward_multi(
+        &self,
+        seqs: &mut [(&mut State<B>, &[u32])],
+        ws: &mut Workspace<B>,
+        out: &mut [f32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d) = (&self.backend, &self.dims);
+        if let [(st, tokens)] = seqs {
+            return self.forward(st, ws, tokens, Logits::Last, out);
+        }
+        let k = seqs.len();
+        let n: usize = seqs.iter().map(|s| s.1.len()).sum();
+        if k == 0 || seqs.iter().any(|s| s.1.is_empty()) || n > ws.max_batch {
+            return Err(GraphError::Usage(format!(
+                "{k} sequences of {n} tokens (each ≥ 1, workspace: ≤ {})",
+                ws.max_batch
+            )));
+        }
+        if out.len() != k * d.n_vocab {
+            return Err(GraphError::Usage(format!(
+                "{} logits for {k} sequences, need {}",
+                out.len(),
+                k * d.n_vocab
+            )));
+        }
+        let tokens: Vec<u32> = seqs.iter().flat_map(|s| s.1.iter().copied()).collect();
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= d.n_vocab) {
+            return Err(GraphError::Usage(format!(
+                "token {t} ≥ n_vocab {}",
+                d.n_vocab
+            )));
+        }
+        let be = GraphError::Backend;
+        let hc = &d.hc;
+        if ws.seq.is_none() {
+            let alloc = |len| b.alloc(len).map_err(be);
+            let m = ws.max_batch;
+            ws.seq = Some([
+                alloc(m * d.n_embd)?,
+                alloc(m * d.n_embd)?,
+                alloc(m * hc.width())?,
+            ]);
+        }
+        let Workspace {
+            x,
+            y,
+            res,
+            inject,
+            logits,
+            seq,
+            ..
+        } = ws;
+        let [sx, sy, sres] = seq.as_mut().expect("made above");
+        let offs: Vec<usize> = seqs
+            .iter()
+            .scan(0, |o, s| {
+                let r = *o;
+                *o += s.1.len();
+                Some(r)
+            })
+            .collect();
+
+        for (st, toks) in seqs.iter() {
+            if let (Some((_, p, w)), Some(es)) = (&self.engram, &st.engram) {
+                b.engram_prefetch(p, w, toks, es).map_err(be)?;
+            }
+        }
+        b.embed(&self.tok_embd, &tokens, x).map_err(be)?;
+        b.hc_init(hc, x, res, n).map_err(be)?;
+        for (il, l) in self.layers.iter().enumerate() {
+            if let Some((el, p, w)) = &self.engram
+                && *el == il
+            {
+                for ((st, toks), &o) in seqs.iter_mut().zip(&offs) {
+                    let Some(es) = &mut st.engram else { continue };
+                    let m = toks.len();
+                    b.copy_rows(res, o, sres, 0, m, hc.width()).map_err(be)?;
+                    b.engram(p, w, toks, es, sres).map_err(be)?;
+                    b.copy_rows(sres, 0, res, o, m, hc.width()).map_err(be)?;
+                }
+            }
+            b.hc_mix(hc, &l.attn_mix, res, x, Some(inject), n)
+                .map_err(be)?;
+            for ((st, toks), &o) in seqs.iter_mut().zip(&offs) {
+                let m = toks.len();
+                b.copy_rows(x, o, sx, 0, m, d.n_embd).map_err(be)?;
+                match (&l.mixer, &mut st.layers[il]) {
+                    (Mixer::Recurrent(w), LayerState::Recurrent(s)) => {
+                        b.delta_net(&d.delta, w, sx, s, sy, m).map_err(be)?
+                    }
+                    (Mixer::Sparse(ad, w), LayerState::Sparse(s)) => {
+                        b.sparse_attention(ad, w, sx, s, sy, m).map_err(be)?
+                    }
+                    _ => unreachable!("state built by new_state"),
+                }
+                b.copy_rows(sy, 0, y, o, m, d.n_embd).map_err(be)?;
+            }
+            b.hc_combine(hc, res, y, inject, n).map_err(be)?;
+            b.hc_mix(hc, &l.ffn_mix, res, x, Some(inject), n)
+                .map_err(be)?;
+            if let Some(next) = self.layers.get(il + 1) {
+                b.moe_prefetch(&d.moe, &next.ffn, x, n).map_err(be)?;
+            }
+            b.moe_ffn(&d.moe, &l.ffn, x, y, n).map_err(be)?;
+            b.hc_combine(hc, res, y, inject, n).map_err(be)?;
+        }
+        for (st, toks) in seqs.iter_mut() {
+            st.pos += toks.len();
+        }
+        // The last row of each sequence through the head, LOGIT_ROWS at a time.
+        let v = d.n_vocab;
+        let lasts: Vec<usize> = seqs
+            .iter()
+            .zip(&offs)
+            .map(|(s, &o)| o + s.1.len() - 1)
+            .collect();
+        for (c, rows) in lasts.chunks(LOGIT_ROWS).enumerate() {
+            for (j, &r) in rows.iter().enumerate() {
+                b.copy_rows(res, r, sres, j, 1, hc.width()).map_err(be)?;
+            }
+            let m = rows.len();
+            b.hc_mix(hc, &self.head_mix, sres, x, None, m).map_err(be)?;
+            b.matmul(&self.output, x, logits, m).map_err(be)?;
+            let r0 = c * LOGIT_ROWS;
+            b.download(logits, &mut out[r0 * v..(r0 + m) * v])
+                .map_err(be)?;
+        }
+        Ok(())
     }
 
     /// Runs `tokens` (consecutive positions of the sequence `st`, at most the workspace's

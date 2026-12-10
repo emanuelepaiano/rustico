@@ -53,6 +53,8 @@ pub struct GenFields {
     pub stream: bool,
     pub stream_options: Option<StreamOptions>,
     pub n: Option<usize>,
+    /// Scheduling priority, higher first (extension; default 0).
+    pub priority: Option<i32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -100,6 +102,8 @@ pub struct GenParams {
     pub logit_bias: Vec<(u32, f32)>,
     pub stream: bool,
     pub include_usage: bool,
+    /// Scheduling priority (extension; higher first).
+    pub priority: i32,
 }
 
 impl GenFields {
@@ -155,6 +159,7 @@ impl GenFields {
                 .stream_options
                 .as_ref()
                 .is_some_and(|o| o.include_usage),
+            priority: self.priority.unwrap_or(0),
         })
     }
 }

@@ -125,6 +125,7 @@ fn with_server<R>(api_key: Option<&str>, f: impl AsyncFnOnce(Router) -> R) -> R 
             n_ctx: 64,
             prefill_chunk: 16,
             prompt_checkpoints: true,
+            max_queue: 0,
         },
     )
     .unwrap();

@@ -17,6 +17,8 @@ struct Fake {
     calls: Vec<(usize, usize)>,
     states: usize,
     rewinds: usize,
+    /// Per batched pass: (state id, tokens) of each sequence.
+    batches: Vec<Vec<(usize, usize)>>,
 }
 
 struct FakeState {
@@ -66,6 +68,20 @@ impl Forward for Fake {
         }
         Ok(())
     }
+    fn forward_batch(
+        &mut self,
+        items: &mut [(&mut FakeState, &[u32])],
+        logits: &mut [f32],
+    ) -> Result<(), FakeError> {
+        let n: usize = items.iter().map(|i| i.1.len()).sum();
+        assert!(items.len() > 1 && n <= self.max_batch);
+        self.batches
+            .push(items.iter().map(|(s, t)| (s.id, t.len())).collect());
+        for ((st, t), out) in items.iter_mut().zip(logits.chunks_mut(V)) {
+            self.forward(st, t, Some(out))?;
+        }
+        Ok(())
+    }
     fn checkpoint(&mut self, st: &FakeState) -> Result<(usize, Vec<u32>), FakeError> {
         Ok((st.id, st.hist.clone()))
     }
@@ -108,6 +124,7 @@ fn sched(n_slots: usize, n_ctx: usize, chunk: usize) -> Scheduler<Fake> {
             n_ctx,
             prefill_chunk: chunk,
             prompt_checkpoints: true,
+            max_queue: 0,
         },
     )
     .unwrap()
@@ -350,6 +367,7 @@ fn checkpoints_off_reads_the_prompt_again() {
             n_ctx: 64,
             prefill_chunk: 8,
             prompt_checkpoints: false,
+            max_queue: 0,
         },
     )
     .unwrap();
@@ -360,4 +378,122 @@ fn checkpoints_off_reads_the_prompt_again() {
         assert_eq!(collect(&h).unwrap().1.cached_tokens, 0);
     }
     assert_eq!(s.stats().checkpoints, 0);
+}
+
+/// Admission and the prefill chunk go to the highest priority first, FIFO among equals.
+#[test]
+fn priority_orders_admission() {
+    let mut s = sched(1, 256, 8);
+    let c = s.client();
+    let busy = c.submit(req(vec![1, 2], 3)).unwrap();
+    s.step(); // admitted into the only slot
+    // Prompt length = tag: the prefill passes (one per request) give the admission order.
+    let with = |p: i32, len: usize| Request {
+        priority: p,
+        ..req((0..len as u32).map(|i| 5 * len as u32 + i).collect(), 1)
+    };
+    let hs: Vec<_> = [(0, 3), (5, 4), (0, 5), (5, 6), (-1, 7)]
+        .iter()
+        .map(|&(p, len)| c.submit(with(p, len)).unwrap())
+        .collect();
+    drain(&mut s);
+    collect(&busy).unwrap();
+    for h in &hs {
+        collect(h).unwrap();
+    }
+    let order: Vec<usize> = s
+        .model()
+        .calls
+        .iter()
+        .map(|c| c.1)
+        .filter(|&n| n >= 3)
+        .collect();
+    assert_eq!(order, [4, 6, 3, 5, 7]);
+}
+
+/// The prefill chunk of a step goes to the prefilling slot of highest priority.
+#[test]
+fn priority_orders_prefill() {
+    let mut s = sched(2, 256, 4);
+    let c = s.client();
+    let low = c.submit(req((0..12).collect(), 1)).unwrap();
+    let high = c
+        .submit(Request {
+            priority: 1,
+            ..req((20..32).collect(), 1)
+        })
+        .unwrap();
+    drain(&mut s);
+    collect(&low).unwrap();
+    collect(&high).unwrap();
+    // States 0 (low, admitted first) and 1 (high): the three chunks of 1 come first.
+    let ids: Vec<usize> = s.model().calls.iter().map(|c| c.0).collect();
+    assert_eq!(&ids[..3], [1, 1, 1], "{ids:?}");
+}
+
+/// Past `max_queue` waiting requests `submit` refuses; the places come back as requests are
+/// admitted or cancelled.
+#[test]
+fn queue_limit_refuses() {
+    let fake = Fake {
+        max_batch: 8,
+        ..Fake::default()
+    };
+    let cfg = SchedulerConfig {
+        n_slots: 1,
+        n_ctx: 256,
+        prefill_chunk: 8,
+        prompt_checkpoints: false,
+        max_queue: 2,
+    };
+    let mut s = Scheduler::new(fake, cfg).unwrap();
+    let c = s.client();
+    let a = c.submit(req(vec![1, 2], 50)).unwrap();
+    let b = c.submit(req(vec![3, 4], 5)).unwrap();
+    assert_eq!(
+        c.submit(req(vec![5], 5)).err(),
+        Some(SubmitError::QueueFull(2))
+    );
+    s.step(); // a admitted: one place back
+    let d = c.submit(req(vec![6, 7], 5)).unwrap();
+    assert!(c.submit(req(vec![8], 5)).is_err());
+    d.cancel();
+    s.step(); // d dropped from the queue
+    let e = c.submit(req(vec![9, 10], 5)).unwrap();
+    drain(&mut s);
+    for h in [&a, &b, &e] {
+        collect(h).unwrap();
+    }
+    assert_eq!(s.stats().requests_rejected, 2);
+    assert_eq!(s.stats().requests_cancelled, 1);
+}
+
+/// The decode tokens of every generating slot go through one pass, with the prefill chunk of a
+/// new prompt in the room `max_batch` leaves; the output is that of sequential generation.
+#[test]
+fn decode_tokens_share_a_pass() {
+    let mut s = sched(4, 256, 16); // max_batch 8
+    let c = s.client();
+    let short: Vec<_> = (0..3u32)
+        .map(|k| {
+            let p = vec![k + 1, k + 2];
+            (p.clone(), c.submit(req(p, 6)).unwrap())
+        })
+        .collect();
+    // Admitted together: the three prompts in one pass, then decode passes of three tokens.
+    s.step();
+    s.step();
+    let long: Vec<u32> = (0..20).map(|i| (i * 7 % 40) as u32).collect();
+    let lh = c.submit(req(long.clone(), 3)).unwrap();
+    drain(&mut s);
+    for (p, h) in &short {
+        assert_eq!(collect(h).unwrap().0, reference(p, 6, &[]));
+    }
+    assert_eq!(collect(&lh).unwrap().0, reference(&long, 3, &[]));
+    let b = &s.model().batches;
+    assert_eq!(b[0], [(1, 2), (2, 2), (3, 2)], "{b:?}");
+    assert_eq!(b[1], [(1, 1), (2, 1), (3, 1)], "{b:?}");
+    // The long prompt in chunks of 8 − 3 = 5 tokens beside the three decode tokens.
+    assert_eq!(b[2], [(1, 1), (2, 1), (3, 1), (4, 5)], "{b:?}");
+    assert!(b.iter().all(|p| p.iter().map(|x| x.1).sum::<usize>() <= 8));
 }

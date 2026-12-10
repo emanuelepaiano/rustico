@@ -2,19 +2,21 @@
 //!
 //! The scheduler owns a fixed number of **slots**; each holds the state of one sequence (KV cache,
 //! recurrent states) and, while busy, one request. Requests wait in a FIFO queue until a slot is
-//! free. Every [`Scheduler::step`]:
+//! free (higher [`Request::priority`] first, FIFO among equals; at most
+//! [`SchedulerConfig::max_queue`] waiting, beyond that [`Client::submit`] refuses with
+//! [`SubmitError::QueueFull`]). Every [`Scheduler::step`]:
 //!
 //! 1. takes new requests and drops the cancelled ones;
 //! 2. admits queued requests into free slots, preferring the slot whose cached tokens are a
 //!    prefix of the prompt (a chat that goes on: only the new tokens are evaluated);
-//! 3. runs one decode token for every slot that is generating;
-//! 4. runs **one** prefill chunk of at most `prefill_chunk` tokens for the oldest slot still
-//!    reading its prompt.
+//! 3. runs, in **one forward pass** ([`Forward::forward_batch`]), one decode token for every slot
+//!    that is generating and at most `prefill_chunk` prompt tokens (capped by the room
+//!    [`Forward::max_batch`] leaves) of the slots still reading their prompt, highest priority
+//!    first (the oldest among equals); more passes when the decoding slots alone exceed it.
 //!
-//! So a long prompt never stalls the requests that are already generating for more than one chunk
-//! (continuous batching at the step level). Each forward pass still covers one sequence: fusing
-//! the decode tokens of several slots in one pass needs multi-sequence ops in the backend
-//! (MILESTONES M5, scheduler sub-item b).
+//! So a long prompt never stalls the requests that are already generating for more than one chunk,
+//! and the weights a pass reads (the experts above all) serve every sequence of the batch
+//! (continuous batching).
 //!
 //! The model is reached through [`Forward`], so the scheduler is tested with a fake model.
 //! [`Scheduler::run`] is the blocking loop fed by [`Client`]s from other threads; each request
@@ -54,6 +56,22 @@ pub trait Forward {
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error>;
+
+    /// Runs several sequences in one pass (at most [`Self::max_batch`] tokens in all): for each
+    /// `(state, tokens)`, the logits of its last token into `logits[i·n_vocab ..]`. Each gets
+    /// what [`Self::forward`] would give it alone. Default: one pass per sequence. On an error
+    /// every state of the batch may have advanced partly.
+    fn forward_batch(
+        &mut self,
+        items: &mut [(&mut Self::State, &[u32])],
+        logits: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        let v = self.n_vocab();
+        for ((st, tokens), out) in items.iter_mut().zip(logits.chunks_mut(v)) {
+            self.forward(st, tokens, Some(out))?;
+        }
+        Ok(())
+    }
 }
 
 /// What a client asks for.
@@ -68,6 +86,8 @@ pub struct Request {
     pub stop_tokens: Vec<u32>,
     /// Added to the logits of these tokens before sampling.
     pub logit_bias: Vec<(u32, f32)>,
+    /// Higher first: admission into a slot and the prefill chunk of each step (0: default).
+    pub priority: i32,
 }
 
 impl Request {
@@ -78,6 +98,7 @@ impl Request {
             sampler,
             stop_tokens: Vec::new(),
             logit_bias: Vec::new(),
+            priority: 0,
         }
     }
 }
@@ -136,6 +157,8 @@ pub struct SchedulerConfig {
     /// back to it instead of starting over. Costs a host copy of the recurrent states per
     /// request (~63 MB on Qwen4-35B-A3B).
     pub prompt_checkpoints: bool,
+    /// Requests waiting for a slot at most (submitted and not yet admitted); 0: no limit.
+    pub max_queue: usize,
 }
 
 /// Counters since the scheduler started.
@@ -144,6 +167,8 @@ pub struct SchedulerStats {
     pub requests_done: u64,
     pub requests_cancelled: u64,
     pub requests_failed: u64,
+    /// Refused by [`Client::submit`] because the queue was full.
+    pub requests_rejected: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     /// Prompt checkpoints taken, and requests that went back to one.
@@ -194,6 +219,27 @@ struct Active {
     admitted: Instant,
     first_token: Option<Instant>,
     queued: Duration,
+}
+
+/// One sequence's part of a forward pass.
+#[derive(Clone, Copy, Debug)]
+enum Work {
+    /// The token `last` sampled for `slot`.
+    Decode { slot: usize, last: u32 },
+    /// Prompt tokens `next .. end` of `slot`.
+    Prefill {
+        slot: usize,
+        next: usize,
+        end: usize,
+    },
+}
+
+impl Work {
+    fn slot(&self) -> usize {
+        match *self {
+            Work::Decode { slot, .. } | Work::Prefill { slot, .. } => slot,
+        }
+    }
 }
 
 /// A slot's checkpoint at the end of a prompt.
@@ -252,8 +298,12 @@ enum Msg {
 pub struct Client {
     tx: Sender<Msg>,
     next_id: Arc<AtomicU64>,
-    /// Requests sent but not yet taken by the scheduler.
+    /// Requests sent but not yet admitted into a slot (in the channel or in the queue).
     pending: Arc<AtomicUsize>,
+    /// Requests sent but not yet taken from the channel by the scheduler.
+    unread: Arc<AtomicUsize>,
+    rejected: Arc<AtomicU64>,
+    max_queue: usize,
 }
 
 /// One submitted request: its events and its cancellation flag.
@@ -281,17 +331,43 @@ impl Drop for RequestHandle {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("the scheduler has stopped")]
-pub struct Stopped;
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SubmitError {
+    #[error("the scheduler has stopped")]
+    Stopped,
+    #[error("the request queue is full ({0} waiting)")]
+    QueueFull(usize),
+}
 
 impl Client {
-    pub fn submit(&self, req: Request) -> Result<RequestHandle, Stopped> {
+    /// Queues `req`; refused when [`SchedulerConfig::max_queue`] requests are already waiting.
+    pub fn submit(&self, req: Request) -> Result<RequestHandle, SubmitError> {
         let (job, h) = self.job(req);
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        // Reserve a place in the queue (atomically against other clients).
+        let limit = if self.max_queue == 0 {
+            usize::MAX
+        } else {
+            self.max_queue
+        };
+        let mut p = self.pending.load(Ordering::SeqCst);
+        loop {
+            if p >= limit {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(SubmitError::QueueFull(p));
+            }
+            match self
+                .pending
+                .compare_exchange_weak(p, p + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => p = now,
+            }
+        }
+        self.unread.fetch_add(1, Ordering::SeqCst);
         if self.tx.send(Msg::Submit(job)).is_err() {
+            self.unread.fetch_sub(1, Ordering::SeqCst);
             self.pending.fetch_sub(1, Ordering::SeqCst);
-            return Err(Stopped);
+            return Err(SubmitError::Stopped);
         }
         Ok(h)
     }
@@ -330,6 +406,8 @@ pub struct Scheduler<F: Forward> {
     /// Admission order of the busy slots (prefill goes to the oldest).
     order: VecDeque<usize>,
     logits: Vec<f32>,
+    /// Logits of the sequences of a batched pass.
+    batch_logits: Vec<f32>,
     rx: Receiver<Msg>,
     client: Client,
     shutdown: bool,
@@ -359,6 +437,7 @@ impl<F: Forward> Scheduler<F> {
             .collect();
         Ok(Self {
             logits: vec![0.0; model.n_vocab()],
+            batch_logits: Vec::new(),
             model,
             cfg,
             slots,
@@ -369,6 +448,9 @@ impl<F: Forward> Scheduler<F> {
                 tx,
                 next_id: Arc::new(AtomicU64::new(0)),
                 pending: Arc::new(AtomicUsize::new(0)),
+                unread: Arc::new(AtomicUsize::new(0)),
+                rejected: Arc::new(AtomicU64::new(0)),
+                max_queue: cfg.max_queue,
             },
             shutdown: false,
             stats: SchedulerStats::default(),
@@ -383,8 +465,11 @@ impl<F: Forward> Scheduler<F> {
         &self.cfg
     }
 
-    pub fn stats(&self) -> &SchedulerStats {
-        &self.stats
+    pub fn stats(&self) -> SchedulerStats {
+        SchedulerStats {
+            requests_rejected: self.client.rejected.load(Ordering::Relaxed),
+            ..self.stats
+        }
     }
 
     pub fn model(&self) -> &F {
@@ -409,7 +494,7 @@ impl<F: Forward> Scheduler<F> {
     pub fn idle(&self) -> bool {
         self.queue.is_empty()
             && self.order.is_empty()
-            && self.client.pending.load(Ordering::SeqCst) == 0
+            && self.client.unread.load(Ordering::SeqCst) == 0
     }
 
     /// Runs until a client calls [`Client::shutdown`] (and the work already submitted is done)
@@ -431,7 +516,7 @@ impl<F: Forward> Scheduler<F> {
             }
             self.step();
         }
-        self.stats
+        self.stats()
     }
 
     /// One scheduling iteration (see the module docs). Returns the tokens evaluated.
@@ -441,32 +526,176 @@ impl<F: Forward> Scheduler<F> {
         }
         self.drop_cancelled();
         self.admit();
-        let mut n = 0;
-        let busy: Vec<usize> = self.order.iter().copied().collect();
-        for &i in &busy {
-            if matches!(
-                self.slots[i].active.as_ref().map(|a| &a.phase),
-                Some(Phase::Decode { .. })
-            ) {
-                n += self.decode(i);
+        let max = self.model.max_batch();
+        let decoding: Vec<Work> = self
+            .order
+            .iter()
+            .filter_map(|&i| match self.slots[i].active.as_ref()?.phase {
+                Phase::Decode { last } => Some(Work::Decode { slot: i, last }),
+                Phase::Prefill { .. } => None,
+            })
+            .collect();
+        // The prefilling slots, highest priority first (the oldest among equals).
+        let mut prefilling: Vec<(i32, std::cmp::Reverse<usize>, usize)> = self
+            .order
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| {
+                let a = self.slots[i].active.as_ref()?;
+                matches!(a.phase, Phase::Prefill { .. }).then_some((
+                    a.job.req.priority,
+                    std::cmp::Reverse(k),
+                    i,
+                ))
+            })
+            .collect();
+        prefilling.sort_by(|x, y| y.cmp(x));
+        let mut pre = Vec::with_capacity(prefilling.len());
+        for (_, _, i) in prefilling {
+            let a = self.slots[i].active.as_ref().expect("busy slot");
+            let Phase::Prefill { next } = a.phase else {
+                unreachable!("filtered above")
+            };
+            if next == a.job.req.prompt.len() {
+                // The whole prompt is the slot's checkpoint: its logits are kept.
+                let m = self.slots[i]
+                    .mark
+                    .as_ref()
+                    .expect("admitted by its checkpoint");
+                self.logits.copy_from_slice(&m.logits);
+                self.sample(i);
+            } else {
+                pre.push((i, next, a.job.req.prompt.len()));
             }
         }
-        if let Some(i) = self.order.iter().copied().find(|&i| {
-            matches!(
-                self.slots[i].active.as_ref().map(|a| &a.phase),
-                Some(Phase::Prefill { .. })
-            )
-        }) {
-            n += self.prefill(i);
+        // Decode tokens in passes of at most `max`; prompt chunks, `prefill_chunk` tokens in all,
+        // in the room of the last.
+        let mut batches: Vec<Vec<Work>> = decoding.chunks(max).map(<[Work]>::to_vec).collect();
+        if !pre.is_empty() {
+            let room = match batches.last() {
+                Some(b) if b.len() < max => max - b.len(),
+                _ => {
+                    batches.push(Vec::new());
+                    max
+                }
+            };
+            let mut budget = self.cfg.prefill_chunk.min(room);
+            let last = batches.last_mut().expect("pushed above");
+            for (slot, next, len) in pre {
+                if budget == 0 {
+                    break;
+                }
+                let end = (next + budget).min(len);
+                budget -= end - next;
+                last.push(Work::Prefill { slot, next, end });
+            }
+        }
+        batches.into_iter().map(|b| self.run_batch(&b)).sum()
+    }
+
+    /// One forward pass over `batch`, then each slot moves on (samples, or keeps prefilling).
+    fn run_batch(&mut self, batch: &[Work]) -> usize {
+        let v = self.logits.len();
+        let tokens: Vec<Vec<u32>> = batch
+            .iter()
+            .map(|w| match *w {
+                Work::Decode { last, .. } => vec![last],
+                Work::Prefill { slot, next, end } => {
+                    let a = self.slots[slot].active.as_ref().expect("busy slot");
+                    a.job.req.prompt[next..end].to_vec()
+                }
+            })
+            .collect();
+        self.batch_logits.resize(batch.len() * v, 0.0);
+        // Alone, a prefill chunk that does not end the prompt needs no logits.
+        let want = match *batch {
+            [Work::Prefill { slot, end, .. }] => end == self.prompt_len(slot),
+            _ => true,
+        };
+        let r = {
+            let mut states: Vec<Option<&mut F::State>> =
+                self.slots.iter_mut().map(|s| s.state.as_mut()).collect();
+            let mut items: Vec<(&mut F::State, &[u32])> = batch
+                .iter()
+                .zip(&tokens)
+                .map(|(w, t)| {
+                    let st = states[w.slot()].take().expect("busy slot has a state");
+                    (st, t.as_slice())
+                })
+                .collect();
+            match (&mut items[..], batch) {
+                // One sequence: logits only where they are used.
+                ([(st, t)], [_]) => {
+                    let out = want.then_some(&mut self.batch_logits[..v]);
+                    self.model.forward(st, t, out)
+                }
+                (items, _) => self.model.forward_batch(items, &mut self.batch_logits),
+            }
+        };
+        if let Err(e) = r {
+            // The states of the batch may be inconsistent: each request fails.
+            for w in batch {
+                let what = match w {
+                    Work::Decode { .. } => "decode",
+                    Work::Prefill { .. } => "prefill",
+                };
+                self.fail(w.slot(), format!("{what}: {e}"));
+            }
+            return 0;
+        }
+        let mut n = 0;
+        for (k, w) in batch.iter().enumerate() {
+            let out = &self.batch_logits[k * v..(k + 1) * v];
+            match *w {
+                Work::Decode { slot, last } => {
+                    self.slots[slot].tokens.push(last);
+                    self.logits.copy_from_slice(out);
+                    self.sample(slot);
+                    n += 1;
+                }
+                Work::Prefill { slot, next, end } => {
+                    n += end - next;
+                    let s = &mut self.slots[slot];
+                    let a = s.active.as_mut().expect("busy slot");
+                    let prompt = &a.job.req.prompt;
+                    s.tokens.extend_from_slice(&prompt[next..end]);
+                    if end < prompt.len() {
+                        a.phase = Phase::Prefill { next: end };
+                        continue;
+                    }
+                    self.logits.copy_from_slice(out);
+                    if self.cfg.prompt_checkpoints {
+                        let st = s.state.as_ref().expect("busy slot has a state");
+                        // A failed checkpoint only loses the reuse.
+                        s.mark = match self.model.checkpoint(st) {
+                            Ok(cp) => {
+                                self.stats.checkpoints += 1;
+                                Some(Mark {
+                                    pos: end,
+                                    cp,
+                                    logits: self.logits.clone(),
+                                })
+                            }
+                            Err(_) => None,
+                        };
+                    }
+                    self.sample(slot);
+                }
+            }
         }
         n
+    }
+
+    fn prompt_len(&self, slot: usize) -> usize {
+        let a = self.slots[slot].active.as_ref().expect("busy slot");
+        a.job.req.prompt.len()
     }
 
     fn accept(&mut self, m: Msg) {
         match m {
             Msg::Shutdown => self.shutdown = true,
             Msg::Submit(job) => {
-                self.client.pending.fetch_sub(1, Ordering::SeqCst);
+                self.client.unread.fetch_sub(1, Ordering::SeqCst);
                 let r = &job.req;
                 let err = if r.prompt.is_empty() {
                     Some("empty prompt".to_string())
@@ -484,10 +713,20 @@ impl<F: Forward> Scheduler<F> {
                 };
                 match err {
                     Some(e) => {
+                        self.client.pending.fetch_sub(1, Ordering::SeqCst);
                         self.stats.requests_failed += 1;
                         let _ = job.events.send(Event::Error(e));
                     }
-                    None => self.queue.push_back(job),
+                    None => {
+                        // After the waiting jobs of the same or a higher priority.
+                        let p = job.req.priority;
+                        let at = self
+                            .queue
+                            .iter()
+                            .position(|j| j.req.priority < p)
+                            .unwrap_or(self.queue.len());
+                        self.queue.insert(at, job);
+                    }
                 }
             }
         }
@@ -497,6 +736,7 @@ impl<F: Forward> Scheduler<F> {
         let mut kept = VecDeque::with_capacity(self.queue.len());
         for job in self.queue.drain(..) {
             if job.cancelled() {
+                self.client.pending.fetch_sub(1, Ordering::SeqCst);
                 self.stats.requests_cancelled += 1;
                 let _ = job.events.send(Event::Done(Finish {
                     reason: FinishReason::Cancelled,
@@ -565,6 +805,7 @@ impl<F: Forward> Scheduler<F> {
             });
             let Some(i) = best else { break };
             let job = self.queue.pop_front().expect("front exists");
+            self.client.pending.fetch_sub(1, Ordering::SeqCst);
             let reuse = Self::reusable(&self.slots[i], &job.req.prompt);
             let cached = reuse.tokens();
             let slot = &mut self.slots[i];
@@ -615,76 +856,6 @@ impl<F: Forward> Scheduler<F> {
             });
             self.order.push_back(i);
         }
-    }
-
-    fn prefill(&mut self, i: usize) -> usize {
-        let chunk = self.cfg.prefill_chunk.min(self.model.max_batch());
-        let slot = &mut self.slots[i];
-        let a = slot.active.as_mut().expect("busy slot");
-        let Phase::Prefill { next } = a.phase else {
-            unreachable!("prefill of a decoding slot")
-        };
-        let prompt = &a.job.req.prompt;
-        if next == prompt.len() {
-            // The whole prompt is the slot's checkpoint: its logits are kept.
-            let m = slot.mark.as_ref().expect("admitted by its checkpoint");
-            self.logits.copy_from_slice(&m.logits);
-            self.sample(i);
-            return 0;
-        }
-        let end = (next + chunk).min(prompt.len());
-        let last = end == prompt.len();
-        let st = slot.state.as_mut().expect("busy slot has a state");
-        let r = self.model.forward(
-            st,
-            &prompt[next..end],
-            last.then_some(self.logits.as_mut_slice()),
-        );
-        if let Err(e) = r {
-            self.fail(i, format!("prefill: {e}"));
-            return 0;
-        }
-        slot.tokens.extend_from_slice(&prompt[next..end]);
-        let n = end - next;
-        if last && self.cfg.prompt_checkpoints {
-            // A failed checkpoint only loses the reuse.
-            slot.mark = match self.model.checkpoint(&*st) {
-                Ok(cp) => {
-                    self.stats.checkpoints += 1;
-                    Some(Mark {
-                        pos: end,
-                        cp,
-                        logits: self.logits.clone(),
-                    })
-                }
-                Err(_) => None,
-            };
-        }
-        if last {
-            self.sample(i);
-        } else {
-            a.phase = Phase::Prefill { next: end };
-        }
-        n
-    }
-
-    fn decode(&mut self, i: usize) -> usize {
-        let slot = &mut self.slots[i];
-        let a = slot.active.as_ref().expect("busy slot");
-        let Phase::Decode { last } = a.phase else {
-            unreachable!("decode of a prefilling slot")
-        };
-        let st = slot.state.as_mut().expect("busy slot has a state");
-        if let Err(e) = self
-            .model
-            .forward(st, &[last], Some(self.logits.as_mut_slice()))
-        {
-            self.fail(i, format!("decode: {e}"));
-            return 0;
-        }
-        slot.tokens.push(last);
-        self.sample(i);
-        1
     }
 
     /// Samples from `self.logits` for slot `i`, emits the token and finishes or moves on.
