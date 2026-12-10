@@ -23,6 +23,7 @@ use std::path::Path;
 
 use rustico_cpu::kernels::experts::{CpuExperts, HostBytes, Pair};
 use rustico_cpu::threads::{ThreadPool, physical_cores};
+use rustico_gguf::GgmlType;
 use rustico_moe::CacheStats;
 
 use crate::device::{Device, Stream};
@@ -47,7 +48,9 @@ pub struct CudaBackend {
     cache: Option<Mutex<ExpertCache>>,
     cpu: Option<CpuExperts>,
     /// Time counters of the MoE (ns): waiting for the router logits, CPU experts, the rest.
-    prof: [std::sync::atomic::AtomicU64; 4],
+    prof: [std::sync::atomic::AtomicU64; 5],
+    /// Engram row cache counters after the last Engram op.
+    engram_stats: Mutex<Option<rustico_cpu::engram::EngramStats>>,
 }
 
 /// Where the MoE time goes (seconds, summed over the calls).
@@ -60,6 +63,8 @@ pub struct MoeProfile {
     pub cpu_experts: f64,
     /// Everything else in `moe_ffn` on the host (routing, uploads, launches).
     pub other: f64,
+    /// Experts uploaded ahead of their layer (`CudaOptions::prefetch_experts`).
+    pub prefetched: u64,
 }
 
 pub struct HcMixWeights {
@@ -124,8 +129,8 @@ struct GpuExpert<'a> {
 }
 
 pub struct EngramWeights<'m> {
-    /// Stays in host memory (the model's mmap).
-    table: QTensor<'m>,
+    /// Stays in the model's mmap (on disk), read through a budgeted row cache.
+    rows: Mutex<rustico_cpu::engram::EngramRows<'m>>,
     key: QMatrix,
     value: QMatrix,
     norm_key: DeviceBuf,
@@ -205,6 +210,13 @@ fn row_threads(width: usize) -> u32 {
 const NULL: u64 = 0;
 /// `qsa_attend` keeps the query and the logits of all its cells in 48 KiB of shared memory.
 const ATTEND_SMEM: usize = 48 << 10;
+/// Decode attention splits the cells over blocks of this many (`qsa_attend_part_*`)...
+const ATTEND_SPLIT: usize = 256;
+/// Expert products use the integer-dot kernels up to this many tokens per expert.
+const EXPERT_MMVQ_MAX: usize = 32;
+/// ...for heads up to this dimension, this many tokens per launch.
+const ATTEND_SPLIT_MAX_HD: usize = 256;
+const ATTEND_SPLIT_CHUNK: usize = 64;
 
 impl CudaBackend {
     /// The backend on device `ordinal`, allocating at most `vram_budget` bytes.
@@ -250,7 +262,58 @@ impl CudaBackend {
             cache,
             cpu,
             prof: Default::default(),
+            engram_stats: Mutex::new(None),
         })
+    }
+
+    /// The GPU block selection (`qsa_select`) on host scores (`n × nblk`), for tests: the cells
+    /// of each token, as `host::select_positions` lists them but in block order.
+    #[doc(hidden)]
+    pub fn select_blocks(
+        &self,
+        d: &QsaDims,
+        scores: &[f32],
+        n: usize,
+        pos0: usize,
+    ) -> Result<Vec<Vec<i32>>> {
+        let s = &self.stream;
+        let nblk = scores.len() / n.max(1);
+        let kp = d.kpool;
+        let n_top = d.top_k / kp;
+        let stride = n_top * kp + kp - 1;
+        let sc = self.upload_new(scores)?;
+        let mut cells = self.pool.alloc(n * stride * 4, s)?;
+        let mut counts = self.pool.alloc(n * 4, s)?;
+        let f = self.f("qsa_select")?;
+        let (nbk, p0, kpu, ntu, stu) = (
+            u32_of(nblk)?,
+            u32_of(pos0)?,
+            u32_of(kp)?,
+            u32_of(n_top)?,
+            u32_of(stride)?,
+        );
+        let cfg = LaunchConfig {
+            grid_dim: (n as u32, 1, 1),
+            block_dim: (1024, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(cells.raw_mut()).arg(counts.raw_mut()).arg(sc.raw());
+        b.arg(&nbk).arg(&p0).arg(&kpu).arg(&ntu).arg(&stu);
+        // SAFETY: as in `sparse_attention`; every token sees at most nblk blocks (the caller
+        // passes pos0 + n ≤ nblk · kp).
+        unsafe { b.launch(cfg) }?;
+        let (mut c, mut k) = (vec![0i32; n * stride], vec![0u32; n]);
+        cells.download(&mut c, s)?;
+        counts.download(&mut k, s)?;
+        Ok((0..n)
+            .map(|t| c[t * stride..t * stride + k[t] as usize].to_vec())
+            .collect())
+    }
+
+    /// Engram row cache statistics (None without Engram weights prepared).
+    pub fn engram_stats(&self) -> Option<rustico_cpu::engram::EngramStats> {
+        lock(&self.engram_stats).as_ref().copied()
     }
 
     pub fn moe_profile(&self) -> MoeProfile {
@@ -261,6 +324,7 @@ impl CudaBackend {
             router_wait: ns(0),
             cpu_experts: ns(1),
             other: ns(2) - ns(0) - ns(1),
+            prefetched: self.prof[4].load(Relaxed),
         }
     }
 
@@ -411,6 +475,41 @@ impl CudaBackend {
         )
     }
 
+    /// [`Self::mm_rows`] for expert matrices: integer-dot products up to [`EXPERT_MMVQ_MAX`]
+    /// tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn mm_rows_expert(
+        &self,
+        w: &QMatrix,
+        r0: usize,
+        rows: usize,
+        x: &DeviceBuf,
+        x_row: usize,
+        y: &mut DeviceBuf,
+        y_row: usize,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        x.check_len::<f32>((x_row + n) * w.cols)?;
+        y.check_len::<f32>((y_row + n) * rows)?;
+        let xv = x.raw().slice(x_row * w.cols * 4..(x_row + n) * w.cols * 4);
+        let ym = y.raw_mut();
+        let mut yv = ym.slice_mut(y_row * rows * 4..(y_row + n) * rows * 4);
+        let mut blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+        quant::matmul_view_upto(
+            &self.k,
+            &mut blas,
+            &mut yv,
+            &w.sub(r0, rows),
+            &xv,
+            n,
+            &self.stream,
+            EXPERT_MMVQ_MAX,
+        )
+    }
+
     /// RoPE positions (t, h, w, e) for tokens at `pos0 ..`: text uses (p, p, p, 0).
     fn positions(&self, pos0: usize, n: usize) -> Result<DeviceBuf> {
         let p: Vec<i32> = (pos0..pos0 + n)
@@ -423,21 +522,124 @@ impl CudaBackend {
         if need <= st.cap {
             return Ok(());
         }
-        let cap = need.max(2 * st.cap).max(256).next_multiple_of(d.kpool);
+        let mut cap = need.max(2 * st.cap).max(256);
+        if self.opts.max_ctx >= need {
+            cap = cap.max(self.opts.max_ctx);
+        }
+        let cap = cap.next_multiple_of(d.kpool);
         let (kvd, ihd) = (d.kv_dim(), d.idx_head_dim);
+        let (krb, vrb) = (
+            kv_row_bytes(self.opts.cache_k, kvd)?,
+            kv_row_bytes(self.opts.cache_v, kvd)?,
+        );
         let s = &self.stream;
-        let grown = |old: &DeviceBuf, width: usize, rows: usize, keep: usize| {
-            let mut b = self.pool.alloc_zeros::<f32>((rows * width).max(1), s)?;
-            b.copy_f32_range(0, old, 0, keep * width, s)?;
+        let grown = |old: &DeviceBuf, rb: usize, rows: usize, keep: usize| {
+            let mut b = self.pool.alloc_zeros::<u8>((rows * rb).max(4), s)?;
+            if keep > 0 {
+                b.copy_from(old, keep * rb, s)?;
+            }
             Ok::<_, CudaError>(b)
         };
         let blocks = st.len / d.kpool;
-        st.k = grown(&st.k, kvd, cap, st.len)?;
-        st.v = grown(&st.v, kvd, cap, st.len)?;
-        st.pooled = grown(&st.pooled, ihd, cap / d.kpool, blocks)?;
+        st.k = grown(&st.k, krb, cap, st.len)?;
+        st.v = grown(&st.v, vrb, cap, st.len)?;
+        st.pooled = grown(&st.pooled, 4 * ihd, cap / d.kpool, blocks)?;
         st.cap = cap;
         Ok(())
     }
+
+    /// `act[off .. off + len] = silu(gate) · up` over the same range.
+    fn swiglu_rows(
+        &self,
+        act: &mut DeviceBuf,
+        gate: &DeviceBuf,
+        up: &DeviceBuf,
+        off: usize,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        for b in [&*act, gate, up] {
+            b.check_len::<f32>(off + len)?;
+        }
+        let f = self.k.function("basic", "swiglu_f32")?;
+        let r = off * 4..(off + len) * 4;
+        let n64 = len as u64;
+        let mut av = act.raw_mut().slice_mut(r.clone());
+        let (gv, uv) = (gate.raw().slice(r.clone()), up.raw().slice(r));
+        let mut b = self.stream.inner.launch_builder(&f);
+        b.arg(&mut av).arg(&gv).arg(&uv).arg(&n64);
+        // SAFETY: matches `swiglu_f32(float*, const float*, const float*, u64)`; the three
+        // views hold `len` f32 (checked above).
+        unsafe { b.launch(self.k.grid_1d(len)) }?;
+        Ok(())
+    }
+
+    /// Writes `n` f32 rows of `src` (kv_dim wide) into cache `dst` (type `ty`) from row `row`.
+    fn kv_store(
+        &self,
+        ty: GgmlType,
+        dst: &mut DeviceBuf,
+        row: usize,
+        src: &DeviceBuf,
+        n: usize,
+        kvd: usize,
+    ) -> Result<()> {
+        let s = &self.stream;
+        if ty == GgmlType::F32 {
+            return dst.copy_f32_range(row * kvd, src, 0, n * kvd, s);
+        }
+        let rb = kv_row_bytes(ty, kvd)?;
+        let total = n * kvd;
+        src.check_len::<f32>(total)?;
+        dst.check_len::<u8>((row + n) * rb)?;
+        let name = if ty == GgmlType::F16 {
+            "kv_store_f16"
+        } else {
+            "kv_store_q8_0"
+        };
+        let f = self.f(name)?;
+        let t = total as u64;
+        let mut dv = dst.raw_mut().slice_mut(row * rb..(row + n) * rb);
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(&mut dv).arg(src.raw()).arg(&t);
+        // SAFETY: matches `kv_store_*(u8*, const float*, u64)`; src holds n × kvd f32, the
+        // destination slice n rows of `rb` bytes (kvd a multiple of 32, checked by
+        // `kv_row_bytes`), so q8_0 warps cover whole blocks.
+        unsafe { b.launch(self.k.grid_1d(total)) }?;
+        Ok(())
+    }
+}
+
+/// Bytes of one KV cache row of `kvd` values of type `ty`.
+fn kv_row_bytes(ty: GgmlType, kvd: usize) -> Result<usize> {
+    match ty {
+        GgmlType::F32 => Ok(4 * kvd),
+        GgmlType::F16 => Ok(2 * kvd),
+        GgmlType::Q8_0 if kvd % 32 == 0 => Ok(kvd / 32 * 34),
+        _ => Err(invalid(format!(
+            "KV cache type {ty} (kv dim {kvd}) not supported"
+        ))),
+    }
+}
+
+/// Kernels of the attention over caches of types `k` / `v`: whole (one block per head and
+/// token) and split over the cells (decode).
+fn attend_names(k: GgmlType, v: GgmlType) -> Result<(&'static str, &'static str)> {
+    use GgmlType::{F16, F32, Q8_0};
+    Ok(match (k, v) {
+        (F32, F32) => ("qsa_attend_f32_f32", "qsa_attend_part_f32_f32"),
+        (F32, F16) => ("qsa_attend_f32_f16", "qsa_attend_part_f32_f16"),
+        (F32, Q8_0) => ("qsa_attend_f32_q8_0", "qsa_attend_part_f32_q8_0"),
+        (F16, F32) => ("qsa_attend_f16_f32", "qsa_attend_part_f16_f32"),
+        (F16, F16) => ("qsa_attend_f16_f16", "qsa_attend_part_f16_f16"),
+        (F16, Q8_0) => ("qsa_attend_f16_q8_0", "qsa_attend_part_f16_q8_0"),
+        (Q8_0, F32) => ("qsa_attend_q8_0_f32", "qsa_attend_part_q8_0_f32"),
+        (Q8_0, F16) => ("qsa_attend_q8_0_f16", "qsa_attend_part_q8_0_f16"),
+        (Q8_0, Q8_0) => ("qsa_attend_q8_0_q8_0", "qsa_attend_part_q8_0_q8_0"),
+        _ => return Err(invalid(format!("KV cache types {k}/{v} not supported"))),
+    })
 }
 
 impl Backend for CudaBackend {
@@ -627,8 +829,15 @@ impl Backend for CudaBackend {
         if p.history() > 64 {
             return Err(invalid(format!("Engram conv history {} > 64", p.history())));
         }
+        let t = &v.table;
+        let data = t.data();
         Ok(EngramWeights {
-            table: v.table,
+            rows: Mutex::new(rustico_cpu::engram::EngramRows::new(
+                t.ty,
+                t.cols,
+                &data[..t.rows * t.row_bytes()],
+                self.opts.engram_cache,
+            )),
             key: self.matrix(&v.key)?,
             value: self.matrix(&v.value)?,
             norm_key: self.vector(&v.norm_key)?,
@@ -980,8 +1189,14 @@ impl Backend for CudaBackend {
             s,
         )?;
         ops::rope_f32(&self.k, &mut kn, &pos, &d.rope, nkv, hd, n, s)?;
-        st.k.copy_f32_range(pos0 * kvd, &kn, 0, n * kvd, s)?;
-        self.mm_rows(&w.v, 0, kvd, x, 0, &mut st.v, pos0, n)?;
+        self.kv_store(self.opts.cache_k, &mut st.k, pos0, &kn, n, kvd)?;
+        if self.opts.cache_v == GgmlType::F32 {
+            self.mm_rows(&w.v, 0, kvd, x, 0, &mut st.v, pos0, n)?;
+        } else {
+            let mut vr = self.scratch(n * kvd)?;
+            self.mm(&w.v, x, &mut vr, n)?;
+            self.kv_store(self.opts.cache_v, &mut st.v, pos0, &vr, n, kvd)?;
+        }
         // Raw indexer keys of the incomplete block carried over, then of this batch.
         let carry = pos0 % kp;
         let mut raw = self.scratch((carry + n) * ihd)?;
@@ -1045,59 +1260,171 @@ impl Backend for CudaBackend {
                 // scores hold n × nblk, iqn n × nih·ihd, pooled ≥ nblk × ihd f32.
                 unsafe { b.launch(cfg) }?;
             }
-            let mut sc = vec![0.0f32; n * b_after];
-            scores.download(&mut sc, s)?;
             let stride = n_top * kp + kp - 1;
-            let (mut cells, mut counts) = (vec![0i32; n * stride], vec![0u32; n]);
-            for t in 0..n {
-                let p = pos0 + t;
-                let visible = (p + 1) / kp;
-                let sel = host::select_positions(d, p, &sc[t * b_after..t * b_after + visible]);
-                debug_assert!(sel.len() <= stride);
-                counts[t] = sel.len() as u32;
-                for (c, &v) in cells[t * stride..].iter_mut().zip(&sel) {
-                    *c = v as i32;
-                }
+            let mut cells = self.pool.alloc(n * stride * 4, s)?;
+            let mut counts = self.pool.alloc(n * 4, s)?;
+            {
+                let f = self.f("qsa_select")?;
+                let (nbk, p0, kpu, ntu, stu) = (
+                    u32_of(b_after)?,
+                    u32_of(pos0)?,
+                    u32_of(kp)?,
+                    u32_of(n_top)?,
+                    u32_of(stride)?,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(cells.raw_mut())
+                    .arg(counts.raw_mut())
+                    .arg(scores.raw());
+                b.arg(&nbk).arg(&p0).arg(&kpu).arg(&ntu).arg(&stu);
+                // SAFETY: matches `qsa_select(int*, uint*, const float*, uint×5)`; scores hold
+                // n × b_after, token t reads its (pos0 + t + 1) / kp ≤ b_after visible blocks and
+                // writes at most n_top · kp + kp − 1 = stride cells of row t of `cells`
+                // (n × stride i32) and counts[t] (n u32).
+                unsafe { b.launch(cfg) }?;
             }
-            Some((self.upload_new(&cells)?, self.upload_new(&counts)?, stride))
+            Some((cells, counts, stride))
         } else {
             None
         };
 
         // Attention over the kept cells, times σ(gate).
         let max_cells = selection.as_ref().map_or(st.len, |s| s.2);
-        let smem = (hd + max_cells) * 4;
-        if smem > ATTEND_SMEM {
-            return Err(invalid(format!(
-                "sparse attention over {max_cells} cells exceeds the shared memory"
-            )));
-        }
+        let (whole, split) = attend_names(self.opts.cache_k, self.opts.cache_v)?;
+        let (p0, nhu, nkvu, hdu) = (u32_of(pos0)?, u32_of(nh)?, u32_of(nkv)?, u32_of(hd)?);
+        let krb = kv_row_bytes(self.opts.cache_k, kvd)? as u64;
+        let vrb = kv_row_bytes(self.opts.cache_v, kvd)? as u64;
+        let (cells_arg, counts_arg, stride) = match &selection {
+            Some((cells, counts, cs)) => (Some(cells), Some(counts), u32_of(*cs)?),
+            None => (None, None, 0),
+        };
         let mut o = self.scratch(n * d.q_dim())?;
-        {
-            let f = self.f("qsa_attend")?;
-            let (p0, nhu, nkvu, hdu) = (u32_of(pos0)?, u32_of(nh)?, u32_of(nkv)?, u32_of(hd)?);
+        if hd <= ATTEND_SPLIT_MAX_HD && hd % 32 == 0 {
+            // The cells split over blocks of ATTEND_SPLIT, then merged; tokens in chunks so the
+            // partial results stay small.
+            let nsplit = max_cells.div_ceil(ATTEND_SPLIT).max(1);
+            let chunk = ATTEND_SPLIT_CHUNK.min(n);
+            let mut part = self.scratch(chunk * nh * nsplit * (hd + 2))?;
+            let (fp, fc) = (self.f(split)?, self.f("qsa_attend_combine")?);
+            let nsu = u32_of(nsplit)?;
+            let qd = nh * hd;
+            let mut t0 = 0;
+            while t0 < n {
+                let m = chunk.min(n - t0);
+                let p0c = u32_of(pos0 + t0)?;
+                let qv = q.raw().slice(t0 * qd * 4..(t0 + m) * qd * 4);
+                let mut b = s.inner.launch_builder(&fp);
+                b.arg(part.raw_mut()).arg(&qv);
+                b.arg(st.k.raw()).arg(st.v.raw());
+                let (cv, kv);
+                match (cells_arg, counts_arg) {
+                    (Some(c), Some(k)) => {
+                        let st = stride as usize;
+                        cv = c.raw().slice(t0 * st * 4..(t0 + m) * st * 4);
+                        kv = k.raw().slice(t0 * 4..(t0 + m) * 4);
+                        b.arg(&cv).arg(&kv);
+                    }
+                    _ => {
+                        b.arg(&NULL).arg(&NULL);
+                    }
+                }
+                b.arg(&stride).arg(&p0c).arg(&nhu).arg(&nkvu).arg(&hdu);
+                b.arg(&krb).arg(&vrb).arg(&nsu);
+                let cfg = LaunchConfig {
+                    grid_dim: (nh as u32, m as u32, nsplit as u32),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // SAFETY: matches `qsa_attend_part_*(float*, const float*, const u8*, const u8*,
+                // const int*, const uint*, uint×5, u64, u64, uint)`; part holds chunk × nh ×
+                // nsplit × (hd + 2) f32, the views tokens t0 .. t0 + m of q (nh·hd each), of
+                // the cells (stride each) and counts; every cell is < len rows of the caches
+                // (rows of krb / vrb bytes); a token has at most max_cells ≤ nsplit ·
+                // ATTEND_SPLIT cells; hd ≤ 256 and a multiple of 32 (the kernel's arrays).
+                unsafe { b.launch(cfg) }?;
+                let mut ov = o.raw_mut().slice_mut(t0 * qd * 4..(t0 + m) * qd * 4);
+                let gv = gate.raw().slice(t0 * qd * 4..(t0 + m) * qd * 4);
+                let mut b = s.inner.launch_builder(&fc);
+                b.arg(&mut ov).arg(part.raw()).arg(&gv);
+                b.arg(&nhu).arg(&hdu).arg(&nsu);
+                // SAFETY: matches `qsa_attend_combine(float*, const float*, const float*,
+                // uint×3)`; the views hold m × nh·hd f32, part the splits written above.
+                unsafe { b.launch(grid2(nh, m, 128, 0)) }?;
+                t0 += m;
+            }
+        } else {
+            let smem = (hd + max_cells) * 4;
+            if smem > ATTEND_SMEM {
+                return Err(invalid(format!(
+                    "sparse attention over {max_cells} cells exceeds the shared memory"
+                )));
+            }
+            let f = self.f(whole)?;
             let mut b = s.inner.launch_builder(&f);
             b.arg(o.raw_mut()).arg(q.raw()).arg(gate.raw());
             b.arg(st.k.raw()).arg(st.v.raw());
-            let stride;
-            match &selection {
-                Some((cells, counts, cs)) => {
-                    stride = u32_of(*cs)?;
-                    b.arg(cells.raw()).arg(counts.raw());
+            match (cells_arg, counts_arg) {
+                (Some(c), Some(k)) => {
+                    b.arg(c.raw()).arg(k.raw());
                 }
-                None => {
-                    stride = 0;
+                _ => {
                     b.arg(&NULL).arg(&NULL);
                 }
             }
             b.arg(&stride).arg(&p0).arg(&nhu).arg(&nkvu).arg(&hdu);
-            // SAFETY: matches `qsa_attend(float*, const float*, const float*, const float*,
-            // const float*, const int*, const uint*, uint×5)`; o, q, gate hold n × nh·hd; every
-            // cell (dense: 0 ..= pos0 + t; sparse: selected positions ≤ pos0 + t) is < len rows of
-            // the caches; the shared memory holds hd + the most cells (checked above).
+            b.arg(&krb).arg(&vrb);
+            // SAFETY: matches `qsa_attend_*(float*, const float*, const float*, const u8*,
+            // const u8*, const int*, const uint*, uint×5, u64, u64)`; the caches hold rows of
+            // krb / vrb bytes of their types; o, q, gate hold n × nh·hd; every cell (dense:
+            // 0 ..= pos0 + t; sparse: selected positions ≤ pos0 + t) is < len rows of the
+            // caches; the shared memory holds hd + the most cells (checked above).
             unsafe { b.launch(grid2(nh, n, 128, smem)) }?;
         }
         self.mm(&w.o, &o, y, n)
+    }
+
+    fn moe_prefetch(&self, d: &MoeDims, w: &MoeWeights<'_>, x: &DeviceBuf, n: usize) -> Result<()> {
+        let max = self.opts.prefetch_experts;
+        let (Routed::Host(h), Some(cache)) = (&w.routed, &self.cache) else {
+            return Ok(());
+        };
+        if max == 0 || n >= self.opts.prefill_gpu_min_tokens {
+            return Ok(());
+        }
+        let ne = d.n_expert;
+        let mut logits = self.scratch(n * ne)?;
+        self.mm(&w.router, x, &mut logits, n)?;
+        let mut lg = vec![0.0f32; n * ne];
+        logits.download(&mut lg, &self.stream)?;
+        let mut c = lock(cache);
+        let mut started = 0;
+        'tokens: for t in 0..n {
+            let (es, _) = host::route(d, &host::softmax(&lg[t * ne..(t + 1) * ne]));
+            for e in es {
+                if started == max {
+                    break 'tokens;
+                }
+                if c.policy.lookup(h.layer, e as u32).is_some() {
+                    continue;
+                }
+                if let Some(a) = c.policy.admit(h.layer, e as u32, self.opts.admit_margin) {
+                    if let Err(err) =
+                        c.start_upload(&self.device, &self.pool, &self.stream, h, e, a.slot)
+                    {
+                        c.policy.release(h.layer, a.slot);
+                        return Err(err);
+                    }
+                    started += 1;
+                }
+            }
+        }
+        self.prof[4].fetch_add(started as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn moe_ffn(
@@ -1148,7 +1475,7 @@ impl Backend for CudaBackend {
 
         // Where each used expert runs.
         let mut cache = self.cache.as_ref().map(lock);
-        let mut temp: Vec<(usize, [QMatrix; 3])> = Vec::new();
+        let mut streamed: Vec<usize> = Vec::new();
         let mut on_cpu: Vec<usize> = Vec::new();
         let mut admit: Vec<(usize, u32)> = Vec::new();
         let mut gpu: Vec<(usize, Option<u32>)> = Vec::new(); // (expert, cache slot)
@@ -1167,10 +1494,8 @@ impl Backend for CudaBackend {
                 for e in (0..ne).filter(|&e| !users[e].is_empty()) {
                     match c.ready(h.layer, e as u32) {
                         Some(slot) => gpu.push((e, Some(slot))),
-                        None if xh.is_none() => {
-                            // Prefill: upload for this layer.
-                            temp.push((e, h.upload(e, &self.pool, s)?));
-                        }
+                        // Prefill: streamed to the GPU in groups for this layer.
+                        None if xh.is_none() => streamed.push(e),
                         None => {
                             on_cpu.push(e);
                             if admit.len() < self.opts.max_uploads_per_layer
@@ -1223,16 +1548,11 @@ impl Backend for CudaBackend {
             };
             segments.push((ge, start, cnt));
         }
-        for (e, m) in &temp {
-            let (start, cnt) = push_users(*e, &mut ids);
-            segments.push((
-                GpuExpert {
-                    mats: [&m[0], &m[1], &m[2]],
-                    r0: [0, 0, 0],
-                },
-                start,
-                cnt,
-            ));
+        let n_cached = ids.len();
+        let mut stream_segs = Vec::with_capacity(streamed.len());
+        for &e in &streamed {
+            let (start, cnt) = push_users(e, &mut ids);
+            stream_segs.push((e, start, cnt));
         }
         let n_gpu = ids.len();
         let mut cpu_pairs = Vec::new();
@@ -1252,6 +1572,7 @@ impl Backend for CudaBackend {
         // products on q8_1 activations), the matrices addressed through a pointer table.
         let tys = segments.first().map(|(g, _, _)| g.mats.map(|m| m.ty));
         let grouped = !self.opts.exact_matvec
+            && streamed.is_empty()
             && n < quant::SGEMM_MIN_BATCH
             && width % 256 == 0
             && ff % 256 == 0
@@ -1356,16 +1677,70 @@ impl Backend for CudaBackend {
                 };
             } else {
                 let (mut up, mut gate) = (self.scratch(n_gpu * ff)?, self.scratch(n_gpu * ff)?);
-                for (g, start, cnt) in &segments {
-                    self.mm_rows(g.mats[1], g.r0[1], ff, &xg, *start, &mut up, *start, *cnt)?;
-                    self.mm_rows(g.mats[0], g.r0[0], ff, &xg, *start, &mut gate, *start, *cnt)?;
-                }
                 let mut act = self.scratch(n_gpu * ff)?;
-                ops::swiglu_f32(&self.k, &mut act, &gate, &up, n_gpu * ff, s)?;
-                for (g, start, cnt) in &segments {
-                    self.mm_rows(
-                        g.mats[2], g.r0[2], width, &act, *start, &mut eo, *start, *cnt,
-                    )?;
+                let mut ffn = |g: &GpuExpert<'_>, start: usize, cnt: usize| -> Result<()> {
+                    self.mm_rows_expert(g.mats[1], g.r0[1], ff, &xg, start, &mut up, start, cnt)?;
+                    self.mm_rows_expert(g.mats[0], g.r0[0], ff, &xg, start, &mut gate, start, cnt)?;
+                    self.swiglu_rows(&mut act, &gate, &up, start * ff, cnt * ff)?;
+                    self.mm_rows_expert(g.mats[2], g.r0[2], width, &act, start, &mut eo, start, cnt)
+                };
+                if stream_segs.is_empty() {
+                    // All products of a kind back to back (fewer cuBLAS switches).
+                    drop(ffn);
+                    for (g, start, cnt) in &segments {
+                        self.mm_rows_expert(
+                            g.mats[1], g.r0[1], ff, &xg, *start, &mut up, *start, *cnt,
+                        )?;
+                        self.mm_rows_expert(
+                            g.mats[0], g.r0[0], ff, &xg, *start, &mut gate, *start, *cnt,
+                        )?;
+                    }
+                    ops::swiglu_f32(&self.k, &mut act, &gate, &up, n_gpu * ff, s)?;
+                    for (g, start, cnt) in &segments {
+                        self.mm_rows_expert(
+                            g.mats[2], g.r0[2], width, &act, *start, &mut eo, *start, *cnt,
+                        )?;
+                    }
+                } else {
+                    debug_assert!(segments.iter().all(|(_, st, c)| st + c <= n_cached));
+                    for (g, start, cnt) in &segments {
+                        ffn(g, *start, *cnt)?;
+                    }
+                    // Uncached experts: group k + 1 is copied and uploaded while the GPU
+                    // runs group k; at most two groups are in VRAM.
+                    let (Routed::Host(h), Some(c)) = (&w.routed, cache.as_mut()) else {
+                        unreachable!("streamed experts are host experts")
+                    };
+                    let gsz = self.opts.prefill_group.max(1);
+                    let groups: Vec<&[(usize, usize, usize)]> = stream_segs.chunks(gsz).collect();
+                    let ids_of =
+                        |g: &[(usize, usize, usize)]| g.iter().map(|x| x.0).collect::<Vec<_>>();
+                    let mut cur =
+                        c.stream_group(&self.device, &self.pool, s, h, &ids_of(groups[0]), 0)?;
+                    for k in 0..groups.len() {
+                        let next = match groups.get(k + 1) {
+                            Some(g) => Some(c.stream_group(
+                                &self.device,
+                                &self.pool,
+                                s,
+                                h,
+                                &ids_of(g),
+                                (k + 1) % 2,
+                            )?),
+                            None => None,
+                        };
+                        for (m, &(_, start, cnt)) in cur.iter().zip(groups[k]) {
+                            let g = GpuExpert {
+                                mats: [&m[0], &m[1], &m[2]],
+                                r0: [0, 0, 0],
+                            };
+                            ffn(&g, start, cnt)?;
+                        }
+                        match next {
+                            Some(nx) => cur = nx,
+                            None => break,
+                        }
+                    }
                 }
             }
         }
@@ -1432,6 +1807,26 @@ impl Backend for CudaBackend {
         Ok(())
     }
 
+    fn engram_prefetch(
+        &self,
+        p: &EngramParams,
+        w: &EngramWeights<'_>,
+        tokens: &[u32],
+        state: &EngramState,
+    ) -> Result<()> {
+        let mut prev = state.prev.clone();
+        let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
+        for &tok in tokens {
+            rows.extend(host::hash_rows(p, tok, &prev));
+            prev.rotate_right(1);
+            if let Some(first) = prev.first_mut() {
+                *first = Some(tok);
+            }
+        }
+        lock(&w.rows).prefetch(&rows);
+        Ok(())
+    }
+
     fn engram(
         &self,
         p: &EngramParams,
@@ -1449,8 +1844,8 @@ impl Backend for CudaBackend {
         res.check_len::<f32>(n * width)?;
 
         // Hash and table rows on the host.
-        let rb = w.table.row_bytes();
         let mut emb = vec![0.0f32; n * nh * hd];
+        let mut table = lock(&w.rows);
         for (&tok, e) in tokens.iter().zip(emb.chunks_mut(nh * hd)) {
             let rows = host::hash_rows(p, tok, &state.prev);
             state.prev.rotate_right(1);
@@ -1458,14 +1853,11 @@ impl Backend for CudaBackend {
                 *first = Some(tok);
             }
             for (&r, out) in rows.iter().zip(e.chunks_mut(hd)) {
-                let r = r as usize;
-                if r >= w.table.rows {
-                    return Err(invalid(format!("engram: row {r} ≥ {}", w.table.rows)));
-                }
-                rustico_quant::dequantize(w.table.ty, &w.table.data()[r * rb..(r + 1) * rb], out)
-                    .map_err(|e| invalid(format!("engram table: {e}")))?;
+                table.read(r, out).map_err(invalid)?;
             }
         }
+        *lock(&self.engram_stats) = Some(table.stats);
+        drop(table);
         let emb_d = self.upload_new(&emb)?;
         let mut key = self.scratch(n * width)?;
         self.mm(&w.key, &emb_d, &mut key, n)?;

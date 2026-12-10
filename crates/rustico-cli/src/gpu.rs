@@ -26,9 +26,22 @@ pub struct GpuArgs {
     /// Lock the experts in RAM.
     #[arg(long)]
     pub mlock: bool,
-    /// Batch size from which a layer's experts are uploaded and run on the GPU.
-    #[arg(long, default_value_t = 32)]
-    pub prefill_gpu_min_tokens: usize,
+    /// Batch size from which a layer's uncached experts are uploaded and run on the GPU
+    /// (default: calibrated at start-up from the CPU expert speed and the PCIe bandwidth).
+    #[arg(long)]
+    pub prefill_gpu_min_tokens: Option<usize>,
+    /// RAM for cached Engram table rows (the table is read from disk on demand).
+    #[arg(long, default_value = "256M")]
+    pub engram_cache: String,
+    /// Experimental: upload up to N experts of the next layer predicted by its router.
+    #[arg(long, default_value_t = 0)]
+    pub prefetch_experts: usize,
+    /// K cache type: f32, f16 or q8_0.
+    #[arg(long, default_value = "q8_0")]
+    pub cache_type_k: String,
+    /// V cache type: f32, f16 or q8_0.
+    #[arg(long, default_value = "q8_0")]
+    pub cache_type_v: String,
 }
 
 #[cfg(feature = "cuda")]
@@ -38,7 +51,7 @@ pub use imp::*;
 mod imp {
     use anyhow::{Context, Result};
     use rustico_cpu::kernels::experts::{
-        ExpertLayer, ExpertTensor, HostOptions, calibrate_threads,
+        ExpertLayer, ExpertTensor, HostOptions, calibrate_threads, time_decode,
     };
     use rustico_cuda::{CudaBackend, CudaOptions, ExpertPlacement};
     use rustico_gguf::GgufModel;
@@ -57,11 +70,20 @@ mod imp {
         let d = Dims::from_config(cfg);
         let mut po = PlanOptions::new(parse_size(&a.vram_budget)?, a.ctx);
         po.expert_cache = a.expert_cache.as_deref().map(parse_size).transpose()?;
+        po.engram_cache = parse_size(&a.engram_cache)?;
+        po.cache_k = crate::inspect::cache_type(&a.cache_type_k)?;
+        po.cache_v = crate::inspect::cache_type(&a.cache_type_v)?;
         let plan = rustico_moe::plan(m.tensors(), &d, &po)?;
         let slots = plan.slots_per_layer();
+        let layers = sample_layers(m, cfg)?;
+        let n_used = cfg.moe.n_expert_used as usize;
         let threads = match a.cpu_threads {
             Some(t) => t,
-            None => calibrate(m, cfg)?,
+            None => calibrate(&layers, n_used),
+        };
+        let min_tokens = match a.prefill_gpu_min_tokens {
+            Some(n) => n,
+            None => prefill_threshold(&layers, n_used, threads)?,
         };
         let mut o = CudaOptions::new((po.vram_budget - po.reserve) as usize);
         o.experts = ExpertPlacement::Hybrid {
@@ -72,7 +94,11 @@ mod imp {
             hugepages: a.hugepages,
             mlock: a.mlock,
         };
-        o.prefill_gpu_min_tokens = a.prefill_gpu_min_tokens;
+        o.prefill_gpu_min_tokens = min_tokens;
+        (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.ctx);
+        o.prefill_group = po.prefill_group;
+        o.engram_cache = po.engram_cache as usize;
+        o.prefetch_experts = a.prefetch_experts;
         let model = Model::load(CudaBackend::with_options(0, o)?, m, cfg)?;
         let warm = match &a.expert_stats {
             Some(p) if p.exists() => model.backend().warm_up_experts(p, model.moe_layers())?,
@@ -80,7 +106,8 @@ mod imp {
         };
         eprintln!(
             "plan: {} expert slots per layer ({:.0} MiB, {:.1}% of the expert bytes), \
-             {threads} CPU threads, {warm} experts warmed up; {:.2} GB in the VRAM pool",
+             {threads} CPU threads, experts on the GPU from {min_tokens}-token batches, \
+             {warm} experts warmed up; {:.2} GB in the VRAM pool",
             slots,
             plan.expert_cache as f64 / (1 << 20) as f64,
             100.0 * plan.cached_fraction(),
@@ -101,10 +128,20 @@ mod imp {
                 st.upload_bytes as f64 / (1 << 20) as f64
             );
         }
+        if let Some(e) = model.backend().engram_stats() {
+            eprintln!(
+                "engram rows: {:.1}% hits ({} hits, {} misses, {} prefetched)",
+                100.0 * e.hits as f64 / (e.hits + e.misses).max(1) as f64,
+                e.hits,
+                e.misses,
+                e.prefetched
+            );
+        }
         let pr = model.backend().moe_profile();
         eprintln!(
-            "MoE host time: router wait {:.2} s, CPU experts {:.2} s, other {:.2} s over {} calls",
-            pr.router_wait, pr.cpu_experts, pr.other, pr.calls
+            "MoE host time: router wait {:.2} s, CPU experts {:.2} s, other {:.2} s over {} calls; \
+             {} experts prefetched",
+            pr.router_wait, pr.cpu_experts, pr.other, pr.calls, pr.prefetched
         );
         if let Some(p) = &a.expert_stats {
             model
@@ -115,9 +152,8 @@ mod imp {
         Ok(())
     }
 
-    /// Thread count for the CPU experts: 4 to 8 workers timed on 4 layers of the model.
-    fn calibrate(m: &GgufModel, cfg: &ModelConfig) -> Result<usize> {
-        let cores = rustico_cpu::threads::physical_cores().len();
+    /// Layers 4..8 of the routed experts, for the start-up measurements.
+    fn sample_layers<'m>(m: &'m GgufModel, cfg: &ModelConfig) -> Result<Vec<ExpertLayer<'m>>> {
         let mut layers = Vec::new();
         for l in 4..8.min(cfg.n_layer() as usize) {
             let t = |k: &str| -> Result<ExpertTensor<'_>> {
@@ -136,11 +172,44 @@ mod imp {
                 down: t("down")?,
             });
         }
+        // Fault the pages in first: decode reads experts from RAM, the timings must too.
+        let mut sum = 0u8;
+        for l in &layers {
+            for t in [&l.gate, &l.up, &l.down] {
+                sum ^= t.data.iter().step_by(4096).fold(0, |a, &b| a ^ b);
+            }
+        }
+        std::hint::black_box(sum);
+        Ok(layers)
+    }
+
+    /// Thread count for the CPU experts: 4 to 8 workers timed on the sample layers.
+    fn calibrate(layers: &[ExpertLayer<'_>], n_used: usize) -> usize {
+        let cores = rustico_cpu::threads::physical_cores().len();
         let cand: Vec<usize> = [4, 6, 7, 8].into_iter().filter(|&t| t <= cores).collect();
         if cand.is_empty() || layers.is_empty() {
-            return Ok(cores.max(1));
+            return cores.max(1);
         }
-        let (pick, _) = calibrate_threads(&layers, cfg.moe.n_expert_used as usize, &cand, 0.05);
-        Ok(pick)
+        calibrate_threads(layers, n_used, &cand, 0.05).0
+    }
+
+    /// `prefill_gpu_min_tokens` from the CPU time per expert-token pair (sample layers) and
+    /// the pinned host-to-device bandwidth (`rustico_moe::threshold`).
+    fn prefill_threshold(
+        layers: &[ExpertLayer<'_>],
+        n_used: usize,
+        threads: usize,
+    ) -> Result<usize> {
+        let Some(l0) = layers.first() else {
+            return Ok(32);
+        };
+        let t = time_decode(layers, n_used, threads, 2);
+        let t_pair = t / (layers.len() * n_used) as f64;
+        let bw = rustico_cuda::hwbench::transfer_bandwidth(0, 64 << 20, 3)?.h2d_pinned * 1e9;
+        let bytes = (l0.gate.expert_bytes() + l0.up.expert_bytes() + l0.down.expert_bytes()) as f64;
+        let n_expert = l0.up.data.len() / l0.up.expert_bytes();
+        Ok(rustico_moe::prefill_gpu_threshold(
+            n_expert, n_used, bytes, t_pair, bw, 512,
+        ))
     }
 }

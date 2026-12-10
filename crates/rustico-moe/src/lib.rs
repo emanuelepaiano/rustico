@@ -2,6 +2,8 @@
 
 pub mod cache;
 pub mod plan;
+pub mod threshold;
 
 pub use cache::{Admission, CachePolicy, CacheStats};
 pub use plan::{Place, Plan, PlanError, PlanOptions, parse_size, plan};
+pub use threshold::prefill_gpu_threshold;

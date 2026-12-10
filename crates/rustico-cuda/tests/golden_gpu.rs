@@ -323,11 +323,11 @@ fn plan_matches_measured_vram() {
     let mut o = PlanOptions::new(5 << 30, 256);
     o.layers = Some(LAYERS);
     o.max_batch = 40;
-    o.logit_rows = 40;
     let d = qwen4exp::Dims::from_config(&cfg);
     let p = rustico_moe::plan(m.tensors(), &d, &o).unwrap();
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
-    let dyn_pred = p.dynamic.total() - p.dynamic.gemm_tile;
+    // Experts in VRAM here: nothing is streamed.
+    let dyn_pred = p.dynamic.total() - p.dynamic.gemm_tile - p.dynamic.expert_stream;
     // This test uploads every weight it uses but the token embedding: the VRAM weights of the plan
     // plus the routed experts (which the plan keeps in RAM).
     let weights_meas = loaded - p.dynamic.gemm_tile;

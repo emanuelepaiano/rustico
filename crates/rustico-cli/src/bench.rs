@@ -1,0 +1,157 @@
+//! `rustico bench`: prompt processing and generation speed at given context depths, measured like
+//! `llama-bench` (random tokens, no sampling) so the numbers compare with the llama.cpp baseline
+//! (`docs/bench/baseline-llamacpp.md`).
+//!
+//! For each depth `d`: a fresh context, `d` tokens prefilled in batches of `--batch`, then
+//! `--tg` single-token steps (tg at depth d), then `--pp` tokens in batches (pp at depth d + tg).
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use serde_json::json;
+
+use crate::gpu::GpuArgs;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// First (or only) .gguf file of the model.
+    #[arg(long)]
+    model: PathBuf,
+    /// Extra split files with non-standard names.
+    #[arg(long = "split", value_name = "FILE")]
+    splits: Vec<PathBuf>,
+    /// Prompt tokens of the pp test (0 = skip).
+    #[arg(long, default_value_t = 512)]
+    pp: usize,
+    /// Generated tokens of the tg test (0 = skip).
+    #[arg(long, default_value_t = 128)]
+    tg: usize,
+    /// Context depths, comma separated (e.g. 0,4096,65536).
+    #[arg(long, default_value = "0", value_delimiter = ',')]
+    depth: Vec<usize>,
+    /// Tokens per forward pass for the prefills.
+    #[arg(long, default_value_t = 512)]
+    batch: usize,
+    /// Seed of the random tokens.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Print one JSON object per depth instead of the markdown table.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    gpu: GpuArgs,
+}
+
+/// Uniform token ids below `n_vocab` (xorshift64*).
+struct Tokens(u64, u32);
+
+impl Tokens {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32 % self.1
+    }
+
+    fn take(&mut self, n: usize) -> Vec<u32> {
+        (0..n).map(|_| self.next()).collect()
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn run(_a: &Args) -> Result<()> {
+    bail!("rustico bench needs the CUDA build")
+}
+
+#[cfg(feature = "cuda")]
+pub fn run(a: &Args) -> Result<()> {
+    use rustico_model::qwen4exp::Logits;
+
+    let deepest = a.depth.iter().max().copied().unwrap_or(0) + a.tg + a.pp;
+    if a.gpu.ctx < deepest {
+        bail!(
+            "--ctx {} is below the deepest test ({deepest} tokens)",
+            a.gpu.ctx
+        );
+    }
+    if a.batch == 0 {
+        bail!("--batch must be at least 1");
+    }
+    let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+    let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+    let n_vocab = model.dims.n_vocab as u32;
+    let mut ws = model.workspace(a.batch)?;
+    let mut logits = vec![0.0f32; model.dims.n_vocab];
+    if !a.json {
+        println!(
+            "| depth | pp | pp tok/s | tg | tg tok/s | depth fill s | pool peak GB | device used GB |"
+        );
+        println!("|--:|--:|--:|--:|--:|--:|--:|--:|");
+    }
+    for &d in &a.depth {
+        let mut toks = Tokens(a.seed.wrapping_add(d as u64) | 1, n_vocab);
+        let mut st = model.new_state()?;
+        let prefill = |st: &mut _, ws: &mut _, n: usize, toks: &mut Tokens| -> Result<f64> {
+            let t = Instant::now();
+            let mut left = n;
+            while left > 0 {
+                let b = toks.take(left.min(a.batch));
+                model.forward(st, ws, &b, Logits::None, &mut [])?;
+                left -= b.len();
+            }
+            model.backend().synchronize()?;
+            Ok(t.elapsed().as_secs_f64())
+        };
+        let fill = prefill(&mut st, &mut ws, d, &mut toks)?;
+        let mut tg = f64::NAN;
+        if a.tg > 0 {
+            let t = Instant::now();
+            for _ in 0..a.tg {
+                let tok = [toks.next()];
+                model.forward(&mut st, &mut ws, &tok, Logits::Last, &mut logits)?;
+            }
+            tg = a.tg as f64 / t.elapsed().as_secs_f64();
+        }
+        let pp = if a.pp > 0 {
+            a.pp as f64 / prefill(&mut st, &mut ws, a.pp, &mut toks)?
+        } else {
+            f64::NAN
+        };
+        let pool = model.backend().pool_stats();
+        let (free, total) = model.backend().device().mem_info()?;
+        let used = (total - free) as f64 / 1e9;
+        let peak = pool.peak_in_use as f64 / 1e9;
+        if a.json {
+            println!(
+                "{}",
+                json!({
+                    "depth": d, "pp": a.pp, "pp_tok_s": pp, "tg": a.tg, "tg_tok_s": tg,
+                    "depth_fill_s": fill, "pool_peak_bytes": pool.peak_in_use,
+                    "pool_reserved_bytes": pool.reserved, "device_used_bytes": total - free,
+                })
+            );
+        } else {
+            println!(
+                "| {d} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} | {peak:.2} | {used:.2} |",
+                a.pp, a.tg
+            );
+        }
+        drop(st);
+    }
+    crate::gpu::finish(&a.gpu, &model, &m)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tokens;
+
+    #[test]
+    fn tokens_are_in_range_and_reproducible() {
+        let a = Tokens(43, 1000).take(500);
+        assert!(a.iter().all(|&t| t < 1000));
+        assert_eq!(a, Tokens(43, 1000).take(500));
+        assert_ne!(a[..10], Tokens(45, 1000).take(10)[..]);
+    }
+}

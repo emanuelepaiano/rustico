@@ -4,12 +4,14 @@
 //! criteria as the reference (D-017): top-1 and mean KL relative to the spread between
 //! llama.cpp's own CPU and CUDA runs.
 //!
-//! `RUSTICO_EXACT_MATVEC=1` uses the f32 matvec instead of the default q8_1 + `dp4a` one.
+//! `RUSTICO_EXACT_MATVEC=1` uses the f32 matvec instead of the default q8_1 + `dp4a` one;
+//! `RUSTICO_KV=f32|f16` the KV cache type instead of the default q8_0.
 #![cfg(feature = "golden")]
 
 use std::path::{Path, PathBuf};
 
 use rustico_cuda::{CudaBackend, CudaOptions, Device, ExpertPlacement};
+use rustico_gguf::GgmlType;
 use rustico_gguf::GgufModel;
 use rustico_model::ModelConfig;
 use rustico_model::qwen4exp::{self, Logits, Model};
@@ -134,13 +136,21 @@ fn full_model_on_gpu_matches_llama_cpp() {
     let cfg = ModelConfig::from_header(m.header()).unwrap();
     let d = qwen4exp::Dims::from_config(&cfg);
     // The production setting: 5.8 GiB, the expert cache the plan leaves at this context.
-    let po = rustico_moe::PlanOptions::new(5_800 << 20, 4096);
+    // The CLI defaults: q8_0 KV cache (`RUSTICO_KV=f32` for the f32 one).
+    let kv = match std::env::var("RUSTICO_KV").as_deref() {
+        Ok("f32") => GgmlType::F32,
+        Ok("f16") => GgmlType::F16,
+        _ => GgmlType::Q8_0,
+    };
+    let mut po = rustico_moe::PlanOptions::new(5_800 << 20, 4096);
+    (po.cache_k, po.cache_v) = (kv, kv);
     let plan = rustico_moe::plan(m.tensors(), &d, &po).unwrap();
     let mut o = CudaOptions::new((po.vram_budget - po.reserve) as usize);
     o.experts = ExpertPlacement::Hybrid {
         slots_per_layer: plan.slots_per_layer(),
     };
     o.cpu_threads = 7;
+    (o.cache_k, o.cache_v, o.max_ctx) = (kv, kv, po.ctx);
     o.exact_matvec = std::env::var("RUSTICO_EXACT_MATVEC").is_ok_and(|v| v == "1");
     let model = Model::load(CudaBackend::with_options(0, o).unwrap(), &m, &cfg).unwrap();
     let peak = model.backend().pool_stats();

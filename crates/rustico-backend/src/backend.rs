@@ -196,6 +196,19 @@ pub trait Backend {
         n: usize,
     ) -> Result<(), Self::Error>;
 
+    /// Called before the MoE of a layer with the weights of the next one and this layer's FFN
+    /// input `x`: a backend that caches experts may predict the next layer's experts from it
+    /// and start loading them (default: nothing).
+    fn moe_prefetch(
+        &self,
+        _d: &MoeDims,
+        _next: &Self::Moe<'_>,
+        _x: &Self::Buffer,
+        _n: usize,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Routed experts plus the shared expert (`x`, `y`: `n × n_embd`).
     fn moe_ffn(
         &self,
@@ -205,6 +218,18 @@ pub trait Backend {
         y: &mut Self::Buffer,
         n: usize,
     ) -> Result<(), Self::Error>;
+
+    /// Called at the start of a forward pass, before the Engram layer: a backend that reads the
+    /// table lazily may start loading the rows of `tokens` (default: nothing).
+    fn engram_prefetch(
+        &self,
+        _p: &EngramParams,
+        _w: &Self::Engram<'_>,
+        _tokens: &[u32],
+        _state: &Self::EngramState,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Engram on `n` consecutive `tokens`: adds the n-gram memory to the residual `res`
     /// (`n × count × n_embd`).

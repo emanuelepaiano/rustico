@@ -48,6 +48,20 @@ pub struct CudaOptions {
     /// Small batches with the f32 matvec (the reference's arithmetic) instead of the
     /// integer-dot kernel on q8_1 activations (ggml's mmvq, the default).
     pub exact_matvec: bool,
+    /// K and V cache types: F32, F16 or Q8_0 (GGUF block layout).
+    pub cache_k: GgmlType,
+    pub cache_v: GgmlType,
+    /// Context length the KV caches are allocated for on first use (the planner's `ctx`), so
+    /// they never grow by doubling (which needs both copies at once); 0: grow on demand.
+    pub max_ctx: usize,
+    /// Prefill: the uncached experts of a layer are uploaded this many at a time, two groups
+    /// in flight (the VRAM they take is bounded, the copies overlap the products).
+    pub prefill_group: usize,
+    /// RAM for cached Engram table rows (the table itself stays on disk).
+    pub engram_cache: usize,
+    /// Experimental: at most this many experts of the next layer, predicted by its router on
+    /// this layer's FFN input, start uploading before their layer runs (0: off).
+    pub prefetch_experts: usize,
 }
 
 impl CudaOptions {
@@ -62,6 +76,12 @@ impl CudaOptions {
             admit_margin: 1.0,
             max_uploads_per_layer: 1,
             exact_matvec: false,
+            cache_k: GgmlType::F32,
+            cache_v: GgmlType::F32,
+            max_ctx: 0,
+            prefill_group: 16,
+            engram_cache: 256 << 20,
+            prefetch_experts: 0,
         }
     }
 }
@@ -109,12 +129,6 @@ impl HostExperts<'_> {
     pub(crate) fn tensors(&self) -> [&HostTensor<'_>; 3] {
         [&self.gate, &self.up, &self.down]
     }
-
-    /// The three matrices of expert `e` uploaded synchronously (prefill).
-    pub(crate) fn upload(&self, e: usize, pool: &MemPool, s: &Stream) -> Result<[QMatrix; 3]> {
-        let up = |t: &HostTensor<'_>| QMatrix::upload(pool, s, t.ty, t.cols, t.rows, t.expert(e));
-        Ok([up(&self.gate)?, up(&self.up)?, up(&self.down)?])
-    }
 }
 
 /// An expert in a VRAM slot: gate, up, down.
@@ -137,8 +151,13 @@ pub(crate) struct ExpertCache {
     pub slots: Vec<Vec<Option<Slot>>>,
     staging: Vec<Staging>,
     next: usize,
+    /// Two staging buffers for the prefill expert groups.
+    stream_staging: Vec<Staging>,
     pub upload_stream: Stream,
 }
+
+/// Threads copying a prefill expert group into its staging buffer.
+const COPY_THREADS: usize = 4;
 
 /// Staging buffers in flight at most.
 const STAGING: usize = 4;
@@ -150,6 +169,7 @@ impl ExpertCache {
             slots: Vec::new(),
             staging: Vec::new(),
             next: 0,
+            stream_staging: Vec::new(),
             upload_stream: device.new_stream()?,
         })
     }
@@ -247,6 +267,77 @@ impl ExpertCache {
             done: false,
         });
         Ok(())
+    }
+
+    /// Uploads experts `es` of `h` for one prefill group through staging buffer `which` (0 or 1)
+    /// on the upload stream, after the work queued so far on `main` (which may still read buffers
+    /// the pool hands out again here); `main` waits for the copies.
+    pub fn stream_group(
+        &mut self,
+        device: &Device,
+        pool: &MemPool,
+        main: &Stream,
+        h: &HostExperts<'_>,
+        es: &[usize],
+        which: usize,
+    ) -> Result<Vec<[QMatrix; 3]>> {
+        let sizes = h.tensors().map(|t| t.view().expert_bytes());
+        let total = sizes.iter().sum::<usize>() * es.len();
+        while self.stream_staging.len() <= which {
+            self.stream_staging.push(Staging {
+                buf: device.alloc_pinned::<u8>(total.max(1))?,
+                last: None,
+            });
+        }
+        let st = &mut self.stream_staging[which];
+        if let Some(e) = st.last.take() {
+            e.synchronize()?;
+        }
+        if st.buf.len() < total {
+            st.buf = device.alloc_pinned::<u8>(total)?;
+        }
+        let host = st.buf.as_mut_slice()?;
+        // RAM → pinned copy on a few threads (one thread reaches ~half the RAM bandwidth).
+        let per: usize = sizes.iter().sum();
+        let tensors = h.tensors();
+        std::thread::scope(|sc| {
+            let chunk = es.len().div_ceil(COPY_THREADS).max(1);
+            for (ids, dst) in es.chunks(chunk).zip(host[..total].chunks_mut(chunk * per)) {
+                sc.spawn(move || {
+                    let mut off = 0;
+                    for &e in ids {
+                        for (t, &n) in tensors.iter().zip(&sizes) {
+                            dst[off..off + n].copy_from_slice(t.expert(e));
+                            off += n;
+                        }
+                    }
+                });
+            }
+        });
+        let ev = device.new_event(false)?;
+        main.record(&ev)?;
+        let s = &self.upload_stream;
+        s.wait(&ev)?;
+        let host = st.buf.as_slice()?;
+        let mut out = Vec::with_capacity(es.len());
+        let mut off = 0;
+        for _ in es {
+            let mut mats = Vec::with_capacity(3);
+            for (t, &n) in h.tensors().iter().zip(&sizes) {
+                let mut b = pool.alloc(n, s)?;
+                // SAFETY: the staging buffer is page-locked and is not written again before the
+                // event recorded below has completed (checked when the buffer is reused).
+                unsafe { b.upload_async_raw(&host[off..off + n], s)? };
+                mats.push(QMatrix::from_buffer(t.ty, t.cols, t.rows, b)?);
+                off += n;
+            }
+            out.push(mats.try_into().ok().expect("three matrices"));
+        }
+        let done = device.new_event(false)?;
+        s.record(&done)?;
+        main.wait(&done)?;
+        st.last = Some(done);
+        Ok(out)
     }
 
     pub fn stats(&self) -> CacheStats {

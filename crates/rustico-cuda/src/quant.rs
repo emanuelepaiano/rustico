@@ -633,7 +633,11 @@ pub struct Blas {
     scratch: DeviceBuf,
     /// Small batches with the f32 matvec (the reference's arithmetic) instead of the
     /// integer-dot kernel on q8_1 activations.
+    /// Also keeps the SGEMM in full f32: otherwise it runs on TF32 tensor cores (10-bit
+    /// mantissa products, f32 accumulation), several times faster for the prefill.
     pub exact: bool,
+    /// Math mode last set on the handle (true: TF32).
+    tf32: Option<bool>,
 }
 
 /// Bytes of dequantized weights per SGEMM tile.
@@ -647,7 +651,28 @@ impl Blas {
             inner,
             scratch: pool.alloc(TILE_BYTES, s)?,
             exact: false,
+            tf32: None,
         })
+    }
+
+    /// Sets the handle's math mode to match `exact` (before an SGEMM).
+    fn math_mode(&mut self) -> Result<()> {
+        let tf32 = !self.exact;
+        if self.tf32 != Some(tf32) {
+            use cudarc::cublas::sys;
+            let mode = if tf32 {
+                sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH
+            } else {
+                sys::cublasMath_t::CUBLAS_DEFAULT_MATH
+            };
+            // SAFETY: the handle is alive (owned by `inner`); the call only sets a flag of it.
+            let st = unsafe { sys::cublasSetMathMode(*self.inner.handle(), mode) };
+            if st != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                return Err(CudaError::Kernel(format!("cublasSetMathMode: {st:?}")));
+            }
+            self.tf32 = Some(tf32);
+        }
+        Ok(())
     }
 }
 
@@ -685,8 +710,25 @@ pub(crate) fn matmul_view(
     n: usize,
     s: &Stream,
 ) -> Result<()> {
-    if n < SGEMM_MIN_BATCH {
-        if !blas.exact && has_mmvq(w.ty) && w.cols % 256 == 0 {
+    matmul_view_upto(k, blas, y, w, x, n, s, SGEMM_MIN_BATCH - 1)
+}
+
+/// [`matmul_view`] with the integer-dot kernels for up to `mmvq_max` tokens (small matrices,
+/// such as the experts', are cheaper read a few times than dequantized for the SGEMM).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_view_upto(
+    k: &Kernels,
+    blas: &mut Blas,
+    y: &mut CudaViewMut<'_, u8>,
+    w: &WView<'_>,
+    x: &CudaView<'_, u8>,
+    n: usize,
+    s: &Stream,
+    mmvq_max: usize,
+) -> Result<()> {
+    let mmvq = !blas.exact && has_mmvq(w.ty) && w.cols % 256 == 0;
+    if n < SGEMM_MIN_BATCH || (mmvq && n <= mmvq_max) {
+        if mmvq {
             let mut xq = blas
                 .scratch
                 .raw_mut()
@@ -707,6 +749,7 @@ pub(crate) fn matmul_view(
     }
     need(x.len(), n * w.cols)?;
     need(y.len(), n * w.rows)?;
+    blas.math_mode()?;
     let tile = (TILE_BYTES / 4 / w.cols).clamp(1, w.rows);
     let mut r0 = 0;
     while r0 < w.rows {

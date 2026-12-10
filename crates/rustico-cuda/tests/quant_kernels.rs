@@ -253,16 +253,21 @@ fn matmul_spans_tiles() {
     let x = data(n * cols, 12);
     let xb = g.up(&x);
     let mut yb = g.pool.alloc(n * rows * 4, &g.s).unwrap();
-    quant::matmul(&g.k, &mut blas, &mut yb, &qm, &xb, n, &g.s).unwrap();
-    check_product(
-        "bf16 9000×2048 × 20",
-        &g.down(&yb, n * rows),
-        &wq,
-        &x,
-        rows,
-        cols,
-        1e-5,
-    );
+    // Exact: f32 SGEMM. Default: TF32 tensor cores (inputs rounded to a 10-bit mantissa,
+    // 2^-11 relative per product, f32 accumulation).
+    for (exact, tol) in [(true, 1e-5), (false, 2e-3)] {
+        blas.exact = exact;
+        quant::matmul(&g.k, &mut blas, &mut yb, &qm, &xb, n, &g.s).unwrap();
+        check_product(
+            &format!("bf16 9000×2048 × 20 (exact {exact})"),
+            &g.down(&yb, n * rows),
+            &wq,
+            &x,
+            rows,
+            cols,
+            tol,
+        );
+    }
 }
 
 /// f32 → f16 bits (round to nearest even; flushes values below the normal range to zero).

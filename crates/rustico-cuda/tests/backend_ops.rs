@@ -12,7 +12,7 @@ use rustico_backend::blocks::{
 };
 use rustico_backend::{Backend, QTensor};
 use rustico_cpu::CpuBackend;
-use rustico_cuda::{CudaBackend, Device};
+use rustico_cuda::{CudaBackend, CudaOptions, Device};
 use rustico_gguf::GgmlType;
 
 const TOL: f64 = 1e-5;
@@ -22,7 +22,11 @@ fn gpu() -> Option<CudaBackend> {
         eprintln!("no CUDA device: skipped");
         return None;
     }
-    Some(CudaBackend::new(0, 2 << 30).unwrap())
+    // The f32 arithmetic of the reference (f32 matvec and SGEMM); the default fast paths
+    // (q8_1 matvec, TF32 SGEMM) are checked against it where they are used.
+    let mut o = CudaOptions::new(2 << 30);
+    o.exact_matvec = true;
+    Some(CudaBackend::with_options(0, o).unwrap())
 }
 
 /// Deterministic values in [-scale, scale] as f32 bytes.
@@ -50,6 +54,10 @@ fn view<'a>(name: &'a str, data: &'a [u8], shape: [usize; 3]) -> QTensor<'a> {
 }
 
 fn close(what: &str, got: &[f32], want: &[f32]) {
+    close_tol(what, got, want, TOL)
+}
+
+fn close_tol(what: &str, got: &[f32], want: &[f32], tol: f64) {
     assert_eq!(got.len(), want.len());
     let scale = want.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
     let worst = got
@@ -59,7 +67,7 @@ fn close(what: &str, got: &[f32], want: &[f32]) {
         .fold(0f64, f64::max)
         / scale.max(f64::MIN_POSITIVE);
     eprintln!("{what}: worst {worst:.1e} (scale {scale:.2})");
-    assert!(worst <= TOL, "{what}: {worst:.2e} > {TOL:.0e}");
+    assert!(worst <= tol, "{what}: {worst:.2e} > {tol:.0e}");
     assert!(got.iter().all(|v| v.is_finite()), "{what}: non-finite");
 }
 
@@ -248,6 +256,24 @@ fn delta_net_matches() {
 #[test]
 fn sparse_attention_matches() {
     let Some(g) = gpu() else { return };
+    sparse_attention_case(&g, "f32", TOL, 16);
+    // Every cell kept (dense up to 4388 positions): the decode attention splits them over up
+    // to 18 blocks. (With a real selection the CPU and GPU indexer scores can differ by an ulp
+    // at the top-k boundary and pick different blocks: `block_selection_matches_host` checks the
+    // selection on the same scores.)
+    sparse_attention_case(&g, "f32 dense", TOL, 1 << 15);
+    // Quantized caches against the f32 reference: f16 rounding (2^-11 relative), q8_0 blocks
+    // (amax / 254 per block of 32), averaged by the softmax.
+    for (ty, name, tol) in [(GgmlType::F16, "f16", 2e-3), (GgmlType::Q8_0, "q8_0", 2e-2)] {
+        let mut o = CudaOptions::new(1 << 30);
+        (o.cache_k, o.cache_v, o.max_ctx) = (ty, ty, 400);
+        o.exact_matvec = true;
+        let g = CudaBackend::with_options(0, o).unwrap();
+        sparse_attention_case(&g, name, tol, 16);
+    }
+}
+
+fn sparse_attention_case(g: &CudaBackend, kv: &str, tol: f64, top_k: usize) {
     let c = CpuBackend::new();
     let d = QsaDims {
         n_head: 4,
@@ -263,7 +289,7 @@ fn sparse_attention_matches() {
         idx_n_head: 2,
         idx_head_dim: 32,
         kpool: 4,
-        top_k: 16,
+        top_k,
     };
     let ne = 64;
     let (qd, kvd, ihd) = (d.q_dim(), d.kv_dim(), d.idx_head_dim);
@@ -298,22 +324,26 @@ fn sparse_attention_matches() {
         g.new_attention_state(&d).unwrap(),
     );
     // Dense up to 19 positions (4 blocks kept + tail), sparse after; the cache grows past 256.
-    let batches = [3usize, 7, 1, 1, 9, 1, 30, 1, 230, 1, 5];
+    // Then past 1024 visible blocks (the GPU selection compacts in chunks of 1024 blocks).
+    let mut batches = vec![3usize, 7, 1, 1, 9, 1, 30, 1, 230, 1, 5];
+    batches.extend([512; 8]);
+    batches.extend([1, 2]);
     for (i, n) in batches.into_iter().enumerate() {
-        let (xc, xg) = both(&g, &vals(n * ne, 40 + i as u32, 1.0));
+        let (xc, xg) = both(g, &vals(n * ne, 40 + i as u32, 1.0));
         let mut yc = c.alloc(n * ne).unwrap();
         let mut yg = g.alloc(n * ne).unwrap();
         c.sparse_attention(&d, &wc, &xc, &mut sc, &mut yc, n)
             .unwrap();
         g.sparse_attention(&d, &wg, &xg, &mut sg, &mut yg, n)
             .unwrap();
-        close(
+        close_tol(
             &format!(
-                "sparse_attention batch {i} ({n} tokens, {} cached)",
+                "sparse_attention {kv} batch {i} ({n} tokens, {} cached)",
                 sg.len()
             ),
-            &down(&g, &yg, n * ne),
+            &down(g, &yg, n * ne),
             &yc,
+            tol,
         );
     }
 }
@@ -477,16 +507,19 @@ fn hybrid_moe_matches() {
         down: q("blk.0.ffn_down_exps.weight", dn, [ff, ne, d.n_expert]),
         shared: None,
     };
-    let hybrid = |slots: usize| {
+    let hybrid_with = |slots: usize, prefetch: usize| {
         let mut o = CudaOptions::new(1 << 30);
+        o.prefetch_experts = prefetch;
         o.experts = ExpertPlacement::Hybrid {
             slots_per_layer: slots,
         };
         o.cpu_threads = 3;
         o.max_uploads_per_layer = 8;
         o.exact_matvec = true; // f32 products, comparable with the reference
+        o.prefill_group = 3; // several streamed groups per layer in the prefill case
         CudaBackend::with_options(0, o).unwrap()
     };
+    let hybrid = |slots: usize| hybrid_with(slots, 0);
     let wc = c.prepare_moe(&d, &v).unwrap();
     let run_cpu = |x: &[f32], n: usize, round: bool| {
         rustico_cpu::reference::ggml_round::set_enabled(round);
@@ -541,6 +574,25 @@ fn hybrid_moe_matches() {
     let st2 = g1.expert_stats().unwrap();
     assert_eq!(st2.misses, st.misses, "no miss once every expert is cached");
 
+    // Experimental prefetch (the "next" layer is this one): experts start uploading before
+    // the MoE; only the placement changes, not the result.
+    let gp = hybrid_with(4, 3);
+    let wp = gp.prepare_moe(&d, &v).unwrap();
+    for i in 0..6u32 {
+        let x = vals(2 * ne, 200 + i, 1.0);
+        let (_, xg) = both(&gp, &x);
+        gp.moe_prefetch(&d, &wp, &xg, 2).unwrap();
+        // GPU experts in f32, CPU ones on Q8_K activations: against the f32 reference with the
+        // activation rounding's tolerance (a wrong expert would be off by O(1)).
+        close_tol(
+            &format!("hybrid prefetch × 2 (step {i})"),
+            &run_gpu(&gp, &wp, &x, 2),
+            &run_cpu(&x, 2, false),
+            3e-2,
+        );
+    }
+    assert!(gp.moe_profile().prefetched > 0);
+
     // The default decode path: every expert of the layer in one grouped integer-dot launch per
     // product (q8_1 activations before gate/up and before down), against the f32 one.
     let gq = CudaBackend::new(0, 1 << 30).unwrap();
@@ -557,5 +609,54 @@ fn hybrid_moe_matches() {
             / scale;
         eprintln!("grouped q8_1 × {n}: worst {worst:.1e} against f32");
         assert!(worst < 2e-2, "grouped q8_1 × {n}: {worst:.1e}");
+    }
+}
+
+#[test]
+fn block_selection_matches_host() {
+    let Some(g) = gpu() else { return };
+    let mut d = QsaDims {
+        n_head: 1,
+        n_head_kv: 1,
+        head_dim: 32,
+        eps: 1e-6,
+        rope: Rope {
+            n_dims: 32,
+            freq_base: 10000.0,
+            sections: [6, 5, 5, 0],
+            interleaved: true,
+        },
+        idx_n_head: 1,
+        idx_head_dim: 32,
+        kpool: 4,
+        top_k: 1024,
+    };
+    // Up to 3000 visible blocks (several compaction chunks); scores with many exact ties
+    // (zeros, as the ReLU of the indexer gives, and repeated values).
+    for (top_k, nblk, n) in [(1024usize, 3000usize, 5usize), (16, 70, 3), (2048, 600, 2)] {
+        d.top_k = top_k;
+        let pos0 = nblk * 4 - n - 2;
+        let mut sc = vals(n * nblk, top_k as u32, 1.0);
+        for (i, v) in sc.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                *v = 0.0;
+            } else if i % 7 == 0 {
+                *v = 0.25;
+            }
+        }
+        let got = g.select_blocks(&d, &sc, n, pos0).unwrap();
+        for t in 0..n {
+            let p = pos0 + t;
+            let visible = (p + 1) / d.kpool;
+            let mut want: Vec<i32> =
+                rustico_backend::host::select_positions(&d, p, &sc[t * nblk..t * nblk + visible])
+                    .into_iter()
+                    .map(|c| c as i32)
+                    .collect();
+            let mut g2 = got[t].clone();
+            want.sort_unstable();
+            g2.sort_unstable();
+            assert_eq!(g2, want, "top {top_k}, {nblk} blocks, token {t}");
+        }
     }
 }

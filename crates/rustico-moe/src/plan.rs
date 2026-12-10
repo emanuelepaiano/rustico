@@ -52,8 +52,11 @@ pub struct PlanOptions {
     pub n_seq: usize,
     /// Largest batch of tokens per forward (prefill chunk).
     pub max_batch: usize,
-    /// Rows of logits the workspace holds (1 for generation, `max_batch` for perplexity).
-    pub logit_rows: usize,
+    /// Uncached experts uploaded per prefill group (`CudaOptions::prefill_group`); two groups
+    /// are in VRAM at once.
+    pub prefill_group: usize,
+    /// RAM for cached Engram table rows (`--engram-cache`); the table stays on disk.
+    pub engram_cache: u64,
     /// Storage type of the K and V cache.
     pub cache_k: GgmlType,
     pub cache_v: GgmlType,
@@ -76,7 +79,8 @@ impl PlanOptions {
             ctx,
             n_seq: 1,
             max_batch: 512,
-            logit_rows: 1,
+            prefill_group: 16,
+            engram_cache: 256 * MIB,
             cache_k: GgmlType::F32,
             cache_v: GgmlType::F32,
             mtp: false,
@@ -140,6 +144,8 @@ pub struct Dynamic {
     pub op_scratch: u64,
     /// Dequantized weight tile of the prefill SGEMM.
     pub gemm_tile: u64,
+    /// Two groups of uncached experts streamed to the GPU during a prefill.
+    pub expert_stream: u64,
     /// The pool may serve a request with a cached block up to twice as large, and small
     /// buffers (positions, ids) are not listed: 10% of the parts above (measured: +0.2%).
     pub pool_slack: u64,
@@ -147,7 +153,13 @@ pub struct Dynamic {
 
 impl Dynamic {
     pub fn total(&self) -> u64 {
-        self.kv + self.states + self.workspace + self.op_scratch + self.gemm_tile + self.pool_slack
+        self.kv
+            + self.states
+            + self.workspace
+            + self.op_scratch
+            + self.gemm_tile
+            + self.expert_stream
+            + self.pool_slack
     }
 }
 
@@ -500,15 +512,19 @@ pub fn plan<'a>(
         b * d.hc.width(),
         b * d.hc.count,
         d.hc.width(),
-        o.logit_rows.max(1) * d.n_vocab,
+        b.min(rustico_model::qwen4exp::LOGIT_ROWS) * d.n_vocab,
     ]);
     let op_scratch = op_scratch(d, layers, ff, sff, b, o.ctx);
+    // The largest expert of any layer, one pool buffer per matrix (gate, up, down).
+    let one_expert = experts.per_layer.iter().max().copied().unwrap_or(0) / 3;
+    let expert_stream = 2 * o.prefill_group as u64 * 3 * pool_bytes(one_expert as usize);
     let dynamic = Dynamic {
         kv,
         states,
         workspace,
         op_scratch,
         gemm_tile: GEMM_TILE,
+        expert_stream,
         pool_slack: (kv + states + workspace + op_scratch) / 10,
     };
 
@@ -536,6 +552,10 @@ pub fn plan<'a>(
         ),
         ("riserva del pool (10%)".to_string(), dynamic.pool_slack),
         ("tile SGEMM prefill".to_string(), dynamic.gemm_tile),
+        (
+            format!("esperti in streaming (prefill, 2 × {})", o.prefill_group),
+            dynamic.expert_stream,
+        ),
         ("contesto CUDA + margine".to_string(), o.reserve),
     ];
     let at = lines
@@ -549,6 +569,20 @@ pub fn plan<'a>(
                 what,
                 place: Place::Vram,
                 bytes,
+            },
+        );
+    }
+    if d.engram.is_some() && o.engram_cache > 0 {
+        let at = lines
+            .iter()
+            .position(|l| matches!(l.place, Place::Disk | Place::Unused))
+            .unwrap_or(lines.len());
+        lines.insert(
+            at,
+            Line {
+                what: "cache righe Engram".to_string(),
+                place: Place::Ram,
+                bytes: o.engram_cache,
             },
         );
     }

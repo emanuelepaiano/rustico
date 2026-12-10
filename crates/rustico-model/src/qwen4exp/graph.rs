@@ -74,6 +74,9 @@ pub struct State<B: Backend> {
 }
 
 /// Activation buffers for batches of at most `max_batch` tokens, allocated once.
+/// Rows of logits computed per output-head product.
+pub const LOGIT_ROWS: usize = 32;
+
 pub struct Workspace<B: Backend> {
     max_batch: usize,
     x: B::Buffer,
@@ -168,7 +171,8 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
-    /// Buffers for batches of up to `max_batch` tokens (logits included).
+    /// Buffers for batches of up to `max_batch` tokens; logits for at most [`LOGIT_ROWS`] rows
+    /// at a time (the vocabulary is large: 512 rows would take 0.5 GB).
     pub fn workspace(&self, max_batch: usize) -> Result<Workspace<B>, GraphError<B::Error>> {
         if max_batch == 0 {
             return Err(GraphError::Usage("max_batch must be at least 1".into()));
@@ -182,7 +186,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             res: alloc(max_batch * d.hc.width())?,
             inject: alloc(max_batch * d.hc.count)?,
             last: alloc(d.hc.width())?,
-            logits: alloc(max_batch * d.n_vocab)?,
+            logits: alloc(max_batch.min(LOGIT_ROWS) * d.n_vocab)?,
         })
     }
 
@@ -225,6 +229,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let be = GraphError::Backend;
         let hc = &d.hc;
 
+        if let (Some((_, p, w)), Some(es)) = (&self.engram, &st.engram) {
+            b.engram_prefetch(p, w, tokens, es).map_err(be)?;
+        }
         b.embed(&self.tok_embd, tokens, &mut ws.x).map_err(be)?;
         b.hc_init(hc, &ws.x, &mut ws.res, n).map_err(be)?;
         for (il, (l, ls)) in self.layers.iter().zip(&mut st.layers).enumerate() {
@@ -248,6 +255,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 .map_err(be)?;
             b.hc_mix(hc, &l.ffn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
                 .map_err(be)?;
+            if let Some(next) = self.layers.get(il + 1) {
+                b.moe_prefetch(&d.moe, &next.ffn, &ws.x, n).map_err(be)?;
+            }
             b.moe_ffn(&d.moe, &l.ffn, &ws.x, &mut ws.y, n).map_err(be)?;
             b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
                 .map_err(be)?;
@@ -268,9 +278,16 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             Logits::All => {
                 b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)
                     .map_err(be)?;
-                b.matmul(&self.output, &ws.x, &mut ws.logits, n)
-                    .map_err(be)?;
-                b.download(&ws.logits, out).map_err(be)?;
+                let v = d.n_vocab;
+                for r0 in (0..n).step_by(LOGIT_ROWS) {
+                    let rows = LOGIT_ROWS.min(n - r0);
+                    b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                        .map_err(be)?;
+                    b.matmul(&self.output, &ws.y, &mut ws.logits, rows)
+                        .map_err(be)?;
+                    b.download(&ws.logits, &mut out[r0 * v..(r0 + rows) * v])
+                        .map_err(be)?;
+                }
             }
         }
         Ok(())

@@ -346,7 +346,7 @@ pub struct PlanArgs {
     pub mtp: bool,
 }
 
-fn cache_type(s: &str) -> Result<GgmlType> {
+pub(crate) fn cache_type(s: &str) -> Result<GgmlType> {
     let t = match s.to_ascii_lowercase().as_str() {
         "f32" => GgmlType::F32,
         "f16" => GgmlType::F16,

@@ -267,18 +267,168 @@ extern "C" __global__ void qsa_scores(float *scores, const float *iq, const floa
     if (threadIdx.x == 0) scores[(unsigned long long)t * nblk + b] = score;
 }
 
+// Block selection of token t (block t, 1024 threads), qsa::select_positions on the GPU: the
+// n_top blocks of highest score among the (pos0 + t + 1) / kp visible ones (all of them when
+// fewer; ties to the lower block, as the host sort), expanded to their kp cells in block order,
+// then the positions of the incomplete block. Radix select on order-preserving keys (4 passes of
+// 8 bits), then an ordered compaction.
+__device__ __forceinline__ unsigned int sel_key(float f) {
+    const unsigned int u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Exclusive prefix sum of v over the block (blockDim.x a multiple of 32, ≤ 1024); *total ← sum.
+__device__ __forceinline__ unsigned int block_scan(unsigned int v, unsigned int *ws,
+                                                   unsigned int *total) {
+    const unsigned int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nw = blockDim.x / 32;
+    unsigned int x = v;
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    __syncthreads();
+    if (lane == 31) ws[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned int w = lane < nw ? ws[lane] : 0;
+        for (int o = 1; o < 32; o <<= 1) {
+            const unsigned int y = __shfl_up_sync(0xffffffffu, w, o);
+            if (lane >= o) w += y;
+        }
+        if (lane < nw) ws[lane] = w;
+    }
+    __syncthreads();
+    *total = ws[nw - 1];
+    return x - v + (warp > 0 ? ws[warp - 1] : 0);
+}
+
+extern "C" __global__ void qsa_select(int *cells, unsigned int *counts, const float *scores,
+                                      unsigned int nblk, unsigned int pos0, unsigned int kp,
+                                      unsigned int n_top, unsigned int stride) {
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int ws[32];
+    __shared__ unsigned int sh_prefix, sh_k;
+    const unsigned int t = blockIdx.x, p = pos0 + t;
+    const unsigned int visible = (p + 1) / kp;
+    const float *sc = scores + (unsigned long long)t * nblk;
+    int *out = cells + (unsigned long long)t * stride;
+    unsigned int thr = 0, k_eq = 0;
+    const bool all = visible <= n_top;
+    if (!all) {
+        unsigned int prefix = 0, mask = 0, k = n_top;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (unsigned int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
+            __syncthreads();
+            for (unsigned int b = threadIdx.x; b < visible; b += blockDim.x) {
+                const unsigned int key = sel_key(sc[b]);
+                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                unsigned int cum = 0, d = 255;
+                for (;; --d) {
+                    if (cum + hist[d] >= k || d == 0) break;
+                    cum += hist[d];
+                }
+                sh_k = k - cum;
+                sh_prefix = prefix | (d << shift);
+            }
+            __syncthreads();
+            k = sh_k;
+            prefix = sh_prefix;
+            mask |= 255u << shift;
+            __syncthreads();
+        }
+        thr = prefix;
+        k_eq = k;  // elements equal to thr to keep, the lowest blocks first
+    }
+    unsigned int base = 0, eq_seen = 0;
+    for (unsigned int b0 = 0; b0 < visible; b0 += blockDim.x) {
+        const unsigned int b = b0 + threadIdx.x;
+        unsigned int key = 0;
+        if (b < visible) key = sel_key(sc[b]);
+        const bool in = b < visible;
+        const unsigned int eq = (!all && in && key == thr) ? 1u : 0u;
+        unsigned int eq_tot;
+        const unsigned int eq_pre = block_scan(eq, ws, &eq_tot);
+        const bool sel = in && (all || key > thr || (eq && eq_seen + eq_pre < k_eq));
+        unsigned int sel_tot;
+        const unsigned int pos = block_scan(sel ? 1u : 0u, ws, &sel_tot);
+        if (sel)
+            for (unsigned int j = 0; j < kp; ++j) out[(base + pos) * kp + j] = (int)(b * kp + j);
+        base += sel_tot;
+        eq_seen += eq_tot;
+    }
+    const unsigned int n_tail = (p + 1) % kp;
+    for (unsigned int j = threadIdx.x; j < n_tail; j += blockDim.x) out[base * kp + j] = (int)(p - j);
+    if (threadIdx.x == 0) counts[t] = base * kp + n_tail;
+}
+
+// ---- KV cache storage: f32, f16 or q8_0 rows (GGUF layouts) ---------------------------------
+
+typedef unsigned char kv_u8;
+#define KV_F32 0
+#define KV_F16 1
+#define KV_Q8_0 2
+
+__device__ __forceinline__ float kv_h2f(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+__device__ __forceinline__ unsigned short kv_f2h(float f) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+// Value i of cache row p (rows of `rb` bytes).
+template <int T>
+__device__ __forceinline__ float kv_at(const kv_u8 *c, unsigned long long rb, unsigned long long p,
+                                       unsigned int i) {
+    const kv_u8 *r = c + p * rb;
+    if (T == KV_F32) return ((const float *)r)[i];
+    if (T == KV_F16) return kv_h2f(((const unsigned short *)r)[i]);
+    const kv_u8 *b = r + (i / 32) * 34;  // block_q8_0: f16 d, 32 int8
+    return kv_h2f(*(const unsigned short *)b) * (float)(signed char)b[2 + i % 32];
+}
+
+// x (total f32, row-major rows of a multiple of 32) → f16 cache rows at dst.
+extern "C" __global__ void kv_store_f16(kv_u8 *dst, const float *x, unsigned long long total) {
+    RUSTICO_FOR_EACH(i, total) { ((unsigned short *)dst)[i] = kv_f2h(x[i]); }
+}
+
+// x → q8_0 blocks as ggml `quantize_row_q8_0_ref`: d = amax / 127, q = round(x / d). One thread
+// per value, a warp per block, grid-stride (total and the stride are multiples of 32, so warps
+// are whole or absent in every step).
+extern "C" __global__ void kv_store_q8_0(kv_u8 *dst, const float *x, unsigned long long total) {
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const float v = x[i];
+        const float amax = warp_max(fabsf(v));
+        const float d = amax / 127.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        kv_u8 *b = dst + (i / 32) * 34;
+        b[2 + i % 32] = (kv_u8)(signed char)roundf(v * id);
+        if (i % 32 == 0) *(unsigned short *)b = kv_f2h(d);
+    }
+}
+
 // GQA softmax attention of token t, head h (block (h, t)) over its cells, times σ(gate)
 // (qsa::attend). Dense (`cells` null): positions 0 ..= pos0 + t; otherwise the `ncells[t]`
 // positions at `cells + t·cell_stride`. Dynamic shared memory: hd + max cells floats.
-extern "C" __global__ void qsa_attend(float *out, const float *q, const float *gate,
-                                      const float *kc, const float *vc, const int *cells,
-                                      const unsigned int *ncells, unsigned int cell_stride,
-                                      unsigned int pos0, unsigned int nh, unsigned int nkv,
-                                      unsigned int hd) {
+// K and V cache rows are of type KT / VT (`krb` / `vrb` bytes per position).
+template <int KT, int VT>
+__device__ void qsa_attend_impl(float *out, const float *q, const float *gate, const kv_u8 *kc,
+                                const kv_u8 *vc, const int *cells, const unsigned int *ncells,
+                                unsigned int cell_stride, unsigned int pos0, unsigned int nh,
+                                unsigned int nkv, unsigned int hd, unsigned long long krb,
+                                unsigned long long vrb) {
     extern __shared__ float sm[];
     float *qs = sm, *lg = sm + hd;
     const unsigned int h = blockIdx.x, t = blockIdx.y;
-    const unsigned int kvh = h / (nh / nkv), kvd = nkv * hd;
+    const unsigned int kvh = h / (nh / nkv);
     const unsigned int nc = cells ? ncells[t] : pos0 + t + 1;
     const int *ct = cells ? cells + (unsigned long long)t * cell_stride : nullptr;
     const unsigned long long qoff = (unsigned long long)t * nh * hd + h * hd;
@@ -288,9 +438,8 @@ extern "C" __global__ void qsa_attend(float *out, const float *q, const float *g
     const unsigned int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
     for (unsigned int c = warp; c < nc; c += nw) {
         const unsigned long long p = ct ? (unsigned long long)ct[c] : c;
-        const float *k = kc + p * kvd + kvh * hd;
         float d = 0.0f;
-        for (unsigned int i = lane; i < hd; i += 32) d += qs[i] * k[i];
+        for (unsigned int i = lane; i < hd; i += 32) d += qs[i] * kv_at<KT>(kc, krb, p, kvh * hd + i);
         d = warp_sum(d);
         if (lane == 0) lg[c] = d * scale;
     }
@@ -311,11 +460,143 @@ extern "C" __global__ void qsa_attend(float *out, const float *q, const float *g
         float acc = 0.0f;
         for (unsigned int c = 0; c < nc; ++c) {
             const unsigned long long p = ct ? (unsigned long long)ct[c] : c;
-            acc += lg[c] * vc[p * kvd + kvh * hd + i];
+            acc += lg[c] * kv_at<VT>(vc, vrb, p, kvh * hd + i);
         }
         out[qoff + i] = acc * inv * sigmoidf_(gate[qoff + i]);
     }
 }
+
+// Decode attention, split over the cells (flash-decoding): block (h, t, j) takes cells
+// j·ATT_SPLIT .. (j + 1)·ATT_SPLIT of token t, head h and writes its unnormalized output, max
+// logit and exp-sum to part[(t·nh + h)·nsplit + j] (hd + 2 f32); `qsa_attend_combine` merges
+// them. Warps share the cells both for the logits and for the values (a lane holds hd / 32
+// output dims), so a token uses nh · nsplit blocks instead of nh. hd ≤ 256, a multiple of 32.
+#define ATT_SPLIT 256
+#define ATT_MAX_HD 256
+template <int KT, int VT>
+__device__ void qsa_attend_part_impl(float *part, const float *q, const kv_u8 *kc,
+                                     const kv_u8 *vc, const int *cells,
+                                     const unsigned int *ncells, unsigned int cell_stride,
+                                     unsigned int pos0, unsigned int nh, unsigned int nkv,
+                                     unsigned int hd, unsigned long long krb,
+                                     unsigned long long vrb, unsigned int nsplit) {
+    __shared__ float qs[ATT_MAX_HD], lg[ATT_SPLIT], red[4][ATT_MAX_HD];
+    __shared__ float scratch[32];
+    const unsigned int h = blockIdx.x, t = blockIdx.y, j = blockIdx.z;
+    const unsigned int kvh = h / (nh / nkv);
+    const unsigned int nc = cells ? ncells[t] : pos0 + t + 1;
+    const int *ct = cells ? cells + (unsigned long long)t * cell_stride : nullptr;
+    const unsigned long long qoff = (unsigned long long)t * nh * hd + h * hd;
+    float *pt = part + ((unsigned long long)(t * nh + h) * nsplit + j) * (hd + 2);
+    const unsigned int c0 = j * ATT_SPLIT;
+    const unsigned int c1 = min(nc, c0 + ATT_SPLIT);
+    if (c0 >= nc) {  // uniform over the block
+        for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) pt[i] = 0.0f;
+        if (threadIdx.x == 0) {
+            pt[hd] = NEG_INF;
+            pt[hd + 1] = 0.0f;
+        }
+        return;
+    }
+    for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[qoff + i];
+    __syncthreads();
+    const float scale = 1.0f / sqrtf((float)hd);
+    const unsigned int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
+    for (unsigned int c = c0 + warp; c < c1; c += nw) {
+        const unsigned long long p = ct ? (unsigned long long)ct[c] : c;
+        float d = 0.0f;
+        for (unsigned int i = lane; i < hd; i += 32) d += qs[i] * kv_at<KT>(kc, krb, p, kvh * hd + i);
+        d = warp_sum(d);
+        if (lane == 0) lg[c - c0] = d * scale;
+    }
+    __syncthreads();
+    float mx = NEG_INF;
+    for (unsigned int c = threadIdx.x; c < c1 - c0; c += blockDim.x) mx = fmaxf(mx, lg[c]);
+    mx = block_max(mx, scratch);
+    float sum = 0.0f;
+    for (unsigned int c = threadIdx.x; c < c1 - c0; c += blockDim.x) {
+        const float e = expf(lg[c] - mx);
+        lg[c] = e;
+        sum += e;
+    }
+    sum = block_sum(sum, scratch);  // syncs: every lg[c] is written
+    float acc[ATT_MAX_HD / 32];
+    const unsigned int nd = hd / 32;
+#pragma unroll
+    for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k) acc[k] = 0.0f;
+    for (unsigned int c = c0 + warp; c < c1; c += nw) {
+        const unsigned long long p = ct ? (unsigned long long)ct[c] : c;
+        const float e = lg[c - c0];
+#pragma unroll
+        for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k)
+            if (k < nd) acc[k] += e * kv_at<VT>(vc, vrb, p, kvh * hd + lane + 32 * k);
+    }
+#pragma unroll
+    for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k)
+        if (k < nd) red[warp][lane + 32 * k] = acc[k];
+    __syncthreads();
+    for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) {
+        float v = 0.0f;
+        for (unsigned int w = 0; w < nw; ++w) v += red[w][i];
+        pt[i] = v;
+    }
+    if (threadIdx.x == 0) {
+        pt[hd] = mx;
+        pt[hd + 1] = sum;
+    }
+}
+
+// out[t, h] = Σ_j acc_j·e^(m_j − M) / Σ_j s_j·e^(m_j − M) · σ(gate) over the splits of
+// `qsa_attend_part_*` (block (h, t)).
+extern "C" __global__ void qsa_attend_combine(float *out, const float *part, const float *gate,
+                                              unsigned int nh, unsigned int hd,
+                                              unsigned int nsplit) {
+    const unsigned int h = blockIdx.x, t = blockIdx.y;
+    const float *pt = part + (unsigned long long)(t * nh + h) * nsplit * (hd + 2);
+    float m = NEG_INF;
+    for (unsigned int j = 0; j < nsplit; ++j) m = fmaxf(m, pt[j * (hd + 2) + hd]);
+    float den = 0.0f;
+    for (unsigned int j = 0; j < nsplit; ++j) {
+        const float *pj = pt + j * (hd + 2);
+        if (pj[hd + 1] > 0.0f) den += pj[hd + 1] * expf(pj[hd] - m);
+    }
+    const unsigned long long qoff = (unsigned long long)t * nh * hd + h * hd;
+    for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) {
+        float a = 0.0f;
+        for (unsigned int j = 0; j < nsplit; ++j) {
+            const float *pj = pt + j * (hd + 2);
+            if (pj[hd + 1] > 0.0f) a += pj[i] * expf(pj[hd] - m);
+        }
+        out[qoff + i] = a / den * sigmoidf_(gate[qoff + i]);
+    }
+}
+
+#define QSA_ATTEND(NAME, KT, VT)                                                                \
+    extern "C" __global__ void qsa_attend_##NAME(                                                 \
+        float *out, const float *q, const float *gate, const kv_u8 *kc, const kv_u8 *vc,          \
+        const int *cells, const unsigned int *ncells, unsigned int cell_stride,                   \
+        unsigned int pos0, unsigned int nh, unsigned int nkv, unsigned int hd,                    \
+        unsigned long long krb, unsigned long long vrb) {                                         \
+        qsa_attend_impl<KT, VT>(out, q, gate, kc, vc, cells, ncells, cell_stride, pos0, nh, nkv,  \
+                                hd, krb, vrb);                                                    \
+    }                                                                                             \
+    extern "C" __global__ void __launch_bounds__(128) qsa_attend_part_##NAME(                     \
+        float *part, const float *q, const kv_u8 *kc, const kv_u8 *vc, const int *cells,          \
+        const unsigned int *ncells, unsigned int cell_stride, unsigned int pos0,                  \
+        unsigned int nh, unsigned int nkv, unsigned int hd, unsigned long long krb,               \
+        unsigned long long vrb, unsigned int nsplit) {                                            \
+        qsa_attend_part_impl<KT, VT>(part, q, kc, vc, cells, ncells, cell_stride, pos0, nh, nkv,  \
+                                     hd, krb, vrb, nsplit);                                       \
+    }
+QSA_ATTEND(f32_f32, KV_F32, KV_F32)
+QSA_ATTEND(f32_f16, KV_F32, KV_F16)
+QSA_ATTEND(f32_q8_0, KV_F32, KV_Q8_0)
+QSA_ATTEND(f16_f32, KV_F16, KV_F32)
+QSA_ATTEND(f16_f16, KV_F16, KV_F16)
+QSA_ATTEND(f16_q8_0, KV_F16, KV_Q8_0)
+QSA_ATTEND(q8_0_f32, KV_Q8_0, KV_F32)
+QSA_ATTEND(q8_0_f16, KV_Q8_0, KV_F16)
+QSA_ATTEND(q8_0_q8_0, KV_Q8_0, KV_Q8_0)
 
 // ---- MoE (reference/moe.rs) --------------------------------------------------------------------
 
