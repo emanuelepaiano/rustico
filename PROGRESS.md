@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M5: scheduler (slot/sessioni, continuous batching, chunked prefill) |
+| Prossima voce | M5: batch multi-sequenza nel forward (scheduler b), poi test di stress 64k / needle |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | `scripts/check.sh` ok (125 test); backend_ops 8 su GPU + 1 micro-benchmark ignorato; golden GPU ok |
+| Test | `scripts/check.sh` ok (142 test); backend_ops 8 su GPU + 1 micro-benchmark ignorato; golden GPU ok; golden sampler ok |
 | Ultimo benchmark | `docs/bench/2026-12-10-kv-64k.md` (ventole al massimo, senza throttling): tg 44.01 @0, 42.90 @4k, **39.97 @64k** (llama.cpp 29.11); pp 191 @64k (llama.cpp 433); 5.7 GB di VRAM |
 
 ### Avanzamento milestone
@@ -18,7 +18,7 @@
 | M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
-| M5 Engine, API, long ctx | — |
+| M5 Engine, API, long ctx | 🔄 KV in RAM e cache blocchi K/V fatti; scheduler (a), sampling completo e server OpenAI fatti; restano batch multi-sequenza, DeltaNet chunked, KV q4_0, stress/needle, bench |
 | M6 Cache RAM/disco | — |
 | M7 Speculative (n-gram, MTP) | — |
 | M8 Dashboard | — |
@@ -37,6 +37,46 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M5: scheduler, sampling completo, server HTTP (`rustico serve`)
+- Fatto:
+  - `rustico_engine::scheduler`: trait `Forward` (una sequenza per forward), `Scheduler` con slot,
+    coda FIFO, per passo un token di decode per ogni slot che genera e un chunk di prefill per lo
+    slot più vecchio che legge il prompt; cancellazione con `RequestHandle::cancel` o drop del
+    handle; eventi `Started/Token/Done/Error`; riuso dello stato quando i token dello slot sono un
+    prefisso stretto del prompt (chat che continua); fine per stop token, `max_tokens`, contesto.
+    `Scheduler::run` è il loop bloccante, `Client` invia da altri thread. `ModelRunner` adatta
+    `qwen4exp::Model` + workspace a `Forward`.
+  - Sampler: `logit_bias` e penalità repeat/frequency/presence sugli ultimi `penalty_last_n` token
+    (ordine e formule di llama.cpp: bias → penalità → top-k …); `StopMatcher` per le stop string
+    (testo trattenuto finché può essere l'inizio di una stop string).
+  - `rustico-server` (axum 0.8 + tokio): `/v1/chat/completions` e `/v1/completions` (SSE con
+    `stream_options.include_usage`, `timings` stile llama.cpp), `/v1/models`, `/health`, `/props`,
+    `/tokenize`, `/detokenize`; `--api-key` / `RUSTICO_API_KEY`; corpo JSON accettato senza
+    Content-Type. Il lettore di ogni richiesta gira su un task bloccante: client che chiude →
+    catena chiusa → richiesta cancellata nello scheduler.
+  - CLI: `rustico serve`; `rustico run` passa dallo scheduler e accetta più `-p`; `--parallel N`
+    (slot che si dividono `--ctx`, piano con `n_seq = N`).
+  - Calibrazione: `time_decode` ora ripete gli stessi esperti (prima con la page cache fredda
+    misurava il disco e la soglia GPU scendeva a 1 token: decode a 7 tok/s senza cache esperti);
+    `prefill_gpu_min_tokens` calibrata ≥ 2.
+- File: `crates/rustico-engine/src/{scheduler.rs,scheduler/tests.rs,model.rs,stop.rs,sampler.rs}`,
+  `crates/rustico-server/src/{lib.rs,api.rs,tests.rs}`, `crates/rustico-cli/src/{serve.rs,run.rs,gpu.rs,main.rs}`,
+  `crates/rustico-cpu/src/kernels/experts.rs`, `docs/bench/2026-12-10-scheduler.md`.
+- Test/bench:
+  - 7 test dello scheduler (uguale alla generazione sequenziale, prefill lungo che non blocca il
+    decode, stop/contesto, riuso del prefisso, cancellazioni, errore del forward, loop su thread),
+    test di penalità/bias e stop string, 6 test del server (router con modello finto e tokenizer
+    giocattolo); `scripts/check.sh` ok (142 test); golden sampler vs llama.cpp ok.
+  - GPU: id greedy di 2 prompt con `--parallel 2` identici a ciascun prompt da solo. Decode a
+    cache fredda: 1 prompt 27.1 tok/s, 2 in parallelo 20.8 tok/s in totale.
+  - `rustico serve` con curl: completamento uguale a `run`, stop string, SSE, 2 richieste
+    concorrenti (12.4 + 12.8 tok/s), disconnessione → cancellata, riuso del prefisso (`cache_n` 16).
+- Problemi: in parallelo ogni sequenza fa il suo forward (il totale cala); in greedy l'output del
+  MoE ibrido dipende da quali esperti sono in cache (vedi Problemi noti); provato solo con curl,
+  non con un client OpenAI ufficiale.
+- Prossimo passo: batch multi-sequenza nel forward (scheduler b), oppure test di stress 64k e
+  needle-in-a-haystack attraverso il server.
 
 ### 2026-12-10 — M5: cache in VRAM dei blocchi K/V per il decode con KV in RAM
 - Fatto:
@@ -1060,6 +1100,13 @@
   mantissa 10 bit, accumulo f32) e cache KV q8_0 (come la baseline llama.cpp `-ctk/-ctv q8_0`).
   I test di confronto con il riferimento CPU girano in modo esatto; i percorsi veloci hanno test
   propri (TF32 2e-3, q8_0 2e-2) e passano i golden sul modello intero entro D-017.
+- **D-031 (2026-12-10)** — Scheduler a slot con un forward per sequenza: a ogni passo un token
+  di decode per slot attivo e un solo chunk di prefill (`--batch`, default 512 in `serve`). —
+  Il grafo e il backend lavorano su una sequenza; il batch multi-sequenza richiede op con stati e
+  posizioni per sequenza (sotto-voce b). — `--parallel N` divide `--ctx` tra gli slot (come
+  llama.cpp) e il piano usa `n_seq = N`. Dipendenze nuove: `axum` 0.8, `tokio`, `tokio-stream`,
+  `serde`, `tracing` in `rustico-server` (server HTTP maturo, licenze MIT); `tower` e
+  `http-body-util` solo nei test.
 - **D-030 (2026-12-10)** — K/V in RAM pinned mappata (zero-copy in decode, finestra in VRAM nel
   prefill) invece di upload dei blocchi scelti: niente indirezione nei kernel, una sola copia per
   layer nel prefill. Default `--kv-offload auto` = VRAM finché il piano ci sta: misurato che a 64k
@@ -1104,3 +1151,7 @@
 - [ ] Kernel CPU degli esperti al ~50% della banda RAM (limite di calcolo dei tipi IQ con AVX2);
   leva: AVX-512 VNNI/VBMI (voce M4). IQ1_M (layer 0) ancora a 0.4 GB/s.
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.
+- [ ] In greedy l'output del MoE ibrido dipende dallo stato della cache esperti: gli esperti
+  mancati girano su CPU con attivazioni Q8_K, quelli in cache su GPU con q8_1 (golden 46/48
+  top-1). Lo stesso prompt può divergere su un quasi-pareggio dopo che altre richieste hanno
+  cambiato la cache. Da tenere presente per M7 (output identico con e senza speculative).

@@ -122,7 +122,14 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 (llama.cpp 29.11), quindi anche il criterio assoluto è soddisfatto.
 
 ## M5 — Engine, API e contesti lunghi
-- [ ] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
+- [~] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
+  - [x] a) `rustico_engine::scheduler`: slot con stato per sequenza, coda FIFO, un token di decode
+    per slot attivo + un chunk di prefill per passo, cancellazione (esplicita o client che chiude),
+    eventi in streaming, riuso dello stato se il prompt estende i token dello slot;
+    `rustico run -p … -p … --parallel N` (`docs/bench/2026-12-10-scheduler.md`)
+  - [ ] b) Batch multi-sequenza nello stesso forward (decode di più slot in un lancio: op del
+    backend con posizioni/stati per sequenza)
+  - [ ] c) Priorità delle richieste e limite della coda
 - [ ] Paged KV cache con blocchi allineati all'indexer (4 token), allocazione on-demand, statistiche
 - [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V) — f16 e q8_0 fatti in M4 (backend CUDA, anche in RAM); manca q4_0
 - [ ] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata
@@ -131,8 +138,8 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [x] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, K/V in RAM pinned mappata, lettura zero-copy delle celle scelte in decode, finestra in VRAM per il prefill; `--kv-offload auto|vram|ram` (`docs/bench/2026-12-10-kv-ram.md`)
 - [x] (Opzionale) Cache in VRAM dei blocchi K/V scelti di recente per il decode con KV in RAM (`--kv-cache-blocks`, default 4096): 128k 32.4 → 34.0 tok/s, 256k 29.7 → 31.2
 - [x] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k — 128k 32.4 tok/s (in VRAM 34.9), 256k 31.2 tok/s, ≤ 5.8 GB di VRAM
-- [ ] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props`
-- [ ] Sampling completo + penalità + stop sequences + logit bias
+- [x] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props` — `rustico serve`, `--api-key`; provato con curl (manca una prova con un client OpenAI ufficiale)
+- [x] Sampling completo + penalità + stop sequences + logit bias (formule e ordine di llama.cpp; golden del sampler ancora identico)
 - [ ] Test di stress: 64k token su 6 GB senza OOM con cache esperti ≥ 2.5 GB; needle-in-a-haystack a 16k/32k/64k
 - [ ] Bench decode/prefill a 4k/16k/32k/64k → `docs/bench/`
 
