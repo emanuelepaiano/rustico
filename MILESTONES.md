@@ -122,23 +122,26 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 (llama.cpp 29.11), quindi anche il criterio assoluto è soddisfatto.
 
 ## M5 — Engine, API e contesti lunghi
-- [~] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
+- [x] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
   - [x] a) `rustico_engine::scheduler`: slot con stato per sequenza, coda FIFO, un token di decode
     per slot attivo + un chunk di prefill per passo, cancellazione (esplicita o client che chiude),
     eventi in streaming, riuso dello stato se il prompt estende i token dello slot;
     `rustico run -p … -p … --parallel N` (`docs/bench/2026-12-10-scheduler.md`)
-  - [ ] b) Batch multi-sequenza nello stesso forward (decode di più slot in un lancio: op del
-    backend con posizioni/stati per sequenza)
-  - [ ] c) Priorità delle richieste e limite della coda
-- [ ] Paged KV cache con blocchi allineati all'indexer (4 token), allocazione on-demand, statistiche
-- [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V) — f16 e q8_0 fatti in M4 (backend CUDA, anche in RAM); manca q4_0
-- [ ] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata
-- [ ] Gated DeltaNet chunked per il prefill (forma a blocchi WY / come ggml-cuda), al posto della ricorrenza token per token (D-022)
+  - [x] b) Batch multi-sequenza nello stesso forward (`Model::forward_multi`: embed, MoE e testa
+    sulle righe di tutte le sequenze, DeltaNet/attenzione/Engram per sequenza); logit identici
+    bit per bit alla sequenza da sola fino a 16 righe (mmvq con warp uniformi, D-033); 2 sequenze
+    20.8 → 29.2 tok/s totali (`docs/bench/2026-12-10-multi-seq.md`)
+  - [x] c) Priorità delle richieste (`priority`, anche nelle API) e limite della coda
+    (`--max-queue`, HTTP 429)
+- [x] Paged KV cache con blocchi allineati all'indexer (4 token), allocazione on-demand, statistiche — CUDA VMM: spazio riservato, pagine da 2 MiB mappate on-demand (D-034); 64k di contesto a 4k di uso: 5.30 → 4.58 GB (`docs/bench/2026-12-10-kv-q4-paged.md`)
+- [x] KV quantizzata (f16/q8_0/q4_0 separati per K/V) — q4_0: golden decode 93.5% top-1, KL 3.09e-2 (q8_0 2.66e-2)
+- [x] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata — `qsa_flash_*` su tensor core: attenzione in prefill 1.76 → 0.55 s, pp @32k 206 → 325 tok/s (`docs/bench/2026-12-10-flash-attention.md`)
+- [x] Gated DeltaNet chunked per il prefill (forma a blocchi WY / come ggml-cuda), al posto della ricorrenza token per token (D-022) — ADR-003, 6.7 → 4.0 ms a 512 token (`docs/bench/2026-12-10-deltanet-chunked.md`)
 - [x] Stati DeltaNet gestiti per sessione: checkpoint di sequenza in host (stati DeltaNet ed Engram, chiavi indexer del blocco incompleto, lunghezza KV) e ritorno esatto (`Model::checkpoint/rewind`, test bit per bit su CPU e CUDA); lo scheduler salva un checkpoint a fine prompt e ci torna per rigenerare o ramificare (`--no-prompt-checkpoints`)
 - [x] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, K/V in RAM pinned mappata, lettura zero-copy delle celle scelte in decode, finestra in VRAM per il prefill; `--kv-offload auto|vram|ram` (`docs/bench/2026-12-10-kv-ram.md`)
 - [x] (Opzionale) Cache in VRAM dei blocchi K/V scelti di recente per il decode con KV in RAM (`--kv-cache-blocks`, default 4096): 128k 32.4 → 34.0 tok/s, 256k 29.7 → 31.2
 - [x] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k — 128k 32.4 tok/s (in VRAM 34.9), 256k 31.2 tok/s, ≤ 5.8 GB di VRAM
-- [x] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props` — `rustico serve`, `--api-key`; provato con curl (manca una prova con un client OpenAI ufficiale)
+- [x] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props` — `rustico serve`, `--api-key`; provato con curl e col client OpenAI ufficiale (`openai` 3.66.0, `scripts/openai_client.py`: 13 controlli ok — chat e completions, streaming con usage, stop, finish_reason, priority, 401)
 - [x] Sampling completo + penalità + stop sequences + logit bias (formule e ordine di llama.cpp; golden del sampler ancora identico)
 - [x] Test di stress: 64k token su 6 GB senza OOM (picco 5.38 GB) — con la cache esperti del piano, 2.12 GB: 2.5 GB non entrano (D-032); needle-in-a-haystack a 16k/32k/64k: 9/9 (`scripts/needle.py`, `docs/bench/2026-12-10-long-context.md`)
 - [x] Bench decode/prefill a 4k/16k/32k/64k → `docs/bench/2026-12-10-long-context.md`: tg 34.3/38.0/37.8/37.5, pp 228/213/206/182 tok/s
@@ -146,10 +149,10 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 **Uscita:** 64k di contesto stabile in VRAM sulla macchina di riferimento, decode @ 64k ≥ 35 tok/s; API compatibile con client OpenAI.
 
 **Prestazioni rimandate da M4** (non bloccanti, D-029):
-- [ ] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda
-- [ ] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — oggi SGEMM TF32 su tile dequantizzati, un lancio per esperto: pp512 @64k 127 tok/s contro 394 di llama.cpp
-- [ ] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer
-- [ ] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto solo per i logit (32 righe alla volta, `LOGIT_ROWS`)
+- [x] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda — VNNI + segni in registri maschera (vpermb non serve), IQ1_M 0.45 → 2.7 GB/s, esperti a 8 thread 11.6 → 12.7 GB/s (~65% della banda; `docs/bench/2026-12-10-cpu-avx512.md`)
+- [x] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — `kernels/mmq.cu`, 1.3–10× sul prodotto (`docs/bench/2026-12-10-mmq.md`); pp512 @4k 185.7 → 275.5 tok/s con DeltaNet chunked e flash attention
+- [~] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer — sync misurata: 9.5 µs con copia bloccante, 21.6 µs con spin su memoria mappata (resta la copia); CUDA graphs non fatti, D-035 (`docs/bench/2026-12-10-decode-sync.md`)
+- [~] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto per i logit (`LOGIT_ROWS`) e per gli upload piccoli (ring pinned, nessuna differenza misurabile); restano gli scratch dal pool (prerequisito dei CUDA graphs, D-035)
 
 ## M6 — Cache in RAM e su disco
 - [ ] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico

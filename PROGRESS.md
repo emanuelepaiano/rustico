@@ -5,9 +5,9 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M5: Gated DeltaNet chunked per il prefill, poi paged KV / KV q4_0 / prefill sparso, batch multi-sequenza |
+| Prossima voce | M6. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | `scripts/check.sh` ok (145 test); backend_ops 9 su GPU + 1 micro-benchmark ignorato; golden GPU ok (checkpoint incluso); golden sampler ok; needle 9/9 |
+| Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
 
 ### Avanzamento milestone
@@ -18,7 +18,7 @@
 | M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
-| M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k, API OpenAI provata con curl; D-032 da confermare); fatti scheduler (a), sampling, server, checkpoint degli stati, KV in RAM; restano DeltaNet chunked, paged KV, KV q4_0, prefill sparso, batch multi-sequenza, priorità |
+| M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
 | M6 Cache RAM/disco | — |
 | M7 Speculative (n-gram, MTP) | — |
 | M8 Dashboard | — |
@@ -37,6 +37,42 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M5: completamento (MMQ, DeltaNet chunked, flash attention, KV q4_0 e paginata, batch multi-sequenza, priorità, AVX-512)
+- Fatto:
+  - Prefill: MMQ (`kernels/mmq.cu`, attivazioni q8_1, `mma` int8, esperti raggruppati in tre
+    lanci per strato); Gated DeltaNet a blocchi (ADR-003, `dn_delta_chunked_16_64`); attenzione
+    sparsa FlashAttention-2 su tensor core con maschera dell'indexer (`qsa_tile_blocks`,
+    `qsa_flash_*`).
+  - KV: q4_0 (layout ggml, tutte le combinazioni K/V con f16/q8_0); KV paginata con CUDA VMM
+    (`paged.rs`: riserva dello spazio, pagine da 2 MiB on-demand addebitate al pool,
+    `--no-paged-kv`, statistiche in `rustico run/bench`).
+  - Scheduler: `Model::forward_multi` + `Forward::forward_batch` (un passo per tutti gli slot:
+    decode + chunk di prefill nello stesso forward); priorità (`priority` nelle API) e
+    `--max-queue` (429); mmvq con 4 warp a ogni numero di colonne (D-033).
+  - Decode: ring pinned per gli upload piccoli e `hostio::Readback` (spin su memoria mappata),
+    misurati: nessun guadagno / più lento della copia bloccante (D-035); CUDA graphs non fatti.
+  - CPU: kernel AVX-512 (VNNI, segni in registri maschera) per i 6 tipi IQ, IQ1_M vettoriale anche
+    in AVX2; `RUSTICO_NO_AVX512=1`; MSRV di `rustico-cpu` 1.89 (D-036).
+  - `scripts/openai_client.py`: test col client OpenAI ufficiale (`openai` 3.66.0, eseguito con
+    `uv run --no-project --with openai`): 13 controlli ok contro `rustico serve --api-key` —
+    models.list, chat e completions (anche in streaming, con usage), stop, finish_reason
+    "length"/"stop", `priority` via `extra_body`, chiave sbagliata → 401.
+- File: `rustico-cuda/kernels/{mmq,blocks,mmvq,util}.cu`, `rustico-cuda/src/{backend,paged,hostio,
+  pool,quant,experts,device}.rs`, `rustico-engine/src/scheduler.rs`, `rustico-model/src/qwen4exp/
+  graph.rs`, `rustico-server`, `rustico-cpu/src/kernels/{avx512,avx2}.rs`, CLI (`--max-queue`,
+  `--no-paged-kv`, q4_0), test `multi_seq.rs`, `backend_ops.rs`, scheduler.
+- Test/bench: `cargo test --workspace --release` verde, clippy -D warnings ok;
+  `multi_seq` (logit bit per bit, q8_1 ed esatto), golden con KV q4_0, `paged_kv_matches_copy`,
+  `flash_attention_matches`, `avx512_is_bit_identical_to_scalar`. Bench in `docs/bench/2026-12-10-`
+  `{mmq,deltanet-chunked,prefill-profile,flash-attention,kv-q4-paged,multi-seq,cpu-avx512,
+  decode-sync}.md`: pp512 @4k 185.7 → 275.5 tok/s (376 con `--prefill-gpu-min-tokens 43`), pp @32k
+  206 → 325; VRAM con ctx 64k a 4k di uso 5.30 → 4.58 GB; 2 sequenze 20.8 → 29.2 tok/s totali;
+  esperti CPU a 8 thread 11.6 → 12.7 GB/s; decode invariato (~33.5 tok/s @0).
+- Problemi: CUDA graphs e workspace completi del decode rimandati (D-035); D-032 ancora da
+  confermare.
+- Prossimo passo: M6 (prefix cache) o, se si vuole chiudere M5 al 100%, workspace pre-allocati +
+  CUDA graphs a segmenti.
 
 ### 2026-12-10 — M5: needle e stress a 64k, bench 4k–64k, checkpoint degli stati per sessione
 - Fatto:
@@ -1167,6 +1203,27 @@
   non bloccanti rimaste (MMQ prefill, CUDA graphs, workspace, AVX-512) passano in M5.
   Rimisurato poi con CPU in performance e ventole al massimo: nessun throttling, 39.97 tok/s a 64k
   (llama.cpp 29.11): anche il criterio assoluto è soddisfatto. I bench lunghi vanno fatti così.
+
+- **D-033 (2026-12-10)** — mmvq usa 4 warp a ogni numero di colonne (prima 2 sopra le 4): la
+  somma di una riga non dipende più dal batch in cui si trova, quindi il batch multi-sequenza e
+  (in M7) la verifica dei token draft danno logit identici bit per bit alla sequenza da sola,
+  fino a 16 righe per passo (oltre: MMQ / cuBLAS, che arrotondano secondo la forma). Costo: mmvq
+  a 8 colonne 0–5% più lento (IQ4_XS +18%) nel micro-benchmark; decode a una sequenza invariato.
+  — Scartato: lasciare la dipendenza e usare `exact_matvec` per il determinismo (2–3× più lento).
+- **D-034 (2026-12-10)** — KV paginata con la memoria virtuale CUDA (riserva di indirizzi +
+  pagine fisiche da 2 MiB mappate quando la sequenza cresce) invece di una tabella di blocchi nei
+  kernel: i kernel vedono righe contigue e restano invariati; i "blocchi da 4 token" dell'indexer
+  sono blocchi logici dentro la pagina. — Scartati: block table alla vLLM (ogni kernel di
+  attenzione e indexer da riscrivere con indirezione), crescita per copia (picchi doppi).
+- **D-035 (2026-12-10)** — Sincronizzazione del router: resta la copia bloccante (9.5 µs di round
+  trip, già sotto i 30 µs del criterio), lo spin su memoria mappata misura 21.6 µs. L'attesa del
+  router (~283 µs per layer) è lavoro GPU accodato, non overhead di sincronizzazione. CUDA graphs
+  rimandati: il decode ha un round trip host per layer MoE, i grafi coprirebbero solo segmenti di
+  ~40 lanci e richiedono indirizzi fissi, cioè prima tutti gli scratch del decode in workspace
+  pre-allocati; guadagno massimo = parte non sovrapposta di ~4.8 ms/token di API di lancio.
+- **D-036 (2026-12-10)** — `rustico-cpu` ha MSRV 1.89 (intrinseci AVX-512 stabili da 1.89); il
+  resto del workspace resta a 1.85. Il lint `chunks_exact_to_as_chunks` (attivo da quella MSRV) è
+  disattivato nel crate per non riscrivere i loop sui blocchi GGUF.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
