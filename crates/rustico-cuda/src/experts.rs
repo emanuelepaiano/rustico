@@ -175,21 +175,30 @@ impl ExpertCache {
     }
 
     /// Uploads `expert` of `h` into `slot` asynchronously (through a pinned staging buffer).
-    /// Makes the upload stream wait for the work queued so far on `main`.
-    pub fn after(&self, device: &Device, main: &Stream) -> Result<()> {
-        let ev = device.new_event(false)?;
-        main.record(&ev)?;
-        self.upload_stream.wait(&ev)
-    }
-
+    ///
+    /// Ordering (the backend runs without cudarc's per-use events): the upload stream first waits
+    /// for the work queued on `main`, which may still read the slot being replaced (its buffers
+    /// go back to the pool) through raw pointers; a replaced slot whose upload is still in flight
+    /// is waited for, so its buffers are idle when the pool hands them out again; `main` uses a
+    /// slot only after its `ready` event has completed (see `ready`).
+    #[allow(clippy::too_many_arguments)]
     pub fn start_upload(
         &mut self,
         device: &Device,
         pool: &MemPool,
+        main: &Stream,
         h: &HostExperts<'_>,
         expert: usize,
         slot: u32,
     ) -> Result<()> {
+        if let Some(old) = &self.slots[h.layer][slot as usize]
+            && !old.done
+        {
+            old.ready.synchronize()?;
+        }
+        let ev = device.new_event(false)?;
+        main.record(&ev)?;
+        self.upload_stream.wait(&ev)?;
         let sizes = h.tensors().map(|t| t.view().expert_bytes());
         let total: usize = sizes.iter().sum();
         if self.staging.len() < STAGING {

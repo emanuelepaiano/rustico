@@ -89,6 +89,18 @@ impl Device {
         Ok(self.ctx.synchronize()?)
     }
 
+    /// Stops `cudarc` from recording an event for every use of the device buffers created from
+    /// now on (two driver calls per kernel argument): ordering between streams becomes the
+    /// caller's job.
+    ///
+    /// # Safety
+    /// For buffers created afterwards, the caller must order by hand every use on one stream after
+    /// writes on another, and must not free a buffer while another stream may still use it.
+    pub unsafe fn disable_event_tracking(&self) {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.ctx.disable_event_tracking() }
+    }
+
     /// The legacy default stream.
     pub fn default_stream(&self) -> Stream {
         Stream {

@@ -107,7 +107,11 @@ impl MemPool {
 
     /// Returns every cached block to the driver.
     pub fn trim(&self) {
-        self.lock().trim();
+        let mut st = self.lock();
+        // As in `alloc`: freed blocks may still be read by queued work.
+        if self.device.synchronize().is_ok() {
+            st.trim();
+        }
     }
 
     /// A buffer of `bytes` bytes for work on `stream`. Its contents are unspecified (see
@@ -130,6 +134,9 @@ impl MemPool {
             }
             None => {
                 if st.stats.reserved + class > st.stats.budget {
+                    // Cached blocks may still be in use by queued work on any stream (the
+                    // backend runs without cudarc's per-use events): wait before freeing them.
+                    self.device.synchronize()?;
                     st.trim();
                 }
                 if st.stats.reserved + class > st.stats.budget {

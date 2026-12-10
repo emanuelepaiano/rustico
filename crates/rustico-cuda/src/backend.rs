@@ -215,6 +215,12 @@ impl CudaBackend {
 
     pub fn with_options(ordinal: usize, opts: CudaOptions) -> Result<Self> {
         let device = Device::new(ordinal)?;
+        // SAFETY: the backend has one compute stream; the only other one, the expert cache's
+        // upload stream, is ordered by hand (`ExpertCache::start_upload` waits for the compute
+        // stream before replacing a slot, the compute stream uses a slot only once its upload
+        // event completed) and the pool synchronizes the device before freeing cached blocks.
+        // Saves two driver calls per kernel argument.
+        unsafe { device.disable_event_tracking() };
         let stream = device.new_stream()?;
         let k = Kernels::load(&device)?;
         let pool = MemPool::new(&device, opts.vram_budget);
@@ -294,7 +300,14 @@ impl CudaBackend {
             let hot = c.policy.hottest(h.layer, c.policy.slots(h.layer));
             for e in hot {
                 if let Some(a) = c.policy.admit(h.layer, e, f32::NEG_INFINITY) {
-                    c.start_upload(&self.device, &self.pool, h, e as usize, a.slot)?;
+                    c.start_upload(
+                        &self.device,
+                        &self.pool,
+                        &self.stream,
+                        h,
+                        e as usize,
+                        a.slot,
+                    )?;
                     n += 1;
                 }
             }
@@ -1387,13 +1400,8 @@ impl Backend for CudaBackend {
         }
         // Cache admissions: uploads on their own stream, used from a later step.
         if let (Routed::Host(h), Some(c)) = (&w.routed, cache.as_mut()) {
-            if !admit.is_empty() && grouped {
-                // A replaced slot's buffers go back to the pool while the kernels above may still
-                // read them through raw pointers: order the upload stream after them.
-                c.after(&self.device, s)?;
-            }
             for &(e, slot) in &admit {
-                if let Err(err) = c.start_upload(&self.device, &self.pool, h, e, slot) {
+                if let Err(err) = c.start_upload(&self.device, &self.pool, s, h, e, slot) {
                     c.policy.release(h.layer, slot);
                     return Err(err);
                 }
