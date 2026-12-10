@@ -62,6 +62,10 @@ pub struct CudaOptions {
     /// Experimental: at most this many experts of the next layer, predicted by its router on
     /// this layer's FFN input, start uploading before their layer runs (0: off).
     pub prefetch_experts: usize,
+    /// K/V rows of the attention layers in mapped pinned RAM instead of VRAM: decode reads the
+    /// kept cells over PCIe, prefill copies a layer's rows to VRAM first. Only the indexer's
+    /// pooled keys stay in VRAM, so the context is bounded by RAM.
+    pub kv_host: bool,
 }
 
 impl CudaOptions {
@@ -82,6 +86,7 @@ impl CudaOptions {
             prefill_group: 16,
             engram_cache: 256 << 20,
             prefetch_experts: 0,
+            kv_host: false,
         }
     }
 }

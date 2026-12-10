@@ -5,7 +5,8 @@
 //! llama.cpp's own CPU and CUDA runs.
 //!
 //! `RUSTICO_EXACT_MATVEC=1` uses the f32 matvec instead of the default q8_1 + `dp4a` one;
-//! `RUSTICO_KV=f32|f16` the KV cache type instead of the default q8_0.
+//! `RUSTICO_KV=f32|f16` the KV cache type instead of the default q8_0; `RUSTICO_KV_RAM=1` the
+//! K/V rows in pinned RAM (`--kv-offload ram`).
 #![cfg(feature = "golden")]
 
 use std::path::{Path, PathBuf};
@@ -144,6 +145,7 @@ fn full_model_on_gpu_matches_llama_cpp() {
     };
     let mut po = rustico_moe::PlanOptions::new(5_800 << 20, 4096);
     (po.cache_k, po.cache_v) = (kv, kv);
+    po.kv_ram = std::env::var("RUSTICO_KV_RAM").is_ok_and(|v| v == "1");
     let plan = rustico_moe::plan(m.tensors(), &d, &po).unwrap();
     let mut o = CudaOptions::new((po.vram_budget - po.reserve) as usize);
     o.experts = ExpertPlacement::Hybrid {
@@ -151,6 +153,7 @@ fn full_model_on_gpu_matches_llama_cpp() {
     };
     o.cpu_threads = 7;
     (o.cache_k, o.cache_v, o.max_ctx) = (kv, kv, po.ctx);
+    o.kv_host = po.kv_ram;
     o.exact_matvec = std::env::var("RUSTICO_EXACT_MATVEC").is_ok_and(|v| v == "1");
     let model = Model::load(CudaBackend::with_options(0, o).unwrap(), &m, &cfg).unwrap();
     let peak = model.backend().pool_stats();

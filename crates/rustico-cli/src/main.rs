@@ -105,12 +105,15 @@ enum Cmd {
         /// Cap of the VRAM expert cache (default: all that is left).
         #[arg(long, value_name = "SIZE")]
         expert_cache: Option<String>,
-        /// K cache type of the plan: f32, f16, q8_0, q4_0.
-        #[arg(long, default_value = "f32")]
+        /// K cache type of the plan: f32, f16, q8_0, q4_0 (default as `rustico run`).
+        #[arg(long, default_value = "q8_0")]
         cache_type_k: String,
         /// V cache type of the plan.
-        #[arg(long, default_value = "f32")]
+        #[arg(long, default_value = "q8_0")]
         cache_type_v: String,
+        /// K/V rows in vram, ram (pinned), or auto (vram while they fit).
+        #[arg(long, default_value = "auto")]
+        kv_offload: String,
         /// Largest batch (prefill chunk) of the plan.
         #[arg(long, default_value_t = 512)]
         batch: usize,
@@ -183,6 +186,7 @@ fn main() -> Result<()> {
             expert_cache,
             cache_type_k,
             cache_type_v,
+            kv_offload,
             batch,
             seqs,
             mtp,
@@ -195,6 +199,7 @@ fn main() -> Result<()> {
                 expert_cache,
                 cache_type_k,
                 cache_type_v,
+                kv_offload,
                 batch,
                 seqs,
                 mtp,

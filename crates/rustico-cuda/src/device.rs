@@ -141,6 +141,33 @@ impl Device {
         Ok(PinnedBuf { inner })
     }
 
+    /// Page-locked host memory of `len` bytes, zeroed, mapped into the device address space:
+    /// kernels can read it over PCIe (zero-copy) and DMA copies move it in bulk.
+    pub fn alloc_mapped(&self, len: usize) -> Result<MappedHost> {
+        let len = len.max(1);
+        // SAFETY: the memory is uninitialized after the call; it is zeroed below before anyone
+        // can read it.
+        let mut inner = unsafe {
+            self.ctx.alloc_pinned_with_flags::<u8>(
+                len,
+                sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
+            )?
+        };
+        let host = inner.as_mut_ptr()?;
+        // SAFETY: `host` points to `len` bytes just allocated and owned by `inner`.
+        unsafe { std::ptr::write_bytes(host, 0, len) };
+        let mut dptr: sys::CUdeviceptr = 0;
+        // SAFETY: `host` is a mapped page-locked allocation of this context (DEVICEMAP); the
+        // call writes its device address to `dptr`.
+        unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dptr, host.cast(), 0) }.result()?;
+        Ok(MappedHost {
+            inner,
+            host: host as usize,
+            dptr,
+            len,
+        })
+    }
+
     pub(crate) fn ctx(&self) -> &Arc<CudaContext> {
         &self.ctx
     }
@@ -192,6 +219,97 @@ impl Event {
     /// Milliseconds of GPU time from `self` to `end` (both created with timing, both complete).
     pub fn elapsed_ms(&self, end: &Event) -> Result<f32> {
         Ok(self.inner.elapsed_ms(&end.inner)?)
+    }
+}
+
+/// Page-locked host memory mapped into the device address space ([`Device::alloc_mapped`]).
+/// Kernels address it through [`MappedHost::dptr`]; the copies below are queued on a stream, so
+/// the host side may only be touched after that stream is synchronized.
+pub struct MappedHost {
+    inner: PinnedHostSlice<u8>,
+    /// Host address of the first byte (owned by `inner`).
+    host: usize,
+    dptr: u64,
+    len: usize,
+}
+
+impl MappedHost {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Device address of the first byte.
+    pub fn dptr(&self) -> u64 {
+        self.dptr
+    }
+
+    /// Queues a copy of `bytes` bytes from device address `src` to offset `off`.
+    pub(crate) fn copy_from_device(
+        &mut self,
+        off: usize,
+        src: u64,
+        bytes: usize,
+        s: &Stream,
+    ) -> Result<()> {
+        self.check(off, bytes)?;
+        // SAFETY: the destination range is inside the allocation (checked); the caller passes a
+        // device address with `bytes` readable bytes; the copy is ordered on `s`.
+        unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                (self.host + off) as *mut std::ffi::c_void,
+                src,
+                bytes,
+                s.inner.cu_stream(),
+            )
+        }
+        .result()?;
+        Ok(())
+    }
+
+    /// Queues a copy of `bytes` bytes from offset `off` to device address `dst`.
+    pub(crate) fn copy_to_device(
+        &self,
+        off: usize,
+        dst: u64,
+        bytes: usize,
+        s: &Stream,
+    ) -> Result<()> {
+        self.check(off, bytes)?;
+        // SAFETY: the source range is inside the allocation (checked); the caller passes a
+        // device address with `bytes` writable bytes; the copy is ordered on `s`.
+        unsafe {
+            sys::cuMemcpyHtoDAsync_v2(
+                dst,
+                (self.host + off) as *const std::ffi::c_void,
+                bytes,
+                s.inner.cu_stream(),
+            )
+        }
+        .result()?;
+        Ok(())
+    }
+
+    /// The bytes on the host. The caller synchronizes the streams that use this memory first.
+    pub(crate) fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
+        Ok(self.inner.as_mut_slice()?)
+    }
+
+    pub(crate) fn as_slice(&self) -> Result<&[u8]> {
+        Ok(self.inner.as_slice()?)
+    }
+
+    fn check(&self, off: usize, bytes: usize) -> Result<()> {
+        if off.checked_add(bytes).is_none_or(|e| e > self.len) {
+            return Err(crate::CudaError::Kernel(format!(
+                "mapped host range {off}+{bytes} past {} bytes",
+                self.len
+            )));
+        }
+        Ok(())
     }
 }
 

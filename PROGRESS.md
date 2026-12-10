@@ -38,6 +38,28 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-10 — M5: K/V in RAM pinned (`--kv-offload`), 128k e 256k in 6 GB
+- Fatto:
+  - `Device::alloc_mapped` / `MappedHost`: memoria page-locked mappata nello spazio device, copie
+    DMA asincrone da e verso la VRAM.
+  - `CudaOptions::kv_host`: righe K/V in RAM. Scrittura convertita in VRAM e copiata; decode
+    zero-copy sulle celle scelte; prefill (batch ≥ 16) tramite una finestra in VRAM persistente
+    per il contesto.
+  - Planner `kv_ram`: in VRAM solo chiavi indexer e finestra, K/V come riga RAM; conta anche i
+    parziali dell'attenzione divisa e il buffer di conversione; riserva minima 192 MiB in modo RAM.
+  - CLI `--kv-offload auto|vram|ram` (default auto: VRAM finché il piano ci sta), anche in
+    `inspect`; `inspect` usa ora q8_0 di default come `run`.
+- File: `crates/rustico-cuda/src/{device.rs,backend.rs,pool.rs,experts.rs}`,
+  `crates/rustico-moe/src/plan.rs`, `crates/rustico-cli/src/{gpu.rs,inspect.rs,main.rs}`,
+  `crates/rustico-cuda/tests/{backend_ops.rs,golden_full.rs}`, `docs/bench/2026-12-10-kv-ram.md`.
+- Test/bench:
+  - `backend_ops` con 4 casi in RAM ok; `golden_full` con `RUSTICO_KV_RAM=1` top-1 93.7%, KL
+    2.30e-2; `golden_gpu` ok; `scripts/check.sh` ok (125 test).
+  - tg128: 64k 39.97 (VRAM) / 34.56 (RAM); 128k 34.86 (VRAM) / 32.37 (RAM); 256k 31.18 (RAM).
+- Problemi: con la KV in RAM il decode paga ~4 ms/token di PCIe; oltre 512k servono chiavi
+  indexer f16 e finestra/punteggi a blocchi.
+- Prossimo passo: scheduler di M5, oppure cache dei blocchi recenti in VRAM.
+
 ### 2026-12-10 — M4: KV quantizzata, attenzione sparsa su GPU, prefill in streaming, Engram su disco, `rustico bench`
 - Fatto:
   - Cache KV f32/f16/q8_0 (layout `block_q8_0`), allocata una volta a `--ctx`; `--cache-type-k/v`
@@ -1017,6 +1039,11 @@
   mantissa 10 bit, accumulo f32) e cache KV q8_0 (come la baseline llama.cpp `-ctk/-ctv q8_0`).
   I test di confronto con il riferimento CPU girano in modo esatto; i percorsi veloci hanno test
   propri (TF32 2e-3, q8_0 2e-2) e passano i golden sul modello intero entro D-017.
+- **D-030 (2026-12-10)** — K/V in RAM pinned mappata (zero-copy in decode, finestra in VRAM nel
+  prefill) invece di upload dei blocchi scelti: niente indirezione nei kernel, una sola copia per
+  layer nel prefill. Default `--kv-offload auto` = VRAM finché il piano ci sta: misurato che a 64k
+  e 128k la KV in VRAM è più veloce (39.97 contro 34.56, 34.86 contro 32.37 tok/s) nonostante la
+  cache esperti più piccola.
 - **D-029 (2026-12-10, accettata dall'utente)** — Il criterio d'uscita di M4 "decode ≥ 35 tok/s a 64k" non è
   misurabile in modo stabile su questo laptop: dopo ~45 s di carico la GPU va in throttling
   termico (clock SM 1700 → 900 MHz) e il riempimento a 64k dura minuti. Proposta: valutarlo come

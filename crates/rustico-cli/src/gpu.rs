@@ -42,6 +42,10 @@ pub struct GpuArgs {
     /// V cache type: f32, f16 or q8_0.
     #[arg(long, default_value = "q8_0")]
     pub cache_type_v: String,
+    /// Where the K/V rows of the attention layers live: vram; ram (pinned; decode reads the
+    /// selected cells over PCIe, the context is bounded by RAM); auto: vram while they fit.
+    #[arg(long, default_value = "auto")]
+    pub kv_offload: String,
 }
 
 #[cfg(feature = "cuda")]
@@ -73,7 +77,7 @@ mod imp {
         po.engram_cache = parse_size(&a.engram_cache)?;
         po.cache_k = crate::inspect::cache_type(&a.cache_type_k)?;
         po.cache_v = crate::inspect::cache_type(&a.cache_type_v)?;
-        let plan = rustico_moe::plan(m.tensors(), &d, &po)?;
+        let plan = crate::inspect::plan_kv(&a.kv_offload, m, &d, &mut po)?;
         let slots = plan.slots_per_layer();
         let layers = sample_layers(m, cfg)?;
         let n_used = cfg.moe.n_expert_used as usize;
@@ -99,6 +103,7 @@ mod imp {
         o.prefill_group = po.prefill_group;
         o.engram_cache = po.engram_cache as usize;
         o.prefetch_experts = a.prefetch_experts;
+        o.kv_host = po.kv_ram;
         let model = Model::load(CudaBackend::with_options(0, o)?, m, cfg)?;
         let warm = match &a.expert_stats {
             Some(p) if p.exists() => model.backend().warm_up_experts(p, model.moe_layers())?,
@@ -107,10 +112,11 @@ mod imp {
         eprintln!(
             "plan: {} expert slots per layer ({:.0} MiB, {:.1}% of the expert bytes), \
              {threads} CPU threads, experts on the GPU from {min_tokens}-token batches, \
-             {warm} experts warmed up; {:.2} GB in the VRAM pool",
+             {warm} experts warmed up, K/V in {}; {:.2} GB in the VRAM pool",
             slots,
             plan.expert_cache as f64 / (1 << 20) as f64,
             100.0 * plan.cached_fraction(),
+            if po.kv_ram { "RAM" } else { "VRAM" },
             model.backend().pool_stats().in_use as f64 / 1e9
         );
         Ok((model, plan))

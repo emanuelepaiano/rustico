@@ -271,6 +271,25 @@ fn sparse_attention_matches() {
         let g = CudaBackend::with_options(0, o).unwrap();
         sparse_attention_case(&g, name, tol, 16);
     }
+    // Rows in mapped RAM: decode reads them over PCIe, batches ≥ 16 tokens through a VRAM copy;
+    // allocated for the context, or grown on demand (host copy of the rows).
+    for (max_ctx, top_k, name) in [
+        (400, 16, "q8_0 ram"),
+        (0, 16, "q8_0 ram grown"),
+        (0, 1 << 15, "q8_0 ram dense"),
+    ] {
+        let mut o = CudaOptions::new(1 << 30);
+        (o.cache_k, o.cache_v, o.max_ctx) = (GgmlType::Q8_0, GgmlType::Q8_0, max_ctx);
+        o.exact_matvec = true;
+        o.kv_host = true;
+        let g = CudaBackend::with_options(0, o).unwrap();
+        sparse_attention_case(&g, name, 2e-2, top_k);
+    }
+    let mut o = CudaOptions::new(1 << 30);
+    o.exact_matvec = true;
+    o.kv_host = true;
+    let g = CudaBackend::with_options(0, o).unwrap();
+    sparse_attention_case(&g, "f32 ram", TOL, 16);
 }
 
 fn sparse_attention_case(g: &CudaBackend, kv: &str, tol: f64, top_k: usize) {
@@ -671,8 +690,15 @@ fn bench_sparse_attention_decode() {
     if Device::count() == 0 {
         return;
     }
+    for kv_host in [false, true] {
+        bench_sparse_attention_with(kv_host);
+    }
+}
+
+fn bench_sparse_attention_with(kv_host: bool) {
     let mut o = CudaOptions::new(3 << 30);
     (o.cache_k, o.cache_v, o.max_ctx) = (GgmlType::Q8_0, GgmlType::Q8_0, 16384 + 512);
+    o.kv_host = kv_host;
     let g = CudaBackend::with_options(0, o).unwrap();
     let d = QsaDims {
         n_head: 16,
@@ -718,10 +744,13 @@ fn bench_sparse_attention_decode() {
     let mut st = g.new_attention_state(&d).unwrap();
     let (_, x) = both(&g, &vals(512 * ne, 11, 1.0));
     let mut y = g.alloc(512 * ne).unwrap();
+    let t_fill = std::time::Instant::now();
     for _ in 0..32 {
         g.sparse_attention(&d, &w, &x, &mut st, &mut y, 512)
             .unwrap();
     }
+    g.download(&y, &mut vec![0f32; 512 * ne]).unwrap();
+    let t_fill = t_fill.elapsed();
     let (_, x1) = both(&g, &vals(ne, 12, 1.0));
     let mut y1 = g.alloc(ne).unwrap();
     let mut out = vec![0f32; ne];
@@ -734,8 +763,11 @@ fn bench_sparse_attention_decode() {
     }
     g.download(&y1, &mut out).unwrap();
     let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+    let fill = t_fill.as_secs_f64() * 1e3 / 32.0;
     eprintln!(
-        "sparse attention decode at {} cached: {us:.0} µs/call",
+        "sparse attention (KV in {}) at {} cached: decode {us:.0} µs/call, 512-token batch \
+         {fill:.1} ms",
+        if kv_host { "RAM" } else { "VRAM" },
         st.len()
     );
 }

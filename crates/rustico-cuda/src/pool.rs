@@ -365,6 +365,18 @@ impl DeviceBuf {
         Ok(())
     }
 
+    /// Device address of the first byte (for kernels and copies that take raw addresses; the
+    /// buffer must outlive the work queued with it, as for any pool buffer).
+    pub(crate) fn dptr(&self, stream: &Stream) -> u64 {
+        use cudarc::driver::DevicePtr;
+        let (p, _guard) = self
+            .block
+            .as_ref()
+            .expect("block present until drop")
+            .device_ptr(&stream.inner);
+        p
+    }
+
     /// Copies `bytes` bytes from the start of `src` to the start of this buffer.
     pub fn copy_from(&mut self, src: &DeviceBuf, bytes: usize, stream: &Stream) -> Result<()> {
         self.fits::<u8>(bytes)?;

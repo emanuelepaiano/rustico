@@ -26,7 +26,7 @@ use rustico_cpu::threads::{ThreadPool, physical_cores};
 use rustico_gguf::GgmlType;
 use rustico_moe::CacheStats;
 
-use crate::device::{Device, Stream};
+use crate::device::{Device, MappedHost, Stream};
 use crate::experts::{CudaOptions, ExpertCache, ExpertPlacement, HostExperts, HostTensor};
 use crate::kernels::Kernels;
 use crate::ops;
@@ -51,6 +51,9 @@ pub struct CudaBackend {
     prof: [std::sync::atomic::AtomicU64; 5],
     /// Engram row cache counters after the last Engram op.
     engram_stats: Mutex<Option<rustico_cpu::engram::EngramStats>>,
+    /// With the K/V rows in RAM: the VRAM copy of one layer's K and V rows for a prefill batch,
+    /// kept across layers and batches (allocated once for the context: no fragmentation).
+    kv_window: Mutex<Option<(DeviceBuf, DeviceBuf)>>,
 }
 
 /// Where the MoE time goes (seconds, summed over the calls).
@@ -147,9 +150,17 @@ pub struct DeltaNetState {
 }
 
 /// KV cache and indexer keys of one sparse-attention layer, grown by doubling.
+/// Rows of a KV cache: in VRAM, or in mapped pinned RAM (`CudaOptions::kv_host`). Replaced
+/// RAM rows are dropped only after a stream synchronization (`grow_attention`); freeing page-
+/// locked memory (`cuMemFreeHost`) also waits for the device, like `cuMemFree`.
+enum KvRows {
+    Device(DeviceBuf),
+    Host(MappedHost),
+}
+
 pub struct AttentionState {
-    k: DeviceBuf,
-    v: DeviceBuf,
+    k: KvRows,
+    v: KvRows,
     /// Raw indexer keys of the current incomplete block (`kpool` rows).
     idx_raw: DeviceBuf,
     /// One pooled key per complete block.
@@ -217,6 +228,9 @@ const ATTEND_SPLIT_MAX_HD: usize = 256;
 /// ...and up to this many query heads per KV head.
 const ATTEND_SPLIT_MAX_GROUP: usize = 8;
 const ATTEND_SPLIT_CHUNK: usize = 64;
+/// With the KV rows in RAM, batches of at least this many tokens copy a layer's rows to VRAM
+/// (prefill: every token reads its own 2048 cells); smaller ones read the cells over PCIe.
+const KV_WINDOW_MIN_BATCH: usize = 16;
 /// Expert products use the integer-dot kernels up to this many tokens per expert.
 const EXPERT_MMVQ_MAX: usize = 32;
 
@@ -265,6 +279,7 @@ impl CudaBackend {
             cpu,
             prof: Default::default(),
             engram_stats: Mutex::new(None),
+            kv_window: Mutex::new(None),
         })
     }
 
@@ -557,9 +572,23 @@ impl CudaBackend {
             }
             Ok::<_, CudaError>(b)
         };
+        let grown_kv = |old: &KvRows, rb: usize, rows: usize, keep: usize| {
+            Ok::<_, CudaError>(match old {
+                KvRows::Device(o) => KvRows::Device(grown(o, rb, rows, keep)?),
+                KvRows::Host(o) => {
+                    let mut b = self.device.alloc_mapped(rows * rb)?;
+                    if keep > 0 {
+                        // Host copy: the queued writes to the old rows finish first.
+                        s.synchronize()?;
+                        b.as_mut_slice()?[..keep * rb].copy_from_slice(&o.as_slice()?[..keep * rb]);
+                    }
+                    KvRows::Host(b)
+                }
+            })
+        };
         let blocks = st.len / d.kpool;
-        st.k = grown(&st.k, krb, cap, st.len)?;
-        st.v = grown(&st.v, vrb, cap, st.len)?;
+        st.k = grown_kv(&st.k, krb, cap, st.len)?;
+        st.v = grown_kv(&st.v, vrb, cap, st.len)?;
         st.pooled = grown(&st.pooled, 4 * ihd, cap / d.kpool, blocks)?;
         st.cap = cap;
         Ok(())
@@ -593,8 +622,71 @@ impl CudaBackend {
         Ok(())
     }
 
-    /// Writes `n` f32 rows of `src` (kv_dim wide) into cache `dst` (type `ty`) from row `row`.
+    /// Writes `n` f32 rows of `src` (kv_dim wide) into cache `dst` (type `ty`) from row `row`;
+    /// rows in RAM are converted in VRAM, then copied.
     fn kv_store(
+        &self,
+        ty: GgmlType,
+        dst: &mut KvRows,
+        row: usize,
+        src: &DeviceBuf,
+        n: usize,
+        kvd: usize,
+    ) -> Result<()> {
+        match dst {
+            KvRows::Device(d) => self.kv_store_device(ty, d, row, src, n, kvd),
+            KvRows::Host(h) => {
+                let rb = kv_row_bytes(ty, kvd)?;
+                let mut tmp = self.pool.alloc(n * rb, &self.stream)?;
+                self.kv_store_device(ty, &mut tmp, 0, src, n, kvd)?;
+                h.copy_from_device(row * rb, tmp.dptr(&self.stream), n * rb, &self.stream)
+            }
+        }
+    }
+
+    /// Device addresses of the K and V rows for an attention over `len` positions: the caches
+    /// themselves, or for a batch of rows in RAM of at least `KV_WINDOW_MIN_BATCH` tokens their
+    /// copy in the backend's window (VRAM, sized for the context; reused in stream order, so a
+    /// later copy waits for the attention that reads the previous one).
+    fn kv_pointers(
+        &self,
+        st: &AttentionState,
+        krb: usize,
+        vrb: usize,
+        n: usize,
+    ) -> Result<(u64, u64)> {
+        let s = &self.stream;
+        let (KvRows::Host(hk), KvRows::Host(hv)) = (&st.k, &st.v) else {
+            let ptr = |r: &KvRows| match r {
+                KvRows::Device(d) => d.dptr(s),
+                KvRows::Host(h) => h.dptr(),
+            };
+            return Ok((ptr(&st.k), ptr(&st.v)));
+        };
+        if n < KV_WINDOW_MIN_BATCH {
+            return Ok((hk.dptr(), hv.dptr()));
+        }
+        let mut win = self.kv_window.lock().expect("kv window lock");
+        let rows = st.len.max(self.opts.max_ctx);
+        if win
+            .as_ref()
+            .is_none_or(|(k, v)| k.bytes() < st.len * krb || v.bytes() < st.len * vrb)
+        {
+            *win = None; // back to the pool before the larger pair is taken
+            *win = Some((
+                self.pool.alloc(rows * krb, s)?,
+                self.pool.alloc(rows * vrb, s)?,
+            ));
+        }
+        let (wk, wv) = win.as_ref().expect("allocated above");
+        let (pk, pv) = (wk.dptr(s), wv.dptr(s));
+        hk.copy_to_device(0, pk, st.len * krb, s)?;
+        hv.copy_to_device(0, pv, st.len * vrb, s)?;
+        Ok((pk, pv))
+    }
+
+    /// [`Self::kv_store`] into VRAM rows.
+    fn kv_store_device(
         &self,
         ty: GgmlType,
         dst: &mut DeviceBuf,
@@ -880,9 +972,16 @@ impl Backend for CudaBackend {
 
     fn new_attention_state(&self, d: &QsaDims) -> Result<AttentionState> {
         let z = || self.pool.alloc_zeros::<f32>(1, &self.stream);
+        let kv = || -> Result<KvRows> {
+            Ok(if self.opts.kv_host {
+                KvRows::Host(self.device.alloc_mapped(4)?)
+            } else {
+                KvRows::Device(z()?)
+            })
+        };
         Ok(AttentionState {
-            k: z()?,
-            v: z()?,
+            k: kv()?,
+            v: kv()?,
             idx_raw: self
                 .pool
                 .alloc_zeros::<f32>(d.kpool * d.idx_head_dim, &self.stream)?,
@@ -1207,8 +1306,8 @@ impl Backend for CudaBackend {
         )?;
         ops::rope_f32(&self.k, &mut kn, &pos, &d.rope, nkv, hd, n, s)?;
         self.kv_store(self.opts.cache_k, &mut st.k, pos0, &kn, n, kvd)?;
-        if self.opts.cache_v == GgmlType::F32 {
-            self.mm_rows(&w.v, 0, kvd, x, 0, &mut st.v, pos0, n)?;
+        if let (GgmlType::F32, KvRows::Device(v)) = (self.opts.cache_v, &mut st.v) {
+            self.mm_rows(&w.v, 0, kvd, x, 0, v, pos0, n)?;
         } else {
             let mut vr = self.scratch(n * kvd)?;
             self.mm(&w.v, x, &mut vr, n)?;
@@ -1316,6 +1415,7 @@ impl Backend for CudaBackend {
         let (p0, nhu, nkvu, hdu) = (u32_of(pos0)?, u32_of(nh)?, u32_of(nkv)?, u32_of(hd)?);
         let krb = kv_row_bytes(self.opts.cache_k, kvd)? as u64;
         let vrb = kv_row_bytes(self.opts.cache_v, kvd)? as u64;
+        let (kptr, vptr) = self.kv_pointers(st, krb as usize, vrb as usize, n)?;
         let (cells_arg, counts_arg, stride) = match &selection {
             Some((cells, counts, cs)) => (Some(cells), Some(counts), u32_of(*cs)?),
             None => (None, None, 0),
@@ -1341,7 +1441,7 @@ impl Backend for CudaBackend {
                 let qv = q.raw().slice(t0 * qd * 4..(t0 + m) * qd * 4);
                 let mut b = s.inner.launch_builder(&fp);
                 b.arg(part.raw_mut()).arg(&qv);
-                b.arg(st.k.raw()).arg(st.v.raw());
+                b.arg(&kptr).arg(&vptr);
                 let (cv, kv);
                 match (cells_arg, counts_arg) {
                     (Some(c), Some(k)) => {
@@ -1364,8 +1464,10 @@ impl Backend for CudaBackend {
                 // SAFETY: matches `qsa_attend_part_*(float*, const float*, const u8*, const u8*,
                 // const int*, const uint*, uint×5, u64, u64, uint)`; part holds chunk × nh ×
                 // nsplit × (hd + 2) f32, the views tokens t0 .. t0 + m of q (nh·hd each), of
-                // the cells (stride each) and counts; every cell is < len rows of the caches
-                // (rows of krb / vrb bytes); a token has at most max_cells ≤ nsplit ·
+                // the cells (stride each) and counts; kptr / vptr address len rows of krb / vrb
+                // bytes (VRAM caches, the backend's window, or mapped pinned RAM, all alive
+                // until the launch completes: `st` and `self` outlive it) and every cell is < len;
+                // a token has at most max_cells ≤ nsplit ·
                 // ATTEND_SPLIT cells; hd ≤ 256 and a multiple of 32, nh / nkv ≤ 8 (the kernel's
                 // arrays).
                 unsafe { b.launch(cfg) }?;
@@ -1389,7 +1491,7 @@ impl Backend for CudaBackend {
             let f = self.f(whole)?;
             let mut b = s.inner.launch_builder(&f);
             b.arg(o.raw_mut()).arg(q.raw()).arg(gate.raw());
-            b.arg(st.k.raw()).arg(st.v.raw());
+            b.arg(&kptr).arg(&vptr);
             match (cells_arg, counts_arg) {
                 (Some(c), Some(k)) => {
                     b.arg(c.raw()).arg(k.raw());
@@ -1401,8 +1503,9 @@ impl Backend for CudaBackend {
             b.arg(&stride).arg(&p0).arg(&nhu).arg(&nkvu).arg(&hdu);
             b.arg(&krb).arg(&vrb);
             // SAFETY: matches `qsa_attend_*(float*, const float*, const float*, const u8*,
-            // const u8*, const int*, const uint*, uint×5, u64, u64)`; the caches hold rows of
-            // krb / vrb bytes of their types; o, q, gate hold n × nh·hd; every cell (dense:
+            // const u8*, const int*, const uint*, uint×5, u64, u64)`; kptr / vptr address len
+            // rows of krb / vrb bytes of their types (VRAM, a VRAM copy or mapped pinned RAM,
+            // alive until the launch completes); o, q, gate hold n × nh·hd; every cell (dense:
             // 0 ..= pos0 + t; sparse: selected positions ≤ pos0 + t) is < len rows of the
             // caches; the shared memory holds hd + the most cells (checked above).
             unsafe { b.launch(grid2(nh, n, 128, smem)) }?;

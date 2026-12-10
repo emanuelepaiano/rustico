@@ -60,6 +60,9 @@ pub struct PlanOptions {
     /// Storage type of the K and V cache.
     pub cache_k: GgmlType,
     pub cache_v: GgmlType,
+    /// K/V rows in pinned RAM (`--kv-offload ram`): only the indexer keys and one layer's rows
+    /// (the prefill window) stay in VRAM.
+    pub kv_ram: bool,
     /// Load the MTP block (speculative decoding).
     pub mtp: bool,
     /// Upper bound of the expert cache (`--expert-cache`); `None` = everything left.
@@ -83,6 +86,7 @@ impl PlanOptions {
             engram_cache: 256 * MIB,
             cache_k: GgmlType::F32,
             cache_v: GgmlType::F32,
+            kv_ram: false,
             mtp: false,
             expert_cache: None,
             reserve: 650 * MIB,
@@ -134,8 +138,11 @@ impl Experts {
 /// Dynamic VRAM besides the weights, split as the CUDA backend allocates it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dynamic {
-    /// K, V and indexer keys of every sparse-attention layer.
+    /// K, V and indexer keys of every sparse-attention layer (only the indexer keys with the
+    /// K/V rows in RAM).
     pub kv: u64,
+    /// With the K/V rows in RAM: one layer's rows copied to VRAM for a prefill batch.
+    pub kv_window: u64,
     /// DeltaNet and Engram states.
     pub states: u64,
     /// Graph activations (`Model::workspace`), logits included.
@@ -147,13 +154,16 @@ pub struct Dynamic {
     /// Two groups of uncached experts streamed to the GPU during a prefill.
     pub expert_stream: u64,
     /// The pool may serve a request with a cached block up to twice as large, and small
-    /// buffers (positions, ids) are not listed: 10% of the parts above (measured: +0.2%).
+    /// buffers (positions, ids) are not listed: 10% of the parts above (measured: +0.2%); with
+    /// the K/V rows in RAM at least `POOL_SLACK_MIN_KV_RAM` (the parts above shrink, the
+    /// unlisted buffers of the full model do not: 128k in RAM overran a 10% reserve by MiBs).
     pub pool_slack: u64,
 }
 
 impl Dynamic {
     pub fn total(&self) -> u64 {
         self.kv
+            + self.kv_window
             + self.states
             + self.workspace
             + self.op_scratch
@@ -291,6 +301,9 @@ fn pool_bytes(bytes: usize) -> u64 {
     (bytes.max(1).div_ceil(r) * r) as u64
 }
 
+/// Smallest pool reserve of a plan with the K/V rows in RAM.
+const POOL_SLACK_MIN_KV_RAM: u64 = 192 * MIB;
+
 /// Pool bytes of buffers of these f32 counts.
 fn buffers(f32s: &[usize]) -> u64 {
     f32s.iter().map(|&n| pool_bytes(n * 4)).sum()
@@ -298,7 +311,8 @@ fn buffers(f32s: &[usize]) -> u64 {
 
 /// The CUDA backend's largest per-op scratch for a batch of `b` tokens: the buffers each op of
 /// `rustico_cuda::CudaBackend` holds at the same time, rounded as the pool does.
-fn op_scratch(d: &Dims, layers: &[LayerKind], ff: usize, sff: usize, b: usize, ctx: usize) -> u64 {
+fn op_scratch(d: &Dims, layers: &[LayerKind], ff: usize, sff: usize, o: &PlanOptions) -> u64 {
+    let (b, ctx) = (o.max_batch, o.ctx);
     let (w, ne) = (d.hc.width(), d.n_embd);
     let (lr, cnt) = (d.hc.low_rank, d.hc.count);
     let hc = buffers(&[b * w, b * (lr + cnt), b * lr, b * w]);
@@ -318,23 +332,35 @@ fn op_scratch(d: &Dims, layers: &[LayerKind], ff: usize, sff: usize, b: usize, c
         let stride = a.top_k + a.kpool;
         let idx = a.idx_n_head * a.idx_head_dim;
         let qd = a.q_dim();
-        buffers(&[
-            4 * b,
-            b * 2 * qd,
-            b * qd,
-            b * qd,
-            b * a.kv_dim(),
-            b * a.kv_dim(),
-            (a.kpool + b) * a.idx_head_dim,
-            nblk.min(b / a.kpool + 1) * a.idx_head_dim,
-            4 * (b / a.kpool + 1),
-            b * idx,
-            b * idx,
-            b * nblk,
-            b * stride,
-            b,
-            b * qd,
-        ])
+        // Partial results of the split attention (64 tokens per launch, 64 cells per split).
+        let part = 64.min(b) * a.n_head * stride.div_ceil(64) * (a.head_dim + 2);
+        // Rows in RAM are converted in VRAM first (`kv_store`).
+        let kv_tmp = if o.kv_ram {
+            let rb = |t| row_bytes(t, a.kv_dim()).map_or(4 * a.kv_dim(), |r| r as usize);
+            pool_bytes(b * rb(o.cache_k).max(rb(o.cache_v)))
+        } else {
+            0
+        };
+        kv_tmp
+            + buffers(&[
+                part,
+                b * a.kv_dim(),
+                4 * b,
+                b * 2 * qd,
+                b * qd,
+                b * qd,
+                b * a.kv_dim(),
+                b * a.kv_dim(),
+                (a.kpool + b) * a.idx_head_dim,
+                nblk.min(b / a.kpool + 1) * a.idx_head_dim,
+                4 * (b / a.kpool + 1),
+                b * idx,
+                b * idx,
+                b * nblk,
+                b * stride,
+                b,
+                b * qd,
+            ])
     };
     let sparse = layers
         .iter()
@@ -476,7 +502,7 @@ pub fn plan<'a>(
 
     // KV cache and indexer keys (as the CUDA backend stores them: K and V per position, one
     // pooled key per block, the raw keys of the incomplete block).
-    let mut kv = 0u64;
+    let (mut kv, mut kv_window, mut kv_host) = (0u64, 0u64, 0u64);
     for l in layers {
         if let LayerKind::SparseAttention { compress_ratio } = *l {
             let a = QsaDims {
@@ -486,12 +512,17 @@ pub fn plan<'a>(
             let ih = a.idx_head_dim;
             let k = row_bytes(o.cache_k, a.kv_dim())? as usize * o.ctx;
             let v = row_bytes(o.cache_v, a.kv_dim())? as usize * o.ctx;
-            kv += pool_bytes(k)
-                + pool_bytes(v)
-                + buffers(&[o.ctx.div_ceil(a.kpool) * ih, a.kpool * ih]);
+            kv += buffers(&[o.ctx.div_ceil(a.kpool) * ih, a.kpool * ih]);
+            if o.kv_ram {
+                kv_host += (k + v) as u64;
+                kv_window = kv_window.max(pool_bytes(k) + pool_bytes(v));
+            } else {
+                kv += pool_bytes(k) + pool_bytes(v);
+            }
         }
     }
     kv *= o.n_seq as u64;
+    kv_host *= o.n_seq as u64;
     let dl = &d.delta;
     let delta_state = buffers(&[
         dl.n_v_heads * dl.head_dim * dl.head_dim,
@@ -515,18 +546,26 @@ pub fn plan<'a>(
         d.hc.width(),
         b.min(rustico_model::qwen4exp::LOGIT_ROWS) * d.n_vocab,
     ]);
-    let op_scratch = op_scratch(d, layers, ff, sff, b, o.ctx);
+    let op_scratch = op_scratch(d, layers, ff, sff, o);
     // The largest expert of any layer, one pool buffer per matrix (gate, up, down).
     let one_expert = experts.per_layer.iter().max().copied().unwrap_or(0) / 3;
     let expert_stream = 2 * o.prefill_group as u64 * 3 * pool_bytes(one_expert as usize);
     let dynamic = Dynamic {
         kv,
+        kv_window,
         states,
         workspace,
         op_scratch,
         gemm_tile: GEMM_TILE,
         expert_stream,
-        pool_slack: (kv + states + workspace + op_scratch) / 10,
+        pool_slack: {
+            let s = (kv + kv_window + states + workspace + op_scratch) / 10;
+            if o.kv_ram {
+                s.max(POOL_SLACK_MIN_KV_RAM)
+            } else {
+                s
+            }
+        },
     };
 
     let mut lines: Vec<Line> = groups
@@ -544,8 +583,17 @@ pub fn plan<'a>(
             .cmp(&order(b.place))
             .then(b.bytes.cmp(&a.bytes))
     });
+    let kv_what = if o.kv_ram {
+        format!("chiavi indexer ({} token; K/V in RAM)", o.ctx)
+    } else {
+        format!("KV + chiavi indexer ({} token)", o.ctx)
+    };
     let dyn_lines = [
-        (format!("KV + chiavi indexer ({} token)", o.ctx), dynamic.kv),
+        (kv_what, dynamic.kv),
+        (
+            "finestra K/V di un layer (prefill)".to_string(),
+            dynamic.kv_window,
+        ),
         ("stati DeltaNet + Engram".to_string(), dynamic.states),
         (
             format!("attivazioni (batch {b})"),
@@ -563,13 +611,28 @@ pub fn plan<'a>(
         .iter()
         .position(|l| l.place != Place::Vram)
         .unwrap_or(lines.len());
-    for (i, (what, bytes)) in dyn_lines.into_iter().enumerate() {
+    let dyn_lines = dyn_lines.into_iter().filter(|(_, b)| *b > 0);
+    for (i, (what, bytes)) in dyn_lines.enumerate() {
         lines.insert(
             at + i,
             Line {
                 what,
                 place: Place::Vram,
                 bytes,
+            },
+        );
+    }
+    if kv_host > 0 {
+        let at = lines
+            .iter()
+            .position(|l| matches!(l.place, Place::Disk | Place::Unused))
+            .unwrap_or(lines.len());
+        lines.insert(
+            at,
+            Line {
+                what: format!("K/V in RAM pinned ({} token)", o.ctx),
+                place: Place::Ram,
+                bytes: kv_host,
             },
         );
     }

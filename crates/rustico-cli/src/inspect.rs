@@ -341,6 +341,7 @@ pub struct PlanArgs {
     pub expert_cache: Option<String>,
     pub cache_type_k: String,
     pub cache_type_v: String,
+    pub kv_offload: String,
     pub batch: usize,
     pub seqs: usize,
     pub mtp: bool,
@@ -357,6 +358,30 @@ pub(crate) fn cache_type(s: &str) -> Result<GgmlType> {
     Ok(t)
 }
 
+/// `--kv-offload`: K/V rows in RAM (`ram`), VRAM (`vram`), or VRAM unless they do not fit
+/// (`auto`: decode reads the kept cells over PCIe from RAM, slower while VRAM has room).
+pub(crate) fn plan_kv(
+    s: &str,
+    m: &rustico_gguf::GgufModel,
+    d: &rustico_model::qwen4exp::Dims,
+    o: &mut PlanOptions,
+) -> Result<rustico_moe::Plan> {
+    let ram = match s.to_ascii_lowercase().as_str() {
+        "vram" => Some(false),
+        "ram" => Some(true),
+        "auto" => None,
+        _ => anyhow::bail!("--kv-offload {s:?}: expected auto, vram or ram"),
+    };
+    o.kv_ram = ram.unwrap_or(false);
+    match rustico_moe::plan(m.tensors(), d, o) {
+        Err(rustico_moe::PlanError::BudgetTooSmall { .. }) if ram.is_none() => {
+            o.kv_ram = true;
+            Ok(rustico_moe::plan(m.tensors(), d, o)?)
+        }
+        r => Ok(r?),
+    }
+}
+
 /// Prints the memory placement plan (APP.md §5.1) for `path` (all splits).
 pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     let m = GgufModel::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -369,7 +394,7 @@ pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     o.max_batch = a.batch;
     o.n_seq = a.seqs;
     o.mtp = a.mtp;
-    let p = rustico_moe::plan(m.tensors(), &dims, &o)?;
+    let p = plan_kv(&a.kv_offload, &m, &dims, &mut o)?;
     print!("{}", p.to_markdown());
     Ok(())
 }

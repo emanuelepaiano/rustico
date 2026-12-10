@@ -124,12 +124,13 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 ## M5 — Engine, API e contesti lunghi
 - [ ] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
 - [ ] Paged KV cache con blocchi allineati all'indexer (4 token), allocazione on-demand, statistiche
-- [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V) — f16 e q8_0 fatti in M4 (backend CUDA); manca q4_0
+- [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V) — f16 e q8_0 fatti in M4 (backend CUDA, anche in RAM); manca q4_0
 - [ ] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata
 - [ ] Gated DeltaNet chunked per il prefill (forma a blocchi WY / come ggml-cuda), al posto della ricorrenza token per token (D-022)
 - [ ] Stati DeltaNet gestiti per sessione
-- [ ] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, blocchi KV in RAM pinned, upload dei soli blocchi selezionati + cache dei blocchi recenti (`--kv-offload ram`)
-- [ ] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k
+- [x] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, K/V in RAM pinned mappata, lettura zero-copy delle celle scelte in decode, finestra in VRAM per il prefill; `--kv-offload auto|vram|ram` (`docs/bench/2026-12-10-kv-ram.md`)
+- [ ] (Opzionale) Cache in VRAM dei blocchi K/V scelti di recente per il decode con KV in RAM (oggi ~4 ms/token di letture PCIe)
+- [x] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k — 128k 32.4 tok/s (in VRAM 34.9), 256k 31.2 tok/s, ≤ 5.8 GB di VRAM
 - [ ] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props`
 - [ ] Sampling completo + penalità + stop sequences + logit bias
 - [ ] Test di stress: 64k token su 6 GB senza OOM con cache esperti ≥ 2.5 GB; needle-in-a-haystack a 16k/32k/64k
