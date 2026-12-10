@@ -66,6 +66,10 @@ pub struct CudaOptions {
     /// kept cells over PCIe, prefill copies a layer's rows to VRAM first. Only the indexer's
     /// pooled keys stay in VRAM, so the context is bounded by RAM.
     pub kv_host: bool,
+    /// With the K/V rows in RAM: VRAM slots per attention layer of the decode block cache (a
+    /// block is `kpool` K and V rows; the kept cells of a decode step read their blocks there,
+    /// copied from RAM only when missing). 0: off, the cells are read over PCIe.
+    pub kv_cache_blocks: usize,
 }
 
 impl CudaOptions {
@@ -87,6 +91,7 @@ impl CudaOptions {
             engram_cache: 256 << 20,
             prefetch_experts: 0,
             kv_host: false,
+            kv_cache_blocks: 0,
         }
     }
 }

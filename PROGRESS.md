@@ -38,6 +38,27 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-10 — M5: cache in VRAM dei blocchi K/V per il decode con KV in RAM
+- Fatto:
+  - Kernel `kvc_plan` / `kvc_copy` (`blocks.cu`): cache per layer di N slot da `kpool` righe K+V,
+    gestita interamente sulla GPU (hit, ricopia dei blocchi con righe nuove, slot ad anello
+    tipo CLOCK, celle rimappate); l'attenzione legge dalla cache.
+  - `CudaOptions::kv_cache_blocks`, `CudaBackend::kv_block_stats`; planner
+    `PlanOptions::kv_cache_blocks` (riga "cache blocchi K/V del decode"); CLI
+    `--kv-cache-blocks` (default 4096, attiva solo con la KV in RAM) e statistica a fine run.
+- File: `crates/rustico-cuda/{kernels/blocks.cu,src/backend.rs,src/experts.rs}`,
+  `crates/rustico-moe/src/plan.rs`, `crates/rustico-cli/src/gpu.rs`,
+  `crates/rustico-cuda/tests/{backend_ops.rs,golden_full.rs}`, `docs/bench/2026-12-10-kv-ram.md`.
+- Test/bench:
+  - `kv_block_cache_matches_vram`: uscite identiche bit per bit alla KV in VRAM (evizioni,
+    fallback, blocchi incompleti); `golden_full` RAM top-1 93.5%, KL 2.22e-2; `golden_gpu` ok;
+    `scripts/check.sh` ok (126 test).
+  - tg128: 128k 32.37 → 33.98 (4096 slot, 71% dei blocchi dalla VRAM), 33.82 con 2048;
+    256k 29.69 → 31.17 (66.8%).
+- Problemi: a 128k la KV in VRAM resta più veloce (34.86); la cache costa ~200 MiB (5 slot
+  esperti per layer).
+- Prossimo passo: scheduler di M5.
+
 ### 2026-12-10 — M5: K/V in RAM pinned (`--kv-offload`), 128k e 256k in 6 GB
 - Fatto:
   - `Device::alloc_mapped` / `MappedHost`: memoria page-locked mappata nello spazio device, copie

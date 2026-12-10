@@ -129,7 +129,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [ ] Gated DeltaNet chunked per il prefill (forma a blocchi WY / come ggml-cuda), al posto della ricorrenza token per token (D-022)
 - [ ] Stati DeltaNet gestiti per sessione
 - [x] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, K/V in RAM pinned mappata, lettura zero-copy delle celle scelte in decode, finestra in VRAM per il prefill; `--kv-offload auto|vram|ram` (`docs/bench/2026-12-10-kv-ram.md`)
-- [ ] (Opzionale) Cache in VRAM dei blocchi K/V scelti di recente per il decode con KV in RAM (oggi ~4 ms/token di letture PCIe)
+- [x] (Opzionale) Cache in VRAM dei blocchi K/V scelti di recente per il decode con KV in RAM (`--kv-cache-blocks`, default 4096): 128k 32.4 → 34.0 tok/s, 256k 29.7 → 31.2
 - [x] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k — 128k 32.4 tok/s (in VRAM 34.9), 256k 31.2 tok/s, ≤ 5.8 GB di VRAM
 - [ ] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props`
 - [ ] Sampling completo + penalità + stop sequences + logit bias

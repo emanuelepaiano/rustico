@@ -54,6 +54,8 @@ pub struct CudaBackend {
     /// With the K/V rows in RAM: the VRAM copy of one layer's K and V rows for a prefill batch,
     /// kept across layers and batches (allocated once for the context: no fragmentation).
     kv_window: Mutex<Option<(DeviceBuf, DeviceBuf)>>,
+    /// Counters of the decode K/V block caches (u64: blocks served from the caches, copied).
+    kv_block_stats: Mutex<Option<DeviceBuf>>,
 }
 
 /// Where the MoE time goes (seconds, summed over the calls).
@@ -158,9 +160,28 @@ enum KvRows {
     Host(MappedHost),
 }
 
+/// A layer's decode cache of K/V blocks in VRAM (rows in RAM; `kvc_plan` keeps it on the GPU).
+struct KvBlockCache {
+    k: DeviceBuf,
+    v: DeviceBuf,
+    /// Per block of the context (`nblocks`): slot + 1, step last listed.
+    slot_of: DeviceBuf,
+    seen: DeviceBuf,
+    /// Per slot: block + 1, rows copied, step last used.
+    block_of: DeviceBuf,
+    filled: DeviceBuf,
+    last_use: DeviceBuf,
+    /// Step, ring hand.
+    ctrl: DeviceBuf,
+    nblocks: usize,
+    nslots: usize,
+}
+
 pub struct AttentionState {
     k: KvRows,
     v: KvRows,
+    /// With the rows in RAM: the decode block cache, made at the first decode step.
+    kvc: Option<KvBlockCache>,
     /// Raw indexer keys of the current incomplete block (`kpool` rows).
     idx_raw: DeviceBuf,
     /// One pooled key per complete block.
@@ -280,6 +301,7 @@ impl CudaBackend {
             prof: Default::default(),
             engram_stats: Mutex::new(None),
             kv_window: Mutex::new(None),
+            kv_block_stats: Mutex::new(None),
         })
     }
 
@@ -415,6 +437,15 @@ impl CudaBackend {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Blocks served from the decode K/V block caches and blocks copied from RAM (rows in RAM).
+    pub fn kv_block_stats(&self) -> Result<Option<(u64, u64)>> {
+        let g = lock(&self.kv_block_stats);
+        let Some(b) = g.as_ref() else { return Ok(None) };
+        let mut v = [0u64; 2];
+        b.download(&mut v, &self.stream)?;
+        Ok(Some((v[0], v[1])))
     }
 
     pub fn pool_stats(&self) -> PoolStats {
@@ -590,6 +621,7 @@ impl CudaBackend {
         st.k = grown_kv(&st.k, krb, cap, st.len)?;
         st.v = grown_kv(&st.v, vrb, cap, st.len)?;
         st.pooled = grown(&st.pooled, 4 * ihd, cap / d.kpool, blocks)?;
+        st.kvc = None; // sized for the old context (the rows it holds are still valid, few)
         st.cap = cap;
         Ok(())
     }
@@ -683,6 +715,117 @@ impl CudaBackend {
         hk.copy_to_device(0, pk, st.len * krb, s)?;
         hv.copy_to_device(0, pv, st.len * vrb, s)?;
         Ok((pk, pv))
+    }
+
+    /// With the K/V rows in RAM and the block cache on: brings the blocks of the `n` tokens'
+    /// kept cells into the layer's cache (`kvc_plan`, `kvc_copy`: no host synchronization) and
+    /// returns its K and V addresses and the cells remapped to its rows. `None` when the cache
+    /// is off or too small for the step (the cells are then read from RAM).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_block_cache(
+        &self,
+        st: &mut AttentionState,
+        kp: usize,
+        cells: &DeviceBuf,
+        counts: &DeviceBuf,
+        stride: usize,
+        n: usize,
+        krb: usize,
+        vrb: usize,
+    ) -> Result<Option<(u64, u64, DeviceBuf)>> {
+        const THREADS: usize = 1024;
+        let (KvRows::Host(hk), KvRows::Host(hv)) = (&st.k, &st.v) else {
+            return Ok(None);
+        };
+        let nblocks = st.cap / kp;
+        let nslots = self.opts.kv_cache_blocks.min(nblocks);
+        // Blocks a step may list: the token's own lists, each n_top blocks plus the
+        // incomplete one (stride = n_top · kp + kp − 1 cells).
+        let max_need = (n * (stride.div_ceil(kp) + 1)).min(nblocks);
+        if nslots < max_need.max(THREADS) {
+            return Ok(None);
+        }
+        let s = &self.stream;
+        if st.kvc.is_none() {
+            let z = |n: usize| self.pool.alloc_zeros::<u32>(n, s);
+            st.kvc = Some(KvBlockCache {
+                k: self.pool.alloc(nslots * kp * krb, s)?,
+                v: self.pool.alloc(nslots * kp * vrb, s)?,
+                slot_of: z(nblocks)?,
+                seen: z(nblocks)?,
+                block_of: z(nslots)?,
+                filled: z(nslots)?,
+                last_use: z(nslots)?,
+                ctrl: z(2)?,
+                nblocks,
+                nslots,
+            });
+        }
+        let c = st.kvc.as_mut().expect("made above");
+        debug_assert!(c.nblocks == nblocks && c.nslots == nslots);
+        let stats = {
+            let mut g = lock(&self.kv_block_stats);
+            if g.is_none() {
+                *g = Some(self.pool.alloc_zeros::<u64>(2, s)?);
+            }
+            g.as_ref().expect("made above").dptr(s)
+        };
+        let mut remap = self.pool.alloc(n * stride * 4, s)?;
+        let mut need = self.pool.alloc(2 * max_need * 4, s)?;
+        let mut copies = self.pool.alloc(2 * max_need * 4, s)?;
+        let mut ncopy = self.pool.alloc(4, s)?;
+        let (nu, su, kpu, pe, nsu, mnu) = (
+            u32_of(n)?,
+            u32_of(stride)?,
+            u32_of(kp)?,
+            u32_of(st.len)?,
+            u32_of(nslots)?,
+            u32_of(max_need)?,
+        );
+        {
+            let f = self.f("kvc_plan")?;
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(remap.raw_mut())
+                .arg(copies.raw_mut())
+                .arg(ncopy.raw_mut());
+            b.arg(c.slot_of.raw_mut())
+                .arg(c.block_of.raw_mut())
+                .arg(c.filled.raw_mut())
+                .arg(c.last_use.raw_mut())
+                .arg(c.seen.raw_mut())
+                .arg(c.ctrl.raw_mut());
+            b.arg(&stats)
+                .arg(need.raw_mut())
+                .arg(cells.raw())
+                .arg(counts.raw());
+            b.arg(&nu).arg(&su).arg(&kpu).arg(&pe).arg(&nsu).arg(&mnu);
+            // SAFETY: matches `kvc_plan(int*, uint*, uint*, uint*×6, u64*, uint*, const int*,
+            // const uint*, uint×6)`; remap and cells hold n × stride i32, counts n u32 (each ≤
+            // stride), copies and need 2 · max_need u32, slot_of and seen nblocks, block_of,
+            // filled, last_use nslots, ctrl 2 u32, stats 2 u64 (alive: owned by the backend);
+            // every cell is < len ≤ nblocks · kp; a step lists at most max_need ≤ nslots blocks
+            // and nslots ≥ the 1024 threads (checked above), as the kernel requires.
+            unsafe { b.launch(grid2(1, 1, THREADS as u32, 0)) }?;
+        }
+        let (ck, cv) = (c.k.dptr(s), c.v.dptr(s));
+        let (hkp, hvp) = (hk.dptr(), hv.dptr());
+        let (krb64, vrb64) = (krb as u64, vrb as u64);
+        {
+            let f = self.f("kvc_copy")?;
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(&ck).arg(&cv).arg(&hkp).arg(&hvp);
+            b.arg(copies.raw())
+                .arg(ncopy.raw())
+                .arg(&kpu)
+                .arg(&krb64)
+                .arg(&vrb64);
+            // SAFETY: matches `kvc_copy(u8*, u8*, const u8*, const u8*, const uint*, const uint*,
+            // uint, u64, u64)`; block i < ncopy ≤ max_need copies block copies[2i] < nblocks of
+            // the mapped rows (cap = nblocks · kp rows of krb / vrb bytes, alive in `st`) to slot
+            // copies[2i + 1] < nslots of the cache (nslots · kp rows).
+            unsafe { b.launch(grid2(max_need, 1, 128, 0)) }?;
+        }
+        Ok(Some((ck, cv, remap)))
     }
 
     /// [`Self::kv_store`] into VRAM rows.
@@ -986,6 +1129,7 @@ impl Backend for CudaBackend {
                 .pool
                 .alloc_zeros::<f32>(d.kpool * d.idx_head_dim, &self.stream)?,
             pooled: z()?,
+            kvc: None,
             cap: 0,
             len: 0,
         })
@@ -1416,6 +1560,17 @@ impl Backend for CudaBackend {
         let krb = kv_row_bytes(self.opts.cache_k, kvd)? as u64;
         let vrb = kv_row_bytes(self.opts.cache_v, kvd)? as u64;
         let (kptr, vptr) = self.kv_pointers(st, krb as usize, vrb as usize, n)?;
+        // Decode with the rows in RAM: the kept cells read from the block cache, remapped.
+        let (kptr, vptr, selection) = match selection {
+            Some((cells, counts, cs)) if n < KV_WINDOW_MIN_BATCH => {
+                let (kb, vb) = (krb as usize, vrb as usize);
+                match self.kv_block_cache(st, kp, &cells, &counts, cs, n, kb, vb)? {
+                    Some((k, v, remap)) => (k, v, Some((remap, counts, cs))),
+                    None => (kptr, vptr, Some((cells, counts, cs))),
+                }
+            }
+            sel => (kptr, vptr, sel),
+        };
         let (cells_arg, counts_arg, stride) = match &selection {
             Some((cells, counts, cs)) => (Some(cells), Some(counts), u32_of(*cs)?),
             None => (None, None, 0),
@@ -1466,7 +1621,8 @@ impl Backend for CudaBackend {
                 // nsplit × (hd + 2) f32, the views tokens t0 .. t0 + m of q (nh·hd each), of
                 // the cells (stride each) and counts; kptr / vptr address len rows of krb / vrb
                 // bytes (VRAM caches, the backend's window, or mapped pinned RAM, all alive
-                // until the launch completes: `st` and `self` outlive it) and every cell is < len;
+                // until the launch completes: `st` and `self` outlive it) and every cell is < len
+                // (or kptr / vptr are a layer's block cache and the cells remapped to its rows);
                 // a token has at most max_cells ≤ nsplit ·
                 // ATTEND_SPLIT cells; hd ≤ 256 and a multiple of 32, nh / nkv ≤ 8 (the kernel's
                 // arrays).

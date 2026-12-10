@@ -792,3 +792,131 @@ extern "C" __global__ void engram_conv(float *res, float *hist, const float *nor
         for (unsigned int i = 0; i < hlen; ++i) hist[c * hlen + i] = hc[i];
     }
 }
+
+// ---- K/V block cache (decode with the K/V rows in RAM) -----------------------------------------
+// Per attention layer: nslots VRAM slots of kp rows (K and V). slot_of[b] = slot + 1 of block b
+// (0: not cached), block_of[s] = block + 1 (0: free), filled[s] = rows of its block copied,
+// last_use[s] = step of the last use, seen[b] = step in which block b was last listed.
+// ctrl: [0] step, [1] ring hand; stats (shared by the layers): [0] blocks served from the cache,
+// [1] blocks copied (u64).
+
+// One block of 1024 threads. Lists the blocks the n tokens' cells (qsa_select's lists) touch;
+// keeps the cached ones (copying them again when rows were added since: rows < pos_end exist);
+// gives the others the slots not used in this step, in ring order from the hand (evicting
+// their blocks); and writes the cells remapped to cache rows (slot·kp + p % kp). copies[2c],
+// [2c+1] = block, slot to copy from RAM; ncopy[0] their count. need holds 2 · max_need u32.
+// The host keeps nslots ≥ max(max_need, blockDim.x) and max_need ≥ the blocks listed.
+extern "C" __global__ void kvc_plan(int *remap, unsigned int *copies, unsigned int *ncopy,
+                                    unsigned int *slot_of, unsigned int *block_of,
+                                    unsigned int *filled, unsigned int *last_use,
+                                    unsigned int *seen, unsigned int *ctrl,
+                                    unsigned long long *stats, unsigned int *need,
+                                    const int *cells, const unsigned int *counts,
+                                    unsigned int n, unsigned int stride, unsigned int kp,
+                                    unsigned int pos_end, unsigned int nslots,
+                                    unsigned int max_need) {
+    __shared__ unsigned int s_step, s_nneed, s_nmiss, s_ncopy, s_hand, s_assigned, s_last;
+    __shared__ unsigned int ws[32];
+    unsigned int *miss = need + max_need;
+    const unsigned int tid = threadIdx.x, bd = blockDim.x;
+    if (tid == 0) {
+        s_step = ctrl[0] + 1;
+        ctrl[0] = s_step;
+        s_nneed = s_nmiss = s_ncopy = s_assigned = 0;
+        s_hand = ctrl[1];
+    }
+    __syncthreads();
+    const unsigned int step = s_step;
+    for (unsigned int i = tid; i < n * stride; i += bd) {
+        const unsigned int t = i / stride, j = i % stride;
+        if (j >= counts[t]) continue;
+        const unsigned int b = (unsigned int)cells[i] / kp;
+        if (atomicExch(&seen[b], step) != step) need[atomicAdd(&s_nneed, 1)] = b;
+    }
+    __syncthreads();
+    const unsigned int nneed = s_nneed;
+    for (unsigned int k = tid; k < nneed; k += bd) {
+        const unsigned int b = need[k], s1 = slot_of[b];
+        if (s1) {
+            const unsigned int rows = min(kp, pos_end - b * kp);
+            last_use[s1 - 1] = step;
+            if (filled[s1 - 1] < rows) {
+                filled[s1 - 1] = rows;
+                const unsigned int c = atomicAdd(&s_ncopy, 1);
+                copies[2 * c] = b;
+                copies[2 * c + 1] = s1 - 1;
+            }
+        } else {
+            miss[atomicAdd(&s_nmiss, 1)] = b;
+        }
+    }
+    __syncthreads();
+    const unsigned int nmiss = s_nmiss;
+    while (s_assigned < nmiss) {
+        const unsigned int assigned = s_assigned, hand = s_hand;
+        const unsigned int s = (hand + tid) % nslots;
+        const unsigned int elig = last_use[s] != step ? 1u : 0u;
+        unsigned int total;
+        const unsigned int rank = block_scan(elig, ws, &total);
+        if (tid == 0) s_last = 0;
+        __syncthreads();
+        if (elig && assigned + rank < nmiss) {
+            const unsigned int b = miss[assigned + rank], old = block_of[s];
+            if (old) slot_of[old - 1] = 0;
+            slot_of[b] = s + 1;
+            block_of[s] = b + 1;
+            filled[s] = min(kp, pos_end - b * kp);
+            last_use[s] = step;
+            const unsigned int c = atomicAdd(&s_ncopy, 1);
+            copies[2 * c] = b;
+            copies[2 * c + 1] = s;
+            atomicMax(&s_last, tid + 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned int take = min(total, nmiss - assigned);
+            s_assigned = assigned + take;
+            s_hand = (hand + (s_assigned == nmiss ? s_last : bd)) % nslots;
+        }
+        __syncthreads();
+    }
+    for (unsigned int i = tid; i < n * stride; i += bd) {
+        const unsigned int t = i / stride, j = i % stride;
+        if (j >= counts[t]) continue;
+        const unsigned int p = (unsigned int)cells[i];
+        remap[i] = (int)((slot_of[p / kp] - 1) * kp + p % kp);
+    }
+    if (tid == 0) {
+        ctrl[1] = s_hand;
+        ncopy[0] = s_ncopy;
+        stats[0] += nneed - s_ncopy;
+        stats[1] += s_ncopy;
+    }
+}
+
+// Block c < ncopy[0] copies the kp K and V rows of block copies[2c] from RAM (mapped: read over
+// PCIe) to slot copies[2c + 1] of the cache; 16-byte words when the block sizes allow, else
+// 2-byte (row sizes are even).
+extern "C" __global__ void kvc_copy(kv_u8 *ck, kv_u8 *cv, const kv_u8 *hk, const kv_u8 *hv,
+                                    const unsigned int *copies, const unsigned int *ncopy,
+                                    unsigned int kp, unsigned long long krb,
+                                    unsigned long long vrb) {
+    const unsigned int c = blockIdx.x;
+    if (c >= ncopy[0]) return;
+    const unsigned long long b = copies[2 * c], s = copies[2 * c + 1];
+    const unsigned long long kb = kp * krb, vb = kp * vrb;
+    const kv_u8 *src[2] = {hk + b * kb, hv + b * vb};
+    kv_u8 *dst[2] = {ck + s * kb, cv + s * vb};
+    const unsigned long long len[2] = {kb, vb};
+    for (int m = 0; m < 2; ++m) {
+        if (len[m] % 16 == 0) {
+            const uint4 *a = (const uint4 *)src[m];
+            uint4 *d = (uint4 *)dst[m];
+            for (unsigned long long i = threadIdx.x; i < len[m] / 16; i += blockDim.x) d[i] = a[i];
+        } else {
+            const unsigned short *a = (const unsigned short *)src[m];
+            unsigned short *d = (unsigned short *)dst[m];
+            for (unsigned long long i = threadIdx.x; i < len[m] / 2; i += blockDim.x) d[i] = a[i];
+        }
+    }
+}

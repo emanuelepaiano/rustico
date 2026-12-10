@@ -154,6 +154,7 @@ fn full_model_on_gpu_matches_llama_cpp() {
     o.cpu_threads = 7;
     (o.cache_k, o.cache_v, o.max_ctx) = (kv, kv, po.ctx);
     o.kv_host = po.kv_ram;
+    o.kv_cache_blocks = if po.kv_ram { po.kv_cache_blocks } else { 0 };
     o.exact_matvec = std::env::var("RUSTICO_EXACT_MATVEC").is_ok_and(|v| v == "1");
     let model = Model::load(CudaBackend::with_options(0, o).unwrap(), &m, &cfg).unwrap();
     let peak = model.backend().pool_stats();

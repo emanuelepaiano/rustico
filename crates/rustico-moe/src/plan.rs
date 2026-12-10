@@ -63,6 +63,9 @@ pub struct PlanOptions {
     /// K/V rows in pinned RAM (`--kv-offload ram`): only the indexer keys and one layer's rows
     /// (the prefill window) stay in VRAM.
     pub kv_ram: bool,
+    /// With `kv_ram`: VRAM slots per attention layer of the decode block cache
+    /// (`CudaOptions::kv_cache_blocks`; a slot holds `kpool` K and V rows; 0: off).
+    pub kv_cache_blocks: usize,
     /// Load the MTP block (speculative decoding).
     pub mtp: bool,
     /// Upper bound of the expert cache (`--expert-cache`); `None` = everything left.
@@ -87,6 +90,7 @@ impl PlanOptions {
             cache_k: GgmlType::F32,
             cache_v: GgmlType::F32,
             kv_ram: false,
+            kv_cache_blocks: 4096,
             mtp: false,
             expert_cache: None,
             reserve: 650 * MIB,
@@ -143,6 +147,8 @@ pub struct Dynamic {
     pub kv: u64,
     /// With the K/V rows in RAM: one layer's rows copied to VRAM for a prefill batch.
     pub kv_window: u64,
+    /// With the K/V rows in RAM: the decode block caches of the attention layers.
+    pub kv_block_cache: u64,
     /// DeltaNet and Engram states.
     pub states: u64,
     /// Graph activations (`Model::workspace`), logits included.
@@ -164,6 +170,7 @@ impl Dynamic {
     pub fn total(&self) -> u64 {
         self.kv
             + self.kv_window
+            + self.kv_block_cache
             + self.states
             + self.workspace
             + self.op_scratch
@@ -502,7 +509,7 @@ pub fn plan<'a>(
 
     // KV cache and indexer keys (as the CUDA backend stores them: K and V per position, one
     // pooled key per block, the raw keys of the incomplete block).
-    let (mut kv, mut kv_window, mut kv_host) = (0u64, 0u64, 0u64);
+    let (mut kv, mut kv_window, mut kv_host, mut kv_block_cache) = (0u64, 0u64, 0u64, 0u64);
     for l in layers {
         if let LayerKind::SparseAttention { compress_ratio } = *l {
             let a = QsaDims {
@@ -516,6 +523,18 @@ pub fn plan<'a>(
             if o.kv_ram {
                 kv_host += (k + v) as u64;
                 kv_window = kv_window.max(pool_bytes(k) + pool_bytes(v));
+                // As `CudaBackend::kv_block_cache`: slots (at most one per block of the
+                // context), their K and V rows and maps, made only when slots ≥ 1024.
+                let nb = o.ctx.div_ceil(a.kpool);
+                let slots = o.kv_cache_blocks.min(nb);
+                if slots >= 1024 {
+                    let rows = |t| row_bytes(t, a.kv_dim()).map(|r| r as usize * slots * a.kpool);
+                    kv_block_cache += pool_bytes(rows(o.cache_k)?)
+                        + pool_bytes(rows(o.cache_v)?)
+                        + 2 * pool_bytes(4 * nb)
+                        + 3 * pool_bytes(4 * slots)
+                        + pool_bytes(8);
+                }
             } else {
                 kv += pool_bytes(k) + pool_bytes(v);
             }
@@ -523,6 +542,7 @@ pub fn plan<'a>(
     }
     kv *= o.n_seq as u64;
     kv_host *= o.n_seq as u64;
+    kv_block_cache *= o.n_seq as u64;
     let dl = &d.delta;
     let delta_state = buffers(&[
         dl.n_v_heads * dl.head_dim * dl.head_dim,
@@ -553,13 +573,14 @@ pub fn plan<'a>(
     let dynamic = Dynamic {
         kv,
         kv_window,
+        kv_block_cache,
         states,
         workspace,
         op_scratch,
         gemm_tile: GEMM_TILE,
         expert_stream,
         pool_slack: {
-            let s = (kv + kv_window + states + workspace + op_scratch) / 10;
+            let s = (kv + kv_window + kv_block_cache + states + workspace + op_scratch) / 10;
             if o.kv_ram {
                 s.max(POOL_SLACK_MIN_KV_RAM)
             } else {
@@ -593,6 +614,13 @@ pub fn plan<'a>(
         (
             "finestra K/V di un layer (prefill)".to_string(),
             dynamic.kv_window,
+        ),
+        (
+            format!(
+                "cache blocchi K/V del decode ({} slot/layer)",
+                o.kv_cache_blocks
+            ),
+            dynamic.kv_block_cache,
         ),
         ("stati DeltaNet + Engram".to_string(), dynamic.states),
         (

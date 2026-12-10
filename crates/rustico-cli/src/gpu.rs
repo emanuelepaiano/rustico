@@ -46,6 +46,10 @@ pub struct GpuArgs {
     /// selected cells over PCIe, the context is bounded by RAM); auto: vram while they fit.
     #[arg(long, default_value = "auto")]
     pub kv_offload: String,
+    /// With the K/V rows in RAM: VRAM slots per attention layer of the decode block cache
+    /// (4 K and V rows each; ≥ 1024 to be used; 0: off, decode reads every kept cell from RAM).
+    #[arg(long, default_value_t = 4096)]
+    pub kv_cache_blocks: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -77,6 +81,7 @@ mod imp {
         po.engram_cache = parse_size(&a.engram_cache)?;
         po.cache_k = crate::inspect::cache_type(&a.cache_type_k)?;
         po.cache_v = crate::inspect::cache_type(&a.cache_type_v)?;
+        po.kv_cache_blocks = a.kv_cache_blocks;
         let plan = crate::inspect::plan_kv(&a.kv_offload, m, &d, &mut po)?;
         let slots = plan.slots_per_layer();
         let layers = sample_layers(m, cfg)?;
@@ -104,6 +109,7 @@ mod imp {
         o.engram_cache = po.engram_cache as usize;
         o.prefetch_experts = a.prefetch_experts;
         o.kv_host = po.kv_ram;
+        o.kv_cache_blocks = if po.kv_ram { a.kv_cache_blocks } else { 0 };
         let model = Model::load(CudaBackend::with_options(0, o)?, m, cfg)?;
         let warm = match &a.expert_stats {
             Some(p) if p.exists() => model.backend().warm_up_experts(p, model.moe_layers())?,
@@ -132,6 +138,13 @@ mod imp {
                 st.misses,
                 st.uploads,
                 st.upload_bytes as f64 / (1 << 20) as f64
+            );
+        }
+        if let Some((served, copied)) = model.backend().kv_block_stats()? {
+            eprintln!(
+                "K/V block cache: {:.1}% of the decode blocks served from VRAM ({served} served, \
+                 {copied} copied from RAM)",
+                100.0 * served as f64 / (served + copied).max(1) as f64
             );
         }
         if let Some(e) = model.backend().engram_stats() {

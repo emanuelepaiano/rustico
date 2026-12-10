@@ -690,15 +690,16 @@ fn bench_sparse_attention_decode() {
     if Device::count() == 0 {
         return;
     }
-    for kv_host in [false, true] {
-        bench_sparse_attention_with(kv_host);
+    for (kv_host, slots) in [(false, 0), (true, 0), (true, 2048), (true, 4096)] {
+        bench_sparse_attention_with(kv_host, slots);
     }
 }
 
-fn bench_sparse_attention_with(kv_host: bool) {
+fn bench_sparse_attention_with(kv_host: bool, slots: usize) {
     let mut o = CudaOptions::new(3 << 30);
     (o.cache_k, o.cache_v, o.max_ctx) = (GgmlType::Q8_0, GgmlType::Q8_0, 16384 + 512);
     o.kv_host = kv_host;
+    o.kv_cache_blocks = slots;
     let g = CudaBackend::with_options(0, o).unwrap();
     let d = QsaDims {
         n_head: 16,
@@ -751,23 +752,123 @@ fn bench_sparse_attention_with(kv_host: bool) {
     }
     g.download(&y, &mut vec![0f32; 512 * ne]).unwrap();
     let t_fill = t_fill.elapsed();
-    let (_, x1) = both(&g, &vals(ne, 12, 1.0));
+    // Decode inputs in turn: the kept blocks change from step to step.
+    let x1: Vec<_> = (0..16)
+        .map(|i| both(&g, &vals(ne, 12 + i, 1.0)).1)
+        .collect();
     let mut y1 = g.alloc(ne).unwrap();
     let mut out = vec![0f32; ne];
     g.download(&y, &mut vec![0f32; 512 * ne]).unwrap();
     let reps = 200;
     let t = std::time::Instant::now();
-    for _ in 0..reps {
-        g.sparse_attention(&d, &w, &x1, &mut st, &mut y1, 1)
+    for r in 0..reps {
+        g.sparse_attention(&d, &w, &x1[r % 16], &mut st, &mut y1, 1)
             .unwrap();
     }
     g.download(&y1, &mut out).unwrap();
     let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
     let fill = t_fill.as_secs_f64() * 1e3 / 32.0;
+    let hit = g.kv_block_stats().unwrap().map_or(String::new(), |(h, c)| {
+        format!(
+            ", block cache {slots} slots: {:.1}% served",
+            100.0 * h as f64 / (h + c) as f64
+        )
+    });
     eprintln!(
         "sparse attention (KV in {}) at {} cached: decode {us:.0} µs/call, 512-token batch \
-         {fill:.1} ms",
+         {fill:.1} ms{hit}",
         if kv_host { "RAM" } else { "VRAM" },
         st.len()
     );
+}
+
+/// The decode block cache (rows in RAM) gives the same outputs, bit for bit, as the rows in
+/// VRAM: same kernels and rows, only the cells' addresses differ. 1100 slots for ~1300 blocks:
+/// blocks are evicted, steps of 3 tokens (up to 1545 blocks) fall back to reading RAM, and the
+/// incomplete block is copied again as decode and a 20-token batch fill it.
+#[test]
+fn kv_block_cache_matches_vram() {
+    if Device::count() == 0 {
+        return;
+    }
+    let d = QsaDims {
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 64,
+        eps: 1e-6,
+        rope: Rope {
+            n_dims: 32,
+            freq_base: 10000.0,
+            sections: [6, 5, 5, 0],
+            interleaved: true,
+        },
+        idx_n_head: 2,
+        idx_head_dim: 64,
+        kpool: 4,
+        top_k: 2048,
+    };
+    let ne = 128;
+    let (qd, kvd, ihd) = (d.q_dim(), d.kv_dim(), d.idx_head_dim);
+    let q = bytes(ne * 2 * qd, 1, 0.05);
+    let k = bytes(ne * kvd, 2, 0.05);
+    let vv = bytes(ne * kvd, 3, 0.05);
+    let qn = bytes(d.head_dim, 4, 1.0);
+    let kn = bytes(d.head_dim, 5, 1.0);
+    let ow = bytes(qd * ne, 6, 0.05);
+    let iq = bytes(ne * d.idx_n_head * ihd, 7, 0.1);
+    let ik = bytes(ne * ihd, 8, 0.1);
+    let iqn = bytes(ihd, 9, 1.0);
+    let ikn = bytes(ihd, 10, 1.0);
+    let v = QsaViews {
+        q: view("q", &q, [ne, 2 * qd, 1]),
+        k: view("k", &k, [ne, kvd, 1]),
+        v: view("v", &vv, [ne, kvd, 1]),
+        q_norm: view("qn", &qn, [d.head_dim, 1, 1]),
+        k_norm: view("kn", &kn, [d.head_dim, 1, 1]),
+        o: view("o", &ow, [qd, ne, 1]),
+        idx_q: view("iq", &iq, [ne, d.idx_n_head * ihd, 1]),
+        idx_k: view("ik", &ik, [ne, ihd, 1]),
+        idx_q_norm: view("iqn", &iqn, [ihd, 1, 1]),
+        idx_k_norm: view("ikn", &ikn, [ihd, 1, 1]),
+    };
+    let make = |host: bool| {
+        let mut o = CudaOptions::new(1 << 30);
+        (o.cache_k, o.cache_v, o.max_ctx) = (GgmlType::Q8_0, GgmlType::Q8_0, 6000);
+        o.kv_host = host;
+        o.kv_cache_blocks = if host { 1100 } else { 0 };
+        CudaBackend::with_options(0, o).unwrap()
+    };
+    let (gv, gr) = (make(false), make(true));
+    let (wv, wr) = (
+        gv.prepare_attention(&d, &v).unwrap(),
+        gr.prepare_attention(&d, &v).unwrap(),
+    );
+    let (mut sv, mut sr) = (
+        gv.new_attention_state(&d).unwrap(),
+        gr.new_attention_state(&d).unwrap(),
+    );
+    let mut steps = vec![512usize; 10];
+    steps.extend([1, 1, 2, 1, 3, 1, 1, 20, 1, 2, 1, 1, 1, 3, 2, 1]);
+    steps.extend(std::iter::repeat_n(1, 30));
+    for (i, n) in steps.into_iter().enumerate() {
+        let x = vals(n * ne, 100 + i as u32, 1.0);
+        let (xv, xr) = (both(&gv, &x).1, both(&gr, &x).1);
+        let mut yv = gv.alloc(n * ne).unwrap();
+        let mut yr = gr.alloc(n * ne).unwrap();
+        gv.sparse_attention(&d, &wv, &xv, &mut sv, &mut yv, n)
+            .unwrap();
+        gr.sparse_attention(&d, &wr, &xr, &mut sr, &mut yr, n)
+            .unwrap();
+        let (mut ov, mut or) = (vec![0f32; n * ne], vec![0f32; n * ne]);
+        gv.download(&yv, &mut ov).unwrap();
+        gr.download(&yr, &mut or).unwrap();
+        assert!(
+            ov == or,
+            "step {i} ({n} tokens at {}): block cache output differs",
+            sr.len()
+        );
+    }
+    let (hits, copies) = gr.kv_block_stats().unwrap().expect("cache used");
+    eprintln!("block cache: {hits} blocks served, {copies} copied");
+    assert!(hits > 0 && copies > 0);
 }
