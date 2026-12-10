@@ -227,8 +227,8 @@ mod imp {
         let bw = rustico_cuda::hwbench::transfer_bandwidth(0, 64 << 20, 3)?.h2d_pinned * 1e9;
         let bytes = (l0.gate.expert_bytes() + l0.up.expert_bytes() + l0.down.expert_bytes()) as f64;
         let n_expert = l0.up.data.len() / l0.up.expert_bytes();
-        Ok(rustico_moe::prefill_gpu_threshold(
-            n_expert, n_used, bytes, t_pair, bw, 512,
-        ))
+        // Decode (one token) always goes through the expert cache and the CPU: streaming
+        // every expert of every token would bypass the cache.
+        Ok(rustico_moe::prefill_gpu_threshold(n_expert, n_used, bytes, t_pair, bw, 512).max(2))
     }
 }

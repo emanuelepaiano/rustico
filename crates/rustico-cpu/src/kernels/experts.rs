@@ -323,7 +323,9 @@ fn lock_range(b: &[u8]) -> std::io::Result<()> {
 }
 
 /// Seconds per decode step of `layers` (`n_used` random experts each, one token) with `threads`
-/// pinned workers, best of `reps` steps after one warm-up step.
+/// pinned workers, best of `reps` steps after one warm-up step. Every step routes to the same
+/// experts, so the warm-up faults their pages in: a cold page cache (right after boot) would
+/// otherwise time the disk instead of the kernels and push decode onto the upload path.
 pub fn time_decode(layers: &[ExpertLayer<'_>], n_used: usize, threads: usize, reps: usize) -> f64 {
     let cores = crate::threads::physical_cores();
     let pin = (threads <= cores.len()).then_some(&cores[..]);
@@ -333,9 +335,9 @@ pub fn time_decode(layers: &[ExpertLayer<'_>], n_used: usize, threads: usize, re
         .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
         .collect();
     let mut out = vec![0f32; n_used * ne];
-    let mut seed = 0x9e37_79b9u64;
     let mut best = f64::INFINITY;
     for rep in 0..=reps {
+        let mut seed = 0x9e37_79b9u64;
         let t0 = std::time::Instant::now();
         for l in layers {
             let n_expert = l.up.data.len() / l.up.expert_bytes();
