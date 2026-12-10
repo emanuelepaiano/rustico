@@ -134,14 +134,14 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V) — f16 e q8_0 fatti in M4 (backend CUDA, anche in RAM); manca q4_0
 - [ ] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata
 - [ ] Gated DeltaNet chunked per il prefill (forma a blocchi WY / come ggml-cuda), al posto della ricorrenza token per token (D-022)
-- [ ] Stati DeltaNet gestiti per sessione
+- [x] Stati DeltaNet gestiti per sessione: checkpoint di sequenza in host (stati DeltaNet ed Engram, chiavi indexer del blocco incompleto, lunghezza KV) e ritorno esatto (`Model::checkpoint/rewind`, test bit per bit su CPU e CUDA); lo scheduler salva un checkpoint a fine prompt e ci torna per rigenerare o ramificare (`--no-prompt-checkpoints`)
 - [x] (Opzionale) KV a livelli: chiavi indexer sempre in VRAM, K/V in RAM pinned mappata, lettura zero-copy delle celle scelte in decode, finestra in VRAM per il prefill; `--kv-offload auto|vram|ram` (`docs/bench/2026-12-10-kv-ram.md`)
 - [x] (Opzionale) Cache in VRAM dei blocchi K/V scelti di recente per il decode con KV in RAM (`--kv-cache-blocks`, default 4096): 128k 32.4 → 34.0 tok/s, 256k 29.7 → 31.2
 - [x] (Opzionale) KV in RAM per contesti > 64k: test di capacità a 128k/256k — 128k 32.4 tok/s (in VRAM 34.9), 256k 31.2 tok/s, ≤ 5.8 GB di VRAM
 - [x] Server axum: `/v1/chat/completions` (SSE), `/v1/completions`, `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/props` — `rustico serve`, `--api-key`; provato con curl (manca una prova con un client OpenAI ufficiale)
 - [x] Sampling completo + penalità + stop sequences + logit bias (formule e ordine di llama.cpp; golden del sampler ancora identico)
-- [ ] Test di stress: 64k token su 6 GB senza OOM con cache esperti ≥ 2.5 GB; needle-in-a-haystack a 16k/32k/64k
-- [ ] Bench decode/prefill a 4k/16k/32k/64k → `docs/bench/`
+- [x] Test di stress: 64k token su 6 GB senza OOM (picco 5.38 GB) — con la cache esperti del piano, 2.12 GB: 2.5 GB non entrano (D-032); needle-in-a-haystack a 16k/32k/64k: 9/9 (`scripts/needle.py`, `docs/bench/2026-12-10-long-context.md`)
+- [x] Bench decode/prefill a 4k/16k/32k/64k → `docs/bench/2026-12-10-long-context.md`: tg 34.3/38.0/37.8/37.5, pp 228/213/206/182 tok/s
 
 **Uscita:** 64k di contesto stabile in VRAM sulla macchina di riferimento, decode @ 64k ≥ 35 tok/s; API compatibile con client OpenAI.
 

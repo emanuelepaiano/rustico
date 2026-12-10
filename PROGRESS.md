@@ -5,10 +5,10 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M5: batch multi-sequenza nel forward (scheduler b), poi test di stress 64k / needle |
+| Prossima voce | M5: Gated DeltaNet chunked per il prefill, poi paged KV / KV q4_0 / prefill sparso, batch multi-sequenza |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | `scripts/check.sh` ok (142 test); backend_ops 8 su GPU + 1 micro-benchmark ignorato; golden GPU ok; golden sampler ok |
-| Ultimo benchmark | `docs/bench/2026-12-10-kv-64k.md` (ventole al massimo, senza throttling): tg 44.01 @0, 42.90 @4k, **39.97 @64k** (llama.cpp 29.11); pp 191 @64k (llama.cpp 433); 5.7 GB di VRAM |
+| Test | `scripts/check.sh` ok (145 test); backend_ops 9 su GPU + 1 micro-benchmark ignorato; golden GPU ok (checkpoint incluso); golden sampler ok; needle 9/9 |
+| Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -18,7 +18,7 @@
 | M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
-| M5 Engine, API, long ctx | 🔄 KV in RAM e cache blocchi K/V fatti; scheduler (a), sampling completo e server OpenAI fatti; restano batch multi-sequenza, DeltaNet chunked, KV q4_0, stress/needle, bench |
+| M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k, API OpenAI provata con curl; D-032 da confermare); fatti scheduler (a), sampling, server, checkpoint degli stati, KV in RAM; restano DeltaNet chunked, paged KV, KV q4_0, prefill sparso, batch multi-sequenza, priorità |
 | M6 Cache RAM/disco | — |
 | M7 Speculative (n-gram, MTP) | — |
 | M8 Dashboard | — |
@@ -37,6 +37,45 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M5: needle e stress a 64k, bench 4k–64k, checkpoint degli stati per sessione
+- Fatto:
+  - `scripts/needle.py`: needle-in-a-haystack contro `rustico serve` (WikiText-2, passphrase a
+    profondità 10/50/90%, picco di VRAM da nvidia-smi).
+  - Checkpoint di sequenza: nel trait `Backend` `save/load_delta_net`, `mark/rewind_attention`
+    (`AttentionMark`: lunghezza + chiavi indexer grezze del blocco incompleto; la cache dei
+    blocchi K/V del decode viene scartata), `save/load_engram`; implementati su CPU e CUDA.
+    `Model::checkpoint` → `Checkpoint` in host, `Model::rewind`.
+  - Scheduler: `Forward::checkpoint/rewind`; con `prompt_checkpoints` ogni slot salva un
+    checkpoint (e i logit) a fine prompt; un prompt che comincia con quel prompt ci torna
+    (`Reuse::Rewind`), anche se poi è uguale (nessun forward prima del primo token).
+    `rustico serve --no-prompt-checkpoints`; statistiche `checkpoints`/`rewinds`.
+  - Calibrazione: stampa a inizio run di µs per coppia esperto-token, banda PCIe e MiB per
+    esperto (variano molto fra un avvio e l'altro: 88–183 µs).
+  - D-032 (proposta): il requisito "cache esperti ≥ 2.5 GB a 64k" non entra in 6 GB.
+- File: `crates/rustico-backend/src/{backend.rs,lib.rs}`, `crates/rustico-cpu/src/backend.rs`,
+  `crates/rustico-cuda/src/backend.rs`, `crates/rustico-model/src/qwen4exp/{graph.rs,mod.rs}`,
+  `crates/rustico-engine/src/{scheduler.rs,scheduler/tests.rs,model.rs}`,
+  `crates/rustico-cli/src/{serve.rs,run.rs,gpu.rs}`, `crates/rustico-server/src/tests.rs`,
+  `crates/rustico-cuda/tests/{backend_ops.rs,golden_gpu.rs}`, `scripts/needle.py`,
+  `docs/bench/2026-12-10-long-context.md`.
+- Test/bench:
+  - Needle 9/9 a 16k/32k/64k, nessun OOM, picco VRAM 5.38 GB; decode a 64k 31.9–35.1 tok/s
+    dopo prefill di testo vero, prefill ~150 tok/s (ventole in automatico).
+  - `rustico bench`: tg 34.30/38.00/37.82/37.53 tok/s e pp 227.8/213.2/206.3/181.8 a
+    4k/16k/32k/64k.
+  - `rewind_matches_fresh_sequence` (backend_ops: attenzione con selezione attiva e mark dentro un
+    blocco, DeltaNet, Engram; CPU, CUDA f32, CUDA q8_0 in RAM con cache dei blocchi) e
+    `checkpoint_rewind_matches_fresh_sequence` (modello reale a 4 layer, CPU e CUDA): uscite
+    identiche bit per bit alla sequenza fresca; checkpoint di 6.7 MB per 4 layer.
+  - Server reale: stesso prompt di 1791 token → `prompt_ms` 12 404 → 1; ramo dopo il prompt →
+    4 token letti in 221 ms, testo identico alla stessa richiesta da zero.
+  - 2 test nuovi dello scheduler; `scripts/check.sh` ok (145 test).
+- Problemi: un solo checkpoint per slot (un prompt diverso lo sostituisce); copia host di ~63 MB
+  per richiesta (per M7 servirà un rollback in VRAM); calibrazione instabile fra un avvio e
+  l'altro (a 183 µs la soglia GPU scende a 2 token: i batch di verifica di M7 andrebbero tutti in
+  upload).
+- Prossimo passo: Gated DeltaNet chunked per il prefill (D-022).
 
 ### 2026-12-10 — M5: scheduler, sampling completo, server HTTP (`rustico serve`)
 - Fatto:
@@ -1100,6 +1139,13 @@
   mantissa 10 bit, accumulo f32) e cache KV q8_0 (come la baseline llama.cpp `-ctk/-ctv q8_0`).
   I test di confronto con il riferimento CPU girano in modo esatto; i percorsi veloci hanno test
   propri (TF32 2e-3, q8_0 2e-2) e passano i golden sul modello intero entro D-017.
+- **D-032 (2026-12-10, proposta)** — Il test di stress di M5 chiede "64k su 6 GB con cache
+  esperti ≥ 2.5 GB": con questo quant non è possibile. A 64k (budget 5.8G, KV q8_0) il piano ha
+  3.82 GB di VRAM senza esperti (attenzione e DeltaNet 1.02 GB, KV + chiavi indexer 0.82 GB,
+  lm head 0.41 GB, contesto CUDA 0.65 GB, attivazioni, router, shared expert…) e lascia
+  **2.12 GB** di cache esperti. Proposta: criterio "64k senza OOM con la cache esperti del piano
+  (≥ 2.0 GB)", dato che il decode a 64k con questa cache è già 39.97 tok/s (≥ 35, D-029). Per
+  arrivare a 2.5 GB servirebbero ~0.4 GB: lm head in q8/RAM o KV q4_0 (voce di M5).
 - **D-031 (2026-12-10)** — Scheduler a slot con un forward per sequenza: a ogni passo un token
   di decode per slot attivo e un solo chunk di prefill (`--batch`, default 512 in `serve`). —
   Il grafo e il backend lavorano su una sequenza; il batch multi-sequenza richiede op con stati e
@@ -1155,3 +1201,6 @@
   mancati girano su CPU con attivazioni Q8_K, quelli in cache su GPU con q8_1 (golden 46/48
   top-1). Lo stesso prompt può divergere su un quasi-pareggio dopo che altre richieste hanno
   cambiato la cache. Da tenere presente per M7 (output identico con e senza speculative).
+- [ ] Calibrazione della soglia GPU instabile fra un avvio e l'altro (88–183 µs per coppia
+  esperto-token sulla CPU): con i valori alti la soglia scende a 2 token. Da rendere robusta
+  (più ripetizioni, mediana, o misura sugli stessi thread del decode) prima di M7.
