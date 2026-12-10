@@ -45,6 +45,9 @@ pub struct CudaOptions {
     pub admit_margin: f32,
     /// Uploads started per layer and step at most.
     pub max_uploads_per_layer: usize,
+    /// Small batches with the f32 matvec (the reference's arithmetic) instead of the
+    /// integer-dot kernel on q8_1 activations (ggml's mmvq, the default).
+    pub exact_matvec: bool,
 }
 
 impl CudaOptions {
@@ -58,6 +61,7 @@ impl CudaOptions {
             half_life: 256.0,
             admit_margin: 1.0,
             max_uploads_per_layer: 1,
+            exact_matvec: false,
         }
     }
 }
@@ -171,6 +175,13 @@ impl ExpertCache {
     }
 
     /// Uploads `expert` of `h` into `slot` asynchronously (through a pinned staging buffer).
+    /// Makes the upload stream wait for the work queued so far on `main`.
+    pub fn after(&self, device: &Device, main: &Stream) -> Result<()> {
+        let ev = device.new_event(false)?;
+        main.record(&ev)?;
+        self.upload_stream.wait(&ev)
+    }
+
     pub fn start_upload(
         &mut self,
         device: &Device,

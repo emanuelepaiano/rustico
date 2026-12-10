@@ -49,6 +49,217 @@ fn names(ty: GgmlType) -> Option<[&'static str; 3]> {
     })
 }
 
+/// The integer-dot matvec kernels (`mmvq.cu`) of `ty` for 1, 2, 4 and 8 tokens per block.
+fn mmvq_names(ty: GgmlType) -> Option<[&'static str; 4]> {
+    macro_rules! k {
+        ($s:literal) => {
+            [
+                concat!("mmvq_", $s, "_1"),
+                concat!("mmvq_", $s, "_2"),
+                concat!("mmvq_", $s, "_4"),
+                concat!("mmvq_", $s, "_8"),
+            ]
+        };
+    }
+    Some(match ty {
+        GgmlType::Q8_0 => k!("q8_0"),
+        GgmlType::Q4_K => k!("q4_k"),
+        GgmlType::Q5_K => k!("q5_k"),
+        GgmlType::Q6_K => k!("q6_k"),
+        GgmlType::IQ2_XXS => k!("iq2_xxs"),
+        GgmlType::IQ2_XS => k!("iq2_xs"),
+        GgmlType::IQ2_S => k!("iq2_s"),
+        GgmlType::IQ3_XXS => k!("iq3_xxs"),
+        GgmlType::IQ3_S => k!("iq3_s"),
+        GgmlType::IQ1_M => k!("iq1_m"),
+        GgmlType::IQ4_XS => k!("iq4_xs"),
+        _ => return None,
+    })
+}
+
+/// The grouped integer-dot kernel of `ty` (one matrix per expert-token pair).
+fn mmvq_grouped_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "mmvq_grouped_q8_0",
+        GgmlType::Q4_K => "mmvq_grouped_q4_k",
+        GgmlType::Q5_K => "mmvq_grouped_q5_k",
+        GgmlType::Q6_K => "mmvq_grouped_q6_k",
+        GgmlType::IQ2_XXS => "mmvq_grouped_iq2_xxs",
+        GgmlType::IQ2_XS => "mmvq_grouped_iq2_xs",
+        GgmlType::IQ2_S => "mmvq_grouped_iq2_s",
+        GgmlType::IQ3_XXS => "mmvq_grouped_iq3_xxs",
+        GgmlType::IQ3_S => "mmvq_grouped_iq3_s",
+        GgmlType::IQ1_M => "mmvq_grouped_iq1_m",
+        GgmlType::IQ4_XS => "mmvq_grouped_iq4_xs",
+        _ => return None,
+    })
+}
+
+/// Expert products of one layer in one launch: for table `z < nz` and pair `p < np`,
+/// `y[z·np + p] = W(wptr[z·np + p]) · xq[p]`, every matrix `rows × cols` of type `ty`.
+///
+/// # Safety
+/// Every pointer of `wptr` must address `rows × row_bytes` bytes of `ty` blocks in device memory
+/// that stay alive and unwritten until the kernel has run (the caller holds the matrices).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mmvq_grouped(
+    k: &Kernels,
+    y: &mut CudaViewMut<'_, u8>,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    wptr: &CudaView<'_, u8>,
+    xq: &CudaView<'_, u8>,
+    np: usize,
+    nz: usize,
+    s: &Stream,
+) -> Result<()> {
+    if np == 0 || nz == 0 {
+        return Ok(());
+    }
+    let name =
+        mmvq_grouped_name(ty).ok_or_else(|| CudaError::Kernel(format!("no mmvq for {ty}")))?;
+    let row_bytes = row_bytes_of(ty, cols)?;
+    if cols % 256 != 0
+        || wptr.len() < np * nz * 8
+        || xq.len() < np * cols / 32 * Q8_1_BYTES
+        || y.len() < np * nz * rows * 4
+    {
+        return Err(CudaError::Kernel("mmvq_grouped: bad shape".into()));
+    }
+    let rpb = if ty == GgmlType::IQ1_M { 2 } else { 1 };
+    let f = k.function("mmvq", name)?;
+    let (nr, nc, rb, npp) = (rows as u32, cols as u32, row_bytes as u32, np as u32);
+    let cfg = LaunchConfig {
+        grid_dim: (rows.div_ceil(rpb) as u32, np as u32, nz as u32),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b = s.inner.launch_builder(&f);
+    b.arg(y).arg(wptr).arg(xq);
+    b.arg(&nr).arg(&nc).arg(&rb).arg(&npp);
+    // SAFETY: matches `mmvq_grouped_*(float*, const u64*, const u8*, uint, uint, uint, uint)`;
+    // sizes checked above, the matrices behind the pointers are the caller's contract.
+    unsafe { b.launch(cfg) }?;
+    Ok(())
+}
+
+/// `yq` ← q8_1(silu(gu[..half]) · gu[half..2·half]) (half a multiple of 32).
+pub(crate) fn swiglu_q8_1(
+    k: &Kernels,
+    yq: &mut CudaViewMut<'_, u8>,
+    gu: &CudaView<'_, u8>,
+    half: usize,
+    s: &Stream,
+) -> Result<()> {
+    if half % 32 != 0 || yq.len() < half / 32 * Q8_1_BYTES {
+        return Err(CudaError::Kernel("swiglu_q8_1: bad shape".into()));
+    }
+    need(gu.len(), 2 * half)?;
+    let f = k.function("mmvq", "swiglu_q8_1")?;
+    let h = half as u64;
+    let mut b = s.inner.launch_builder(&f);
+    b.arg(yq).arg(gu).arg(&h);
+    let cfg = LaunchConfig {
+        grid_dim: (half.div_ceil(256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // SAFETY: matches `swiglu_q8_1(u8*, const float*, u64)`; gu holds 2·half f32, yq half / 32
+    // blocks (checked); half is a multiple of 32, so warps are whole or absent.
+    unsafe { b.launch(cfg) }?;
+    Ok(())
+}
+
+/// Whether `ty` has an integer-dot (q8_1 activations) matvec kernel.
+pub fn has_mmvq(ty: GgmlType) -> bool {
+    mmvq_names(ty).is_some()
+}
+
+/// Bytes of one q8_1 block (f16 scale, f16 scaled sum, 32 int8).
+pub const Q8_1_BYTES: usize = 36;
+
+/// `xq` ← q8_1 quantization of `n × cols` f32 values (cols a multiple of 32).
+pub(crate) fn quantize_q8_1(
+    k: &Kernels,
+    xq: &mut CudaViewMut<'_, u8>,
+    x: &CudaView<'_, u8>,
+    n: usize,
+    cols: usize,
+    s: &Stream,
+) -> Result<()> {
+    if cols % 32 != 0 {
+        return Err(CudaError::Kernel(format!("q8_1: {cols} columns")));
+    }
+    let total = n * cols;
+    need(x.len(), total)?;
+    if xq.len() < total / 32 * Q8_1_BYTES {
+        return Err(CudaError::Kernel("q8_1: output too small".into()));
+    }
+    let f = k.function("mmvq", "quantize_q8_1")?;
+    let t = total as u64;
+    let mut b = s.inner.launch_builder(&f);
+    b.arg(xq).arg(x).arg(&t);
+    let cfg = LaunchConfig {
+        grid_dim: (total.div_ceil(256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // SAFETY: matches `quantize_q8_1(u8*, const float*, u64)`; x holds `total` f32 (checked),
+    // xq `total / 32` blocks of 36 bytes (checked); total is a multiple of 32, so every warp is
+    // whole or absent.
+    unsafe { b.launch(cfg) }?;
+    Ok(())
+}
+
+/// `y[t] = W · x[t]` for `n` tokens with the integer-dot kernel, `xq` the q8_1 activations.
+pub(crate) fn mmvq_view(
+    k: &Kernels,
+    y: &mut CudaViewMut<'_, u8>,
+    w: &WView<'_>,
+    xq: &CudaView<'_, u8>,
+    n: usize,
+    s: &Stream,
+) -> Result<()> {
+    if n == 0 || w.rows == 0 {
+        return Ok(());
+    }
+    let names =
+        mmvq_names(w.ty).ok_or_else(|| CudaError::Kernel(format!("no mmvq for {}", w.ty)))?;
+    if w.cols % w.ty.block_size() as usize != 0 || xq.len() < n * w.cols / 32 * Q8_1_BYTES {
+        return Err(CudaError::Kernel("mmvq: bad shape".into()));
+    }
+    need(y.len(), n * w.rows)?;
+    let (name, nc) = match n {
+        1 => (names[0], 1),
+        2 => (names[1], 2),
+        3 | 4 => (names[2], 4),
+        _ => (names[3], 8),
+    };
+    let rpb = if nc == 1 {
+        if w.ty == GgmlType::IQ1_M { 2 } else { 1 }
+    } else {
+        2
+    };
+    let warps = if nc <= 4 { 4 } else { 2 };
+    let f = k.function("mmvq", name)?;
+    let (nr, ncol, rb, nn) = (w.rows as u32, w.cols as u32, w.row_bytes as u32, n as u32);
+    let cfg = LaunchConfig {
+        grid_dim: (w.rows.div_ceil(rpb) as u32, n.div_ceil(nc) as u32, 1),
+        block_dim: (32, warps, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b = s.inner.launch_builder(&f);
+    b.arg(y).arg(&w.data).arg(xq);
+    b.arg(&nr).arg(&ncol).arg(&rb).arg(&nn);
+    // SAFETY: matches `mmvq_*(float*, const u8*, const u8*, uint rows, uint cols,
+    // uint row_bytes, uint n)`; the weight view holds `rows × row_bytes` bytes of whole blocks,
+    // xq `n × cols / 32` q8_1 blocks and y `n × rows` f32 (checked); the block size is the one
+    // the kernel was compiled for (its static shared memory included).
+    unsafe { b.launch(cfg) }?;
+    Ok(())
+}
+
 /// Whether `ty` has dequantization and matvec kernels.
 pub fn is_supported(ty: GgmlType) -> bool {
     names(ty).is_some()
@@ -262,6 +473,14 @@ impl QMatrix {
     }
 
     /// All rows.
+    /// Device address of row `r0`.
+    pub(crate) fn device_ptr(&self, r0: usize, s: &Stream) -> u64 {
+        use cudarc::driver::DevicePtr;
+        let v = self.data.view();
+        let (p, _guard) = v.device_ptr(&s.inner);
+        p + (r0 * self.row_bytes) as u64
+    }
+
     pub(crate) fn view(&self) -> WView<'_> {
         self.sub(0, self.rows)
     }
@@ -412,6 +631,9 @@ pub(crate) fn matvec_view(
 pub struct Blas {
     inner: CudaBlas,
     scratch: DeviceBuf,
+    /// Small batches with the f32 matvec (the reference's arithmetic) instead of the
+    /// integer-dot kernel on q8_1 activations.
+    pub exact: bool,
 }
 
 /// Bytes of dequantized weights per SGEMM tile.
@@ -424,6 +646,7 @@ impl Blas {
         Ok(Self {
             inner,
             scratch: pool.alloc(TILE_BYTES, s)?,
+            exact: false,
         })
     }
 }
@@ -451,7 +674,7 @@ pub fn matmul(
 }
 
 /// Batches up to this size use the matvec kernel.
-const SGEMM_MIN_BATCH: usize = 2 * MATVEC_MAX_BATCH + 1;
+pub(crate) const SGEMM_MIN_BATCH: usize = 2 * MATVEC_MAX_BATCH + 1;
 
 pub(crate) fn matmul_view(
     k: &Kernels,
@@ -463,6 +686,23 @@ pub(crate) fn matmul_view(
     s: &Stream,
 ) -> Result<()> {
     if n < SGEMM_MIN_BATCH {
+        if !blas.exact && has_mmvq(w.ty) && w.cols % 256 == 0 {
+            let mut xq = blas
+                .scratch
+                .raw_mut()
+                .slice_mut(..n * w.cols / 32 * Q8_1_BYTES);
+            quantize_q8_1(k, &mut xq, x, n, w.cols, s)?;
+            let xq = blas.scratch.raw().slice(..n * w.cols / 32 * Q8_1_BYTES);
+            let mut t0 = 0;
+            while t0 < n {
+                let m = (n - t0).min(MATVEC_MAX_BATCH);
+                let mut yv = y.slice_mut(t0 * w.rows * 4..(t0 + m) * w.rows * 4);
+                let xv = xq.slice(t0 * w.cols / 32 * Q8_1_BYTES..);
+                mmvq_view(k, &mut yv, w, &xv, m, s)?;
+                t0 += m;
+            }
+            return Ok(());
+        }
         return matvec_view(k, y, w, x, n, s);
     }
     need(x.len(), n * w.cols)?;

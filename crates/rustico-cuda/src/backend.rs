@@ -218,7 +218,9 @@ impl CudaBackend {
         let stream = device.new_stream()?;
         let k = Kernels::load(&device)?;
         let pool = MemPool::new(&device, opts.vram_budget);
-        let blas = Mutex::new(Blas::new(&pool, &stream)?);
+        let mut blas = Blas::new(&pool, &stream)?;
+        blas.exact = opts.exact_matvec;
+        let blas = Mutex::new(blas);
         let (cache, cpu) = match opts.experts {
             ExpertPlacement::Vram => (None, None),
             ExpertPlacement::Hybrid { .. } => {
@@ -1233,9 +1235,43 @@ impl Backend for CudaBackend {
             debug_assert_eq!(cnt, users[e].len());
         }
         let np = ids.len();
-        let ids_d = self.upload_new(&ids)?;
-        let slot_d = self.upload_new(&slot_of)?;
-        let wts_d = self.upload_new(&wts)?;
+        // Decode batches: every GPU expert of the layer in one launch per product (integer dot
+        // products on q8_1 activations), the matrices addressed through a pointer table.
+        let tys = segments.first().map(|(g, _, _)| g.mats.map(|m| m.ty));
+        let grouped = !self.opts.exact_matvec
+            && n < quant::SGEMM_MIN_BATCH
+            && width % 256 == 0
+            && ff % 256 == 0
+            && tys.is_some_and(|t| {
+                t[0] == t[1]
+                    && t.iter().all(|&ty| quant::has_mmvq(ty))
+                    && segments.iter().all(|(g, _, _)| g.mats.map(|m| m.ty) == t)
+            });
+        // One upload: [gate | up | down pointers, u64 per GPU pair (grouped only)] [pair tokens]
+        // [slot of each (token, rank)] [routing weights].
+        let n_ptr = if grouped { 3 * n_gpu } else { 0 };
+        let mut pack: Vec<u32> = Vec::with_capacity(2 * n_ptr + np + 2 * n * nu);
+        if grouped {
+            let mut ptrs = vec![0u64; n_ptr];
+            for (g, start, cnt) in &segments {
+                for z in 0..3 {
+                    let p = g.mats[z].device_ptr(g.r0[z], s);
+                    ptrs[z * n_gpu + start..z * n_gpu + start + cnt].fill(p);
+                }
+            }
+            pack.extend(ptrs.iter().flat_map(|&p| [p as u32, (p >> 32) as u32]));
+        }
+        let o_ids = pack.len();
+        pack.extend_from_slice(&ids);
+        let o_slot = pack.len();
+        pack.extend_from_slice(&slot_of);
+        let o_wts = pack.len();
+        pack.extend(wts.iter().map(|w| w.to_bits()));
+        let packed = self.upload_new(&pack)?;
+        let pv = packed.raw();
+        let ids_v = pv.slice(o_ids * 4..(o_ids + np) * 4);
+        let slot_v = pv.slice(o_slot * 4..(o_slot + n * nu) * 4);
+        let wts_v = pv.slice(o_wts * 4..(o_wts + n * nu) * 4);
         let mut eo = self.scratch(np * width)?;
 
         // GPU experts (enqueued first, so they overlap the CPU ones).
@@ -1246,23 +1282,78 @@ impl Backend for CudaBackend {
             let mut b = s.inner.launch_builder(&f);
             b.arg(xg.raw_mut())
                 .arg(x.raw())
-                .arg(ids_d.raw())
+                .arg(&ids_v)
                 .arg(&wu)
                 .arg(&tot);
             // SAFETY: matches `gather_rows_f32(float*, const float*, const uint*, uint, u64)`;
             // xg holds n_gpu × width, the first n_gpu ids are tokens < n of x (n × width).
             unsafe { b.launch(self.k.grid_1d(n_gpu * width)) }?;
-            let (mut up, mut gate) = (self.scratch(n_gpu * ff)?, self.scratch(n_gpu * ff)?);
-            for (g, start, cnt) in &segments {
-                self.mm_rows(g.mats[1], g.r0[1], ff, &xg, *start, &mut up, *start, *cnt)?;
-                self.mm_rows(g.mats[0], g.r0[0], ff, &xg, *start, &mut gate, *start, *cnt)?;
-            }
-            let mut act = self.scratch(n_gpu * ff)?;
-            ops::swiglu_f32(&self.k, &mut act, &gate, &up, n_gpu * ff, s)?;
-            for (g, start, cnt) in &segments {
-                self.mm_rows(
-                    g.mats[2], g.r0[2], width, &act, *start, &mut eo, *start, *cnt,
+            if grouped {
+                let t = tys.expect("grouped has segments");
+                let mut xq = self.pool.alloc(n_gpu * width / 32 * quant::Q8_1_BYTES, s)?;
+                quant::quantize_q8_1(
+                    &self.k,
+                    &mut xq.raw_mut().slice_mut(..),
+                    &xg.raw().slice(..),
+                    n_gpu,
+                    width,
+                    s,
                 )?;
+                let mut gu = self.scratch(2 * n_gpu * ff)?;
+                // SAFETY: the pointers address the gate and up matrices of the segments' experts
+                // (`ff × width`, type t[0]), held until the end of this call (VRAM weights, or
+                // cache slots under the lock; the upload stream waits for these kernels before
+                // replacing a slot, see the admissions below).
+                unsafe {
+                    quant::mmvq_grouped(
+                        &self.k,
+                        &mut gu.raw_mut().slice_mut(..),
+                        t[0],
+                        ff,
+                        width,
+                        &pv.slice(..2 * n_gpu * 8),
+                        &xq.raw().slice(..),
+                        n_gpu,
+                        2,
+                        s,
+                    )?
+                };
+                let mut aq = self.pool.alloc(n_gpu * ff / 32 * quant::Q8_1_BYTES, s)?;
+                quant::swiglu_q8_1(
+                    &self.k,
+                    &mut aq.raw_mut().slice_mut(..),
+                    &gu.raw().slice(..),
+                    n_gpu * ff,
+                    s,
+                )?;
+                // SAFETY: as above, the down matrices (`width × ff`, type t[2]).
+                unsafe {
+                    quant::mmvq_grouped(
+                        &self.k,
+                        &mut eo.raw_mut().slice_mut(..n_gpu * width * 4),
+                        t[2],
+                        width,
+                        ff,
+                        &pv.slice(2 * n_gpu * 8..3 * n_gpu * 8),
+                        &aq.raw().slice(..),
+                        n_gpu,
+                        1,
+                        s,
+                    )?
+                };
+            } else {
+                let (mut up, mut gate) = (self.scratch(n_gpu * ff)?, self.scratch(n_gpu * ff)?);
+                for (g, start, cnt) in &segments {
+                    self.mm_rows(g.mats[1], g.r0[1], ff, &xg, *start, &mut up, *start, *cnt)?;
+                    self.mm_rows(g.mats[0], g.r0[0], ff, &xg, *start, &mut gate, *start, *cnt)?;
+                }
+                let mut act = self.scratch(n_gpu * ff)?;
+                ops::swiglu_f32(&self.k, &mut act, &gate, &up, n_gpu * ff, s)?;
+                for (g, start, cnt) in &segments {
+                    self.mm_rows(
+                        g.mats[2], g.r0[2], width, &act, *start, &mut eo, *start, *cnt,
+                    )?;
+                }
             }
         }
         let shared = match &w.shared {
@@ -1296,6 +1387,11 @@ impl Backend for CudaBackend {
         }
         // Cache admissions: uploads on their own stream, used from a later step.
         if let (Routed::Host(h), Some(c)) = (&w.routed, cache.as_mut()) {
+            if !admit.is_empty() && grouped {
+                // A replaced slot's buffers go back to the pool while the kernels above may still
+                // read them through raw pointers: order the upload stream after them.
+                c.after(&self.device, s)?;
+            }
             for &(e, slot) in &admit {
                 if let Err(err) = c.start_upload(&self.device, &self.pool, h, e, slot) {
                     c.policy.release(h.layer, slot);
@@ -1308,10 +1404,7 @@ impl Backend for CudaBackend {
         let f = self.f("moe_combine")?;
         let (nuu, wu, tot) = (u32_of(nu)?, u32_of(width)?, (n * width) as u64);
         let mut b = s.inner.launch_builder(&f);
-        b.arg(y.raw_mut())
-            .arg(eo.raw())
-            .arg(slot_d.raw())
-            .arg(wts_d.raw());
+        b.arg(y.raw_mut()).arg(eo.raw()).arg(&slot_v).arg(&wts_v);
         b.arg(&nuu).arg(&wu);
         match &shared {
             Some((so, gl)) => {

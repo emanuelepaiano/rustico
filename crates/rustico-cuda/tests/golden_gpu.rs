@@ -91,7 +91,9 @@ fn truncated_model_on_gpu_matches_cpu() {
     let v = truncated(&m, &cfg);
 
     let t = Instant::now();
-    let gpu = Model::new(CudaBackend::new(0, 5 << 30).unwrap(), &v).unwrap();
+    let mut o = rustico_cuda::CudaOptions::new(5 << 30);
+    o.exact_matvec = true; // the reference's f32 products; q8_1 is checked below
+    let gpu = Model::new(CudaBackend::with_options(0, o).unwrap(), &v).unwrap();
     let stats = gpu.backend().pool_stats();
     eprintln!(
         "GPU load {:.1} s, {:.2} GB in the pool",
@@ -126,6 +128,33 @@ fn truncated_model_on_gpu_matches_cpu() {
         "{} logit rows, worst max-abs error / max |logit| = {worst:.1e}",
         got.len()
     );
+    drop(gpu);
+
+    // The default decode path: integer dot products on q8_1 activations (ggml's mmvq) for the
+    // batches up to 16 tokens. Only the prompt rows: decode feeds back each run's own token.
+    let fast = Model::new(CudaBackend::new(0, 5 << 30).unwrap(), &v).unwrap();
+    let got = run(&fast, &prompt, &batches, DECODE);
+    let (mut worst, mut same) = (0f64, 0);
+    for (a, b) in got.iter().zip(&want).take(prompt.len()) {
+        let scale = b.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
+        let err = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f64 - *y as f64).abs())
+            .fold(0f64, f64::max)
+            / scale;
+        worst = worst.max(err);
+        same += (argmax(a) == argmax(b)) as usize;
+    }
+    eprintln!(
+        "q8_1 matvec: {} prompt rows, worst {worst:.1e}, same top-1 in {same}",
+        prompt.len()
+    );
+    // Max-abs over the logits of a 4-layer model is harsh on activation rounding (measured
+    // 2.8e-1); the full model against llama.cpp (`golden_full`) is the accuracy check
+    // (top-1 94.5% vs llama.cpp CUDA 94.7%). Here: no gross error, same top-1 almost everywhere.
+    assert!(worst < 0.5, "q8_1 matvec: {worst:.1e}");
+    assert!(same * 10 >= prompt.len() * 9);
     rustico_cpu::reference::set_threads(1);
 }
 
@@ -356,6 +385,7 @@ fn hybrid_moe_matches_cpu() {
         slots_per_layer: 24,
     };
     o.half_life = 8.0;
+    o.exact_matvec = true; // isolates the hybrid split (q8_1 is checked by `golden_full`)
     let gpu = Model::new(CudaBackend::with_options(0, o).unwrap(), &v).unwrap();
     let in_vram = gpu.backend().pool_stats().in_use;
     let got = run(&gpu, &prompt, &batches, DECODE);

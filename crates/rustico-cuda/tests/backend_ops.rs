@@ -484,6 +484,7 @@ fn hybrid_moe_matches() {
         };
         o.cpu_threads = 3;
         o.max_uploads_per_layer = 8;
+        o.exact_matvec = true; // f32 products, comparable with the reference
         CudaBackend::with_options(0, o).unwrap()
     };
     let wc = c.prepare_moe(&d, &v).unwrap();
@@ -523,7 +524,9 @@ fn hybrid_moe_matches() {
     // Every expert cached once uploaded: then the result is the all-VRAM one.
     let g1 = hybrid(8);
     let w1 = g1.prepare_moe(&d, &v).unwrap();
-    let gv = CudaBackend::new(0, 1 << 30).unwrap();
+    let mut ov = CudaOptions::new(1 << 30);
+    ov.exact_matvec = true;
+    let gv = CudaBackend::with_options(0, ov).unwrap();
     let wv = gv.prepare_moe(&d, &v).unwrap();
     for i in 0..20 {
         run_gpu(&g1, &w1, &vals(6 * ne, 100 + i, 1.0), 6);
@@ -537,4 +540,22 @@ fn hybrid_moe_matches() {
     close("hybrid all cached × 6", &a, &b);
     let st2 = g1.expert_stats().unwrap();
     assert_eq!(st2.misses, st.misses, "no miss once every expert is cached");
+
+    // The default decode path: every expert of the layer in one grouped integer-dot launch per
+    // product (q8_1 activations before gate/up and before down), against the f32 one.
+    let gq = CudaBackend::new(0, 1 << 30).unwrap();
+    let wq = gq.prepare_moe(&d, &v).unwrap();
+    for n in [1usize, 6] {
+        let x = vals(n * ne, 70 + n as u32, 1.0);
+        let (a, b) = (run_gpu(&gq, &wq, &x, n), run_gpu(&gv, &wv, &x, n));
+        let scale = b.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(p, q)| (*p as f64 - *q as f64).abs())
+            .fold(0f64, f64::max)
+            / scale;
+        eprintln!("grouped q8_1 × {n}: worst {worst:.1e} against f32");
+        assert!(worst < 2e-2, "grouped q8_1 × {n}: {worst:.1e}");
+    }
 }

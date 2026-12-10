@@ -200,6 +200,7 @@ fn check_product(
 fn matvec_and_matmul_match_reference() {
     let Some(g) = gpu() else { return };
     let mut blas = Blas::new(&g.pool, &g.s).unwrap();
+    blas.exact = true; // the f32 matvec; the integer-dot one is checked by `mmvq_matches_q8_1`
     let mut names: Vec<&str> = FIXTURES.to_vec();
     names.push("f32");
     for name in names {
@@ -305,6 +306,17 @@ fn bench_quant_products() {
         ("iq1_m", 512, 8),
         ("bf16", 8192, 64),
     ];
+    let exact = std::env::var("RUSTICO_EXACT_MATVEC").is_ok();
+    blas.exact = exact;
+    println!(
+        "({} matvec for ≤ 16 tokens)",
+        if exact { "f32" } else { "q8_1 + dp4a" }
+    );
+    let cases = [
+        cases.as_slice(),
+        &[("q6_K", 248320, 8), ("iq3_s", 512, 8), ("iq2_s", 512, 8)],
+    ]
+    .concat();
     for (name, rows, upr) in cases {
         let (ty, bytes, _) = matrix_from_fixture(name, rows, upr);
         let cols = bytes.len() / rows / ty.type_size() as usize * ty.block_size() as usize;
@@ -329,4 +341,64 @@ fn bench_quant_products() {
             );
         }
     }
+}
+
+/// ggml's `quantize_q8_1` on the host: per 32 values d = amax / 127 (stored as f16),
+/// q = round(x / d) half away from zero; returns the values the kernel multiplies (q · f16(d)).
+fn q8_1_values(x: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    for b in x.chunks(32) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let dh = rustico_quant::f16_to_f32(f16_bits(d));
+        for &v in b {
+            let q = if amax == 0.0 { 0.0 } else { (v / d).round() };
+            out.push(q * dh);
+        }
+    }
+    out
+}
+
+/// The integer-dot matvec (q8_1 activations, `dp4a`) of every type that has one, against the
+/// exact product of the dequantized weights with the q8_1-rounded activations. The IQ types
+/// round their integer partial sums as ggml does (`sumi * ls / 8` and similar), hence a wider
+/// tolerance for them.
+#[test]
+fn mmvq_matches_q8_1() {
+    let Some(g) = gpu() else { return };
+    let mut blas = Blas::new(&g.pool, &g.s).unwrap();
+    for name in [
+        "q8_0", "q4_K", "q5_K", "q6_K", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_m",
+        "iq4_xs",
+    ] {
+        let rows = 37;
+        let upr = if name == "q8_0" { 16 } else { 2 };
+        let (ty, bytes, w) = matrix_from_fixture(name, rows, upr);
+        assert!(quant::has_mmvq(ty), "{name}");
+        let cols = w.len() / rows;
+        let qm = QMatrix::upload(&g.pool, &g.s, ty, cols, rows, &bytes).unwrap();
+        for n in [1usize, 2, 3, 6, 13] {
+            let x = data(n * cols, 7 + n as u32);
+            let xb = g.up(&x);
+            let mut yb = g.pool.alloc(n * rows * 4, &g.s).unwrap();
+            quant::matmul(&g.k, &mut blas, &mut yb, &qm, &xb, n, &g.s).unwrap();
+            let got = g.down(&yb, n * rows);
+            // Measured: ≤ 3e-8 for the exact types, ≤ 7e-6 for IQ2_*/IQ3_XXS (integer rounding).
+            let tol = if name.starts_with("iq2") || name == "iq3_xxs" {
+                2e-5
+            } else {
+                1e-6
+            };
+            check_product(
+                &format!("mmvq {name} × {n} tokens"),
+                &got,
+                &w,
+                &q8_1_values(&x),
+                rows,
+                cols,
+                tol,
+            );
+        }
+    }
+    g.pool.trim();
 }
