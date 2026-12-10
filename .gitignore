@@ -17,3 +17,15 @@ tools/chat-template-ref/render_ref
 tools/act-dump/act_dump
 tools/sampler-ref/sampler_ref
 tools/logit-dump/logit_dump
+
+# graphify: si traccia il grafo (graph.json, graph.html, GRAPH_REPORT.md, etichette),
+# non cache e stato locale della macchina
+/graphify-out/cache/
+/graphify-out/2026-*/
+/graphify-out/manifest.json
+/graphify-out/cost.json
+/graphify-out/.graphify_python
+/graphify-out/.graphify_root
+/graphify-out/.graphify_build_state.json
+/graphify-out/.graphify_partition_cache.json
+/graphify-out/.graphify_labels.pending.json
