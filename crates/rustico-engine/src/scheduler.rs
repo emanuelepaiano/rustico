@@ -236,6 +236,24 @@ pub struct SchedulerStats {
     pub decode_time: Duration,
 }
 
+/// Hit rates and sizes of every cache tier, as of the last scheduler step that changed them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CacheMetrics {
+    /// Prefix cache L1 (RAM): counters, bytes used and budget.
+    pub prefix: Option<(PrefixStats, usize, usize)>,
+    /// Prefix cache L2 (disk).
+    pub disk: Option<DiskStats>,
+    /// Requests served from the prefix cache and the tokens that saved.
+    pub prefix_restores: u64,
+    pub prefix_restored_tokens: u64,
+    /// Prompt tokens served from a slot's own sequence (an ongoing chat) out of all prompt
+    /// tokens.
+    pub slot_cached_tokens: u64,
+    pub prompt_tokens: u64,
+    /// Dynamic n-gram cache: contexts and lookup counters.
+    pub ngram: Option<(usize, NgramStats)>,
+}
+
 /// A live snapshot of the scheduler.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Load {
@@ -388,6 +406,7 @@ pub struct Client {
     unread: Arc<AtomicUsize>,
     rejected: Arc<AtomicU64>,
     max_queue: usize,
+    metrics: Arc<std::sync::Mutex<CacheMetrics>>,
 }
 
 /// One submitted request: its events and its cancellation flag.
@@ -466,6 +485,11 @@ impl Client {
             .map_err(|_| "the scheduler has stopped".to_string())?;
         rx.recv_timeout(Duration::from_secs(600))
             .map_err(|_| "no answer from the scheduler".to_string())?
+    }
+
+    /// The cache counters as of the scheduler's last update.
+    pub fn cache_metrics(&self) -> CacheMetrics {
+        *self.metrics.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Asks the loop to return once the requests already submitted are done.
@@ -568,6 +592,7 @@ impl<F: Forward> Scheduler<F> {
                 unread: Arc::new(AtomicUsize::new(0)),
                 rejected: Arc::new(AtomicU64::new(0)),
                 max_queue: cfg.max_queue,
+                metrics: Arc::new(std::sync::Mutex::new(CacheMetrics::default())),
             },
             shutdown: false,
             stats: SchedulerStats::default(),
@@ -669,6 +694,35 @@ impl<F: Forward> Scheduler<F> {
         }
     }
 
+    /// The cache counters now.
+    pub fn cache_metrics(&self) -> CacheMetrics {
+        CacheMetrics {
+            prefix: self.prefix_cache(),
+            disk: self.disk_cache(),
+            prefix_restores: self.stats.prefix_restores,
+            prefix_restored_tokens: self.stats.prefix_restored_tokens,
+            slot_cached_tokens: self.stats.cached_tokens
+                - self
+                    .stats
+                    .prefix_restored_tokens
+                    .min(self.stats.cached_tokens),
+            prompt_tokens: self.stats.prompt_tokens,
+            ngram: self
+                .ngram
+                .as_ref()
+                .map(|n| (n.set.dynamic.len(), n.set.stats())),
+        }
+    }
+
+    fn publish_metrics(&self) {
+        let m = self.cache_metrics();
+        *self
+            .client
+            .metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = m;
+    }
+
     /// Counters of the disk tier, if on.
     pub fn disk_cache(&self) -> Option<DiskStats> {
         Some(self.prefix.as_ref()?.disk.as_ref()?.stats())
@@ -757,6 +811,7 @@ impl<F: Forward> Scheduler<F> {
         }
         self.drop_cancelled();
         self.admit();
+        self.publish_metrics();
         let max = self.model.max_batch();
         let decoding: Vec<Work> = self
             .order
@@ -1357,6 +1412,7 @@ impl<F: Forward> Scheduler<F> {
         s.prefill_time += f.prefill;
         s.decode_time += f.decode;
         let _ = a.job.events.send(Event::Done(f));
+        self.publish_metrics();
         if reason != FinishReason::Cancelled
             && let Some(n) = self.ngram.as_mut()
         {

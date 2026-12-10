@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M6: `Model::export_kv/import_kv` (blob per layer + checkpoint ricorrenti) e integrazione di `PrefixCache` in `Scheduler::admit`. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | M7: speculative decoding (verifica batch, rollback, drafter n-gram con `NgramSet`, MTP). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -19,7 +19,7 @@
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
-| M6 Cache RAM/disco | 🔄 avviata: indice prefix cache + L1 LRU in `rustico-kv`; `Backend::export_attention`/`import_attention` (CPU e CUDA) testati; manca il collegamento nel modello e nello scheduler |
+| M6 Cache RAM/disco | ✅ prefix cache L1+L2, slot save/restore, n-gram cache, statistiche Engram persistite, metriche; resta opzionale il tier VRAM per Engram (TTFT su prefisso di 7k token: 23.0 s → 4.0 s, dopo riavvio 7.0 s) |
 | M7 Speculative (n-gram, MTP) | — |
 | M8 Dashboard | — |
 | M9 Router | — |
@@ -37,6 +37,44 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M6: cache RAM e disco (prefix cache L1/L2, slot, Engram, n-gram, metriche)
+- Fatto:
+  - `Backend::export_attention/import_attention` (CPU + CUDA, righe KV nel formato nativo, anche
+    in coda non allineata) e `Model::export_kv/import_kv/restore_recurrent`, `Checkpoint::to_bytes`.
+  - `rustico-kv`: `prefix` (hash chain per blocco, LRU sulle foglie, budget byte), `disk` (L2: un
+    file per blocco, checksum, tag, scrittura su thread con backpressure, prune, zstd opzionale,
+    file di slot), `engram_stats`.
+  - Scheduler: `enable_prefix_cache` (blocco = checkpoint; catture ai confini di blocco durante il
+    prefill; ripristino in `admit` se copre più dello slot; l'ultimo token del prompt non viene
+    mai preso dalla cache), `enable_disk_cache` (write-through, lettura in L1 su richiesta),
+    `enable_slot_files` + `Client::slot_op`, `enable_ngram`, `CacheMetrics`.
+  - Server: `POST /slots/{id}?action=save|restore|erase`, `GET /cache/stats`. CLI `serve`:
+    `--prefix-cache-ram --prefix-block --kv-disk-cache --kv-disk-max --kv-disk-zstd
+    --slot-save-path --engram-stats --ngram-cache --ngram-static --ngram-n --ngram-max`;
+    nuovo `rustico ngram-build`.
+  - Engram: `EngramRows` conta le letture, `hot_rows`, `warm` (carica solo in slot vuoti); file
+    di statistiche con conteggi dimezzati al caricamento.
+  - n-gram: `NgramCache`/`NgramSet` (contesto, dinamica, statica), file versionato con checksum.
+- Test/bench (modello reale GSQ-RCO-IQ3_XXS, RTX 3060 6 GB, `scripts/prefix_cache_check.py`,
+  `docs/bench/2026-12-10-prefix-cache.md`): prefisso di ~7100 token, 6 blocchi da 1024: richiesta
+  con prefisso riusato 23.0 s → 4.0 s (5.8×); dopo riavvio col disco 26.9 s → 7.0 s; slot
+  restore 2740 token: 11.7 s → 1.0 s con testo identico; slot save 0.5 s / 99 MB, restore 0.3 s.
+  File su disco: ~70 MB per blocco da 1024 token con zstd (63 MB di DeltaNet + KV). Overhead
+  di cattura in prefill: ~+2–3 s su 7k token (6 checkpoint da ~63 MB). `cargo test --workspace
+  --release` verde (backend_ops 14 + 1 ignorato; nuovi: 10+5 kv, 7 spec, 7 test engine, 2 server),
+  clippy -D warnings e fmt ok.
+- Dipendenza nuova: `zstd` 0.13 (feature `zstd` di `rustico-kv`, attiva di default nel CLI):
+  crate maturo, licenza MIT/Apache, compila libzstd con `cc`; serve solo con `--kv-disk-zstd`.
+- Problemi: il greedy del percorso base non è deterministico bit a bit (esperti GPU/CPU secondo
+  la cache dinamica): lo stesso prompt può dare testi diversi dopo qualche token anche senza
+  cache (vedi il bench); la correttezza della cache è verificata a livello di backend
+  (bit-exact) e con il modello finto. Statistiche Engram salvate solo allo spegnimento (un crash
+  le perde). Tier VRAM per le righe Engram non fatto. `GET /cache/stats` non è Prometheus (M8).
+  Il modello Q4_K_M (`/mnt/data`) fa panic nei kernel esperti CPU (tipo non supportato in
+  `kernels/experts.rs:198`): non usato qui, da indagare a parte.
+- Prossimo passo: M7 (verifica batch + rollback con gli stati intermedi; drafter n-gram su
+  `NgramSet`, con cache di contesto per slot).
 
 ### 2026-12-10 — M6: export/import delle righe KV nel Backend
 - Fatto: `Backend::export_attention(d, s, from, to) -> Vec<u8>` e `import_attention(d, s, from, data)`
@@ -1258,6 +1296,19 @@
 - **D-036 (2026-12-10)** — `rustico-cpu` ha MSRV 1.89 (intrinseci AVX-512 stabili da 1.89); il
   resto del workspace resta a 1.85. Il lint `chunks_exact_to_as_chunks` (attivo da quella MSRV) è
   disattivato nel crate per non riscrivere i loop sui blocchi GGUF.
+
+- **D-037 (2026-12-10)** — Prefix cache: blocco = passo dei checkpoint (un checkpoint ricorrente
+  a ogni blocco, default 1024 token), perché lo stato DeltaNet si riusa solo dove è stato
+  salvato. Costo: ~63 MB di stato per blocco (più del KV, ~20 MB per 1024 token a q8_0), quindi
+  con 2 GiB di RAM ~25 blocchi; il prefill si ferma sui confini di blocco. Alternativa scartata
+  (checkpoint ogni N blocchi): lascerebbe i blocchi intermedi inutilizzabili.
+- **D-038 (2026-12-10)** — Il tier su disco è write-through e la scrittura ha backpressure (coda
+  da 2 blocchi) invece di scartare: un blocco perso a metà catena renderebbe inutili tutti i
+  successivi. La directory è `<dir>/<tag>/` con tag = file del modello (nome, dimensione, mtime),
+  tipi KV, dimensione del blocco, versione del formato.
+- **D-039 (2026-12-10)** — `/slots/{id}` salva l'intera sequenza (anche in coda non allineata a
+  `kpool`) con i checkpoint ricorrenti; il ripristino richiede uno slot inattivo e il file è
+  valido solo per lo stesso modello/KV (tag nell'header).
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).

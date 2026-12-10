@@ -143,6 +143,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
         .route("/slots/{id}", post(slot_action))
+        .route("/cache/stats", get(cache_stats))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
@@ -270,6 +271,52 @@ async fn slot_action(
         out["n_written"] = info.bytes.into();
     }
     Ok(Json(out))
+}
+
+/// Hit rates and sizes of the cache tiers (prefix L1/L2, slots, n-gram).
+async fn cache_stats(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let m = st.client.cache_metrics();
+    let rate = |hit: u64, all: u64| {
+        if all == 0 {
+            0.0
+        } else {
+            hit as f64 / all as f64
+        }
+    };
+    let prefix = m.prefix.map(|(s, used, budget)| {
+        json!({
+            "lookups": s.lookups, "hits": s.hits,
+            "tokens_asked": s.tokens_asked, "tokens_hit": s.tokens_hit,
+            "token_hit_rate": s.token_hit_rate(),
+            "inserted_blocks": s.inserted_blocks, "evicted_blocks": s.evicted_blocks,
+            "bytes_used": used, "bytes_budget": budget,
+        })
+    });
+    let disk = m.disk.map(|d| {
+        json!({
+            "written_blocks": d.written_blocks, "written_bytes": d.written_bytes,
+            "dropped_blocks": d.dropped_blocks, "read_hits": d.read_hits,
+            "read_misses": d.read_misses, "hit_rate": rate(d.read_hits, d.read_hits + d.read_misses),
+            "pruned_files": d.pruned_files,
+        })
+    });
+    let ngram = m.ngram.map(|(n, s)| {
+        json!({
+            "contexts": n, "lookups": s.lookups, "hits": s.hits,
+            "drafted_tokens": s.drafted_tokens, "hit_rate": s.hit_rate(),
+        })
+    });
+    Json(json!({
+        "prompt_tokens": m.prompt_tokens,
+        "slot_cached_tokens": m.slot_cached_tokens,
+        "slot_hit_rate": rate(m.slot_cached_tokens, m.prompt_tokens),
+        "prefix_restores": m.prefix_restores,
+        "prefix_restored_tokens": m.prefix_restored_tokens,
+        "prefix_hit_rate": rate(m.prefix_restored_tokens, m.prompt_tokens),
+        "prefix_ram": prefix,
+        "prefix_disk": disk,
+        "ngram": ngram,
+    }))
 }
 
 async fn props(State(st): State<Arc<AppState>>) -> Json<Value> {

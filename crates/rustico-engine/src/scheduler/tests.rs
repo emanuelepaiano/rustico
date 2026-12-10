@@ -582,6 +582,11 @@ fn prefix_cache_serves_shared_blocks() {
     assert_eq!(s.model().calls.len() - calls, 4);
     let (st, _, _) = s.prefix_cache().unwrap();
     assert!(st.hits >= 1);
+    // The clients see the counters.
+    let m = s.client().cache_metrics();
+    assert_eq!((m.prefix_restores, m.prefix_restored_tokens), (1, 24));
+    assert_eq!(m.prompt_tokens, 70);
+    assert_eq!(m.prefix.unwrap().0.hits, st.hits);
 }
 
 /// A full-prompt match leaves the last token to evaluate (its logits are needed), and a small

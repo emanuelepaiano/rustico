@@ -75,7 +75,7 @@ enum Cmd {
     Run(run::Args),
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
     /// and /health, /props, /tokenize, /detokenize.
-    Serve(serve::Args),
+    Serve(Box<serve::Args>),
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
     NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).

@@ -228,12 +228,37 @@ where
         cfg.n_slots,
         cfg.n_ctx
     );
+    let client = sched.client();
     let stats = std::thread::scope(|sc| {
         let server = sc.spawn(move || rustico_server::serve(state, addr));
         let stats = sched.run();
         (stats, server.join())
     });
     let (stats, server) = stats;
+    let cm = client.cache_metrics();
+    if let Some((p, used, budget)) = cm.prefix {
+        eprintln!(
+            "prefix cache: {:.1}% of the prompt tokens served from it ({} restores, RAM tier {} of \
+             {} lookups hit, {:.1}/{:.1} MiB used, {} blocks evicted)",
+            100.0 * cm.prefix_restored_tokens as f64 / cm.prompt_tokens.max(1) as f64,
+            cm.prefix_restores,
+            p.hits,
+            p.lookups,
+            used as f64 / 1048576.0,
+            budget as f64 / 1048576.0,
+            p.evicted_blocks
+        );
+    }
+    if let Some(d) = cm.disk {
+        eprintln!(
+            "disk tier: {} blocks written ({:.1} MiB), {} reads hit, {} missed, {} files pruned",
+            d.written_blocks,
+            d.written_bytes as f64 / 1048576.0,
+            d.read_hits,
+            d.read_misses,
+            d.pruned_files
+        );
+    }
     if let Some(f) = &engram_file {
         let rows = model.engram_hot_rows(ENGRAM_STATS_ROWS);
         if !rows.is_empty() {

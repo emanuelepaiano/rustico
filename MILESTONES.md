@@ -158,12 +158,12 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [~] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico — fatto l'indice (`rustico-kv::prefix`: hash chain, lookup al checkpoint più lungo, 10 test); fatto anche `Backend::export/import_attention` (CPU+CUDA, test bit-exact); mancano `Model::export_kv/import_kv` e l'integrazione nello scheduler
 - [~] Tier L1 RAM con eviction LRU e budget configurabile — fatta la struttura (`PrefixCache`: LRU sulle foglie, budget in byte, statistiche di hit); manca il flag `--prefix-cache-ram`
 - [ ] Tier L2 disco: formato versionato (header con hash modello, tipo KV, versione), zstd opzionale
-- [ ] Checkpoint degli stati DeltaNet allineati ai blocchi (riuso del prefisso solo nei punti di checkpoint)
-- [ ] Engram: statistiche di accesso persistite e warm-up della cache RAM all'avvio; tier VRAM opzionale per le righe più calde
-- [ ] API slot save/restore (stile llama.cpp)
-- [ ] N-gram cache: contesto / dinamica (RAM) / statica (disco), persistenza periodica
-- [ ] Tool CLI per costruire una n-gram cache statica da un corpus
-- [ ] Metriche hit-rate per ogni tier
+- [x] Checkpoint degli stati DeltaNet allineati ai blocchi (riuso del prefisso solo nei punti di checkpoint) — un checkpoint a ogni blocco (D-037); il prefill si ferma sui confini di blocco
+- [~] Engram: statistiche di accesso persistite e warm-up della cache RAM all'avvio (`--engram-stats`, `EngramRows::warm`) — fatto; **tier VRAM per le righe più calde non fatto** (opzionale)
+- [x] API slot save/restore (stile llama.cpp) — `POST /slots/{id}?action=save|restore|erase`, `--slot-save-path`
+- [x] N-gram cache: contesto / dinamica (RAM) / statica (disco), persistenza periodica — `rustico-spec::ngram` (`NgramSet`); la dinamica è alimentata dallo scheduler e salvata ogni N richieste (`--ngram-cache`, `--ngram-static`); il drafter che la interroga è M7
+- [x] Tool CLI per costruire una n-gram cache statica da un corpus — `rustico ngram-build`
+- [x] Metriche hit-rate per ogni tier — `GET /cache/stats` (JSON) e riepilogo allo spegnimento; Prometheus in M8
 
 **Uscita:** TTFT ridotto drasticamente su prompt con prefisso già visto (anche dopo riavvio).
 

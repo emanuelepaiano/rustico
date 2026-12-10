@@ -354,3 +354,15 @@ fn slots_endpoint_without_files_enabled() {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["n_erased"], 0);
     });
 }
+
+#[test]
+fn cache_stats_endpoint_reports_zero_tiers_when_off() {
+    with_server(None, async |app| {
+        let (s, body) = call(&app, "GET", "/cache/stats", json!(null)).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prefix_ram"], Value::Null);
+        assert_eq!(v["prompt_tokens"], 0);
+        assert_eq!(v["prefix_hit_rate"], 0.0);
+    });
+}

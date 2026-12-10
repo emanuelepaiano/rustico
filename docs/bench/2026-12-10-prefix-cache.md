@@ -18,3 +18,18 @@ cache dinamica, somme in ordine diverso), quindi il confronto testuale esatto va
 finché il greedy non incontra un quasi-pareggio. Non è un effetto della cache.
 Test deterministico: `prefix_cache_serves_shared_blocks` (modello finto) e
 `rewind_matches_fresh_sequence` (export/import bit-exact a livello di backend).
+
+## Disco (L2) e slot, stessa macchina
+
+`--prefix-cache-ram 2G --kv-disk-cache DIR --kv-disk-zstd` (6 blocchi = 449.8 MiB sul disco):
+
+| Scenario | Richiesta 0 | Token da cache |
+|----------|-------------|----------------|
+| Primo avvio (cache vuota)          | 26.9 s | 0 |
+| Dopo riavvio (RAM vuota, disco ok) | 7.0 s  | 6144 (letti dal disco) |
+
+Slot (`--slot-save-path`), prompt di 2740 token: save 0.51 s (99.5 MB), restore 0.31 s;
+la richiesta che continua la sequenza ripristinata: 1.04 s invece di 11.65 s (2740 token dalla
+cache), testo identico alla valutazione da zero.
+
+Overhead della cattura (checkpoint + export per blocco): prima richiesta 23.7 s → 25.6–26.9 s.
