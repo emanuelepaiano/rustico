@@ -54,6 +54,16 @@ pub struct Args {
     /// are evaluated in pieces ending on these boundaries.
     #[arg(long, default_value_t = 1024)]
     prefix_block: usize,
+    /// Directory of the disk tier (L2) of the prefix cache: blocks are written through to it and
+    /// survive restarts (needs `--prefix-cache-ram`). One subdirectory per model/KV-type.
+    #[arg(long)]
+    kv_disk_cache: Option<PathBuf>,
+    /// Size bound of the disk tier (oldest files are deleted first; 0: no limit).
+    #[arg(long, default_value = "20G")]
+    kv_disk_max: String,
+    /// Compress the disk tier with zstd (smaller files, more CPU).
+    #[arg(long)]
+    kv_disk_zstd: bool,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -118,6 +128,13 @@ where
     let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
     if prefix_ram > 0 {
         sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
+        if let Some(dir) = &a.kv_disk_cache {
+            let tag = disk_tag(a);
+            let max = rustico_moe::parse_size(&a.kv_disk_max)?;
+            sched.enable_disk_cache(dir, tag, max, a.kv_disk_zstd)?;
+        }
+    } else if a.kv_disk_cache.is_some() {
+        bail!("--kv-disk-cache needs --prefix-cache-ram");
     }
     let name = a.alias.clone().unwrap_or_else(|| {
         a.model
@@ -166,4 +183,34 @@ where
         stats.generated_tokens
     );
     Ok(())
+}
+
+/// What makes a cached block valid: the model files (name, size, mtime), the KV types and the
+/// block size (rounded as the scheduler does is not needed: a different `--prefix-block` is a
+/// different request, hence a different directory).
+fn disk_tag(a: &Args) -> u64 {
+    let files: Vec<String> = std::iter::once(&a.model)
+        .chain(&a.splits)
+        .map(|p| {
+            let m = std::fs::metadata(p).ok();
+            let mtime = m
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            format!(
+                "{}:{}:{mtime}",
+                p.file_name()
+                    .map_or(String::new(), |f| f.to_string_lossy().into()),
+                m.map_or(0, |m| m.len())
+            )
+        })
+        .collect();
+    rustico_kv::disk::tag_of(&[
+        &files.join("|"),
+        &a.gpu.cache_type_k,
+        &a.gpu.cache_type_v,
+        &a.prefix_block.to_string(),
+        if a.cpu { "cpu" } else { "gpu" },
+    ])
 }

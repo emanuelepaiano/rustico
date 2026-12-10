@@ -1188,6 +1188,24 @@ fn rewind_case<B: Backend>(b: &B, what: &str) {
         "{what}: wrong position"
     );
     b.import_attention(&d, &mut c2, 8, &hi).unwrap();
+    // A whole sequence of 13 positions (a block incomplete): exported at its length, the
+    // copy goes on exactly like the original.
+    let mut full = b.new_attention_state(&d).unwrap();
+    attend(b, &d, &w, &mut full, &[(7, 21), (6, 23)], ne);
+    assert!(b.export_attention(&d, &full, 0, 12).is_ok());
+    assert!(
+        b.export_attention(&d, &full, 0, 11).is_err(),
+        "{what}: unaligned, not the end"
+    );
+    let blob = b.export_attention(&d, &full, 0, 13).unwrap();
+    let mut copy = b.new_attention_state(&d).unwrap();
+    b.import_attention(&d, &mut copy, 0, &blob).unwrap();
+    let want_full = attend(b, &d, &w, &mut full, &after, ne);
+    assert_eq!(
+        attend(b, &d, &w, &mut copy, &after, ne),
+        want_full,
+        "{what}: attention after an import of 13 rows"
+    );
     for (c, name) in [(&mut c1, "whole"), (&mut c2, "two parts")] {
         let got = attend(b, &d, &w, c, &after, ne);
         assert_eq!(got, want, "{what}: attention after import ({name})");

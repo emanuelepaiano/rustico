@@ -10,8 +10,10 @@ name = "rustico"
 path = "src/main.rs"
 
 [features]
-default = ["cuda"]
+default = ["cuda", "zstd"]
 cuda = ["dep:rustico-cuda"]
+# zstd compression of the disk KV cache (`--kv-disk-zstd`).
+zstd = ["rustico-kv/zstd"]
 
 [dependencies]
 anyhow.workspace = true
@@ -20,6 +22,7 @@ rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-engine = { path = "../rustico-engine" }
 rustico-gguf = { path = "../rustico-gguf" }
+rustico-kv = { path = "../rustico-kv" }
 rustico-model = { path = "../rustico-model" }
 rustico-moe = { path = "../rustico-moe" }
 rustico-server = { path = "../rustico-server" }

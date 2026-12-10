@@ -102,6 +102,14 @@ where
         self.model.restore_recurrent(st, cp)
     }
 
+    fn encode_checkpoint(&self, cp: &Checkpoint) -> Option<Vec<u8>> {
+        Some(cp.to_bytes())
+    }
+
+    fn decode_checkpoint(&self, bytes: &[u8]) -> Option<Checkpoint> {
+        Checkpoint::from_bytes(bytes)
+    }
+
     fn checkpoint_bytes(&self, cp: &Checkpoint) -> usize {
         cp.bytes()
     }

@@ -1640,7 +1640,7 @@ impl Backend for CudaBackend {
         to: usize,
     ) -> Result<Vec<u8>> {
         let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
-        if from > to || from % kp != 0 || to % kp != 0 || to > s.len {
+        if from > to || from % kp != 0 || to > s.len || (to % kp != 0 && to != s.len) {
             return Err(invalid(format!(
                 "export_attention: rows {from}..{to} (kpool {kp}) of a cache of {}",
                 s.len
@@ -1650,23 +1650,28 @@ impl Backend for CudaBackend {
             kv_row_bytes(self.opts.cache_k, kvd)?,
             kv_row_bytes(self.opts.cache_v, kvd)?,
         );
-        let (rows, blocks) = (to - from, to / kp - from / kp);
-        let (kn, vn, pn) = (rows * krb, rows * vrb, blocks * ihd * 4);
-        let mut out = vec![0u8; kn + vn + pn];
+        let (rows, blocks, tail) = (to - from, to / kp - from / kp, to % kp);
+        let (kn, vn, pn, rn) = (rows * krb, rows * vrb, blocks * ihd * 4, tail * ihd * 4);
+        let mut out = vec![0u8; kn + vn + pn + rn + 4];
         let (ko, rest) = out.split_at_mut(kn);
-        let (vo, po) = rest.split_at_mut(vn);
+        let (vo, rest) = rest.split_at_mut(vn);
+        let (po, rest) = rest.split_at_mut(pn);
+        let (ro, to_tail) = rest.split_at_mut(rn);
+        to_tail.copy_from_slice(&(tail as u32).to_le_bytes());
         // Queued writes to the rows finish first; the copies below are ordered after them.
         for (dst, base, off) in [
             (ko, self.kv_rows_dptr(&s.k), from * krb),
             (vo, self.kv_rows_dptr(&s.v), from * vrb),
             (po, s.pooled.dptr(&self.stream), from / kp * ihd * 4),
+            (ro, s.idx_raw.dptr(&self.stream), 0),
         ] {
             if dst.is_empty() {
                 continue;
             }
             // SAFETY: the source range lies inside the cache (`to` ≤ len, rows allocated up to
-            // `cap`; pooled keys exist for every complete block); the destination is a host
-            // slice of the same length; the stream is synchronized below before it is read.
+            // `cap`; pooled keys exist for every complete block; `idx_raw` holds the tail's
+            // raw keys); the destination is a host slice of the same length; the stream is
+            // synchronized below before it is read.
             unsafe {
                 cudarc::driver::result::memcpy_dtoh_async(
                     dst,
@@ -1691,30 +1696,48 @@ impl Backend for CudaBackend {
             kv_row_bytes(self.opts.cache_k, kvd)?,
             kv_row_bytes(self.opts.cache_v, kvd)?,
         );
-        let block_bytes = kp * (krb + vrb) + ihd * 4;
-        if from != s.len || from % kp != 0 || data.len() % block_bytes != 0 {
-            return Err(invalid(format!(
+        let bad = || {
+            invalid(format!(
                 "import_attention: {} bytes at {from} into a cache of {}",
                 data.len(),
                 s.len
-            )));
+            ))
+        };
+        let (body, t) = data.split_last_chunk::<4>().ok_or_else(bad)?;
+        let tail = u32::from_le_bytes(*t) as usize;
+        let block_bytes = kp * (krb + vrb) + ihd * 4;
+        let tail_bytes = tail * (krb + vrb) + tail * ihd * 4;
+        if from != s.len
+            || from % kp != 0
+            || tail >= kp
+            || body.len() < tail_bytes
+            || (body.len() - tail_bytes) % block_bytes != 0
+        {
+            return Err(bad());
         }
-        let rows = data.len() / block_bytes * kp;
+        let blocks = (body.len() - tail_bytes) / block_bytes;
+        let rows = blocks * kp + tail;
         if rows == 0 {
             return Ok(());
         }
         self.grow_attention(d, s, from + rows)?;
-        let (kb, rest) = data.split_at(rows * krb);
-        let (vb, pb) = rest.split_at(rows * vrb);
+        let (kb, rest) = body.split_at(rows * krb);
+        let (vb, rest) = rest.split_at(rows * vrb);
+        let (pb, rb) = rest.split_at(blocks * ihd * 4);
         let pooled = s.pooled.dptr(&self.stream);
+        let raw = s.idx_raw.dptr(&self.stream);
         for (src, base, off) in [
             (kb, self.kv_rows_dptr(&s.k), from * krb),
             (vb, self.kv_rows_dptr(&s.v), from * vrb),
             (pb, pooled, from / kp * ihd * 4),
+            (rb, raw, 0),
         ] {
+            if src.is_empty() {
+                continue;
+            }
             // SAFETY: `grow_attention` made room for `from + rows` rows and the pooled keys of
-            // `blocks` more blocks, so the destination range is allocated; `src` is pageable
-            // host memory, copied synchronously by the driver.
+            // `blocks` more blocks, so the destination range is allocated (`idx_raw` holds
+            // `kpool` rows); `src` is pageable host memory, copied synchronously by the driver.
             unsafe {
                 cudarc::driver::result::memcpy_htod_async(
                     base + off as u64,

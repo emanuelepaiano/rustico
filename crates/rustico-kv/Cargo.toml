@@ -6,3 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+
+[features]
+# Optional zstd compression of the disk tier (`--kv-disk-zstd`).
+zstd = ["dep:zstd"]
+
+[dependencies.zstd]
+version = "0.13"
+optional = true

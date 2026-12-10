@@ -284,11 +284,13 @@ pub trait Backend {
         s: &mut Self::AttentionState,
         m: &AttentionMark,
     ) -> Result<(), Self::Error>;
-    /// Rows `from..to` of the layer's cache (K, V and the pooled indexer keys of those
-    /// blocks) as opaque backend bytes, to [`Self::import_attention`] into another sequence of
-    /// the **same backend, options and model** (prefix cache, slot save). `from` and `to` are
-    /// multiples of `d.kpool` and `to` ≤ the cache length. Rows keep the cache's own format
-    /// (quantized rows are copied, not converted), so a restore is exact.
+    /// Rows `from..to` of the layer's cache (K, V, the pooled indexer keys of the complete
+    /// blocks and, for a `to` that is not a block boundary, the raw keys of the incomplete one)
+    /// as opaque backend bytes, to [`Self::import_attention`] into another sequence of the
+    /// **same backend, options and model** (prefix cache, slot save). `from` is a multiple of
+    /// `d.kpool`, `to` ≤ the cache length and a multiple of `d.kpool` unless it is the length.
+    /// Rows keep the cache's own format (quantized rows are copied, not converted), so a
+    /// restore is exact.
     fn export_attention(
         &self,
         d: &QsaDims,

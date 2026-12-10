@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use rustico_kv::disk::{BlockFile, DiskCache, DiskStats};
 use rustico_kv::prefix::{PrefixCache, PrefixStats, chain_keys};
 
 use crate::sampler::{Sampler, SamplerParams};
@@ -95,6 +96,14 @@ pub trait Forward {
         _cp: &Self::Checkpoint,
     ) -> Result<(), Self::Error> {
         unreachable!("prefix_cache_supported is false")
+    }
+    /// A checkpoint as bytes, for the disk cache and slot files (`None`: not persistable).
+    fn encode_checkpoint(&self, _cp: &Self::Checkpoint) -> Option<Vec<u8>> {
+        None
+    }
+    /// Inverse of [`Self::encode_checkpoint`]; `None` if the bytes are not a valid checkpoint.
+    fn decode_checkpoint(&self, _bytes: &[u8]) -> Option<Self::Checkpoint> {
+        None
     }
     /// Host bytes a checkpoint holds (for the cache budget).
     fn checkpoint_bytes(&self, _cp: &Self::Checkpoint) -> usize {
@@ -469,6 +478,8 @@ pub struct Scheduler<F: Forward> {
 struct Prefix<F: Forward> {
     block: usize,
     cache: PrefixCache<Vec<u8>, F::Checkpoint>,
+    /// L2: blocks are written through to it and read back into the L1 on demand.
+    disk: Option<DiskCache>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -532,8 +543,41 @@ impl<F: Forward> Scheduler<F> {
         self.prefix = Some(Prefix {
             block,
             cache: PrefixCache::new(block, budget_bytes),
+            disk: None,
         });
         Ok(())
+    }
+
+    /// Adds the disk tier under `dir` to the prefix cache (see [`Self::enable_prefix_cache`],
+    /// which must come first). `tag` identifies what makes the files valid (model, KV types:
+    /// see [`rustico_kv::disk::tag_of`]); files are pruned to `max_bytes` (0: no limit).
+    /// Blocks survive restarts.
+    pub fn enable_disk_cache(
+        &mut self,
+        dir: &std::path::Path,
+        tag: u64,
+        max_bytes: u64,
+        compress: bool,
+    ) -> Result<(), ConfigError> {
+        let Some(p) = self.prefix.as_mut() else {
+            return Err(ConfigError("the disk tier needs the prefix cache".into()));
+        };
+        let d = DiskCache::open(dir, tag, p.block, max_bytes, compress)
+            .map_err(|e| ConfigError(format!("{}: {e}", dir.display())))?;
+        p.disk = Some(d);
+        Ok(())
+    }
+
+    /// Counters of the disk tier, if on.
+    pub fn disk_cache(&self) -> Option<DiskStats> {
+        Some(self.prefix.as_ref()?.disk.as_ref()?.stats())
+    }
+
+    /// Waits until the blocks queued for the disk tier are written.
+    pub fn flush_disk_cache(&self) {
+        if let Some(d) = self.prefix.as_ref().and_then(|p| p.disk.as_ref()) {
+            d.flush();
+        }
     }
 
     /// Counters, bytes used and budget of the prefix cache, if on.
@@ -782,6 +826,39 @@ impl<F: Forward> Scheduler<F> {
         n
     }
 
+    /// Loads into the L1, from the disk tier, the blocks of `prompt` (all but its last token)
+    /// that the L1 lacks, as far as the chain goes on disk.
+    fn warm_from_disk(&mut self, prompt: &[u32]) {
+        let Some(p) = self.prefix.as_mut() else {
+            return;
+        };
+        let Some(disk) = &p.disk else { return };
+        let usable = prompt.len().saturating_sub(1) / p.block;
+        let chain = chain_keys(&prompt[..usable * p.block], p.block);
+        for (j, &key) in chain.iter().enumerate() {
+            if p.cache.checkpoint(key).is_some() {
+                continue;
+            }
+            let parent = (j > 0).then(|| chain[j - 1]);
+            let tokens = &prompt[j * p.block..(j + 1) * p.block];
+            let Some(b) = disk.get(key) else { return };
+            if b.parent != parent || b.tokens != tokens {
+                return;
+            }
+            let Some(cp) = self.model.decode_checkpoint(&b.checkpoint) else {
+                return;
+            };
+            let cb = self.model.checkpoint_bytes(&cp);
+            let n = b.payload.len();
+            if p.cache
+                .insert(parent, tokens, b.payload, n, Some((cp, cb)))
+                .is_none()
+            {
+                return;
+            }
+        }
+    }
+
     /// Keeps the block that ends at the slot's position, if it is a block boundary within the
     /// prompt and the block is not cached yet.
     fn capture(&mut self, i: usize) {
@@ -814,6 +891,17 @@ impl<F: Forward> Scheduler<F> {
         let cb = self.model.checkpoint_bytes(&cp);
         let n = kv.len();
         let tokens = &a.job.req.prompt[pos - p.block..pos];
+        if let Some(d) = &p.disk
+            && let Some(cpb) = self.model.encode_checkpoint(&cp)
+        {
+            d.put(BlockFile {
+                key,
+                parent,
+                tokens: tokens.to_vec(),
+                payload: kv.clone(),
+                checkpoint: cpb,
+            });
+        }
         p.cache.insert(parent, tokens, kv, n, Some((cp, cb)));
     }
 
@@ -938,6 +1026,7 @@ impl<F: Forward> Scheduler<F> {
             let job = self.queue.pop_front().expect("front exists");
             self.client.pending.fetch_sub(1, Ordering::SeqCst);
             let reuse = Self::reusable(&self.slots[i], &job.req.prompt);
+            self.warm_from_disk(&job.req.prompt);
             // The cache is worth it when it covers more than the slot does. The last prompt
             // token is never taken from it: its logits are needed.
             let hit = match self.prefix.as_mut() {

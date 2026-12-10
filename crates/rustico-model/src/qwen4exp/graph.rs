@@ -92,6 +92,115 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// The checkpoint as bytes (little endian), for the disk cache and slot files.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        fn f32s(out: &mut Vec<u8>, v: &[f32]) {
+            out.extend((v.len() as u64).to_le_bytes());
+            out.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        let mut out = vec![1u8]; // format version
+        out.extend((self.pos as u64).to_le_bytes());
+        out.extend((self.layers.len() as u32).to_le_bytes());
+        for l in &self.layers {
+            match l {
+                LayerMark::Recurrent(v) => {
+                    out.push(0);
+                    f32s(&mut out, v);
+                }
+                LayerMark::Sparse(m) => {
+                    out.push(1);
+                    out.extend((m.len as u64).to_le_bytes());
+                    f32s(&mut out, &m.raw);
+                }
+            }
+        }
+        match &self.engram {
+            None => out.push(0),
+            Some(e) => {
+                out.push(1);
+                out.extend((e.prev.len() as u32).to_le_bytes());
+                for p in &e.prev {
+                    out.push(p.is_some() as u8);
+                    out.extend(p.unwrap_or(0).to_le_bytes());
+                }
+                f32s(&mut out, &e.conv);
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`Self::to_bytes`]; `None` for anything malformed.
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        struct R<'a>(&'a [u8]);
+        impl R<'_> {
+            fn take(&mut self, n: usize) -> Option<&[u8]> {
+                let (a, b) = self.0.split_at_checked(n)?;
+                self.0 = b;
+                Some(a)
+            }
+            fn u8(&mut self) -> Option<u8> {
+                Some(self.take(1)?[0])
+            }
+            fn u32(&mut self) -> Option<u32> {
+                Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+            }
+            fn u64(&mut self) -> Option<u64> {
+                Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+            }
+            fn f32s(&mut self) -> Option<Vec<f32>> {
+                let n = usize::try_from(self.u64()?).ok()?;
+                let b = self.take(n.checked_mul(4)?)?;
+                Some(
+                    b.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                )
+            }
+        }
+        let mut r = R(data);
+        if r.u8()? != 1 {
+            return None;
+        }
+        let pos = usize::try_from(r.u64()?).ok()?;
+        let n = r.u32()? as usize;
+        let mut layers = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            layers.push(match r.u8()? {
+                0 => LayerMark::Recurrent(r.f32s()?),
+                1 => {
+                    let len = usize::try_from(r.u64()?).ok()?;
+                    LayerMark::Sparse(AttentionMark {
+                        len,
+                        raw: r.f32s()?,
+                    })
+                }
+                _ => return None,
+            });
+        }
+        let engram = match r.u8()? {
+            0 => None,
+            1 => {
+                let n = r.u32()? as usize;
+                let mut prev = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    let some = r.u8()? != 0;
+                    let t = r.u32()?;
+                    prev.push(some.then_some(t));
+                }
+                Some(EngramMark {
+                    prev,
+                    conv: r.f32s()?,
+                })
+            }
+            _ => return None,
+        };
+        r.0.is_empty().then_some(Self {
+            layers,
+            engram,
+            pos,
+        })
+    }
+
     /// Host bytes held (mostly the DeltaNet states).
     pub fn bytes(&self) -> usize {
         let l: usize = self
@@ -626,5 +735,38 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_bytes_round_trip() {
+        let cp = Checkpoint {
+            layers: vec![
+                LayerMark::Recurrent(vec![1.0, -2.5, 3.25]),
+                LayerMark::Sparse(AttentionMark {
+                    len: 13,
+                    raw: vec![0.5; 4],
+                }),
+            ],
+            engram: Some(EngramMark {
+                prev: vec![Some(7), None],
+                conv: vec![9.0, 8.0],
+            }),
+            pos: 13,
+        };
+        let b = cp.to_bytes();
+        let back = Checkpoint::from_bytes(&b).expect("valid");
+        assert_eq!(back.to_bytes(), b);
+        assert_eq!(back.pos, 13);
+        // Truncated or extended data is refused.
+        assert!(Checkpoint::from_bytes(&b[..b.len() - 1]).is_none());
+        let mut longer = b.clone();
+        longer.push(0);
+        assert!(Checkpoint::from_bytes(&longer).is_none());
+        assert!(Checkpoint::from_bytes(&[]).is_none());
     }
 }

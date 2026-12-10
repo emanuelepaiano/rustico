@@ -115,6 +115,21 @@ impl Forward for Fake {
         );
         Ok(())
     }
+    fn encode_checkpoint(&self, cp: &(usize, Vec<u32>)) -> Option<Vec<u8>> {
+        Some(
+            cp.1.iter()
+                .flat_map(|t| t.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+    }
+    fn decode_checkpoint(&self, b: &[u8]) -> Option<(usize, Vec<u32>)> {
+        Some((
+            0,
+            b.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        ))
+    }
     fn checkpoint_bytes(&self, cp: &(usize, Vec<u32>)) -> usize {
         4 * cp.1.len()
     }
@@ -553,7 +568,11 @@ fn prefix_cache_serves_shared_blocks() {
     let hb = c.submit(req(b.clone(), 4)).unwrap();
     drain(&mut s);
     let ev = hb.events.recv().unwrap();
-    assert!(matches!(ev, Event::Started { cached: 24, .. }), "{ev:?} {:?}", s.prefix_cache());
+    assert!(
+        matches!(ev, Event::Started { cached: 24, .. }),
+        "{ev:?} {:?}",
+        s.prefix_cache()
+    );
     let (ob, f) = collect(&hb).unwrap();
     assert_eq!(ob, reference(&b, 4, &[]));
     assert_eq!(f.cached_tokens, 24);
@@ -584,4 +603,43 @@ fn prefix_cache_leaves_the_last_token_and_respects_the_budget() {
     let h = c.submit(req(other.clone(), 3)).unwrap();
     drain(&mut s);
     assert_eq!(collect(&h).unwrap().0, reference(&other, 3, &[]));
+}
+
+/// The disk tier outlives the process: a new scheduler (a restart) with empty RAM reads the
+/// blocks back and starts from them; a different tag finds nothing.
+#[test]
+fn prefix_cache_survives_a_restart_through_the_disk_tier() {
+    let dir = rustico_kv::disk::scratch_dir("sched");
+    let a: Vec<u32> = (0..40).collect();
+    {
+        let mut s = sched(1, 256, 16);
+        s.enable_prefix_cache(8, 1 << 20).unwrap();
+        s.enable_disk_cache(&dir, 7, 0, false).unwrap();
+        let h = s.client().submit(req(a.clone(), 2)).unwrap();
+        drain(&mut s);
+        collect(&h).unwrap();
+        s.flush_disk_cache();
+        assert_eq!(s.disk_cache().unwrap().written_blocks, 5);
+    }
+    // "Restart": new scheduler, new model state, same directory and tag.
+    let mut s = sched(1, 256, 16);
+    s.enable_prefix_cache(8, 1 << 20).unwrap();
+    s.enable_disk_cache(&dir, 7, 0, false).unwrap();
+    let mut b = a[..24].to_vec();
+    b.extend([40, 41, 42, 43]);
+    let h = s.client().submit(req(b.clone(), 3)).unwrap();
+    drain(&mut s);
+    let (out, f) = collect(&h).unwrap();
+    assert_eq!(out, reference(&b, 3, &[]));
+    assert_eq!(f.cached_tokens, 24);
+    assert_eq!(s.model().imports, 3);
+    assert_eq!(s.disk_cache().unwrap().read_hits, 3);
+    // Another tag (another model or KV type): nothing to find.
+    let mut s = sched(1, 256, 16);
+    s.enable_prefix_cache(8, 1 << 20).unwrap();
+    s.enable_disk_cache(&dir, 8, 0, false).unwrap();
+    let h = s.client().submit(req(b.clone(), 3)).unwrap();
+    drain(&mut s);
+    assert_eq!(collect(&h).unwrap().1.cached_tokens, 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
