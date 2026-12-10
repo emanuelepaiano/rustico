@@ -38,3 +38,21 @@ stop (`speculative_greedy_output_equals_sequential`, `speculation_respects_stops
 Modello reale con `--spec-force`: codice e lista identici ai testi senza speculazione; la prosa
 differisce dal carattere 69 (il percorso base non è deterministico bit a bit, vedi
 `2026-12-10-prefix-cache.md`: una verifica a batch usa kernel diversi dal decode singolo).
+
+## Costo di verifica per lunghezza del batch (limite superiore per MTP)
+
+`--spec ngram --spec-force --draft-max k`, stessi 3 prompt, `scripts/spec_check.py`:
+
+| k | token/passaggio | ms/passaggio | ms/token | accettazione | rollback (ms) | tok/s codice / lista / prosa |
+|---|-----------------|--------------|----------|--------------|---------------|------------------------------|
+| – (decode) | 1 | 26 | 26 | – | – | 25.5 / 38.1 / 23.5 |
+| 1 | 2 | 47.9 | 24 | 68% | 32.4 | 24.6 / 43.0 / 21.1 |
+| 2 | 3 | 115.4 | 38 | 63% | 49.7 | 13.9 / 20.0 / 12.7 |
+| 8 (max) | ~4 | 148.7 | 37 | 49% | 55.7 | 13.9 / 22.7 / 16.0 |
+
+Due token costano ~2× uno (48 vs 26 ms): i token di un batch scelgono esperti diversi e il
+lavoro CPU è proporzionale. Un drafter MTP con k=1 (costo di bozza trascurabile, accettazione `p`)
+rende `(1+p)` token in `48 + 3 + (1−p)·32` ms contro `26·(1+p)` del decode: pareggio a
+`p ≈ 0.98`, a `p = 1` il guadagno è +0%. Nemmeno con stati intermedi del kernel (rollback
+gratis) si scende sotto `p ≈ 0.96`. MTP **non può dare speedup** con questa ripartizione degli
+esperti, qualunque sia la qualità del drafter: non implementato (D-040).

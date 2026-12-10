@@ -1339,6 +1339,11 @@
   del draft in cache VRAM / prefetch dell'unione) prima di insistere sul n-gram; (c) rinviare
   O9 e passare a M8. Il target O9 (40 tok/s @64k) resta raggiunto solo dal decode (37.5 tok/s a
   64k, 39.97 senza throttling).
+  **Esito (2026-12-11, dopo scelta MTP):** misurato il costo di verifica per k=1,2 (tabella in
+  `docs/bench/2026-12-11-speculative-ngram.md`): 2 token = 48 ms (2× un decode), 3 token = 115 ms.
+  Per MTP k=1 il pareggio richiede accettazione ≈ 98% (≈ 96% con rollback gratuito): MTP non
+  implementato, perché il suo massimo teorico è +0% su questa macchina. Resta aperta solo la
+  leva (b) (batch di verifica economico), o il rinvio di O9.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
