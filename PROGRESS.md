@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M7: speculative decoding (verifica batch, rollback, drafter n-gram con `NgramSet`, MTP). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | M7: decidere la strada dopo D-040 (MTP, verifica più economica) oppure passare a M8. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -20,7 +20,7 @@
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
 | M6 Cache RAM/disco | ✅ prefix cache L1+L2, slot save/restore, n-gram cache, statistiche Engram persistite, metriche; resta opzionale il tier VRAM per Engram (TTFT su prefisso di 7k token: 23.0 s → 4.0 s, dopo riavvio 7.0 s) |
-| M7 Speculative (n-gram, MTP) | — |
+| M7 Speculative (n-gram, MTP) | 🔄 verifica batch, rollback, drafter n-gram e modello di costo fatti e testati; **nessuno speedup** sul reference (D-040); mancano MTP, sampling con temperatura, stati intermedi |
 | M8 Dashboard | — |
 | M9 Router | — |
 | M10 Docker e release | — |
@@ -37,6 +37,24 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-11 — M7: speculative decoding n-gram (verifica, rollback, modello di costo)
+- Fatto: `Backend::copy_delta_net` (CPU/CUDA, copia in VRAM), `Model::spec_begin/spec_rollback/
+  spec_commit` (stati DeltaNet copiati nel backend, marche leggere per attenzione ed Engram),
+  `Forward::verify/spec_*`; nello scheduler `speculate()` (bozza da cache per richiesta +
+  dinamica + statica, un passaggio su `[last, draft…]`, accept greedy, rollback e riesecuzione dei
+  token tenuti, stop/`max_tokens`/contesto gestiti a metà bozza), `SpecCosts` (modello di costo
+  online) e `SchedulerStats::spec_*`; `serve --spec ngram --draft-max N [--spec-force]`;
+  `scripts/spec_check.py`.
+- Test/bench: 4 test nuovi nel motore (modello finto ciclico: output identico, rollback reali,
+  meno passaggi, stop in mezzo a una bozza, costo), `cargo test --workspace`/clippy verdi.
+  Modello reale (`docs/bench/2026-12-11-speculative-ngram.md`): con `--spec-force` 13.9/22.7/16.0
+  tok/s contro 25.5/38.1/23.5 senza; accettazione 49%; verifica 149 ms per passaggio contro 26 ms
+  di decode. Col modello di costo (default) nessuna regressione.
+- Problemi: la speculazione non può dare speedup finché verificare un token costa più che
+  decodificarlo (esperti su CPU, nessun riuso tra i token: D-040). Sampling con temperatura,
+  MTP e stati intermedi non fatti. Output della prosa diverso dal base (non-determinismo noto).
+- Prossimo passo: decisione dell'utente su D-040.
 
 ### 2026-12-10 — M6: cache RAM e disco (prefix cache L1/L2, slot, Engram, n-gram, metriche)
 - Fatto:
@@ -1309,6 +1327,18 @@
 - **D-039 (2026-12-10)** — `/slots/{id}` salva l'intera sequenza (anche in coda non allineata a
   `kpool`) con i checkpoint ricorrenti; il ripristino richiede uno slot inattivo e il file è
   valido solo per lo stesso modello/KV (tag nell'header).
+
+- **D-040 (2026-12-11)** — APP.md §7.3 / M7 presuppongono che verificare k token costi poco più
+  di uno. Misurato qui: no. Con esperti in parte su CPU un passaggio di `n` token costa ~37 ms
+  per token (149 ms per ~4) contro 26 ms di un decode singolo, perché i token di un batch
+  scelgono esperti diversi (nessun riuso) e il lavoro CPU cresce con `n`. Anche con accettazione
+  100% il drafter n-gram non può battere il decode. Implementato comunque (verifica, rollback,
+  drafter, test) con un modello di costo che lo tiene spento quando non conviene, così non
+  regredisce. **Proposta** (decisione dell'utente): (a) MTP — un solo token extra, esperti
+  condivisi, costo ≈ 1.3× di un decode; (b) rendere economico il batch di verifica (esperti
+  del draft in cache VRAM / prefetch dell'unione) prima di insistere sul n-gram; (c) rinviare
+  O9 e passare a M8. Il target O9 (40 tok/s @64k) resta raggiunto solo dal decode (37.5 tok/s a
+  64k, 39.97 senza throttling).
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
