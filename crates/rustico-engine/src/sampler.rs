@@ -1,4 +1,5 @@
-//! Token sampling: greedy, or top-k → top-p → min-p → temperature → seeded draw.
+//! Token sampling: logit bias → penalties → greedy, or top-k → top-p → min-p → temperature →
+//! seeded draw.
 //!
 //! Same chain, formulas and random stream as llama.cpp's default sampler (`common/sampling.cpp`
 //! with `src/llama-sampler.cpp`, MIT, commit 5c28615b8): with the same seed and logits the same
@@ -22,6 +23,14 @@ pub struct SamplerParams {
     pub min_keep: usize,
     /// [`SEED_RANDOM`] picks one from the clock.
     pub seed: u32,
+    /// Tokens the penalties look back at (`0` = penalties off).
+    pub penalty_last_n: usize,
+    /// Repetition penalty (`1` = off): positive logits divided by it, negative ones multiplied.
+    pub repeat_penalty: f32,
+    /// Subtracted once per occurrence in the window (`0` = off).
+    pub frequency_penalty: f32,
+    /// Subtracted once if the token is in the window (`0` = off).
+    pub presence_penalty: f32,
 }
 
 /// llama.cpp's `LLAMA_DEFAULT_SEED`: choose a seed at random.
@@ -36,6 +45,10 @@ impl Default for SamplerParams {
             min_p: 0.05,
             min_keep: 0,
             seed: SEED_RANDOM,
+            penalty_last_n: 64,
+            repeat_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         }
     }
 }
@@ -67,6 +80,12 @@ pub struct Sampler {
     seed: u32,
     cand: Vec<Cand>,
     sorted: bool,
+    /// Added to the logits before anything else (llama.cpp's `logit_bias` sampler).
+    bias: Vec<(u32, f32)>,
+    /// The last `penalty_last_n` accepted tokens, oldest first.
+    prev: std::collections::VecDeque<u32>,
+    /// Occurrences of each token in `prev`.
+    count: std::collections::HashMap<u32, u32>,
 }
 
 impl Sampler {
@@ -82,7 +101,39 @@ impl Sampler {
             seed,
             cand: Vec::new(),
             sorted: false,
+            bias: Vec::new(),
+            prev: std::collections::VecDeque::new(),
+            count: std::collections::HashMap::new(),
         }
+    }
+
+    /// Biases added to the logits of the given tokens (`f32::NEG_INFINITY` bans a token).
+    pub fn set_logit_bias(&mut self, bias: Vec<(u32, f32)>) {
+        self.bias = bias;
+    }
+
+    fn penalties_on(&self) -> bool {
+        let p = &self.params;
+        p.penalty_last_n > 0
+            && (p.repeat_penalty != 1.0 || p.frequency_penalty != 0.0 || p.presence_penalty != 0.0)
+    }
+
+    /// Records a token of the sequence (prompt or generated) for the penalties.
+    pub fn accept(&mut self, t: u32) {
+        if !self.penalties_on() {
+            return;
+        }
+        if self.prev.len() == self.params.penalty_last_n
+            && let Some(old) = self.prev.pop_front()
+            && let std::collections::hash_map::Entry::Occupied(mut e) = self.count.entry(old)
+        {
+            *e.get_mut() -= 1;
+            if *e.get() == 0 {
+                e.remove();
+            }
+        }
+        self.prev.push_back(t);
+        *self.count.entry(t).or_insert(0) += 1;
     }
 
     pub fn params(&self) -> &SamplerParams {
@@ -94,9 +145,11 @@ impl Sampler {
         self.seed
     }
 
-    /// Restarts the random stream from the seed.
+    /// Restarts the random stream from the seed and forgets the accepted tokens.
     pub fn reset(&mut self) {
         self.rng = Mt19937::new(self.seed);
+        self.prev.clear();
+        self.count.clear();
     }
 
     /// Picks the next token from the logits of the whole vocabulary.
@@ -111,6 +164,25 @@ impl Sampler {
                 p: 0.0,
             }));
         self.sorted = false;
+        // llama.cpp's logit_bias then penalties samplers; candidates are in vocabulary order here.
+        for &(t, b) in &self.bias {
+            if let Some(c) = self.cand.get_mut(t as usize) {
+                c.logit += b;
+            }
+        }
+        if self.penalties_on() {
+            for (&t, &n) in &self.count {
+                let Some(c) = self.cand.get_mut(t as usize) else {
+                    continue;
+                };
+                if c.logit <= 0.0 {
+                    c.logit *= p.repeat_penalty;
+                } else {
+                    c.logit /= p.repeat_penalty;
+                }
+                c.logit -= n as f32 * p.frequency_penalty + p.presence_penalty;
+            }
+        }
         self.top_k(p.top_k);
         self.top_p(p.top_p, p.min_keep);
         self.min_p(p.min_p, p.min_keep);
@@ -391,6 +463,44 @@ mod tests {
     }
 
     #[test]
+    fn bias_and_penalties_follow_llama_cpp() {
+        let logits = [2.0f32, 1.9, -1.0, 0.5];
+        let mut s = Sampler::new(SamplerParams::greedy());
+        s.set_logit_bias(vec![(0, f32::NEG_INFINITY)]);
+        assert_eq!(s.sample(&logits), 1);
+        // repeat 2: token 0 → 1.0, token 1 → 0.95; token 3 stays 0.5
+        let mut s = Sampler::new(SamplerParams {
+            repeat_penalty: 2.0,
+            ..SamplerParams::greedy()
+        });
+        s.accept(0);
+        assert_eq!(s.sample(&logits), 1); // 1.0 vs 1.9
+        s.accept(1);
+        assert_eq!(s.sample(&logits), 0); // 1.0 vs 0.95
+        // frequency 0.3 + presence 0.4: two 0s → 2 - 0.6 - 0.4 = 1.0 < 1.9
+        let mut s = Sampler::new(SamplerParams {
+            frequency_penalty: 0.3,
+            presence_penalty: 0.4,
+            penalty_last_n: 2,
+            ..SamplerParams::greedy()
+        });
+        s.accept(0);
+        s.accept(0);
+        assert_eq!(s.sample(&logits), 1);
+        // the window of 2 forgets the 0s
+        s.accept(2);
+        s.accept(2);
+        assert_eq!(s.sample(&logits), 0);
+        // negative logits are multiplied: -1 × 2 = -2
+        let mut s = Sampler::new(SamplerParams {
+            repeat_penalty: 2.0,
+            ..SamplerParams::greedy()
+        });
+        s.accept(2);
+        assert_eq!(s.sample(&[-1.5, -1.9, -1.0]), 0);
+    }
+
+    #[test]
     fn draw_follows_distribution_and_seed() {
         let logits = [0.0f32, (3.0f32).ln()]; // p = 1/4, 3/4
         let params = SamplerParams {
@@ -400,6 +510,7 @@ mod tests {
             min_p: 0.0,
             min_keep: 0,
             seed: 42,
+            ..SamplerParams::default()
         };
         let mut s = Sampler::new(params);
         let a: Vec<u32> = (0..4000).map(|_| s.sample(&logits)).collect();

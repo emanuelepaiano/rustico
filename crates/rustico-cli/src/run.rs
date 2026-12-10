@@ -9,8 +9,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use rustico_backend::Backend;
 use rustico_cpu::CpuBackend;
-use rustico_engine::{Sampler, SamplerParams, sampler::SEED_RANDOM};
-use rustico_model::qwen4exp::{Logits, Model};
+use rustico_engine::scheduler::{Event, Finish, Request, Scheduler, SchedulerConfig};
+use rustico_engine::{ModelRunner, Sampler, SamplerParams, sampler::SEED_RANDOM};
+use rustico_model::qwen4exp::Model;
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::gpu::GpuArgs;
@@ -23,8 +24,9 @@ pub struct Args {
     /// Extra split files with non-standard names.
     #[arg(long = "split", value_name = "FILE")]
     splits: Vec<PathBuf>,
-    #[arg(short, long)]
-    prompt: String,
+    /// Prompt; repeat it to run several prompts at the same time (`--parallel` slots).
+    #[arg(short, long, required = true)]
+    prompt: Vec<String>,
     /// Tokens to generate at most.
     #[arg(short = 'n', long, default_value_t = 64)]
     n_predict: usize,
@@ -99,104 +101,171 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let tok = Tokenizer::from_gguf(m.header())?;
-    let prompt = if a.chat {
-        let ct =
-            ChatTemplate::from_gguf(m.header(), &tok)?.context("model has no chat template")?;
-        let mut vars = serde_json::json!({
-            "messages": [{"role": "user", "content": a.prompt}],
-            "add_generation_prompt": true,
-        });
-        if let Some(e) = &a.reasoning_effort {
-            vars["reasoning_effort"] = e.as_str().into();
-        }
-        ct.render(&vars)?
+    let ct = if a.chat {
+        Some(ChatTemplate::from_gguf(m.header(), &tok)?.context("model has no chat template")?)
     } else {
-        a.prompt.clone()
+        None
     };
-    let input = tok.encode(&prompt, true, a.chat);
-    if input.is_empty() {
-        bail!("empty prompt");
+    let mut texts = Vec::with_capacity(a.prompt.len());
+    let mut inputs = Vec::with_capacity(a.prompt.len());
+    for p in &a.prompt {
+        let text = match &ct {
+            Some(ct) => {
+                let mut vars = serde_json::json!({
+                    "messages": [{"role": "user", "content": p}],
+                    "add_generation_prompt": true,
+                });
+                if let Some(e) = &a.reasoning_effort {
+                    vars["reasoning_effort"] = e.as_str().into();
+                }
+                ct.render(&vars)?
+            }
+            None => p.clone(),
+        };
+        let input = tok.encode(&text, true, a.chat);
+        if input.is_empty() {
+            bail!("empty prompt");
+        }
+        texts.push(text);
+        inputs.push(input);
     }
     let sparams = SamplerParams {
         temperature: a.temp,
         top_k: a.top_k,
         top_p: a.top_p,
         min_p: a.min_p,
-        seed: a.seed,
+        seed: if a.seed == SEED_RANDOM {
+            Sampler::new(SamplerParams::default()).seed()
+        } else {
+            a.seed
+        },
         ..SamplerParams::default()
     };
-    let mut sampler = Sampler::new(sparams);
+    let n_slots = a.gpu.parallel.max(1);
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx: a.gpu.slot_ctx(),
+        prefill_chunk: PROMPT_BATCH,
+    };
+    let mut sched = Scheduler::new(ModelRunner::new(model, PROMPT_BATCH)?, cfg)?;
+    let stop_tokens: Vec<u32> = (0..model.dims.n_vocab as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
     eprintln!(
-        "loaded in {:.1} s on {}; {} prompt tokens; seed {}",
+        "loaded in {:.1} s on {}; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {} \
+         positions; seed {}",
         t_load.elapsed().as_secs_f64(),
         model.backend().name(),
-        input.len(),
-        sampler.seed()
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        cfg.n_ctx,
+        sparams.seed
     );
 
-    let mut state = model.new_state()?;
-    let mut ws = model.workspace(PROMPT_BATCH)?;
-    let mut logits = vec![0.0; model.dims.n_vocab];
+    let client = sched.client();
+    let handles = inputs
+        .iter()
+        .map(|input| {
+            client.submit(Request {
+                stop_tokens: stop_tokens.clone(),
+                ..Request::new(input.clone(), a.n_predict, sparams)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let single = handles.len() == 1;
 
     let mut out = std::io::stdout().lock();
-    write!(out, "{prompt}")?;
-    out.flush()?;
-
-    let t_pp = Instant::now();
-    let batches = input.chunks(PROMPT_BATCH);
-    let n_batches = batches.len();
-    for (i, batch) in batches.enumerate() {
-        if i + 1 == n_batches {
-            model.forward(&mut state, &mut ws, batch, Logits::Last, &mut logits)?;
-        } else {
-            model.forward(&mut state, &mut ws, batch, Logits::None, &mut [])?;
+    if single {
+        write!(out, "{}", texts[0])?;
+        out.flush()?;
+    }
+    let mut streams: Vec<Utf8Stream> = (0..handles.len()).map(|_| Utf8Stream::default()).collect();
+    let mut generated: Vec<Vec<u32>> = vec![Vec::new(); handles.len()];
+    let mut finished: Vec<Option<Finish>> = vec![None; handles.len()];
+    let t0 = Instant::now();
+    while !sched.idle() {
+        sched.step();
+        for (k, h) in handles.iter().enumerate() {
+            for ev in h.events.try_iter() {
+                match ev {
+                    Event::Started { .. } => {}
+                    Event::Token(t) => {
+                        generated[k].push(t);
+                        if !tok.is_eog(t) {
+                            let s = streams[k].push(&tok.token_bytes(t, false));
+                            if single && !s.is_empty() {
+                                write!(out, "{s}")?;
+                                out.flush()?;
+                            }
+                        }
+                    }
+                    Event::Done(f) => finished[k] = Some(f),
+                    Event::Error(e) => bail!("request {k}: {e}"),
+                }
+            }
         }
     }
-    let pp = t_pp.elapsed().as_secs_f64();
-
-    // Text is printed once its bytes form complete UTF-8 characters.
-    let mut pending: Vec<u8> = Vec::new();
-    let mut generated = Vec::new();
-    let t_tg = Instant::now();
-    let mut stop = "length";
-    while generated.len() < a.n_predict {
-        let next = sampler.sample(&logits);
-        generated.push(next);
-        if tok.is_eog(next) {
-            stop = "end of generation";
-            break;
+    let wall = t0.elapsed().as_secs_f64();
+    for (k, f) in finished.iter().enumerate() {
+        let f = f.context("request did not finish")?;
+        let rest = streams[k].finish();
+        if single {
+            writeln!(out, "{rest}")?;
+        } else {
+            writeln!(out, "=== [{k}] {}{}{rest}\n", texts[k], streams[k].text)?;
         }
-        pending.extend(tok.token_bytes(next, false));
-        let valid = match std::str::from_utf8(&pending) {
+        if a.ids {
+            let s: Vec<String> = generated[k].iter().map(u32::to_string).collect();
+            eprintln!("[{k}] ids: {}", s.join(" "));
+        }
+        let pp = f.prefill.as_secs_f64();
+        let tg = f.decode.as_secs_f64();
+        eprintln!(
+            "[{k}] prompt: {} tokens in {pp:.1} s ({:.2} tok/s, queued {:.1} s); generation: {} \
+             tokens, {:.2} tok/s after the first; stop: {:?}",
+            f.prompt_tokens,
+            f.prompt_tokens as f64 / pp,
+            f.queued.as_secs_f64(),
+            f.generated,
+            f.generated.saturating_sub(1) as f64 / tg,
+            f.reason,
+        );
+    }
+    if !single {
+        let n: usize = generated.iter().map(Vec::len).sum();
+        eprintln!(
+            "all: {n} tokens generated in {wall:.1} s ({:.2} tok/s overall)",
+            n as f64 / wall
+        );
+    }
+    Ok(())
+}
+
+/// Text from token bytes, released once they form complete UTF-8 characters and also
+/// accumulated in `text`.
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+    text: String,
+}
+
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
             Ok(s) => s.len(),
             Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => pending.len(), // invalid bytes: flush them lossily
+            Err(_) => self.pending.len(), // invalid bytes: flush them lossily
         };
-        if valid > 0 {
-            write!(out, "{}", String::from_utf8_lossy(&pending[..valid]))?;
-            out.flush()?;
-            pending.drain(..valid);
-        }
-        if generated.len() < a.n_predict {
-            model.forward(&mut state, &mut ws, &[next], Logits::Last, &mut logits)?;
-        }
+        let s = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+        self.pending.drain(..valid);
+        self.text.push_str(&s);
+        s
     }
-    if !pending.is_empty() {
-        write!(out, "{}", String::from_utf8_lossy(&pending))?;
-    }
-    writeln!(out)?;
-    let tg = t_tg.elapsed().as_secs_f64();
 
-    if a.ids {
-        let s: Vec<String> = generated.iter().map(u32::to_string).collect();
-        eprintln!("ids: {}", s.join(" "));
+    fn finish(&mut self) -> String {
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
     }
-    eprintln!(
-        "prompt: {} tokens in {pp:.1} s ({:.2} tok/s); generation: {} tokens in {tg:.1} s ({:.2} tok/s); stop: {stop}",
-        input.len(),
-        input.len() as f64 / pp,
-        generated.len(),
-        generated.len() as f64 / tg,
-    );
-    Ok(())
 }

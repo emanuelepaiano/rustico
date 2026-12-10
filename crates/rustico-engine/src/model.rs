@@ -1,0 +1,62 @@
+//! [`Forward`] for the production graph ([`rustico_model::qwen4exp::Model`]) on any backend.
+
+use rustico_backend::Backend;
+use rustico_model::qwen4exp::{GraphError, Logits, Model, State, Workspace};
+
+use crate::scheduler::Forward;
+
+/// A model with its activation workspace, shared by every slot (one forward pass at a time).
+pub struct ModelRunner<'a, 'm, B: Backend + 'm> {
+    model: &'a Model<'m, B>,
+    ws: Workspace<B>,
+}
+
+impl<'a, 'm, B: Backend + 'm> ModelRunner<'a, 'm, B> {
+    /// A workspace for forward passes of up to `max_batch` tokens.
+    pub fn new(model: &'a Model<'m, B>, max_batch: usize) -> Result<Self, GraphError<B::Error>> {
+        Ok(Self {
+            ws: model.workspace(max_batch)?,
+            model,
+        })
+    }
+
+    pub fn model(&self) -> &'a Model<'m, B> {
+        self.model
+    }
+}
+
+impl<'m, B: Backend + 'm> Forward for ModelRunner<'_, 'm, B>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    type State = State<B>;
+    type Error = GraphError<B::Error>;
+
+    fn n_vocab(&self) -> usize {
+        self.model.dims.n_vocab
+    }
+
+    fn max_batch(&self) -> usize {
+        self.ws.max_batch()
+    }
+
+    fn new_state(&mut self) -> Result<State<B>, Self::Error> {
+        self.model.new_state()
+    }
+
+    fn forward(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), Self::Error> {
+        match logits {
+            Some(out) => self
+                .model
+                .forward(st, &mut self.ws, tokens, Logits::Last, out),
+            None => self
+                .model
+                .forward(st, &mut self.ws, tokens, Logits::None, &mut []),
+        }
+    }
+}

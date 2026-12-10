@@ -43,6 +43,7 @@ fn sampler_matches_llama_cpp() {
             min_p: f[4].parse().unwrap(),
             min_keep: f[5].parse().unwrap(),
             seed: f[6].parse().unwrap(),
+            ..SamplerParams::default()
         };
         let want: Vec<u32> = lines
             .next()

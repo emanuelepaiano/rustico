@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rustico-backend = { path = "../rustico-backend" }
+rustico-model = { path = "../rustico-model" }
+thiserror.workspace = true
 
 [features]
 golden = []

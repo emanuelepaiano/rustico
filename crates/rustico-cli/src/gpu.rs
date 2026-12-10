@@ -11,6 +11,9 @@ pub struct GpuArgs {
     /// Context length the plan reserves the KV cache for.
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
+    /// Sequences served at the same time; they share `--ctx` (each gets ctx / parallel).
+    #[arg(long, default_value_t = 1)]
+    pub parallel: usize,
     /// Cap of the VRAM expert cache (default: all that the plan leaves).
     #[arg(long, value_name = "SIZE")]
     pub expert_cache: Option<String>,
@@ -52,6 +55,13 @@ pub struct GpuArgs {
     pub kv_cache_blocks: usize,
 }
 
+impl GpuArgs {
+    /// Positions of one sequence.
+    pub fn slot_ctx(&self) -> usize {
+        self.ctx / self.parallel.max(1)
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub use imp::*;
 
@@ -76,7 +86,8 @@ mod imp {
         cfg: &ModelConfig,
     ) -> Result<(Model<'m, CudaBackend>, Plan)> {
         let d = Dims::from_config(cfg);
-        let mut po = PlanOptions::new(parse_size(&a.vram_budget)?, a.ctx);
+        let mut po = PlanOptions::new(parse_size(&a.vram_budget)?, a.slot_ctx());
+        po.n_seq = a.parallel.max(1);
         po.expert_cache = a.expert_cache.as_deref().map(parse_size).transpose()?;
         po.engram_cache = parse_size(&a.engram_cache)?;
         po.cache_k = crate::inspect::cache_type(&a.cache_type_k)?;
@@ -104,7 +115,7 @@ mod imp {
             mlock: a.mlock,
         };
         o.prefill_gpu_min_tokens = min_tokens;
-        (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.ctx);
+        (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.slot_ctx());
         o.prefill_group = po.prefill_group;
         o.engram_cache = po.engram_cache as usize;
         o.prefetch_experts = a.prefetch_experts;

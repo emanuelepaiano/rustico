@@ -1,6 +1,15 @@
 //! Scheduler, sampler, sessions and metrics.
 
-pub mod sampler;
-
-pub use sampler::{Sampler, SamplerParams};
+pub mod model;
 pub mod perplexity;
+pub mod sampler;
+pub mod scheduler;
+pub mod stop;
+
+pub use model::ModelRunner;
+pub use sampler::{Sampler, SamplerParams};
+pub use scheduler::{
+    Client, Event, Finish, FinishReason, Forward, Request, RequestHandle, Scheduler,
+    SchedulerConfig, SchedulerStats,
+};
+pub use stop::StopMatcher;
