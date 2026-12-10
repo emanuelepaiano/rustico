@@ -872,3 +872,229 @@ fn kv_block_cache_matches_vram() {
     eprintln!("block cache: {hits} blocks served, {copies} copied");
     assert!(hits > 0 && copies > 0);
 }
+
+/// Runs `batches` of inputs (seeded by their index in `seeds`) through sparse attention and
+/// returns each batch's output.
+fn attend<B: Backend>(
+    b: &B,
+    d: &QsaDims,
+    w: &B::Attention<'_>,
+    st: &mut B::AttentionState,
+    batches: &[(usize, u32)],
+    ne: usize,
+) -> Vec<Vec<f32>> {
+    let mut outs = Vec::new();
+    for &(n, seed) in batches {
+        let mut x = b.alloc(n * ne).unwrap();
+        b.upload(&vals(n * ne, seed, 1.0), &mut x).unwrap();
+        let mut y = b.alloc(n * ne).unwrap();
+        b.sparse_attention(d, w, &x, st, &mut y, n).unwrap();
+        let mut h = vec![0.0f32; n * ne];
+        b.download(&y, &mut h).unwrap();
+        outs.push(h);
+    }
+    outs
+}
+
+/// Checkpoint, more tokens, rewind, other tokens = the other tokens on a fresh sequence, bit for
+/// bit, for sparse attention (selection active, mark inside a block), DeltaNet and Engram.
+fn rewind_case<B: Backend>(b: &B, what: &str) {
+    let ne = 64;
+    // Sparse attention: 13 positions (inside block 3), then on with a top-k of 4 blocks.
+    let d = QsaDims {
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 64,
+        eps: 1e-6,
+        rope: Rope {
+            n_dims: 32,
+            freq_base: 10000.0,
+            sections: [6, 5, 5, 0],
+            interleaved: true,
+        },
+        idx_n_head: 2,
+        idx_head_dim: 32,
+        kpool: 4,
+        top_k: 16,
+    };
+    let (qd, kvd, ihd) = (d.q_dim(), d.kv_dim(), d.idx_head_dim);
+    let data: Vec<Vec<u8>> = [
+        (ne * 2 * qd, 0.2),
+        (ne * kvd, 0.2),
+        (ne * kvd, 0.2),
+        (d.head_dim, 1.0),
+        (d.head_dim, 1.0),
+        (qd * ne, 0.1),
+        (ne * d.idx_n_head * ihd, 0.2),
+        (ne * ihd, 0.2),
+        (ihd, 1.0),
+        (ihd, 1.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(len, s))| bytes(len, 100 + i as u32, s))
+    .collect();
+    let v = QsaViews {
+        q: view("q", &data[0], [ne, 2 * qd, 1]),
+        k: view("k", &data[1], [ne, kvd, 1]),
+        v: view("v", &data[2], [ne, kvd, 1]),
+        q_norm: view("qn", &data[3], [d.head_dim, 1, 1]),
+        k_norm: view("kn", &data[4], [d.head_dim, 1, 1]),
+        o: view("o", &data[5], [qd, ne, 1]),
+        idx_q: view("iq", &data[6], [ne, d.idx_n_head * ihd, 1]),
+        idx_k: view("ik", &data[7], [ne, ihd, 1]),
+        idx_q_norm: view("iqn", &data[8], [ihd, 1, 1]),
+        idx_k_norm: view("ikn", &data[9], [ihd, 1, 1]),
+    };
+    let w = b.prepare_attention(&d, &v).unwrap();
+    let prefix = [(7, 1), (6, 2), (40, 3)];
+    let detour = [(9, 4), (1, 5), (1, 6)];
+    let after = [(3, 7), (1, 8), (1, 9), (20, 10), (1, 11)];
+    let mut a = b.new_attention_state(&d).unwrap();
+    attend(b, &d, &w, &mut a, &prefix[..2], ne);
+    let m13 = b.mark_attention(&d, &a).unwrap();
+    attend(b, &d, &w, &mut a, &prefix[2..], ne);
+    let m53 = b.mark_attention(&d, &a).unwrap();
+    assert_eq!((m13.len, m13.raw.len(), m53.len), (13, ihd, 53));
+    attend(b, &d, &w, &mut a, &detour, ne);
+    b.rewind_attention(&d, &mut a, &m53).unwrap();
+    let got = attend(b, &d, &w, &mut a, &after, ne);
+    let mut f = b.new_attention_state(&d).unwrap();
+    attend(b, &d, &w, &mut f, &prefix, ne);
+    let want = attend(b, &d, &w, &mut f, &after, ne);
+    assert_eq!(got, want, "{what}: attention after rewind to 53");
+    // Further back, to a mark inside a block.
+    b.rewind_attention(&d, &mut a, &m13).unwrap();
+    let got = attend(b, &d, &w, &mut a, &after, ne);
+    let mut f = b.new_attention_state(&d).unwrap();
+    attend(b, &d, &w, &mut f, &prefix[..2], ne);
+    let want = attend(b, &d, &w, &mut f, &after, ne);
+    assert_eq!(got, want, "{what}: attention after rewind to 13");
+    // 13 + 26 positions now: the mark at 53 is past the end.
+    assert!(b.rewind_attention(&d, &mut a, &m53).is_err());
+
+    // DeltaNet: the whole state is copied.
+    let dd = DeltaNetDims {
+        n_k_heads: 2,
+        n_v_heads: 4,
+        head_dim: 64,
+        conv_kernel: 4,
+        eps: 1e-6,
+    };
+    let (ch, vd) = (dd.conv_channels(), dd.v_dim());
+    let qkvz = bytes(ne * (ch + vd), 1, 0.15);
+    let ba = bytes(ne * 2 * dd.n_v_heads, 2, 0.3);
+    let conv = bytes(dd.conv_kernel * ch, 3, 0.5);
+    let dt = bytes(dd.n_v_heads, 4, 0.5);
+    let aa: Vec<u8> = vals(dd.n_v_heads, 5, 1.0)
+        .iter()
+        .flat_map(|v| (-(v.abs() + 0.1)).to_le_bytes())
+        .collect();
+    let norm = bytes(dd.head_dim, 6, 1.0);
+    let out = bytes(vd * ne, 7, 0.1);
+    let dv = DeltaNetViews {
+        qkvz: view("qkvz", &qkvz, [ne, ch + vd, 1]),
+        beta_alpha: view("ba", &ba, [ne, 2 * dd.n_v_heads, 1]),
+        conv1d: view("conv", &conv, [dd.conv_kernel, ch, 1]),
+        dt_bias: view("dt", &dt, [dd.n_v_heads, 1, 1]),
+        a: view("a", &aa, [dd.n_v_heads, 1, 1]),
+        norm: view("norm", &norm, [dd.head_dim, 1, 1]),
+        out: view("out", &out, [vd, ne, 1]),
+    };
+    let dw = b.prepare_delta_net(&dd, &dv).unwrap();
+    let run = |s: &mut B::DeltaNetState, batches: &[(usize, u32)]| -> Vec<Vec<f32>> {
+        batches
+            .iter()
+            .map(|&(n, seed)| {
+                let mut x = b.alloc(n * ne).unwrap();
+                b.upload(&vals(n * ne, seed, 1.0), &mut x).unwrap();
+                let mut y = b.alloc(n * ne).unwrap();
+                b.delta_net(&dd, &dw, &x, s, &mut y, n).unwrap();
+                let mut h = vec![0.0f32; n * ne];
+                b.download(&y, &mut h).unwrap();
+                h
+            })
+            .collect()
+    };
+    let mut s = b.new_delta_net_state(&dd).unwrap();
+    run(&mut s, &prefix);
+    let cp = b.save_delta_net(&s).unwrap();
+    run(&mut s, &detour);
+    b.load_delta_net(&mut s, &cp).unwrap();
+    let got = run(&mut s, &after);
+    let mut f = b.new_delta_net_state(&dd).unwrap();
+    run(&mut f, &prefix);
+    assert_eq!(got, run(&mut f, &after), "{what}: DeltaNet after load");
+    assert!(b.load_delta_net(&mut s, &cp[1..]).is_err());
+
+    // Engram: the token window and the conv history.
+    let p = EngramParams {
+        n_embd: 64,
+        count: 4,
+        eps: 1e-6,
+        ngram_size: 3,
+        heads_per_ngram: 2,
+        head_dim: 32,
+        conv_kernel: 4,
+        eos: 2,
+        multipliers: vec![1_000_003, 998_244_353, 1_000_000_007],
+        offsets: vec![0, 250, 500, 750],
+        vocab_sizes: vec![250, 241, 239, 233],
+    };
+    let (ew, enh, ehd) = (p.width(), p.n_heads(), p.head_dim);
+    let table = bytes(1000 * ehd, 1, 1.0);
+    let key = bytes(enh * ehd * ew, 2, 0.1);
+    let value = bytes(enh * ehd * ne, 3, 0.1);
+    let (nk, nq, ncv) = (bytes(ew, 4, 1.0), bytes(ew, 5, 1.0), bytes(ew, 6, 1.0));
+    let econv = bytes(p.conv_kernel * ew, 7, 0.5);
+    let ev = EngramViews {
+        table: view("table", &table, [ehd, 1000, 1]),
+        key: view("key", &key, [enh * ehd, ew, 1]),
+        value: view("value", &value, [enh * ehd, ne, 1]),
+        norm_key: view("nk", &nk, [ew, 1, 1]),
+        norm_query: view("nq", &nq, [ew, 1, 1]),
+        norm_conv: view("nc", &ncv, [ew, 1, 1]),
+        conv1d: view("conv", &econv, [p.conv_kernel, ew, 1]),
+    };
+    let eww = b.prepare_engram(&p, &ev).unwrap();
+    let erun = |s: &mut B::EngramState, toks: &[&[u32]]| -> Vec<Vec<f32>> {
+        toks.iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let n = t.len();
+                let mut r = b.alloc(n * ew).unwrap();
+                b.upload(&vals(n * ew, 60 + i as u32, 1.0), &mut r).unwrap();
+                b.engram(&p, &eww, t, s, &mut r).unwrap();
+                let mut h = vec![0.0f32; n * ew];
+                b.download(&r, &mut h).unwrap();
+                h
+            })
+            .collect()
+    };
+    let pre: [&[u32]; 2] = [&[5, 9, 2, 17], &[4]];
+    let det: [&[u32]; 1] = [&[2, 2, 8]];
+    let aft: [&[u32]; 2] = [&[30, 31, 6, 7], &[11]];
+    let mut s = b.new_engram_state(&p).unwrap();
+    erun(&mut s, &pre);
+    let cp = b.save_engram(&s).unwrap();
+    erun(&mut s, &det);
+    b.load_engram(&mut s, &cp).unwrap();
+    let got = erun(&mut s, &aft);
+    let mut f = b.new_engram_state(&p).unwrap();
+    erun(&mut f, &pre);
+    assert_eq!(got, erun(&mut f, &aft), "{what}: Engram after load");
+}
+
+#[test]
+fn rewind_matches_fresh_sequence() {
+    rewind_case(&CpuBackend::new(), "cpu");
+    let Some(g) = gpu() else { return };
+    rewind_case(&g, "cuda f32");
+    // q8_0 rows in mapped RAM with the decode block cache (dropped on rewind).
+    let mut o = CudaOptions::new(1 << 30);
+    (o.cache_k, o.cache_v, o.max_ctx) = (GgmlType::Q8_0, GgmlType::Q8_0, 400);
+    o.exact_matvec = true;
+    o.kv_host = true;
+    o.kv_cache_blocks = 1024;
+    rewind_case(&CudaBackend::with_options(0, o).unwrap(), "cuda q8_0 ram");
+}

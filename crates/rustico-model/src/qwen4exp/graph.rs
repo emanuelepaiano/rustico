@@ -10,7 +10,7 @@
 //! layer 0, then layer 1, and so on.
 
 use rustico_backend::blocks::{EngramParams, QsaDims};
-use rustico_backend::{Backend, ViewError};
+use rustico_backend::{AttentionMark, Backend, EngramMark, ViewError};
 use rustico_gguf::GgufModel;
 
 use super::{Dims, MixerViews, ModelViews};
@@ -71,6 +71,39 @@ pub struct State<B: Backend> {
     engram: Option<B::EngramState>,
     /// Tokens processed so far.
     pub pos: usize,
+}
+
+enum LayerMark {
+    Recurrent(Vec<f32>),
+    Sparse(AttentionMark),
+}
+
+/// A sequence at one position, in host memory: [`Model::rewind`] brings the state back to it.
+///
+/// It holds the recurrent states (DeltaNet, Engram) whole and, for the attention layers, only the
+/// cache length and the raw indexer keys of the incomplete block (the K/V rows are append-only).
+/// So it is valid for the sequence it was taken from as long as that sequence has not been
+/// rewound to before it since.
+pub struct Checkpoint {
+    layers: Vec<LayerMark>,
+    engram: Option<EngramMark>,
+    /// Tokens processed at the checkpoint.
+    pub pos: usize,
+}
+
+impl Checkpoint {
+    /// Host bytes held (mostly the DeltaNet states).
+    pub fn bytes(&self) -> usize {
+        let l: usize = self
+            .layers
+            .iter()
+            .map(|l| match l {
+                LayerMark::Recurrent(v) => v.len(),
+                LayerMark::Sparse(m) => m.raw.len(),
+            })
+            .sum();
+        4 * (l + self.engram.as_ref().map_or(0, |e| e.conv.len()))
+    }
 }
 
 /// Activation buffers for batches of at most `max_batch` tokens, allocated once.
@@ -169,6 +202,66 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             engram,
             pos: 0,
         })
+    }
+
+    /// The sequence `st` at its current position (see [`Checkpoint`]).
+    pub fn checkpoint(&self, st: &State<B>) -> Result<Checkpoint, GraphError<B::Error>> {
+        let b = &self.backend;
+        let be = GraphError::Backend;
+        let layers = self
+            .layers
+            .iter()
+            .zip(&st.layers)
+            .map(|(l, ls)| match (&l.mixer, ls) {
+                (Mixer::Recurrent(_), LayerState::Recurrent(s)) => {
+                    b.save_delta_net(s).map(LayerMark::Recurrent)
+                }
+                (Mixer::Sparse(ad, _), LayerState::Sparse(s)) => {
+                    b.mark_attention(ad, s).map(LayerMark::Sparse)
+                }
+                _ => unreachable!("state built by new_state"),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(be)?;
+        let engram = match &st.engram {
+            Some(es) => Some(b.save_engram(es).map_err(be)?),
+            None => None,
+        };
+        Ok(Checkpoint {
+            layers,
+            engram,
+            pos: st.pos,
+        })
+    }
+
+    /// Brings `st` back to `cp`, taken earlier from the same sequence (`cp.pos ≤ st.pos`).
+    pub fn rewind(&self, st: &mut State<B>, cp: &Checkpoint) -> Result<(), GraphError<B::Error>> {
+        if cp.pos > st.pos || cp.layers.len() != st.layers.len() {
+            return Err(GraphError::Usage(format!(
+                "checkpoint at {} for a sequence at {}",
+                cp.pos, st.pos
+            )));
+        }
+        let b = &self.backend;
+        let be = GraphError::Backend;
+        for ((l, ls), m) in self.layers.iter().zip(&mut st.layers).zip(&cp.layers) {
+            match (&l.mixer, ls, m) {
+                (Mixer::Recurrent(_), LayerState::Recurrent(s), LayerMark::Recurrent(v)) => {
+                    b.load_delta_net(s, v).map_err(be)?
+                }
+                (Mixer::Sparse(ad, _), LayerState::Sparse(s), LayerMark::Sparse(m)) => {
+                    b.rewind_attention(ad, s, m).map_err(be)?
+                }
+                _ => return Err(GraphError::Usage("checkpoint of another model".into())),
+            }
+        }
+        match (&mut st.engram, &cp.engram) {
+            (Some(es), Some(m)) => b.load_engram(es, m).map_err(be)?,
+            (None, None) => {}
+            _ => return Err(GraphError::Usage("checkpoint of another model".into())),
+        }
+        st.pos = cp.pos;
+        Ok(())
     }
 
     /// Buffers for batches of up to `max_batch` tokens; logits for at most [`LOGIT_ROWS`] rows

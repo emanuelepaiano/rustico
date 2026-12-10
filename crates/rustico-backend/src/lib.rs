@@ -9,5 +9,5 @@ pub mod blocks;
 pub mod host;
 mod tensor;
 
-pub use backend::Backend;
+pub use backend::{AttentionMark, Backend, EngramMark};
 pub use tensor::{QTensor, ViewError};

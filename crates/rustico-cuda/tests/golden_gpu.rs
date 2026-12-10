@@ -430,3 +430,66 @@ fn hybrid_moe_matches_cpu() {
         "top-1 differs in more than 10% of the rows"
     );
 }
+
+/// `tokens` in `batches`, every logit row.
+fn feed<B: Backend>(
+    g: &Model<'_, B>,
+    st: &mut qwen4exp::State<B>,
+    ws: &mut qwen4exp::Workspace<B>,
+    tokens: &[u32],
+    batches: &[usize],
+) -> Vec<f32> {
+    let nv = g.dims.n_vocab;
+    let mut rows = Vec::new();
+    let mut at = 0;
+    for &b in batches {
+        let mut out = vec![0.0f32; b * nv];
+        g.forward(st, ws, &tokens[at..at + b], Logits::All, &mut out)
+            .unwrap();
+        rows.extend(out);
+        at += b;
+    }
+    assert_eq!(at, tokens.len());
+    rows
+}
+
+/// Checkpoint, detour, rewind, continuation = the continuation on a fresh sequence, bit for bit,
+/// on the production graph (DeltaNet, Engram and sparse attention layers) and both backends.
+fn checkpoint_case<B: Backend>(g: &Model<'_, B>) {
+    const BASE: [u32; 8] = [33075, 888, 279, 15217, 5388, 13, 561, 3841];
+    let toks: Vec<u32> = BASE.iter().cycle().take(64).copied().collect();
+    let (prefix, detour, after) = (&toks[..10], &toks[10..30], &toks[30..41]);
+    let mut ws = g.workspace(32).unwrap();
+    let mut st = g.new_state().unwrap();
+    feed(g, &mut st, &mut ws, prefix, &[3, 7]);
+    let cp = g.checkpoint(&st).unwrap();
+    assert_eq!(cp.pos, 10);
+    feed(g, &mut st, &mut ws, detour, &[20]);
+    g.rewind(&mut st, &cp).unwrap();
+    assert_eq!(st.pos, 10);
+    let got = feed(g, &mut st, &mut ws, after, &[1, 9, 1]);
+    // the same checkpoint again (not rewound before it in between)
+    g.rewind(&mut st, &cp).unwrap();
+    let again = feed(g, &mut st, &mut ws, after, &[1, 9, 1]);
+    let mut fresh = g.new_state().unwrap();
+    feed(g, &mut fresh, &mut ws, prefix, &[3, 7]);
+    let want = feed(g, &mut fresh, &mut ws, after, &[1, 9, 1]);
+    assert!(got == want, "continuation after rewind differs");
+    assert!(again == want, "second rewind differs");
+    eprintln!("checkpoint: {} KiB on the host", cp.bytes() >> 10);
+}
+
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a GPU"]
+fn checkpoint_rewind_matches_fresh_sequence() {
+    let _g = gpu_lock();
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let v = truncated(&m, &cfg);
+    checkpoint_case(&Model::new(CpuBackend::new(), &v).unwrap());
+    if Device::count() == 0 {
+        eprintln!("no CUDA device: GPU part skipped");
+        return;
+    }
+    checkpoint_case(&Model::new(CudaBackend::new(0, 5 << 30).unwrap(), &v).unwrap());
+}

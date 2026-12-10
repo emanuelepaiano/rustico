@@ -9,7 +9,7 @@ use rustico_backend::blocks::{
     DeltaNetDims, DeltaNetViews, EngramParams, EngramViews, HcDims, HcMixViews, MoeDims, MoeViews,
     QsaDims, QsaViews,
 };
-use rustico_backend::{Backend, QTensor};
+use rustico_backend::{AttentionMark, Backend, EngramMark, QTensor};
 
 use crate::reference::deltanet::{self, DeltaNetState, DeltaNetWeights};
 use crate::reference::engram::{self, EngramState, EngramWeights};
@@ -160,6 +160,76 @@ impl Backend for CpuBackend {
 
     fn new_engram_state(&self, p: &EngramParams) -> Result<EngramState, WeightError> {
         Ok(EngramState::new(p))
+    }
+
+    fn save_delta_net(&self, s: &DeltaNetState) -> Result<Vec<f32>, WeightError> {
+        Ok([s.conv.as_slice(), &s.ssm].concat())
+    }
+
+    fn load_delta_net(&self, s: &mut DeltaNetState, data: &[f32]) -> Result<(), WeightError> {
+        let nc = s.conv.len();
+        if data.len() != nc + s.ssm.len() {
+            return Err(shape(
+                "load_delta_net",
+                format!("{} f32 for a state of {}", data.len(), nc + s.ssm.len()),
+            ));
+        }
+        s.conv.copy_from_slice(&data[..nc]);
+        s.ssm.copy_from_slice(&data[nc..]);
+        Ok(())
+    }
+
+    fn mark_attention(&self, d: &QsaDims, s: &QsaCache) -> Result<AttentionMark, WeightError> {
+        let ihd = d.idx_head_dim;
+        let start = s.len - s.len % d.kpool;
+        Ok(AttentionMark {
+            len: s.len,
+            raw: s.idx_k_raw[start * ihd..s.len * ihd].to_vec(),
+        })
+    }
+
+    fn rewind_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut QsaCache,
+        m: &AttentionMark,
+    ) -> Result<(), WeightError> {
+        let (ihd, kvd) = (d.idx_head_dim, d.kv_dim());
+        let start = m.len - m.len % d.kpool;
+        if m.len > s.len || m.raw.len() != (m.len - start) * ihd {
+            return Err(shape(
+                "rewind_attention",
+                format!(
+                    "mark at {} ({} raw f32) for a cache of {}",
+                    m.len,
+                    m.raw.len(),
+                    s.len
+                ),
+            ));
+        }
+        s.k.truncate(m.len * kvd);
+        s.v.truncate(m.len * kvd);
+        s.idx_k_raw.truncate(m.len * ihd);
+        s.idx_k_raw[start * ihd..].copy_from_slice(&m.raw);
+        s.pooled.truncate(m.len / d.kpool * ihd);
+        s.len = m.len;
+        Ok(())
+    }
+
+    fn save_engram(&self, s: &EngramState) -> Result<EngramMark, WeightError> {
+        Ok(EngramMark {
+            prev: s.prev.clone(),
+            conv: s.conv.clone(),
+        })
+    }
+
+    fn load_engram(&self, s: &mut EngramState, m: &EngramMark) -> Result<(), WeightError> {
+        if m.prev.len() != s.prev.len() || m.conv.len() != s.conv.len() {
+            return Err(shape("load_engram", "mark of another Engram shape".into()));
+        }
+        s.prev.clone_from(&m.prev);
+        s.conv.clone_from(&m.conv);
+        Ok(())
     }
 
     fn embed(&self, w: &Matrix<'_>, tokens: &[u32], out: &mut Vec<f32>) -> Result<(), WeightError> {

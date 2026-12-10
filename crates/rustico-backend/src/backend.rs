@@ -17,6 +17,22 @@ use crate::blocks::{
     QsaDims, QsaViews,
 };
 
+/// Where a sparse-attention layer stood (see [`Backend::mark_attention`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttentionMark {
+    /// Positions in the cache.
+    pub len: usize,
+    /// Raw indexer keys of the incomplete block: `(len % kpool) × idx_head_dim`.
+    pub raw: Vec<f32>,
+}
+
+/// A copy of an Engram state (see [`Backend::save_engram`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngramMark {
+    pub prev: Vec<Option<u32>>,
+    pub conv: Vec<f32>,
+}
+
 pub trait Backend {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -241,4 +257,33 @@ pub trait Backend {
         state: &mut Self::EngramState,
         res: &mut Self::Buffer,
     ) -> Result<(), Self::Error>;
+
+    // ---- checkpoints of a sequence --------------------------------------------------------------
+    //
+    // K/V rows and pooled indexer keys are only ever appended, so a sparse-attention layer goes
+    // back to an earlier position by restoring its length and the raw keys of its incomplete
+    // block; recurrent states (DeltaNet, Engram) are copied whole. Copies are host `f32`s:
+    // backend-neutral and storable (sessions, prefix checkpoints, speculative rollback).
+
+    /// The DeltaNet state as host data (`conv` then `ssm`).
+    fn save_delta_net(&self, s: &Self::DeltaNetState) -> Result<Vec<f32>, Self::Error>;
+    /// Overwrites the state with data from [`Self::save_delta_net`] (same dims).
+    fn load_delta_net(&self, s: &mut Self::DeltaNetState, data: &[f32]) -> Result<(), Self::Error>;
+    /// The layer's current position, to [`Self::rewind_attention`] to later.
+    fn mark_attention(
+        &self,
+        d: &QsaDims,
+        s: &Self::AttentionState,
+    ) -> Result<AttentionMark, Self::Error>;
+    /// Goes back to a mark of this same sequence (`m.len` ≤ the current length; positions
+    /// after it are forgotten). A mark is valid as long as the sequence has not been rewound to
+    /// before it since.
+    fn rewind_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut Self::AttentionState,
+        m: &AttentionMark,
+    ) -> Result<(), Self::Error>;
+    fn save_engram(&self, s: &Self::EngramState) -> Result<EngramMark, Self::Error>;
+    fn load_engram(&self, s: &mut Self::EngramState, m: &EngramMark) -> Result<(), Self::Error>;
 }

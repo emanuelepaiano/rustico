@@ -17,7 +17,7 @@ use rustico_backend::blocks::{
     DeltaNetDims, DeltaNetViews, EngramParams, EngramViews, HcDims, HcMixViews, MoeDims, MoeViews,
     QsaDims, QsaViews,
 };
-use rustico_backend::{Backend, QTensor, host};
+use rustico_backend::{AttentionMark, Backend, EngramMark, QTensor, host};
 
 use std::path::Path;
 
@@ -1142,6 +1142,75 @@ impl Backend for CudaBackend {
                 .pool
                 .alloc_zeros::<f32>((p.width() * p.history()).max(1), &self.stream)?,
         })
+    }
+
+    fn save_delta_net(&self, s: &DeltaNetState) -> Result<Vec<f32>> {
+        let nc = s.conv.len_of::<f32>();
+        let mut out = vec![0.0f32; nc + s.ssm.len_of::<f32>()];
+        s.conv.download(&mut out[..nc], &self.stream)?;
+        s.ssm.download(&mut out[nc..], &self.stream)?;
+        Ok(out)
+    }
+
+    fn load_delta_net(&self, s: &mut DeltaNetState, data: &[f32]) -> Result<()> {
+        let nc = s.conv.len_of::<f32>();
+        let total = nc + s.ssm.len_of::<f32>();
+        if data.len() != total {
+            return Err(invalid(format!(
+                "load_delta_net: {} f32 for a state of {total}",
+                data.len()
+            )));
+        }
+        s.conv.upload(&data[..nc], &self.stream)?;
+        s.ssm.upload(&data[nc..], &self.stream)
+    }
+
+    fn mark_attention(&self, d: &QsaDims, s: &AttentionState) -> Result<AttentionMark> {
+        let mut raw = vec![0.0f32; (s.len % d.kpool) * d.idx_head_dim];
+        if !raw.is_empty() {
+            s.idx_raw.download(&mut raw, &self.stream)?;
+        }
+        Ok(AttentionMark { len: s.len, raw })
+    }
+
+    fn rewind_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut AttentionState,
+        m: &AttentionMark,
+    ) -> Result<()> {
+        if m.len > s.len || m.raw.len() != (m.len % d.kpool) * d.idx_head_dim {
+            return Err(invalid(format!(
+                "rewind_attention: mark at {} ({} raw f32) for a cache of {}",
+                m.len,
+                m.raw.len(),
+                s.len
+            )));
+        }
+        if !m.raw.is_empty() {
+            s.idx_raw.upload(&m.raw, &self.stream)?;
+        }
+        s.len = m.len;
+        // The decode block cache may hold copies of rows that will be written again.
+        s.kvc = None;
+        Ok(())
+    }
+
+    fn save_engram(&self, s: &EngramState) -> Result<EngramMark> {
+        let mut conv = vec![0.0f32; s.conv.len_of::<f32>()];
+        s.conv.download(&mut conv, &self.stream)?;
+        Ok(EngramMark {
+            prev: s.prev.clone(),
+            conv,
+        })
+    }
+
+    fn load_engram(&self, s: &mut EngramState, m: &EngramMark) -> Result<()> {
+        if m.prev.len() != s.prev.len() || m.conv.len() != s.conv.len_of::<f32>() {
+            return Err(invalid("load_engram: mark of another Engram shape"));
+        }
+        s.prev.clone_from(&m.prev);
+        s.conv.upload(&m.conv, &self.stream)
     }
 
     // ---- ops ----------------------------------------------------------------------------------
