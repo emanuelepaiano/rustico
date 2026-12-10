@@ -17,14 +17,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{FromRequest, Request as HttpRequest, State};
+use axum::extract::{FromRequest, Path, Query, Request as HttpRequest, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rustico_engine::scheduler::{Client, Event, FinishReason, Request, SubmitError};
+use rustico_engine::scheduler::{Client, Event, FinishReason, Request, SlotOp, SubmitError};
 use rustico_engine::{SamplerParams, StopMatcher};
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 use serde_json::{Value, json};
@@ -46,6 +46,9 @@ pub struct ServerConfig {
     pub n_slots: usize,
     /// Required as `Authorization: Bearer …` on every endpoint but `/health`.
     pub api_key: Option<String>,
+    /// Directory of the files of `POST /slots/{id}?action=save|restore` (`None`: the endpoint
+    /// answers 501 for those actions).
+    pub slot_save_path: Option<std::path::PathBuf>,
 }
 
 /// What the handlers share.
@@ -139,6 +142,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/props", get(props))
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
+        .route("/slots/{id}", post(slot_action))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
@@ -200,6 +204,72 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
             "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
         }],
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct SlotQuery {
+    action: String,
+}
+
+/// `POST /slots/{id}?action=save|restore|erase` (llama.cpp style): body `{"filename": "x.bin"}`
+/// for save and restore, a file name inside `--slot-save-path`.
+async fn slot_action(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<usize>,
+    Query(q): Query<SlotQuery>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let t0 = std::time::Instant::now();
+    let file = || -> Result<std::path::PathBuf, ApiError> {
+        let dir = st.cfg.slot_save_path.as_ref().ok_or(ApiError(
+            StatusCode::NOT_IMPLEMENTED,
+            "slot files are disabled: start the server with --slot-save-path".into(),
+        ))?;
+        let v: Value = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad(format!("bad JSON body: {e}")))?;
+        let name = v["filename"]
+            .as_str()
+            .ok_or_else(|| ApiError::bad("\"filename\" is required"))?;
+        // A plain file name: no directories, no hidden files.
+        let plain = !name.is_empty()
+            && !name.starts_with('.')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !plain {
+            return Err(ApiError::bad("\"filename\" must be a plain file name"));
+        }
+        Ok(dir.join(name))
+    };
+    let (op, key) = match q.action.as_str() {
+        "save" => (SlotOp::Save(file()?), "n_saved"),
+        "restore" => (SlotOp::Restore(file()?), "n_restored"),
+        "erase" => (SlotOp::Erase, "n_erased"),
+        other => return Err(ApiError::bad(format!("unknown action {other:?}"))),
+    };
+    let client = st.client.clone();
+    let r = tokio::task::spawn_blocking(move || client.slot_op(id, op))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let info = r.map_err(|m| {
+        let code = if m.contains("busy") {
+            StatusCode::CONFLICT
+        } else if m.contains("does not exist") || m.contains("No such file") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        ApiError(code, m)
+    })?;
+    let mut out = json!({
+        "id_slot": id,
+        "timings": {"ms": t0.elapsed().as_secs_f64() * 1e3},
+    });
+    out[key] = info.tokens.into();
+    if info.bytes > 0 {
+        out["n_written"] = info.bytes.into();
+    }
+    Ok(Json(out))
 }
 
 async fn props(State(st): State<Arc<AppState>>) -> Json<Value> {

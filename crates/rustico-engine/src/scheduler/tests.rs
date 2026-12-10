@@ -643,3 +643,75 @@ fn prefix_cache_survives_a_restart_through_the_disk_tier() {
     assert_eq!(collect(&h).unwrap().1.cached_tokens, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Slot save / erase / restore: the restored sequence goes on as if it had never left, and the
+/// requests that cannot work are refused.
+#[test]
+fn slot_save_and_restore() {
+    let dir = rustico_kv::disk::scratch_dir("slots");
+    let mut s = sched(2, 256, 16);
+    s.enable_slot_files(5, false).unwrap();
+    let c = s.client();
+    // The loop runs on another thread: slot operations wait for its answer.
+    let p1: Vec<u32> = (0..13).collect();
+    let h = c.submit(req(p1.clone(), 4)).unwrap();
+    drain(&mut s);
+    let (o1, _) = collect(&h).unwrap();
+    let file = dir.join("chat.bin");
+    let run = |s: &mut Scheduler<Fake>, slot: usize, op: SlotOp| {
+        let c = s.client();
+        let t = std::thread::spawn(move || c.slot_op(slot, op));
+        while !t.is_finished() {
+            s.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t.join().unwrap()
+    };
+    let info = run(&mut s, 0, SlotOp::Save(file.clone())).unwrap();
+    assert_eq!(info.tokens, 13 + 3); // the last generated token was not evaluated
+    assert!(info.bytes > 0);
+    assert!(
+        run(&mut s, 1, SlotOp::Save(file.clone()))
+            .unwrap_err()
+            .contains("empty")
+    );
+    assert!(
+        run(&mut s, 9, SlotOp::Erase)
+            .unwrap_err()
+            .contains("does not exist")
+    );
+    assert_eq!(run(&mut s, 0, SlotOp::Erase).unwrap().tokens, 16);
+    // Restore into the other slot and go on from there.
+    assert_eq!(
+        run(&mut s, 1, SlotOp::Restore(file.clone()))
+            .unwrap()
+            .tokens,
+        16
+    );
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&o1);
+    p2.extend([30, 31]);
+    let h2 = c.submit(req(p2.clone(), 5)).unwrap();
+    drain(&mut s);
+    assert!(matches!(
+        h2.events.recv().unwrap(),
+        Event::Started {
+            slot: 1,
+            cached: 16
+        }
+    ));
+    assert_eq!(collect(&h2).unwrap().0, reference(&p2, 5, &[]));
+    // Foreign or missing files, and a slot that is busy.
+    assert!(run(&mut s, 0, SlotOp::Restore(dir.join("nope"))).is_err());
+    s.enable_slot_files(6, false).unwrap();
+    assert!(
+        run(&mut s, 0, SlotOp::Restore(file))
+            .unwrap_err()
+            .contains("another model")
+    );
+    let busy = c.submit(req(vec![1, 2], 1000)).unwrap();
+    s.step();
+    assert!(run(&mut s, 0, SlotOp::Erase).unwrap_err().contains("busy"));
+    busy.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}

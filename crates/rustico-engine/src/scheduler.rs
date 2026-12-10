@@ -348,7 +348,32 @@ impl Reuse {
 /// Message from the clients to the scheduler loop.
 enum Msg {
     Submit(Job),
+    Slot {
+        slot: usize,
+        op: SlotOp,
+        reply: Sender<Result<SlotInfo, String>>,
+    },
     Shutdown,
+}
+
+/// What to do with an idle slot's sequence (see [`Client::slot_op`]).
+#[derive(Clone, Debug)]
+pub enum SlotOp {
+    /// Write the slot's tokens, KV rows and recurrent states to a file.
+    Save(std::path::PathBuf),
+    /// Replace the slot's sequence with the one in a file.
+    Restore(std::path::PathBuf),
+    /// Forget the slot's sequence.
+    Erase,
+}
+
+/// Result of a [`SlotOp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotInfo {
+    /// Positions saved, restored or erased.
+    pub tokens: usize,
+    /// File size (0 for an erase).
+    pub bytes: u64,
 }
 
 /// Submits requests to a [`Scheduler`] running [`Scheduler::run`] on another thread.
@@ -430,6 +455,18 @@ impl Client {
         Ok(h)
     }
 
+    /// Saves, restores or erases the sequence of an **idle** slot and waits for the result
+    /// (the scheduler loop must be running). Save and restore need
+    /// [`Scheduler::enable_slot_files`].
+    pub fn slot_op(&self, slot: usize, op: SlotOp) -> Result<SlotInfo, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Msg::Slot { slot, op, reply })
+            .map_err(|_| "the scheduler has stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(600))
+            .map_err(|_| "no answer from the scheduler".to_string())?
+    }
+
     /// Asks the loop to return once the requests already submitted are done.
     pub fn shutdown(&self) {
         let _ = self.tx.send(Msg::Shutdown);
@@ -471,6 +508,8 @@ pub struct Scheduler<F: Forward> {
     shutdown: bool,
     stats: SchedulerStats,
     prefix: Option<Prefix<F>>,
+    /// Tag and compression of the slot files, when enabled.
+    slot_files: Option<(u64, bool)>,
 }
 
 /// The L1 prefix cache: blocks of `block` tokens, each with its KV rows and the recurrent
@@ -523,6 +562,7 @@ impl<F: Forward> Scheduler<F> {
             shutdown: false,
             stats: SchedulerStats::default(),
             prefix: None,
+            slot_files: None,
         })
     }
 
@@ -565,6 +605,16 @@ impl<F: Forward> Scheduler<F> {
         let d = DiskCache::open(dir, tag, p.block, max_bytes, compress)
             .map_err(|e| ConfigError(format!("{}: {e}", dir.display())))?;
         p.disk = Some(d);
+        Ok(())
+    }
+
+    /// Allows [`SlotOp::Save`] / [`SlotOp::Restore`]; `tag` identifies what makes a file valid
+    /// (as for [`Self::enable_disk_cache`]).
+    pub fn enable_slot_files(&mut self, tag: u64, compress: bool) -> Result<(), ConfigError> {
+        if !self.model.prefix_cache_supported() {
+            return Err(ConfigError("this model cannot save its sequences".into()));
+        }
+        self.slot_files = Some((tag, compress));
         Ok(())
     }
 
@@ -910,9 +960,88 @@ impl<F: Forward> Scheduler<F> {
         a.job.req.prompt.len()
     }
 
+    fn slot_op(&mut self, i: usize, op: SlotOp) -> Result<SlotInfo, String> {
+        use rustico_kv::disk::{SlotFile, read_slot, write_slot};
+        let n = self.slots.len();
+        let slot = self
+            .slots
+            .get_mut(i)
+            .ok_or_else(|| format!("slot {i} does not exist (0..{n})"))?;
+        if slot.active.is_some() {
+            return Err(format!("slot {i} is busy"));
+        }
+        if let SlotOp::Erase = op {
+            let tokens = slot.tokens.len();
+            slot.reset();
+            return Ok(SlotInfo { tokens, bytes: 0 });
+        }
+        let (tag, compress) = self.slot_files.ok_or("slot files are not enabled")?;
+        match op {
+            SlotOp::Save(path) => {
+                let st = slot.state.as_ref().filter(|_| !slot.tokens.is_empty());
+                let st = st.ok_or_else(|| format!("slot {i} is empty"))?;
+                let len = slot.tokens.len();
+                let payload = self
+                    .model
+                    .export_kv(st, 0, len)
+                    .map_err(|e| format!("export: {e}"))?;
+                let cp = self
+                    .model
+                    .checkpoint(st)
+                    .map_err(|e| format!("checkpoint: {e}"))?;
+                let checkpoint = self
+                    .model
+                    .encode_checkpoint(&cp)
+                    .ok_or("this model cannot save its sequences")?;
+                let f = SlotFile {
+                    tokens: slot.tokens.clone(),
+                    payload,
+                    checkpoint,
+                };
+                let bytes = write_slot(&path, tag, &f, compress)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(SlotInfo { tokens: len, bytes })
+            }
+            SlotOp::Restore(path) => {
+                let f = read_slot(&path, tag).map_err(|e| format!("{}: {e}", path.display()))?;
+                if f.tokens.is_empty() || f.tokens.len() > self.cfg.n_ctx {
+                    return Err(format!(
+                        "{} positions do not fit the slot context of {}",
+                        f.tokens.len(),
+                        self.cfg.n_ctx
+                    ));
+                }
+                let cp = self
+                    .model
+                    .decode_checkpoint(&f.checkpoint)
+                    .ok_or("the file's recurrent state is not valid")?;
+                slot.reset(); // free the old state first
+                let mut st = self
+                    .model
+                    .new_state()
+                    .map_err(|e| format!("new state: {e}"))?;
+                self.model
+                    .import_kv(&mut st, 0, &f.payload)
+                    .map_err(|e| format!("import: {e}"))?;
+                self.model
+                    .restore_recurrent(&mut st, &cp)
+                    .map_err(|e| format!("restore: {e}"))?;
+                let tokens = f.tokens.len();
+                slot.state = Some(st);
+                slot.tokens = f.tokens;
+                Ok(SlotInfo { tokens, bytes: 0 })
+            }
+            SlotOp::Erase => unreachable!("handled above"),
+        }
+    }
+
     fn accept(&mut self, m: Msg) {
         match m {
             Msg::Shutdown => self.shutdown = true,
+            Msg::Slot { slot, op, reply } => {
+                let r = self.slot_op(slot, op);
+                let _ = reply.send(r);
+            }
             Msg::Submit(job) => {
                 self.client.unread.fetch_sub(1, Ordering::SeqCst);
                 let r = &job.req;

@@ -364,6 +364,72 @@ fn decode(data: &[u8], tag: u64, block: usize, key: u64) -> Option<BlockFile> {
     })
 }
 
+/// A whole sequence saved by a client (`POST /slots/{id}?action=save`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotFile {
+    /// Every position of the sequence, in order.
+    pub tokens: Vec<u32>,
+    pub payload: Vec<u8>,
+    pub checkpoint: Vec<u8>,
+}
+
+const SLOT_MAGIC: &[u8; 4] = b"RKVS";
+
+/// Writes `f` to `path` (atomically); returns the file size.
+pub fn write_slot(path: &Path, tag: u64, f: &SlotFile, compress: bool) -> io::Result<u64> {
+    let mut out = Vec::with_capacity(64 + f.payload.len() + f.checkpoint.len());
+    out.extend(SLOT_MAGIC);
+    out.extend(FORMAT_VERSION.to_le_bytes());
+    out.extend(tag.to_le_bytes());
+    out.extend((f.tokens.len() as u64).to_le_bytes());
+    out.extend(f.tokens.iter().flat_map(|t| t.to_le_bytes()));
+    put_blob(&mut out, &f.payload, compress && cfg!(feature = "zstd"));
+    put_blob(&mut out, &f.checkpoint, compress && cfg!(feature = "zstd"));
+    let sum = fnv64(0xcbf2_9ce4_8422_2325, &out);
+    out.extend(sum.to_le_bytes());
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, &out)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(out.len() as u64)
+}
+
+/// Reads a file written by [`write_slot`] with the same `tag`.
+pub fn read_slot(path: &Path, tag: u64) -> io::Result<SlotFile> {
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    let data = fs::read(path)?;
+    let (body, sum) = data
+        .split_last_chunk::<8>()
+        .ok_or_else(|| bad("too short"))?;
+    if u64::from_le_bytes(*sum) != fnv64(0xcbf2_9ce4_8422_2325, body) {
+        return Err(bad("checksum mismatch (damaged or truncated file)"));
+    }
+    let mut r = Reader(body);
+    if r.take(4) != Some(SLOT_MAGIC.as_slice()) || r.u32() != Some(FORMAT_VERSION) {
+        return Err(bad("not a slot file of this version"));
+    }
+    if r.u64() != Some(tag) {
+        return Err(bad("saved for another model or KV configuration"));
+    }
+    let parsed = (|| {
+        let n = usize::try_from(r.u64()?).ok()?;
+        let tokens = r
+            .take(n.checked_mul(4)?)?
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let payload = r.blob()?;
+        let checkpoint = r.blob()?;
+        r.0.is_empty().then_some(SlotFile {
+            tokens,
+            payload,
+            checkpoint,
+        })
+    })();
+    parsed.ok_or_else(|| bad("malformed"))
+}
+
 /// A scratch directory for the tests of this module and of the crates that use it.
 #[doc(hidden)]
 pub fn scratch_dir(name: &str) -> PathBuf {
@@ -455,6 +521,28 @@ mod tests {
         let left: Vec<u64> = (0..6).filter(|&k| d.has(k)).collect();
         assert_eq!(left, vec![3, 4, 5]);
         assert_eq!(d.stats().pruned_files, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slot_files_round_trip_and_reject_foreign_ones() {
+        let dir = scratch_dir("slot");
+        let f = SlotFile {
+            tokens: vec![5, 6, 7],
+            payload: vec![1; 500],
+            checkpoint: vec![2; 50],
+        };
+        let p = dir.join("a.bin");
+        for compress in [false, true] {
+            write_slot(&p, 9, &f, compress).unwrap();
+            assert_eq!(read_slot(&p, 9).unwrap(), f);
+        }
+        assert!(read_slot(&p, 10).is_err(), "other tag");
+        let mut d = fs::read(&p).unwrap();
+        d[10] ^= 1;
+        fs::write(&p, d).unwrap();
+        assert!(read_slot(&p, 9).is_err(), "damaged");
+        assert!(read_slot(&dir.join("missing"), 9).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

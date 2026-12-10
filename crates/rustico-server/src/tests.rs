@@ -141,6 +141,7 @@ fn with_server<R>(api_key: Option<&str>, f: impl AsyncFnOnce(Router) -> R) -> R 
                 n_ctx: 64,
                 n_slots: 2,
                 api_key: api_key.map(Into::into),
+                slot_save_path: None,
             },
         ));
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -328,5 +329,28 @@ fn api_key_is_required_except_for_health() {
             app.clone().oneshot(req).await.unwrap().status(),
             StatusCode::OK
         );
+    });
+}
+
+/// `/slots/{id}`: save and restore need `--slot-save-path` (501 without), unknown actions and
+/// slots are refused, and erase works on an empty slot.
+#[test]
+fn slots_endpoint_without_files_enabled() {
+    with_server(None, async |app| {
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/slots/0?action=save",
+            json!({"filename": "a.bin"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{body}");
+        let (s, body) = call(&app, "POST", "/slots/0?action=bogus", json!({})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        let (s, body) = call(&app, "POST", "/slots/7?action=erase", json!({})).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+        let (s, body) = call(&app, "POST", "/slots/0?action=erase", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["n_erased"], 0);
     });
 }

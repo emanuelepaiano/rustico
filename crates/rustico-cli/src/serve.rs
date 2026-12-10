@@ -64,6 +64,10 @@ pub struct Args {
     /// Compress the disk tier with zstd (smaller files, more CPU).
     #[arg(long)]
     kv_disk_zstd: bool,
+    /// Directory for `POST /slots/{id}?action=save|restore` (llama.cpp style); without it those
+    /// actions answer 501. `erase` always works.
+    #[arg(long)]
+    slot_save_path: Option<PathBuf>,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -129,12 +133,16 @@ where
     if prefix_ram > 0 {
         sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
         if let Some(dir) = &a.kv_disk_cache {
-            let tag = disk_tag(a);
+            let tag = disk_tag(a, true);
             let max = rustico_moe::parse_size(&a.kv_disk_max)?;
             sched.enable_disk_cache(dir, tag, max, a.kv_disk_zstd)?;
         }
     } else if a.kv_disk_cache.is_some() {
         bail!("--kv-disk-cache needs --prefix-cache-ram");
+    }
+    if let Some(dir) = &a.slot_save_path {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        sched.enable_slot_files(disk_tag(a, false), a.kv_disk_zstd)?;
     }
     let name = a.alias.clone().unwrap_or_else(|| {
         a.model
@@ -150,6 +158,7 @@ where
             n_ctx: cfg.n_ctx,
             n_slots: cfg.n_slots,
             api_key: a.api_key.clone(),
+            slot_save_path: a.slot_save_path.clone(),
         },
     );
     eprintln!(
@@ -186,9 +195,8 @@ where
 }
 
 /// What makes a cached block valid: the model files (name, size, mtime), the KV types and the
-/// block size (rounded as the scheduler does is not needed: a different `--prefix-block` is a
-/// different request, hence a different directory).
-fn disk_tag(a: &Args) -> u64 {
+/// block size when `with_block` (cache blocks; a slot file does not depend on it).
+fn disk_tag(a: &Args, with_block: bool) -> u64 {
     let files: Vec<String> = std::iter::once(&a.model)
         .chain(&a.splits)
         .map(|p| {
@@ -210,7 +218,11 @@ fn disk_tag(a: &Args) -> u64 {
         &files.join("|"),
         &a.gpu.cache_type_k,
         &a.gpu.cache_type_v,
-        &a.prefix_block.to_string(),
+        &if with_block {
+            a.prefix_block.to_string()
+        } else {
+            String::new()
+        },
         if a.cpu { "cpu" } else { "gpu" },
     ])
 }
