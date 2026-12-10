@@ -266,6 +266,105 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         Ok(())
     }
 
+    /// Positions a cached block must be a multiple of: the layers' indexer pooling block
+    /// (lcm over the sparse layers; 1 without any).
+    pub fn kv_block_align(&self) -> usize {
+        fn gcd(a: usize, b: usize) -> usize {
+            if b == 0 { a } else { gcd(b, a % b) }
+        }
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                Mixer::Sparse(ad, _) => Some(ad.kpool.max(1)),
+                Mixer::Recurrent(_) => None,
+            })
+            .fold(1, |a, k| a / gcd(a, k) * k)
+    }
+
+    /// Rows `from..to` of every sparse-attention layer as one opaque blob (see
+    /// [`Backend::export_attention`]); `from` and `to` are multiples of the layers' `kpool`.
+    /// Encoding: per sparse layer, its length (u64 LE) then its bytes.
+    pub fn export_kv(
+        &self,
+        st: &State<B>,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<u8>, GraphError<B::Error>> {
+        let mut out = Vec::new();
+        for (l, ls) in self.layers.iter().zip(&st.layers) {
+            if let (Mixer::Sparse(ad, _), LayerState::Sparse(s)) = (&l.mixer, ls) {
+                let b = self
+                    .backend
+                    .export_attention(ad, s, from, to)
+                    .map_err(GraphError::Backend)?;
+                out.extend((b.len() as u64).to_le_bytes());
+                out.extend(b);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Appends rows exported by [`Self::export_kv`] at position `from` (the length of every
+    /// attention cache of `st`). The recurrent states and `st.pos` are not touched: finish with
+    /// [`Self::restore_recurrent`].
+    pub fn import_kv(
+        &self,
+        st: &mut State<B>,
+        from: usize,
+        data: &[u8],
+    ) -> Result<(), GraphError<B::Error>> {
+        let bad = || GraphError::Usage("malformed KV block".into());
+        let mut rest = data;
+        for (l, ls) in self.layers.iter().zip(&mut st.layers) {
+            if let (Mixer::Sparse(ad, _), LayerState::Sparse(s)) = (&l.mixer, ls) {
+                let (n, r) = rest.split_first_chunk::<8>().ok_or_else(bad)?;
+                let n = u64::from_le_bytes(*n) as usize;
+                if n > r.len() {
+                    return Err(bad());
+                }
+                let (blob, r) = r.split_at(n);
+                self.backend
+                    .import_attention(ad, s, from, blob)
+                    .map_err(GraphError::Backend)?;
+                rest = r;
+            }
+        }
+        if !rest.is_empty() {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    /// Loads the recurrent states (DeltaNet, Engram) of `cp` and sets `st.pos` to `cp.pos`:
+    /// the last step of restoring a prefix whose attention rows came from [`Self::import_kv`]
+    /// (so every attention cache of `st` must already be `cp.pos` long).
+    pub fn restore_recurrent(
+        &self,
+        st: &mut State<B>,
+        cp: &Checkpoint,
+    ) -> Result<(), GraphError<B::Error>> {
+        if cp.layers.len() != st.layers.len() {
+            return Err(GraphError::Usage("checkpoint of another model".into()));
+        }
+        let b = &self.backend;
+        for ((l, ls), m) in self.layers.iter().zip(&mut st.layers).zip(&cp.layers) {
+            match (&l.mixer, ls, m) {
+                (Mixer::Recurrent(_), LayerState::Recurrent(s), LayerMark::Recurrent(v)) => {
+                    b.load_delta_net(s, v).map_err(GraphError::Backend)?
+                }
+                (Mixer::Sparse(..), LayerState::Sparse(_), LayerMark::Sparse(_)) => {}
+                _ => return Err(GraphError::Usage("checkpoint of another model".into())),
+            }
+        }
+        match (&mut st.engram, &cp.engram) {
+            (Some(es), Some(m)) => b.load_engram(es, m).map_err(GraphError::Backend)?,
+            (None, None) => {}
+            _ => return Err(GraphError::Usage("checkpoint of another model".into())),
+        }
+        st.pos = cp.pos;
+        Ok(())
+    }
+
     /// Buffers for batches of up to `max_batch` tokens; logits for at most [`LOGIT_ROWS`] rows
     /// at a time (the vocabulary is large: 512 rows would take 0.5 GB).
     pub fn workspace(&self, max_batch: usize) -> Result<Workspace<B>, GraphError<B::Error>> {

@@ -17,6 +17,7 @@ struct Fake {
     calls: Vec<(usize, usize)>,
     states: usize,
     rewinds: usize,
+    imports: usize,
     /// Per batched pass: (state id, tokens) of each sequence.
     batches: Vec<Vec<(usize, usize)>>,
 }
@@ -84,6 +85,38 @@ impl Forward for Fake {
     }
     fn checkpoint(&mut self, st: &FakeState) -> Result<(usize, Vec<u32>), FakeError> {
         Ok((st.id, st.hist.clone()))
+    }
+    fn prefix_cache_supported(&self) -> bool {
+        true
+    }
+    fn export_kv(&mut self, st: &FakeState, from: usize, to: usize) -> Result<Vec<u8>, FakeError> {
+        Ok(st.hist[from..to]
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect())
+    }
+    fn import_kv(&mut self, st: &mut FakeState, from: usize, d: &[u8]) -> Result<(), FakeError> {
+        assert_eq!(st.hist.len(), from, "rows appended at the cache length");
+        st.hist.extend(
+            d.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        );
+        self.imports += 1;
+        Ok(())
+    }
+    fn restore_recurrent(
+        &mut self,
+        st: &mut FakeState,
+        cp: &(usize, Vec<u32>),
+    ) -> Result<(), FakeError> {
+        assert_eq!(
+            st.hist, cp.1,
+            "imported rows must equal the checkpoint's history"
+        );
+        Ok(())
+    }
+    fn checkpoint_bytes(&self, cp: &(usize, Vec<u32>)) -> usize {
+        4 * cp.1.len()
     }
     fn rewind(&mut self, st: &mut FakeState, cp: &(usize, Vec<u32>)) -> Result<(), FakeError> {
         assert_eq!(st.id, cp.0, "checkpoint of another sequence");
@@ -496,4 +529,59 @@ fn decode_tokens_share_a_pass() {
     // The long prompt in chunks of 8 − 3 = 5 tokens beside the three decode tokens.
     assert_eq!(b[2], [(1, 1), (2, 1), (3, 1), (4, 5)], "{b:?}");
     assert!(b.iter().all(|p| p.iter().map(|x| x.1).sum::<usize>() <= 8));
+}
+
+/// A prompt that shares whole blocks with an earlier one (another chat, same system prompt)
+/// starts from the cache: only the rest is evaluated, and the output is the same.
+#[test]
+fn prefix_cache_serves_shared_blocks() {
+    let mut s = sched(1, 256, 16);
+    s.enable_prefix_cache(8, 1 << 20).unwrap();
+    let c = s.client();
+    let a: Vec<u32> = (0..40).collect();
+    let ha = c.submit(req(a.clone(), 3)).unwrap();
+    drain(&mut s);
+    assert_eq!(collect(&ha).unwrap().0, reference(&a, 3, &[]));
+    // Chunks stopped on block boundaries; 5 blocks of 8 were captured.
+    assert_eq!(
+        s.prefix_cache().unwrap().1,
+        5 * (8 * 4 + 4 * 8 * (1..=5).sum::<usize>() / 5)
+    );
+    let mut b: Vec<u32> = (0..24).collect();
+    b.extend([40, 41, 42, 43, 44, 45]);
+    let calls = s.model().calls.len();
+    let hb = c.submit(req(b.clone(), 4)).unwrap();
+    drain(&mut s);
+    let ev = hb.events.recv().unwrap();
+    assert!(matches!(ev, Event::Started { cached: 24, .. }), "{ev:?} {:?}", s.prefix_cache());
+    let (ob, f) = collect(&hb).unwrap();
+    assert_eq!(ob, reference(&b, 4, &[]));
+    assert_eq!(f.cached_tokens, 24);
+    assert_eq!(s.stats().prefix_restores, 1);
+    assert_eq!(s.model().imports, 3);
+    // 6 prompt tokens in one pass, then 3 decode passes.
+    assert_eq!(s.model().calls.len() - calls, 4);
+    let (st, _, _) = s.prefix_cache().unwrap();
+    assert!(st.hits >= 1);
+}
+
+/// A full-prompt match leaves the last token to evaluate (its logits are needed), and a small
+/// budget evicts without breaking anything.
+#[test]
+fn prefix_cache_leaves_the_last_token_and_respects_the_budget() {
+    let mut s = sched(1, 256, 16);
+    s.enable_prefix_cache(8, 600).unwrap();
+    let c = s.client();
+    let a: Vec<u32> = (0..32).collect();
+    let ha = c.submit(req(a.clone(), 2)).unwrap();
+    drain(&mut s);
+    collect(&ha).unwrap();
+    let (_, used, budget) = s.prefix_cache().unwrap();
+    assert!(used <= budget);
+    // Another slot-less restart of the same prompt: the slot already extends it, so the cache
+    // is not used; the result is still right.
+    let other: Vec<u32> = (0..32).chain([7]).collect();
+    let h = c.submit(req(other.clone(), 3)).unwrap();
+    drain(&mut s);
+    assert_eq!(collect(&h).unwrap().0, reference(&other, 3, &[]));
 }

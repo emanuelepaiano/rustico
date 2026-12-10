@@ -45,6 +45,15 @@ pub struct Args {
     /// would then be read again; the checkpoint is a ~63 MB host copy per request).
     #[arg(long)]
     no_prompt_checkpoints: bool,
+    /// RAM for the prefix cache (L1): KV rows and recurrent states of prompt blocks, reused by
+    /// any later prompt that starts the same way (e.g. `2G`; 0: off). A block costs ~63 MB
+    /// of recurrent states plus its KV rows.
+    #[arg(long, default_value = "0")]
+    prefix_cache_ram: String,
+    /// Tokens per prefix-cache block (rounded up to the attention's pooling block). Prompts
+    /// are evaluated in pieces ending on these boundaries.
+    #[arg(long, default_value_t = 1024)]
+    prefix_block: usize,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -105,7 +114,11 @@ where
         prompt_checkpoints: !a.no_prompt_checkpoints,
         max_queue: a.max_queue,
     };
-    let sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
+    let mut sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
+    let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    if prefix_ram > 0 {
+        sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
+    }
     let name = a.alias.clone().unwrap_or_else(|| {
         a.model
             .file_name()

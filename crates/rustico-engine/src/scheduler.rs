@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use rustico_kv::prefix::{PrefixCache, PrefixStats, chain_keys};
+
 use crate::sampler::{Sampler, SamplerParams};
 
 /// A model the scheduler can run: one sequence per forward pass.
@@ -56,6 +58,48 @@ pub trait Forward {
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error>;
+
+    // ---- prefix cache (optional) ---------------------------------------------------------------
+
+    /// Whether [`Self::export_kv`], [`Self::import_kv`] and [`Self::restore_recurrent`] work.
+    fn prefix_cache_supported(&self) -> bool {
+        false
+    }
+    /// Tokens a cached block must be a multiple of (the attention's pooling block).
+    fn block_align(&self) -> usize {
+        1
+    }
+    /// The KV rows `from..to` of `st` as an opaque blob.
+    fn export_kv(
+        &mut self,
+        _st: &Self::State,
+        _from: usize,
+        _to: usize,
+    ) -> Result<Vec<u8>, Self::Error> {
+        unreachable!("prefix_cache_supported is false")
+    }
+    /// Appends rows from [`Self::export_kv`] at `from` (the length of `st`'s caches).
+    fn import_kv(
+        &mut self,
+        _st: &mut Self::State,
+        _from: usize,
+        _data: &[u8],
+    ) -> Result<(), Self::Error> {
+        unreachable!("prefix_cache_supported is false")
+    }
+    /// Loads the recurrent states of `cp` into `st`, whose KV rows (up to `cp`'s position) came
+    /// from [`Self::import_kv`], and sets its position.
+    fn restore_recurrent(
+        &mut self,
+        _st: &mut Self::State,
+        _cp: &Self::Checkpoint,
+    ) -> Result<(), Self::Error> {
+        unreachable!("prefix_cache_supported is false")
+    }
+    /// Host bytes a checkpoint holds (for the cache budget).
+    fn checkpoint_bytes(&self, _cp: &Self::Checkpoint) -> usize {
+        0
+    }
 
     /// Runs several sequences in one pass (at most [`Self::max_batch`] tokens in all): for each
     /// `(state, tokens)`, the logits of its last token into `logits[i·n_vocab ..]`. Each gets
@@ -174,6 +218,9 @@ pub struct SchedulerStats {
     /// Prompt checkpoints taken, and requests that went back to one.
     pub checkpoints: u64,
     pub rewinds: u64,
+    /// Requests started from the prefix cache, and the tokens they did not evaluate.
+    pub prefix_restores: u64,
+    pub prefix_restored_tokens: u64,
     pub generated_tokens: u64,
     pub prefill_time: Duration,
     pub decode_time: Duration,
@@ -219,6 +266,8 @@ struct Active {
     admitted: Instant,
     first_token: Option<Instant>,
     queued: Duration,
+    /// Prefix-cache keys of the prompt's full blocks (empty without the cache).
+    chain: Vec<u64>,
 }
 
 /// One sequence's part of a forward pass.
@@ -412,6 +461,14 @@ pub struct Scheduler<F: Forward> {
     client: Client,
     shutdown: bool,
     stats: SchedulerStats,
+    prefix: Option<Prefix<F>>,
+}
+
+/// The L1 prefix cache: blocks of `block` tokens, each with its KV rows and the recurrent
+/// states at its end.
+struct Prefix<F: Forward> {
+    block: usize,
+    cache: PrefixCache<Vec<u8>, F::Checkpoint>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -454,7 +511,35 @@ impl<F: Forward> Scheduler<F> {
             },
             shutdown: false,
             stats: SchedulerStats::default(),
+            prefix: None,
         })
+    }
+
+    /// Turns on the prefix cache: prompts are evaluated in pieces that end on multiples of
+    /// `block_tokens` (rounded up to the model's alignment), each full block's KV rows and
+    /// recurrent states are kept in RAM (LRU, at most `budget_bytes`), and a request whose
+    /// prompt starts with cached blocks starts from them. Fails when the model cannot.
+    pub fn enable_prefix_cache(
+        &mut self,
+        block_tokens: usize,
+        budget_bytes: usize,
+    ) -> Result<(), ConfigError> {
+        if !self.model.prefix_cache_supported() {
+            return Err(ConfigError("this model has no prefix cache support".into()));
+        }
+        let align = self.model.block_align().max(1);
+        let block = block_tokens.max(1).next_multiple_of(align);
+        self.prefix = Some(Prefix {
+            block,
+            cache: PrefixCache::new(block, budget_bytes),
+        });
+        Ok(())
+    }
+
+    /// Counters, bytes used and budget of the prefix cache, if on.
+    pub fn prefix_cache(&self) -> Option<(PrefixStats, usize, usize)> {
+        let p = self.prefix.as_ref()?;
+        Some((p.cache.stats(), p.cache.used_bytes(), p.cache.budget()))
     }
 
     pub fn client(&self) -> Client {
@@ -585,7 +670,11 @@ impl<F: Forward> Scheduler<F> {
                 if budget == 0 {
                     break;
                 }
-                let end = (next + budget).min(len);
+                let mut end = (next + budget).min(len);
+                if let Some(p) = &self.prefix {
+                    // Stop on block boundaries: that is where blocks are captured.
+                    end = end.min((next / p.block + 1) * p.block);
+                }
                 budget -= end - next;
                 last.push(Work::Prefill { slot, next, end });
             }
@@ -644,8 +733,10 @@ impl<F: Forward> Scheduler<F> {
             return 0;
         }
         let mut n = 0;
+        // Taken out of `self` while the loop calls `&mut self` methods.
+        let batch_logits = std::mem::take(&mut self.batch_logits);
         for (k, w) in batch.iter().enumerate() {
-            let out = &self.batch_logits[k * v..(k + 1) * v];
+            let out = &batch_logits[k * v..(k + 1) * v];
             match *w {
                 Work::Decode { slot, last } => {
                     self.slots[slot].tokens.push(last);
@@ -659,6 +750,10 @@ impl<F: Forward> Scheduler<F> {
                     let a = s.active.as_mut().expect("busy slot");
                     let prompt = &a.job.req.prompt;
                     s.tokens.extend_from_slice(&prompt[next..end]);
+                    self.capture(slot);
+                    let s = &mut self.slots[slot];
+                    let a = s.active.as_mut().expect("busy slot");
+                    let prompt = &a.job.req.prompt;
                     if end < prompt.len() {
                         a.phase = Phase::Prefill { next: end };
                         continue;
@@ -683,7 +778,43 @@ impl<F: Forward> Scheduler<F> {
                 }
             }
         }
+        self.batch_logits = batch_logits;
         n
+    }
+
+    /// Keeps the block that ends at the slot's position, if it is a block boundary within the
+    /// prompt and the block is not cached yet.
+    fn capture(&mut self, i: usize) {
+        let Some(p) = self.prefix.as_mut() else {
+            return;
+        };
+        let slot = &self.slots[i];
+        let a = slot.active.as_ref().expect("busy slot");
+        let pos = slot.tokens.len();
+        if pos == 0 || pos % p.block != 0 || pos > a.job.req.prompt.len() {
+            return;
+        }
+        let j = pos / p.block - 1;
+        let Some(&key) = a.chain.get(j) else { return };
+        if p.cache.checkpoint(key).is_some() {
+            return;
+        }
+        let parent = (j > 0).then(|| a.chain[j - 1]);
+        if parent.is_some_and(|k| !p.cache.contains(k)) {
+            return; // the chain has a hole (an evicted ancestor): nothing could reach this block
+        }
+        let st = slot.state.as_ref().expect("busy slot has a state");
+        // A failed export only loses the reuse.
+        let Ok(kv) = self.model.export_kv(st, pos - p.block, pos) else {
+            return;
+        };
+        let Ok(cp) = self.model.checkpoint(st) else {
+            return;
+        };
+        let cb = self.model.checkpoint_bytes(&cp);
+        let n = kv.len();
+        let tokens = &a.job.req.prompt[pos - p.block..pos];
+        p.cache.insert(parent, tokens, kv, n, Some((cp, cb)));
     }
 
     fn prompt_len(&self, slot: usize) -> usize {
@@ -807,35 +938,79 @@ impl<F: Forward> Scheduler<F> {
             let job = self.queue.pop_front().expect("front exists");
             self.client.pending.fetch_sub(1, Ordering::SeqCst);
             let reuse = Self::reusable(&self.slots[i], &job.req.prompt);
-            let cached = reuse.tokens();
+            // The cache is worth it when it covers more than the slot does. The last prompt
+            // token is never taken from it: its logits are needed.
+            let hit = match self.prefix.as_mut() {
+                Some(p) if job.req.prompt.len() > 1 => p
+                    .cache
+                    .lookup(&job.req.prompt[..job.req.prompt.len() - 1], true)
+                    .filter(|m| m.tokens > reuse.tokens()),
+                _ => None,
+            };
+            let cached = hit.as_ref().map_or(reuse.tokens(), |m| m.tokens);
+            let chain = match &self.prefix {
+                Some(p) => chain_keys(&job.req.prompt, p.block),
+                None => Vec::new(),
+            };
             let slot = &mut self.slots[i];
-            match reuse {
-                Reuse::Fresh => {
-                    // Free the old state before allocating the new one.
-                    slot.reset();
-                    match self.model.new_state() {
-                        Ok(s) => slot.state = Some(s),
-                        Err(e) => {
-                            self.stats.requests_failed += 1;
-                            let _ = job.events.send(Event::Error(format!("new state: {e}")));
-                            continue;
-                        }
+            if let Some(m) = hit {
+                slot.reset();
+                let p = self.prefix.as_ref().expect("a hit needs the cache");
+                let restored = (|| -> Result<F::State, F::Error> {
+                    let mut st = self.model.new_state()?;
+                    for (b, &k) in m.keys.iter().enumerate() {
+                        let kv = p.cache.payload(k).expect("matched block");
+                        self.model.import_kv(&mut st, b * p.block, kv)?;
                     }
-                }
-                Reuse::Extend(_) => {}
-                Reuse::Rewind(n) => {
-                    let st = slot.state.as_mut().expect("checked by reusable");
-                    let m = slot.mark.as_ref().expect("checked by reusable");
-                    if n < slot.tokens.len()
-                        && let Err(e) = self.model.rewind(st, &m.cp)
-                    {
-                        slot.reset();
+                    let last = *m.keys.last().expect("a match has blocks");
+                    let cp = p.cache.checkpoint(last).expect("matched on a checkpoint");
+                    self.model.restore_recurrent(&mut st, cp)?;
+                    Ok(st)
+                })();
+                match restored {
+                    Ok(st) => {
+                        slot.state = Some(st);
+                        slot.tokens.extend_from_slice(&job.req.prompt[..m.tokens]);
+                        self.stats.prefix_restores += 1;
+                        self.stats.prefix_restored_tokens += m.tokens as u64;
+                    }
+                    Err(e) => {
                         self.stats.requests_failed += 1;
-                        let _ = job.events.send(Event::Error(format!("rewind: {e}")));
+                        let _ = job
+                            .events
+                            .send(Event::Error(format!("prefix restore: {e}")));
                         continue;
                     }
-                    slot.tokens.truncate(n);
-                    self.stats.rewinds += 1;
+                }
+            } else {
+                match reuse {
+                    Reuse::Fresh => {
+                        // Free the old state before allocating the new one.
+                        slot.reset();
+                        match self.model.new_state() {
+                            Ok(s) => slot.state = Some(s),
+                            Err(e) => {
+                                self.stats.requests_failed += 1;
+                                let _ = job.events.send(Event::Error(format!("new state: {e}")));
+                                continue;
+                            }
+                        }
+                    }
+                    Reuse::Extend(_) => {}
+                    Reuse::Rewind(n) => {
+                        let st = slot.state.as_mut().expect("checked by reusable");
+                        let m = slot.mark.as_ref().expect("checked by reusable");
+                        if n < slot.tokens.len()
+                            && let Err(e) = self.model.rewind(st, &m.cp)
+                        {
+                            slot.reset();
+                            self.stats.requests_failed += 1;
+                            let _ = job.events.send(Event::Error(format!("rewind: {e}")));
+                            continue;
+                        }
+                        slot.tokens.truncate(n);
+                        self.stats.rewinds += 1;
+                    }
                 }
             }
             let _ = job.events.send(Event::Started { slot: i, cached });
@@ -852,6 +1027,7 @@ impl<F: Forward> Scheduler<F> {
                 admitted: Instant::now(),
                 first_token: None,
                 queued: job.submitted.elapsed(),
+                chain,
                 job,
             });
             self.order.push_back(i);

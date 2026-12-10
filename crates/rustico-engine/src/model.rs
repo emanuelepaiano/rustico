@@ -76,4 +76,33 @@ where
     fn rewind(&mut self, st: &mut State<B>, cp: &Checkpoint) -> Result<(), Self::Error> {
         self.model.rewind(st, cp)
     }
+
+    fn prefix_cache_supported(&self) -> bool {
+        true
+    }
+
+    fn block_align(&self) -> usize {
+        self.model.kv_block_align()
+    }
+
+    fn export_kv(&mut self, st: &State<B>, from: usize, to: usize) -> Result<Vec<u8>, Self::Error> {
+        self.model.export_kv(st, from, to)
+    }
+
+    fn import_kv(
+        &mut self,
+        st: &mut State<B>,
+        from: usize,
+        data: &[u8],
+    ) -> Result<(), Self::Error> {
+        self.model.import_kv(st, from, data)
+    }
+
+    fn restore_recurrent(&mut self, st: &mut State<B>, cp: &Checkpoint) -> Result<(), Self::Error> {
+        self.model.restore_recurrent(st, cp)
+    }
+
+    fn checkpoint_bytes(&self, cp: &Checkpoint) -> usize {
+        cp.bytes()
+    }
 }
