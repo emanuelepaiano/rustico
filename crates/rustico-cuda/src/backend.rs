@@ -1601,6 +1601,15 @@ impl Backend for CudaBackend {
         s.ssm.upload(&data[nc..], &self.stream)
     }
 
+    fn copy_delta_net(&self, dst: &mut DeltaNetState, src: &DeltaNetState) -> Result<()> {
+        if dst.conv.bytes() != src.conv.bytes() || dst.ssm.bytes() != src.ssm.bytes() {
+            return Err(invalid("copy_delta_net: states of other dims"));
+        }
+        dst.conv
+            .copy_from(&src.conv, src.conv.bytes(), &self.stream)?;
+        dst.ssm.copy_from(&src.ssm, src.ssm.bytes(), &self.stream)
+    }
+
     fn mark_attention(&self, d: &QsaDims, s: &AttentionState) -> Result<AttentionMark> {
         let mut raw = vec![0.0f32; (s.len % d.kpool) * d.idx_head_dim];
         if !raw.is_empty() {

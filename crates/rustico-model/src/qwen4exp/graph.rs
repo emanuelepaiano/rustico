@@ -71,6 +71,21 @@ pub struct State<B: Backend> {
     engram: Option<B::EngramState>,
     /// Tokens processed so far.
     pub pos: usize,
+    /// Speculation: the state before a verification pass (see [`Model::spec_begin`]).
+    spec: Option<Spec<B>>,
+}
+
+/// What [`Model::spec_begin`] keeps to go back: copies of the DeltaNet states made in the
+/// backend's memory (reused from one verification to the next) and the light marks of the
+/// attention layers and of Engram.
+struct Spec<B: Backend> {
+    /// One per layer: the copy of a recurrent layer's state (`None` for attention layers).
+    shadow: Vec<Option<B::DeltaNetState>>,
+    marks: Vec<Option<AttentionMark>>,
+    engram: Option<EngramMark>,
+    pos: usize,
+    /// Whether the copy is current (a begin without a commit or rollback since).
+    armed: bool,
 }
 
 enum LayerMark {
@@ -329,6 +344,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             layers,
             engram,
             pos: 0,
+            spec: None,
         })
     }
 
@@ -390,6 +406,97 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
         st.pos = cp.pos;
         Ok(())
+    }
+
+    /// Remembers the sequence at its current position so that [`Self::spec_rollback`] can come
+    /// back after a verification pass that is only partly kept. Cheap: the DeltaNet states are
+    /// copied inside the backend's memory (no host transfer), attention layers keep a length
+    /// and a few raw keys.
+    pub fn spec_begin(&self, st: &mut State<B>) -> Result<(), GraphError<B::Error>> {
+        let (b, be) = (&self.backend, GraphError::Backend);
+        if st.spec.is_none() {
+            let shadow = self
+                .layers
+                .iter()
+                .map(|l| match &l.mixer {
+                    Mixer::Recurrent(_) => b.new_delta_net_state(&self.dims.delta).map(Some),
+                    Mixer::Sparse(..) => Ok(None),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(GraphError::Backend)?;
+            st.spec = Some(Spec {
+                shadow,
+                marks: vec![None; self.layers.len()],
+                engram: None,
+                pos: 0,
+                armed: false,
+            });
+        }
+        let spec = st.spec.as_mut().expect("made above");
+        for (((l, ls), sh), mk) in self
+            .layers
+            .iter()
+            .zip(&st.layers)
+            .zip(&mut spec.shadow)
+            .zip(&mut spec.marks)
+        {
+            match (&l.mixer, ls) {
+                (Mixer::Recurrent(_), LayerState::Recurrent(s)) => {
+                    b.copy_delta_net(sh.as_mut().expect("recurrent layer"), s)
+                        .map_err(be)?;
+                }
+                (Mixer::Sparse(ad, _), LayerState::Sparse(s)) => {
+                    *mk = Some(b.mark_attention(ad, s).map_err(GraphError::Backend)?);
+                }
+                _ => unreachable!("state built by new_state"),
+            }
+        }
+        spec.engram = match &st.engram {
+            Some(es) => Some(b.save_engram(es).map_err(GraphError::Backend)?),
+            None => None,
+        };
+        spec.pos = st.pos;
+        spec.armed = true;
+        Ok(())
+    }
+
+    /// Goes back to the position of the last [`Self::spec_begin`] (positions after it are
+    /// forgotten). Usable once per begin.
+    pub fn spec_rollback(&self, st: &mut State<B>) -> Result<(), GraphError<B::Error>> {
+        let b = &self.backend;
+        let Some(spec) = st.spec.as_mut().filter(|s| s.armed) else {
+            return Err(GraphError::Usage("rollback without spec_begin".into()));
+        };
+        for (((l, ls), sh), mk) in self
+            .layers
+            .iter()
+            .zip(&mut st.layers)
+            .zip(&spec.shadow)
+            .zip(&spec.marks)
+        {
+            match (&l.mixer, ls) {
+                (Mixer::Recurrent(_), LayerState::Recurrent(s)) => b
+                    .copy_delta_net(s, sh.as_ref().expect("recurrent layer"))
+                    .map_err(GraphError::Backend)?,
+                (Mixer::Sparse(ad, _), LayerState::Sparse(s)) => b
+                    .rewind_attention(ad, s, mk.as_ref().expect("marked by begin"))
+                    .map_err(GraphError::Backend)?,
+                _ => unreachable!("state built by new_state"),
+            }
+        }
+        if let (Some(es), Some(m)) = (&mut st.engram, &spec.engram) {
+            b.load_engram(es, m).map_err(GraphError::Backend)?;
+        }
+        st.pos = spec.pos;
+        spec.armed = false;
+        Ok(())
+    }
+
+    /// Keeps the state as it is after a verification pass: the begin is spent.
+    pub fn spec_commit(&self, st: &mut State<B>) {
+        if let Some(s) = st.spec.as_mut() {
+            s.armed = false;
+        }
     }
 
     /// Positions a cached block must be a multiple of: the layers' indexer pooling block

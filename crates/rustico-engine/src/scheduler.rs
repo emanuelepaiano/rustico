@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use rustico_kv::disk::{BlockFile, DiskCache, DiskStats};
 use rustico_kv::prefix::{PrefixCache, PrefixStats, chain_keys};
-use rustico_spec::ngram::{NgramSet, NgramStats};
+use rustico_spec::ngram::{NgramCache, NgramSet, NgramStats};
 
 use crate::sampler::{Sampler, SamplerParams};
 
@@ -60,6 +60,33 @@ pub trait Forward {
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error>;
+
+    // ---- speculative decoding (optional) -------------------------------------------------------
+
+    /// Whether [`Self::spec_begin`] / [`Self::spec_rollback`] / [`Self::verify`] work.
+    fn spec_supported(&self) -> bool {
+        false
+    }
+    /// Remembers `st` as it is, cheaply, for one [`Self::spec_rollback`].
+    fn spec_begin(&mut self, _st: &mut Self::State) -> Result<(), Self::Error> {
+        unreachable!("spec_supported is false")
+    }
+    /// Back to the state of the last [`Self::spec_begin`].
+    fn spec_rollback(&mut self, _st: &mut Self::State) -> Result<(), Self::Error> {
+        unreachable!("spec_supported is false")
+    }
+    /// Keeps the state as it is (the begin is not needed any more).
+    fn spec_commit(&mut self, _st: &mut Self::State) {}
+    /// Runs `tokens` like [`Self::forward`] but writes the logits of **every** position into
+    /// `logits` (`tokens.len() × n_vocab`).
+    fn verify(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _logits: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        unreachable!("spec_supported is false")
+    }
 
     // ---- prefix cache (optional) ---------------------------------------------------------------
 
@@ -215,6 +242,91 @@ pub struct SchedulerConfig {
     pub max_queue: usize,
 }
 
+/// Speculative decoding by n-gram lookup (see [`Scheduler::enable_speculative`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SpecConfig {
+    /// Most tokens drafted per verification pass.
+    pub max_draft: usize,
+    /// A continuation must have been seen this many times to be drafted from the request's own
+    /// text / from the shared caches.
+    pub min_count_context: u32,
+    pub min_count_shared: u32,
+    /// Longest n-gram context of the per-request cache.
+    pub ngram_n: usize,
+    /// Draft whatever the measured costs say (experiments); by default a draft is tried only
+    /// when the measured cost of a verification pass and the observed acceptance predict
+    /// more tokens per second than plain decoding.
+    pub force: bool,
+}
+
+impl Default for SpecConfig {
+    fn default() -> Self {
+        Self {
+            max_draft: 8,
+            min_count_context: 1,
+            min_count_shared: 2,
+            ngram_n: 4,
+            force: false,
+        }
+    }
+}
+
+/// What speculation costs here, measured as the scheduler runs (milliseconds).
+///
+/// On a MoE with the experts partly on the CPU a pass of `n` tokens reads about `n` times the
+/// experts of a single token, so a verification pass is far from free (measured: ~37 ms per
+/// token against 26 ms for a decode step on the reference machine). Drafting pays only when the
+/// expected tokens per second beat plain decoding; this decides it from the numbers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecCosts {
+    /// A decode pass of one token (alone in its batch).
+    pub decode_ms: Option<f64>,
+    /// A verification pass, per token it evaluates.
+    pub verify_ms_per_token: Option<f64>,
+    /// A rollback (restore and re-run of the kept tokens).
+    pub rollback_ms: Option<f64>,
+    /// Share of the drafted tokens that were accepted.
+    pub accept: f64,
+    /// Opportunities skipped since the last probe.
+    skipped: u32,
+}
+
+impl SpecCosts {
+    fn ema(slot: &mut Option<f64>, x: f64) {
+        *slot = Some(slot.map_or(x, |o| 0.8 * o + 0.2 * x));
+    }
+
+    /// The draft length (≤ `k`) with the best expected speed-up over plain decoding, if any
+    /// beats it by 5%. Unknown costs: a probe every so often to learn them.
+    fn best_draft(&mut self, k: usize) -> Option<usize> {
+        let (Some(t1), Some(cv)) = (self.decode_ms, self.verify_ms_per_token) else {
+            // Nothing measured yet: decode normally until `t1` is known, then try a short draft.
+            return self.decode_ms.map(|_| k.min(2));
+        };
+        let roll = self.rollback_ms.unwrap_or(cv);
+        let p = self.accept.clamp(0.0, 0.99);
+        let (mut best, mut best_gain) = (None, 1.05);
+        for kk in 1..=k {
+            let tokens: f64 = (0..=kk).map(|j| p.powi(j as i32)).sum();
+            let ms = cv * (kk + 1) as f64 + (1.0 - p.powi(kk as i32)) * roll;
+            let gain = tokens / ms * t1;
+            if gain > best_gain {
+                (best, best_gain) = (Some(kk), gain);
+            }
+        }
+        if best.is_none() {
+            // Costs and acceptance change (experts get cached, the text turns repetitive): look
+            // again now and then with a short draft.
+            self.skipped += 1;
+            if self.skipped >= 128 {
+                self.skipped = 0;
+                return Some(1);
+            }
+        }
+        best
+    }
+}
+
 /// Counters since the scheduler started.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SchedulerStats {
@@ -231,6 +343,15 @@ pub struct SchedulerStats {
     /// Requests started from the prefix cache, and the tokens they did not evaluate.
     pub prefix_restores: u64,
     pub prefix_restored_tokens: u64,
+    /// Speculation: verification passes, tokens drafted and accepted, and the passes that had
+    /// to go back (some of the draft was wrong).
+    pub spec_verifies: u64,
+    pub spec_drafted: u64,
+    pub spec_accepted: u64,
+    pub spec_rollbacks: u64,
+    /// Time in verification passes and in the rollbacks (restore + short pass).
+    pub spec_verify_time: Duration,
+    pub spec_rollback_time: Duration,
     pub generated_tokens: u64,
     pub prefill_time: Duration,
     pub decode_time: Duration,
@@ -296,6 +417,12 @@ struct Active {
     queued: Duration,
     /// Prefix-cache keys of the prompt's full blocks (empty without the cache).
     chain: Vec<u64>,
+    /// Speculation: this request's own n-gram cache and how much of its sequence it has seen,
+    /// the current draft length and the steps to wait before drafting again.
+    ctx_cache: NgramCache,
+    ctx_observed: usize,
+    spec_k: usize,
+    spec_skip: u32,
 }
 
 /// One sequence's part of a forward pass.
@@ -536,6 +663,9 @@ pub struct Scheduler<F: Forward> {
     /// Tag and compression of the slot files, when enabled.
     slot_files: Option<(u64, bool)>,
     ngram: Option<NgramPersist>,
+    spec: Option<SpecConfig>,
+    spec_logits: Vec<f32>,
+    spec_costs: SpecCosts,
 }
 
 /// The n-gram caches fed by finished requests, saved every few of them.
@@ -599,6 +729,12 @@ impl<F: Forward> Scheduler<F> {
             prefix: None,
             slot_files: None,
             ngram: None,
+            spec: None,
+            spec_logits: Vec::new(),
+            spec_costs: SpecCosts {
+                accept: 0.5,
+                ..SpecCosts::default()
+            },
         })
     }
 
@@ -670,6 +806,37 @@ impl<F: Forward> Scheduler<F> {
             every: every.max(1),
             since: 0,
         });
+    }
+
+    /// Turns on speculative decoding for greedy requests (temperature 0): each step drafts a
+    /// continuation from the request's own text, the dynamic and the static n-gram caches (see
+    /// [`Self::enable_ngram`]; without it only the request's text is used), checks the draft in
+    /// one forward pass and keeps the tokens the model would have produced anyway. Fails when
+    /// the model cannot go back to an earlier state.
+    pub fn enable_speculative(&mut self, cfg: SpecConfig) -> Result<(), ConfigError> {
+        if !self.model.spec_supported() {
+            return Err(ConfigError("this model has no speculation support".into()));
+        }
+        if cfg.max_draft == 0 || cfg.max_draft + 1 > self.model.max_batch() {
+            return Err(ConfigError(format!(
+                "max_draft {} with batches of {}",
+                cfg.max_draft,
+                self.model.max_batch()
+            )));
+        }
+        if self.ngram.is_none() {
+            self.enable_ngram(NgramSet::new(cfg.ngram_n, 4_000_000, None), None, u32::MAX);
+        }
+        self.spec = Some(SpecConfig {
+            ngram_n: cfg.ngram_n.max(1),
+            ..cfg
+        });
+        Ok(())
+    }
+
+    /// The measured costs of speculation (see [`SpecCosts`]).
+    pub fn spec_costs(&self) -> SpecCosts {
+        self.spec_costs
     }
 
     /// The n-gram caches and their counters, if on.
@@ -813,9 +980,23 @@ impl<F: Forward> Scheduler<F> {
         self.admit();
         self.publish_metrics();
         let max = self.model.max_batch();
+        // Slots with a draft run their own verification pass and are done for this step.
+        let mut stepped = 0;
+        let mut speculated = Vec::new();
+        if self.spec.is_some() {
+            let order: Vec<usize> = self.order.iter().copied().collect();
+            for i in order {
+                let before = self.slots[i].tokens.len();
+                if self.speculate(i) {
+                    speculated.push(i);
+                    stepped += self.slots[i].tokens.len().saturating_sub(before);
+                }
+            }
+        }
         let decoding: Vec<Work> = self
             .order
             .iter()
+            .filter(|i| !speculated.contains(i))
             .filter_map(|&i| match self.slots[i].active.as_ref()?.phase {
                 Phase::Decode { last } => Some(Work::Decode { slot: i, last }),
                 Phase::Prefill { .. } => None,
@@ -880,7 +1061,11 @@ impl<F: Forward> Scheduler<F> {
                 last.push(Work::Prefill { slot, next, end });
             }
         }
-        batches.into_iter().map(|b| self.run_batch(&b)).sum()
+        stepped
+            + batches
+                .into_iter()
+                .map(|b| self.run_batch(&b))
+                .sum::<usize>()
     }
 
     /// One forward pass over `batch`, then each slot moves on (samples, or keeps prefilling).
@@ -902,6 +1087,7 @@ impl<F: Forward> Scheduler<F> {
             [Work::Prefill { slot, end, .. }] => end == self.prompt_len(slot),
             _ => true,
         };
+        let t_pass = Instant::now();
         let r = {
             let mut states: Vec<Option<&mut F::State>> =
                 self.slots.iter_mut().map(|s| s.state.as_mut()).collect();
@@ -922,6 +1108,12 @@ impl<F: Forward> Scheduler<F> {
                 (items, _) => self.model.forward_batch(items, &mut self.batch_logits),
             }
         };
+        if r.is_ok() && matches!(batch, [Work::Decode { .. }]) {
+            SpecCosts::ema(
+                &mut self.spec_costs.decode_ms,
+                t_pass.elapsed().as_secs_f64() * 1e3,
+            );
+        }
         if let Err(e) = r {
             // The states of the batch may be inconsistent: each request fails.
             for w in batch {
@@ -1353,6 +1545,10 @@ impl<F: Forward> Scheduler<F> {
                 first_token: None,
                 queued: job.submitted.elapsed(),
                 chain,
+                ctx_cache: NgramCache::new(self.spec.map_or(1, |c| c.ngram_n)),
+                ctx_observed: 0,
+                spec_k: self.spec.map_or(0, |c| c.max_draft.div_ceil(2)),
+                spec_skip: 0,
                 job,
             });
             self.order.push_back(i);
@@ -1361,9 +1557,16 @@ impl<F: Forward> Scheduler<F> {
 
     /// Samples from `self.logits` for slot `i`, emits the token and finishes or moves on.
     fn sample(&mut self, i: usize) {
+        let a = self.slots[i].active.as_mut().expect("busy slot");
+        let t = a.sampler.sample(&self.logits);
+        self.emit(i, t);
+    }
+
+    /// Emits the sampled token `t` of slot `i`: it finishes the request or becomes the token to
+    /// evaluate next. Returns whether the request finished.
+    fn emit(&mut self, i: usize, t: u32) -> bool {
         let slot = &mut self.slots[i];
         let a = slot.active.as_mut().expect("busy slot");
-        let t = a.sampler.sample(&self.logits);
         a.sampler.accept(t);
         a.generated += 1;
         a.first_token.get_or_insert_with(Instant::now);
@@ -1381,9 +1584,145 @@ impl<F: Forward> Scheduler<F> {
             None
         };
         match reason {
-            Some(r) => self.finish(i, r),
-            None => a.phase = Phase::Decode { last: t },
+            Some(r) => {
+                self.finish(i, r);
+                true
+            }
+            None => {
+                a.phase = Phase::Decode { last: t };
+                false
+            }
         }
+    }
+
+    /// Tries to decode several tokens of slot `i` at once: drafts a continuation, runs
+    /// `[last, draft…]` in one pass, keeps the longest prefix the model agrees with and goes
+    /// back (state, then a short pass over the kept tokens) if some of the draft was wrong.
+    /// Returns whether it ran (the slot has then advanced by at least one token).
+    fn speculate(&mut self, i: usize) -> bool {
+        let Some(cfg) = self.spec else { return false };
+        let slot = &mut self.slots[i];
+        let Some(a) = slot.active.as_mut() else {
+            return false;
+        };
+        let Phase::Decode { last } = a.phase else {
+            return false;
+        };
+        if a.job.req.sampler.temperature != 0.0 {
+            return false;
+        }
+        if a.spec_skip > 0 {
+            a.spec_skip -= 1;
+            return false;
+        }
+        // Positions left, and tokens still wanted: a pass writes `1 + k` positions.
+        let room = self.cfg.n_ctx.saturating_sub(slot.tokens.len() + 1);
+        let want = a.job.req.max_tokens.saturating_sub(a.generated + 1);
+        let k = a.spec_k.min(room).min(want).min(self.model.max_batch() - 1);
+        if k == 0 {
+            return false;
+        }
+        let k = if cfg.force {
+            k
+        } else {
+            match self.spec_costs.best_draft(k) {
+                Some(kk) => kk.min(k),
+                None => return false,
+            }
+        };
+        let mut ctx = Vec::with_capacity(slot.tokens.len() + 1);
+        ctx.extend_from_slice(&slot.tokens);
+        ctx.push(last);
+        a.ctx_cache.observe(&ctx, a.ctx_observed);
+        a.ctx_observed = ctx.len();
+        let set = &mut self.ngram.as_mut().expect("speculation has a set").set;
+        // The shared caches need a stronger signal than the request's own text.
+        let (mut draft, src) = set.draft_in(&a.ctx_cache, &ctx, k, cfg.min_count_context);
+        if matches!(
+            src,
+            Some(rustico_spec::ngram::Source::Dynamic | rustico_spec::ngram::Source::Static)
+        ) {
+            let (d2, _) = set.draft_in(&NgramCache::new(1), &ctx, k, cfg.min_count_shared);
+            draft = d2;
+        }
+        if draft.is_empty() {
+            return false;
+        }
+        let k = draft.len();
+        let tokens: Vec<u32> = std::iter::once(last).chain(draft).collect();
+        let v = self.logits.len();
+        let mut lg = std::mem::take(&mut self.spec_logits);
+        lg.resize(tokens.len() * v, 0.0);
+        let st = slot.state.as_mut().expect("busy slot has a state");
+        let t_verify = Instant::now();
+        let r = self
+            .model
+            .spec_begin(st)
+            .and_then(|()| self.model.verify(st, &tokens, &mut lg));
+        let took = t_verify.elapsed();
+        self.stats.spec_verify_time += took;
+        SpecCosts::ema(
+            &mut self.spec_costs.verify_ms_per_token,
+            took.as_secs_f64() * 1e3 / tokens.len() as f64,
+        );
+        if let Err(e) = r {
+            self.spec_logits = lg;
+            self.fail(i, format!("verify: {e}"));
+            return true;
+        }
+        // Walk the positions: position j's logits say what follows tokens[j].
+        let mut m = 0;
+        for j in 0..=k {
+            self.slots[i].tokens.push(tokens[j]);
+            self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
+            let a = self.slots[i].active.as_mut().expect("busy slot");
+            let t = a.sampler.sample(&self.logits);
+            let finished = self.emit(i, t);
+            m = j;
+            if finished || j == k || t != tokens[j + 1] {
+                break;
+            }
+        }
+        self.spec_logits = lg;
+        self.stats.spec_verifies += 1;
+        self.stats.spec_drafted += k as u64;
+        self.stats.spec_accepted += m as u64;
+        self.spec_costs.accept = 0.8 * self.spec_costs.accept + 0.2 * (m as f64 / k as f64);
+        let slot = &mut self.slots[i];
+        if m < k {
+            self.stats.spec_rollbacks += 1;
+            let t_back = Instant::now();
+            // The pass advanced past the kept tokens: back, then re-run the kept ones.
+            let st = slot.state.as_mut().expect("busy slot has a state");
+            let fixed = self
+                .model
+                .spec_rollback(st)
+                .and_then(|()| self.model.forward(st, &tokens[..=m], None));
+            self.stats.spec_rollback_time += t_back.elapsed();
+            SpecCosts::ema(
+                &mut self.spec_costs.rollback_ms,
+                t_back.elapsed().as_secs_f64() * 1e3,
+            );
+            if let Err(e) = fixed {
+                slot.reset();
+                if slot.active.is_some() {
+                    self.fail(i, format!("rollback: {e}"));
+                }
+                return true;
+            }
+        } else {
+            let st = slot.state.as_mut().expect("busy slot has a state");
+            self.model.spec_commit(st);
+        }
+        if let Some(a) = self.slots[i].active.as_mut() {
+            if m == k {
+                a.spec_k = (a.spec_k + 2).min(cfg.max_draft);
+            } else if m == 0 {
+                a.spec_k = (a.spec_k / 2).max(1);
+                a.spec_skip = 2;
+            }
+        }
+        true
     }
 
     fn finish(&mut self, i: usize, reason: FinishReason) {

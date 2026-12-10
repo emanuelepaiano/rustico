@@ -10,6 +10,6 @@ pub use model::ModelRunner;
 pub use sampler::{Sampler, SamplerParams};
 pub use scheduler::{
     CacheMetrics, Client, Event, Finish, FinishReason, Forward, Request, RequestHandle, Scheduler,
-    SchedulerConfig, SchedulerStats, SlotInfo, SlotOp, SubmitError,
+    SchedulerConfig, SchedulerStats, SlotInfo, SlotOp, SpecConfig, SubmitError,
 };
 pub use stop::StopMatcher;

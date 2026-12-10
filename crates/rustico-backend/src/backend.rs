@@ -281,6 +281,13 @@ pub trait Backend {
     fn save_delta_net(&self, s: &Self::DeltaNetState) -> Result<Vec<f32>, Self::Error>;
     /// Overwrites the state with data from [`Self::save_delta_net`] (same dims).
     fn load_delta_net(&self, s: &mut Self::DeltaNetState, data: &[f32]) -> Result<(), Self::Error>;
+    /// Copies the DeltaNet state `src` into `dst` (same dims) without leaving the backend's
+    /// memory: the cheap snapshot of speculative decoding (a host copy is ~63 MB per sequence).
+    fn copy_delta_net(
+        &self,
+        dst: &mut Self::DeltaNetState,
+        src: &Self::DeltaNetState,
+    ) -> Result<(), Self::Error>;
     /// The layer's current position, to [`Self::rewind_attention`] to later.
     fn mark_attention(
         &self,

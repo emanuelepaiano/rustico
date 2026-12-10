@@ -77,6 +77,32 @@ where
         self.model.rewind(st, cp)
     }
 
+    fn spec_supported(&self) -> bool {
+        true
+    }
+
+    fn spec_begin(&mut self, st: &mut State<B>) -> Result<(), Self::Error> {
+        self.model.spec_begin(st)
+    }
+
+    fn spec_rollback(&mut self, st: &mut State<B>) -> Result<(), Self::Error> {
+        self.model.spec_rollback(st)
+    }
+
+    fn spec_commit(&mut self, st: &mut State<B>) {
+        self.model.spec_commit(st);
+    }
+
+    fn verify(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        logits: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        self.model
+            .forward(st, &mut self.ws, tokens, Logits::All, logits)
+    }
+
     fn prefix_cache_supported(&self) -> bool {
         true
     }

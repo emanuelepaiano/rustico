@@ -320,9 +320,24 @@ impl NgramSet {
 
     /// A draft of up to `max` tokens after `ctx`, and which cache gave it.
     pub fn draft(&mut self, ctx: &[u32], max: usize, min_count: u32) -> (Vec<u32>, Option<Source>) {
+        let own = std::mem::replace(&mut self.context, NgramCache::new(1));
+        let r = self.draft_in(&own, ctx, max, min_count);
+        self.context = own;
+        r
+    }
+
+    /// Like [`Self::draft`] with the request's own cache given by the caller (a server with
+    /// several requests keeps one per request); the set's own context cache is not used.
+    pub fn draft_in(
+        &mut self,
+        context: &NgramCache,
+        ctx: &[u32],
+        max: usize,
+        min_count: u32,
+    ) -> (Vec<u32>, Option<Source>) {
         self.stats.lookups += 1;
         let tries: [(Source, Option<&NgramCache>); 3] = [
-            (Source::Context, Some(&self.context)),
+            (Source::Context, Some(context)),
             (Source::Dynamic, Some(&self.dynamic)),
             (Source::Static, self.static_.as_ref()),
         ];

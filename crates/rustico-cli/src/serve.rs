@@ -90,6 +90,19 @@ pub struct Args {
     /// Save the dynamic n-gram cache every this many finished requests.
     #[arg(long, default_value_t = 50)]
     ngram_save_every: u32,
+    /// Speculative decoding for greedy requests (temperature 0): `ngram` drafts continuations
+    /// from the request's own text and the n-gram caches (`--ngram-cache`, `--ngram-static`);
+    /// `mtp` is not implemented yet. Empty: off.
+    #[arg(long, value_delimiter = ',')]
+    spec: Vec<String>,
+    /// Most tokens drafted per verification pass.
+    #[arg(long, default_value_t = 8)]
+    draft_max: usize,
+    /// Draft even when the measured cost of a verification pass says plain decoding is faster
+    /// (by default speculation switches itself off then; on a MoE with CPU experts it
+    /// usually is).
+    #[arg(long)]
+    spec_force: bool,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -187,6 +200,21 @@ where
             a.ngram_save_every,
         );
     }
+    if !a.spec.is_empty() {
+        for m in &a.spec {
+            match m.as_str() {
+                "ngram" => {}
+                "mtp" => bail!("--spec mtp is not implemented yet"),
+                other => bail!("unknown --spec method {other:?} (ngram)"),
+            }
+        }
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft: a.draft_max,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     if let Some(dir) = &a.slot_save_path {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         sched.enable_slot_files(disk_tag(a, false), a.kv_disk_zstd)?;
@@ -235,6 +263,23 @@ where
         (stats, server.join())
     });
     let (stats, server) = stats;
+    if stats.spec_verifies > 0 {
+        eprintln!(
+            "speculation: {} verification passes, {} tokens drafted, {} accepted ({:.0}%), {} rollbacks",
+            stats.spec_verifies,
+            stats.spec_drafted,
+            stats.spec_accepted,
+            100.0 * stats.spec_accepted as f64 / stats.spec_drafted.max(1) as f64,
+            stats.spec_rollbacks
+        );
+        eprintln!(
+            "speculation time: {:.2} s verifying ({:.1} ms per pass), {:.2} s rolling back ({:.1} ms each)",
+            stats.spec_verify_time.as_secs_f64(),
+            1e3 * stats.spec_verify_time.as_secs_f64() / stats.spec_verifies as f64,
+            stats.spec_rollback_time.as_secs_f64(),
+            1e3 * stats.spec_rollback_time.as_secs_f64() / stats.spec_rollbacks.max(1) as f64
+        );
+    }
     let cm = client.cache_metrics();
     if let Some((p, used, budget)) = cm.prefix {
         eprintln!(

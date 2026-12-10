@@ -18,6 +18,12 @@ struct Fake {
     states: usize,
     rewinds: usize,
     imports: usize,
+    /// A model whose next token depends on the last one (and, now and then, on the length):
+    /// repetitive enough for n-gram drafts, with some wrong ones.
+    cyclic: bool,
+    /// Passes of `verify` and of `spec_rollback`.
+    verifies: usize,
+    spec_rollbacks: usize,
     /// Per batched pass: (state id, tokens) of each sequence.
     batches: Vec<Vec<(usize, usize)>>,
 }
@@ -25,6 +31,26 @@ struct Fake {
 struct FakeState {
     id: usize,
     hist: Vec<u32>,
+    saved: Option<Vec<u32>>,
+}
+
+fn next_cyclic(hist: &[u32]) -> u32 {
+    let base = (hist.last().copied().unwrap_or(0) * 7 + 3) % 48;
+    if hist.len() % 5 == 0 {
+        (base + 1) % 48
+    } else {
+        base
+    }
+}
+
+impl Fake {
+    fn next(&self, hist: &[u32]) -> u32 {
+        if self.cyclic {
+            next_cyclic(hist)
+        } else {
+            next_of(hist)
+        }
+    }
 }
 
 fn next_of(hist: &[u32]) -> u32 {
@@ -49,6 +75,7 @@ impl Forward for Fake {
         Ok(FakeState {
             id: self.states,
             hist: Vec::new(),
+            saved: None,
         })
     }
     fn forward(
@@ -65,7 +92,7 @@ impl Forward for Fake {
         st.hist.extend_from_slice(tokens);
         if let Some(out) = logits {
             out.fill(0.0);
-            out[next_of(&st.hist) as usize] = 10.0;
+            out[self.next(&st.hist) as usize] = 10.0;
         }
         Ok(())
     }
@@ -85,6 +112,36 @@ impl Forward for Fake {
     }
     fn checkpoint(&mut self, st: &FakeState) -> Result<(usize, Vec<u32>), FakeError> {
         Ok((st.id, st.hist.clone()))
+    }
+    fn spec_supported(&self) -> bool {
+        true
+    }
+    fn spec_begin(&mut self, st: &mut FakeState) -> Result<(), FakeError> {
+        st.saved = Some(st.hist.clone());
+        Ok(())
+    }
+    fn spec_rollback(&mut self, st: &mut FakeState) -> Result<(), FakeError> {
+        st.hist = st.saved.take().expect("begin before rollback");
+        self.spec_rollbacks += 1;
+        Ok(())
+    }
+    fn spec_commit(&mut self, st: &mut FakeState) {
+        st.saved = None;
+    }
+    fn verify(
+        &mut self,
+        st: &mut FakeState,
+        tokens: &[u32],
+        logits: &mut [f32],
+    ) -> Result<(), FakeError> {
+        assert!(tokens.len() <= self.max_batch);
+        self.verifies += 1;
+        for (t, out) in tokens.iter().zip(logits.chunks_mut(V)) {
+            st.hist.push(*t);
+            out.fill(0.0);
+            out[self.next(&st.hist) as usize] = 10.0;
+        }
+        Ok(())
     }
     fn prefix_cache_supported(&self) -> bool {
         true
@@ -751,4 +808,151 @@ fn finished_requests_feed_the_ngram_cache() {
     drain(&mut s);
     assert_eq!(s.ngram_stats().unwrap().0, before);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a sequential greedy generation of the cyclic fake gives.
+fn reference_cyclic(prompt: &[u32], n: usize) -> Vec<u32> {
+    let mut hist = prompt.to_vec();
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let t = next_cyclic(&hist);
+        out.push(t);
+        hist.push(t);
+    }
+    out
+}
+
+fn spec_sched(spec: bool) -> Scheduler<Fake> {
+    let fake = Fake {
+        max_batch: 12,
+        cyclic: true,
+        ..Fake::default()
+    };
+    let mut s = Scheduler::new(
+        fake,
+        SchedulerConfig {
+            n_slots: 2,
+            n_ctx: 512,
+            prefill_chunk: 16,
+            prompt_checkpoints: false,
+            max_queue: 0,
+        },
+    )
+    .unwrap();
+    if spec {
+        s.enable_speculative(SpecConfig {
+            force: true,
+            ..SpecConfig::default()
+        })
+        .unwrap();
+    }
+    s
+}
+
+/// Speculation changes how many passes it takes, never what comes out: the greedy output is the
+/// sequential one, token for token, whether the drafts are right or wrong.
+#[test]
+fn speculative_greedy_output_equals_sequential() {
+    for (prompt, n) in [
+        ((0..12).collect::<Vec<u32>>(), 80usize),
+        (vec![5], 60),
+        (vec![3, 9, 3, 9, 3, 9, 3, 9], 100),
+    ] {
+        let want = reference_cyclic(&prompt, n);
+        let mut base = spec_sched(false);
+        let h = base.client().submit(req(prompt.clone(), n)).unwrap();
+        drain(&mut base);
+        assert_eq!(collect(&h).unwrap().0, want, "sequential");
+        let base_passes = base.model().calls.len();
+
+        let mut s = spec_sched(true);
+        let h = s.client().submit(req(prompt.clone(), n)).unwrap();
+        drain(&mut s);
+        let (out, f) = collect(&h).unwrap();
+        assert_eq!(out, want, "speculative, prompt {prompt:?}");
+        assert_eq!(f.generated, n);
+        let st = s.stats();
+        assert!(st.spec_verifies > 0 && st.spec_accepted > 0, "{st:?}");
+        assert!(st.spec_rollbacks > 0, "wrong drafts must happen: {st:?}");
+        assert_eq!(s.model().verifies as u64, st.spec_verifies);
+        assert_eq!(s.model().spec_rollbacks as u64, st.spec_rollbacks);
+        // Fewer passes than one per token (the point of it).
+        let passes = s.model().calls.len() + s.model().verifies;
+        assert!(
+            passes < base_passes,
+            "{passes} passes vs {base_passes} sequential"
+        );
+    }
+}
+
+/// Stop tokens, `max_tokens`, other slots and sampled requests are not disturbed.
+#[test]
+fn speculation_respects_stops_limits_and_other_requests() {
+    let mut s = spec_sched(true);
+    let c = s.client();
+    let p: Vec<u32> = (0..12).collect();
+    let full = reference_cyclic(&p, 200);
+    // A stop token somewhere in the middle of the stream.
+    let stop = full[37];
+    let first = full.iter().position(|&t| t == stop).unwrap();
+    let a = c
+        .submit(Request {
+            stop_tokens: vec![stop],
+            ..req(p.clone(), 200)
+        })
+        .unwrap();
+    // A short request, and a sampled one (no speculation) alongside.
+    let b = c.submit(req(p.clone(), 7)).unwrap();
+    drain(&mut s);
+    let (oa, fa) = collect(&a).unwrap();
+    assert_eq!(fa.reason, FinishReason::Stop);
+    assert_eq!(oa, full[..=first]);
+    let (ob, fb) = collect(&b).unwrap();
+    assert_eq!(
+        (ob.as_slice(), fb.reason),
+        (&full[..7], FinishReason::Length)
+    );
+    // The slot that stopped inside a draft is consistent: the chat can go on from it.
+    let mut p2 = p.clone();
+    p2.extend_from_slice(&oa[..oa.len() - 1]);
+    p2.extend([11, 12]);
+    let h = c.submit(req(p2.clone(), 20)).unwrap();
+    drain(&mut s);
+    let (o2, f2) = collect(&h).unwrap();
+    assert_eq!(o2, reference_cyclic(&p2, 20));
+    assert!(f2.cached_tokens > 0, "the stopped sequence was reusable");
+    assert_eq!(s.stats().requests_failed, 0);
+}
+
+/// The cost model: drafting is chosen only when it is predicted to beat plain decoding.
+#[test]
+fn spec_costs_decide_whether_to_draft() {
+    let costs = |t1, cv, roll, p| SpecCosts {
+        decode_ms: t1,
+        verify_ms_per_token: cv,
+        rollback_ms: roll,
+        accept: p,
+        ..SpecCosts::default()
+    };
+    // Nothing known: decode first; once a decode is timed, a short probe.
+    assert_eq!(costs(None, None, None, 0.5).best_draft(8), None);
+    assert_eq!(costs(Some(26.0), None, None, 0.5).best_draft(8), Some(2));
+    // The reference machine: a verified token costs more than a decoded one, never worth it
+    // (checked over 128 skipped steps: one probe of length 1 comes round).
+    let mut c = costs(Some(26.0), Some(37.0), Some(55.0), 0.9);
+    let picks: Vec<_> = (0..128).map(|_| c.best_draft(8)).collect();
+    assert_eq!(picks.iter().filter(|p| p.is_some()).count(), 1);
+    assert_eq!(picks[127], Some(1));
+    // Cheap verification (experts on the GPU) and a good acceptance: draft. With a cost
+    // proportional to the tokens a short draft wins (the measured MoE case); a pass with a
+    // fixed part (here modelled by a low per-token cost for the same pass) favours longer ones.
+    let short = costs(Some(26.0), Some(8.0), Some(20.0), 0.9)
+        .best_draft(8)
+        .unwrap();
+    assert!((1..=8).contains(&short));
+    // Cheap passes but hopeless drafts: no.
+    assert_eq!(
+        costs(Some(26.0), Some(8.0), Some(20.0), 0.05).best_draft(8),
+        None
+    );
 }

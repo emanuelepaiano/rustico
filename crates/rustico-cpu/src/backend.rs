@@ -179,6 +179,19 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn copy_delta_net(
+        &self,
+        dst: &mut DeltaNetState,
+        src: &DeltaNetState,
+    ) -> Result<(), WeightError> {
+        if dst.conv.len() != src.conv.len() || dst.ssm.len() != src.ssm.len() {
+            return Err(shape("copy_delta_net", "states of other dims".into()));
+        }
+        dst.conv.copy_from_slice(&src.conv);
+        dst.ssm.copy_from_slice(&src.ssm);
+        Ok(())
+    }
+
     fn mark_attention(&self, d: &QsaDims, s: &QsaCache) -> Result<AttentionMark, WeightError> {
         let ihd = d.idx_head_dim;
         let start = s.len - s.len % d.kpool;
