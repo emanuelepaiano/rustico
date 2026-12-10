@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use rustico_kv::disk::{BlockFile, DiskCache, DiskStats};
 use rustico_kv::prefix::{PrefixCache, PrefixStats, chain_keys};
+use rustico_spec::ngram::{NgramSet, NgramStats};
 
 use crate::sampler::{Sampler, SamplerParams};
 
@@ -510,6 +511,15 @@ pub struct Scheduler<F: Forward> {
     prefix: Option<Prefix<F>>,
     /// Tag and compression of the slot files, when enabled.
     slot_files: Option<(u64, bool)>,
+    ngram: Option<NgramPersist>,
+}
+
+/// The n-gram caches fed by finished requests, saved every few of them.
+struct NgramPersist {
+    set: NgramSet,
+    path: Option<(std::path::PathBuf, u64)>,
+    every: u32,
+    since: u32,
 }
 
 /// The L1 prefix cache: blocks of `block` tokens, each with its KV rows and the recurrent
@@ -563,6 +573,7 @@ impl<F: Forward> Scheduler<F> {
             stats: SchedulerStats::default(),
             prefix: None,
             slot_files: None,
+            ngram: None,
         })
     }
 
@@ -616,6 +627,46 @@ impl<F: Forward> Scheduler<F> {
         }
         self.slot_files = Some((tag, compress));
         Ok(())
+    }
+
+    /// Keeps an n-gram cache of every finished request (prompt and output) in `set.dynamic`; with
+    /// `save` = `(file, tag)` the dynamic cache is written to the file every `every` finished
+    /// requests and when the loop ends. The speculative drafter (M7) reads it through
+    /// [`Self::ngram`].
+    pub fn enable_ngram(
+        &mut self,
+        set: NgramSet,
+        save: Option<(std::path::PathBuf, u64)>,
+        every: u32,
+    ) {
+        self.ngram = Some(NgramPersist {
+            set,
+            path: save,
+            every: every.max(1),
+            since: 0,
+        });
+    }
+
+    /// The n-gram caches and their counters, if on.
+    pub fn ngram(&mut self) -> Option<&mut NgramSet> {
+        self.ngram.as_mut().map(|n| &mut n.set)
+    }
+
+    /// Dynamic-cache counters: contexts held and the lookup counters.
+    pub fn ngram_stats(&self) -> Option<(usize, NgramStats)> {
+        let n = self.ngram.as_ref()?;
+        Some((n.set.dynamic.len(), n.set.stats()))
+    }
+
+    /// Writes the dynamic n-gram cache now (a no-op without a file).
+    pub fn save_ngram(&mut self) {
+        if let Some(n) = self.ngram.as_mut()
+            && let Some((p, tag)) = &n.path
+        {
+            // A failed save only loses what the next one will write again.
+            let _ = n.set.dynamic.save(p, *tag);
+            n.since = 0;
+        }
     }
 
     /// Counters of the disk tier, if on.
@@ -695,6 +746,7 @@ impl<F: Forward> Scheduler<F> {
             }
             self.step();
         }
+        self.save_ngram();
         self.stats()
     }
 
@@ -1305,6 +1357,15 @@ impl<F: Forward> Scheduler<F> {
         s.prefill_time += f.prefill;
         s.decode_time += f.decode;
         let _ = a.job.events.send(Event::Done(f));
+        if reason != FinishReason::Cancelled
+            && let Some(n) = self.ngram.as_mut()
+        {
+            n.set.finish_request(&self.slots[i].tokens);
+            n.since += 1;
+            if n.since >= n.every {
+                self.save_ngram();
+            }
+        }
     }
 
     /// A forward pass failed: the state may be inconsistent, so it is dropped.

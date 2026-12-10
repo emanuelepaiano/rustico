@@ -3,6 +3,7 @@ mod bench_experts;
 mod gpu;
 mod inspect;
 mod load;
+mod ngram_build;
 mod perplexity;
 mod run;
 mod serve;
@@ -75,6 +76,8 @@ enum Cmd {
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
     /// and /health, /props, /tokenize, /detokenize.
     Serve(serve::Args),
+    /// Build a static n-gram cache (for speculative drafts) from a text corpus.
+    NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
     Perplexity(perplexity::Args),
     /// Print GGUF metadata, tensor layout and memory breakdown (Markdown).
@@ -164,6 +167,7 @@ fn main() -> Result<()> {
         ),
         Cmd::Run(a) => run::run(&a),
         Cmd::Serve(a) => serve::run(&a),
+        Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {
             model,

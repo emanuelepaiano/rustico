@@ -9,6 +9,7 @@ rust-version.workspace = true
 rustico-backend = { path = "../rustico-backend" }
 rustico-kv = { path = "../rustico-kv" }
 rustico-model = { path = "../rustico-model" }
+rustico-spec = { path = "../rustico-spec" }
 thiserror.workspace = true
 
 [features]

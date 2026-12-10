@@ -538,6 +538,7 @@ dependencies = [
  "rustico-model",
  "rustico-moe",
  "rustico-server",
+ "rustico-spec",
  "rustico-tokenizer",
  "serde_json",
 ]
@@ -577,6 +578,7 @@ dependencies = [
  "rustico-backend",
  "rustico-kv",
  "rustico-model",
+ "rustico-spec",
  "thiserror",
 ]
 

@@ -715,3 +715,35 @@ fn slot_save_and_restore() {
     busy.cancel();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Finished requests feed the dynamic n-gram cache, which is saved every few of them.
+#[test]
+fn finished_requests_feed_the_ngram_cache() {
+    use rustico_spec::ngram::{NgramCache, NgramSet};
+    let dir = rustico_kv::disk::scratch_dir("ngram");
+    let file = dir.join("dyn.rkng");
+    let mut s = sched(1, 256, 16);
+    s.enable_ngram(NgramSet::new(3, 10_000, None), Some((file.clone(), 3)), 2);
+    let c = s.client();
+    let p: Vec<u32> = (0..12).collect();
+    let h = c.submit(req(p.clone(), 5)).unwrap();
+    drain(&mut s);
+    collect(&h).unwrap();
+    // One request done, `every` is 2: nothing on disk yet.
+    assert!(!file.exists());
+    assert!(s.ngram_stats().unwrap().0 > 0);
+    let h = c.submit(req((20..30).collect(), 3)).unwrap();
+    drain(&mut s);
+    collect(&h).unwrap();
+    let saved = NgramCache::load(&file, 3).expect("saved after two requests");
+    // The first request's text is in it: after 0 1 2 comes 3.
+    assert_eq!(saved.draft(&[0, 1, 2], 1, 1), vec![3]);
+    // A cancelled request is not learned from.
+    let before = s.ngram_stats().unwrap().0;
+    let h = c.submit(req(vec![40, 41, 42, 43], 1000)).unwrap();
+    s.step();
+    h.cancel();
+    drain(&mut s);
+    assert_eq!(s.ngram_stats().unwrap().0, before);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -73,6 +73,23 @@ pub struct Args {
     /// `--kv-disk-cache`: `engram.stats` in that directory's model subfolder).
     #[arg(long)]
     engram_stats: Option<PathBuf>,
+    /// Dynamic n-gram cache file: learns from every finished request, saved every
+    /// `--ngram-save-every` requests and at shutdown, loaded at start-up (for the speculative
+    /// drafter).
+    #[arg(long)]
+    ngram_cache: Option<PathBuf>,
+    /// Static n-gram cache (built with `rustico ngram-build`), read-only.
+    #[arg(long)]
+    ngram_static: Option<PathBuf>,
+    /// Longest n-gram context of the dynamic cache.
+    #[arg(long, default_value_t = 4)]
+    ngram_n: usize,
+    /// Contexts the dynamic n-gram cache may hold.
+    #[arg(long, default_value_t = 4_000_000)]
+    ngram_max: usize,
+    /// Save the dynamic n-gram cache every this many finished requests.
+    #[arg(long, default_value_t = 50)]
+    ngram_save_every: u32,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -144,6 +161,31 @@ where
         }
     } else if a.kv_disk_cache.is_some() {
         bail!("--kv-disk-cache needs --prefix-cache-ram");
+    }
+    if a.ngram_cache.is_some() || a.ngram_static.is_some() {
+        use rustico_spec::ngram::{NgramCache, NgramSet};
+        let tag = crate::ngram_build::tokenizer_tag(&tok);
+        let static_ = match &a.ngram_static {
+            Some(p) => Some(NgramCache::load(p, tag).with_context(|| {
+                format!(
+                    "{}: missing, damaged or for another vocabulary",
+                    p.display()
+                )
+            })?),
+            None => None,
+        };
+        let mut set = NgramSet::new(a.ngram_n.max(1), a.ngram_max, static_);
+        if let Some(p) = &a.ngram_cache
+            && let Some(c) = NgramCache::load(p, tag).filter(|c| c.n_max() == a.ngram_n.max(1))
+        {
+            eprintln!("ngram: {} contexts loaded from {}", c.len(), p.display());
+            set.dynamic = c;
+        }
+        sched.enable_ngram(
+            set,
+            a.ngram_cache.clone().map(|p| (p, tag)),
+            a.ngram_save_every,
+        );
     }
     if let Some(dir) = &a.slot_save_path {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
