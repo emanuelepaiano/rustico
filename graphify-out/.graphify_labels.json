@@ -73,8 +73,5 @@
   "112": "Kernel Policy",
   "113": "No Decode Allocation",
   "114": "VRAM Via Planner",
-  "115": "Web Dashboard",
-  "118": "rustico-spec Stub",
-  "119": "rustico-kv Crate",
-  "121": "rustico-spec Crate"
+  "115": "Web Dashboard"
 }
