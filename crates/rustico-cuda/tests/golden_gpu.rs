@@ -249,7 +249,7 @@ fn bench_block_ops_gpu() {
         println!("| {what} | {n} | {us:.0} | {:.1} |", us / n as f64);
     };
     println!("| op | tokens | µs | µs/token |\n|---|---:|---:|---:|");
-    for n in [1usize, 64] {
+    for n in [1usize, 64, 512] {
         let x = {
             let mut x = b.alloc(n * ne).unwrap();
             let host: Vec<f32> = (0..n * ne)

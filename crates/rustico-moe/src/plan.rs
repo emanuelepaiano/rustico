@@ -235,9 +235,14 @@ impl Plan {
             o.cache_v.name(),
             if o.mtp { ", MTP caricato" } else { "" }
         );
-        let cuda_kv = |t: GgmlType| matches!(t, GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0);
+        let cuda_kv = |t: GgmlType| {
+            matches!(
+                t,
+                GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0 | GgmlType::Q4_0
+            )
+        };
         if !cuda_kv(o.cache_k) || !cuda_kv(o.cache_v) {
-            s += "Nota: il backend CUDA tiene la KV in f32, f16 o q8_0; gli altri tipi sono una \
+            s += "Nota: il backend CUDA tiene la KV in f32, f16, q8_0 o q4_0; gli altri tipi sono una \
                   proiezione (voce M5 \"KV quantizzata\").\n\n";
         }
         s += "| Parte | Dove | MiB |\n|---|---|---:|\n";

@@ -201,12 +201,23 @@ fn hyper_connections_match() {
 
 #[test]
 fn delta_net_matches() {
+    delta_net_case(64, &[5, 1, 20, 1, 3]);
+}
+
+/// head_dim 128 with prefill batches: the chunked kernel (chunk boundaries inside and across
+/// batches, a partial last chunk), then single tokens on the recurrent one, same state.
+#[test]
+fn delta_net_chunked_matches() {
+    delta_net_case(128, &[40, 1, 70, 17, 3, 16]);
+}
+
+fn delta_net_case(head_dim: usize, batches: &[usize]) {
     let Some(g) = gpu() else { return };
     let c = CpuBackend::new();
     let d = DeltaNetDims {
         n_k_heads: 2,
         n_v_heads: 4,
-        head_dim: 64,
+        head_dim,
         conv_kernel: 4,
         eps: 1e-6,
     };
@@ -239,7 +250,7 @@ fn delta_net_matches() {
         c.new_delta_net_state(&d).unwrap(),
         g.new_delta_net_state(&d).unwrap(),
     );
-    for (i, n) in [5usize, 1, 20, 1, 3].into_iter().enumerate() {
+    for (i, &n) in batches.iter().enumerate() {
         let (xc, xg) = both(&g, &vals(n * ne, 10 + i as u32, 1.0));
         let mut yc = c.alloc(n * ne).unwrap();
         let mut yg = g.alloc(n * ne).unwrap();
@@ -264,7 +275,12 @@ fn sparse_attention_matches() {
     sparse_attention_case(&g, "f32 dense", TOL, 1 << 15);
     // Quantized caches against the f32 reference: f16 rounding (2^-11 relative), q8_0 blocks
     // (amax / 254 per block of 32), averaged by the softmax.
-    for (ty, name, tol) in [(GgmlType::F16, "f16", 2e-3), (GgmlType::Q8_0, "q8_0", 2e-2)] {
+    // q4_0: step amax / 8 per block of 32 (error ≤ amax / 16 per value).
+    for (ty, name, tol) in [
+        (GgmlType::F16, "f16", 2e-3),
+        (GgmlType::Q8_0, "q8_0", 2e-2),
+        (GgmlType::Q4_0, "q4_0", 2e-1),
+    ] {
         let mut o = CudaOptions::new(1 << 30);
         (o.cache_k, o.cache_v, o.max_ctx) = (ty, ty, 400);
         o.exact_matvec = true;
@@ -293,7 +309,59 @@ fn sparse_attention_matches() {
 }
 
 fn sparse_attention_case(g: &CudaBackend, kv: &str, tol: f64, top_k: usize) {
-    let c = CpuBackend::new();
+    sparse_attention_dims(g, kv, tol, top_k, 4, 64);
+}
+
+/// The prefill attention on tensor cores (`qsa_flash_*`): the model's shape (16 query heads over
+/// 2 KV heads of 256), f16 products, dense then sparse, against the f32 reference.
+#[test]
+fn flash_attention_matches() {
+    if Device::count() == 0 {
+        return;
+    }
+    for (kv, k) in [
+        ("f32", GgmlType::F32),
+        ("q8_0", GgmlType::Q8_0),
+        ("q4_0", GgmlType::Q4_0),
+    ] {
+        let mut o = CudaOptions::new(2 << 30);
+        o.exact_matvec = true;
+        o.flash_attention = Some(true);
+        (o.cache_k, o.cache_v) = (k, k);
+        let g = CudaBackend::with_options(0, o).unwrap();
+        // f16 Q, K, P and V: ~1e-3 relative.
+        let tol = match kv {
+            "f32" => 4e-3,
+            "q8_0" => 2e-2,
+            _ => 2e-1,
+        };
+        sparse_attention_dims(&g, &format!("flash {kv}"), tol, 16, 16, 256);
+        sparse_attention_dims(&g, &format!("flash {kv} dense"), tol, 1 << 15, 16, 256);
+    }
+}
+
+/// Paged K/V rows (pages mapped on demand, a larger range with the rows copied past the
+/// reserved one) give the same results as rows grown by copy; the statistics follow the
+/// states.
+#[test]
+fn paged_kv_matches_copy() {
+    if Device::count() == 0 {
+        return;
+    }
+    let mk = |paged: bool| {
+        let mut o = CudaOptions::new(1 << 30);
+        (o.cache_k, o.cache_v, o.max_ctx) = (GgmlType::F32, GgmlType::F32, 300);
+        o.exact_matvec = true;
+        o.paged_kv = paged;
+        CudaBackend::with_options(0, o).unwrap()
+    };
+    let (gp, gc) = (mk(true), mk(false));
+    let Some(s0) = gp.kv_paged_stats() else {
+        eprintln!("no virtual memory management: skipped");
+        return;
+    };
+    assert_eq!(s0.mapped, 0);
+    assert!(gc.kv_paged_stats().is_none());
     let d = QsaDims {
         n_head: 4,
         n_head_kv: 2,
@@ -301,6 +369,100 @@ fn sparse_attention_case(g: &CudaBackend, kv: &str, tol: f64, top_k: usize) {
         eps: 1e-6,
         rope: Rope {
             n_dims: 32,
+            freq_base: 10000.0,
+            sections: [6, 5, 5, 0],
+            interleaved: true,
+        },
+        idx_n_head: 2,
+        idx_head_dim: 32,
+        kpool: 4,
+        top_k: 16,
+    };
+    let ne = 64;
+    let (qd, kvd, ihd) = (d.q_dim(), d.kv_dim(), d.idx_head_dim);
+    let q = bytes(ne * 2 * qd, 1, 0.2);
+    let k = bytes(ne * kvd, 2, 0.2);
+    let vv = bytes(ne * kvd, 3, 0.2);
+    let qn = bytes(d.head_dim, 4, 1.0);
+    let kn = bytes(d.head_dim, 5, 1.0);
+    let o = bytes(qd * ne, 6, 0.1);
+    let iq = bytes(ne * d.idx_n_head * ihd, 7, 0.2);
+    let ik = bytes(ne * ihd, 8, 0.2);
+    let iqn = bytes(ihd, 9, 1.0);
+    let ikn = bytes(ihd, 10, 1.0);
+    let v = QsaViews {
+        q: view("q", &q, [ne, 2 * qd, 1]),
+        k: view("k", &k, [ne, kvd, 1]),
+        v: view("v", &vv, [ne, kvd, 1]),
+        q_norm: view("qn", &qn, [d.head_dim, 1, 1]),
+        k_norm: view("kn", &kn, [d.head_dim, 1, 1]),
+        o: view("o", &o, [qd, ne, 1]),
+        idx_q: view("iq", &iq, [ne, d.idx_n_head * ihd, 1]),
+        idx_k: view("ik", &ik, [ne, ihd, 1]),
+        idx_q_norm: view("iqn", &iqn, [ihd, 1, 1]),
+        idx_k_norm: view("ikn", &ikn, [ihd, 1, 1]),
+    };
+    let (wp, wc) = (
+        gp.prepare_attention(&d, &v).unwrap(),
+        gc.prepare_attention(&d, &v).unwrap(),
+    );
+    let (mut sp, mut sc) = (
+        gp.new_attention_state(&d).unwrap(),
+        gc.new_attention_state(&d).unwrap(),
+    );
+    // f32 rows of 512 bytes, 4096 per 2 MiB page: past the 300 reserved rows (one page), then
+    // over page boundaries.
+    let kvb = kvd * 4;
+    for (i, n) in [5usize, 1, 290, 1, 512, 3, 3000, 2000, 3000, 1]
+        .into_iter()
+        .enumerate()
+    {
+        let x = vals(n * ne, 70 + i as u32, 1.0);
+        let (xp, xc) = (both(&gp, &x).1, both(&gc, &x).1);
+        let mut yp = gp.alloc(n * ne).unwrap();
+        let mut yc = gc.alloc(n * ne).unwrap();
+        gp.sparse_attention(&d, &wp, &xp, &mut sp, &mut yp, n)
+            .unwrap();
+        gc.sparse_attention(&d, &wc, &xc, &mut sc, &mut yc, n)
+            .unwrap();
+        assert_eq!(
+            down(&gp, &yp, n * ne),
+            down(&gc, &yc, n * ne),
+            "batch {i} ({n} tokens)"
+        );
+        let st = gp.kv_paged_stats().unwrap();
+        assert_eq!(st.used, 2 * sp.len() * kvb, "batch {i}");
+        assert!(st.mapped >= st.used && st.reserved >= st.mapped, "{st:?}");
+        // On demand: at most one page per cache beyond the rows written.
+        assert!(st.mapped <= st.used + 2 * (2 << 20), "{st:?}");
+    }
+    let st = gp.kv_paged_stats().unwrap();
+    eprintln!("paged KV: {st:?}");
+    // The pages are charged to the pool budget and returned with the state (with its other
+    // buffers).
+    let in_use = gp.pool_stats().in_use;
+    drop(sp);
+    assert!(gp.pool_stats().in_use <= in_use - st.mapped);
+    let st = gp.kv_paged_stats().unwrap();
+    assert_eq!((st.mapped, st.used, st.reserved), (0, 0, 0));
+}
+
+fn sparse_attention_dims(
+    g: &CudaBackend,
+    kv: &str,
+    tol: f64,
+    top_k: usize,
+    n_head: usize,
+    head_dim: usize,
+) {
+    let c = CpuBackend::new();
+    let d = QsaDims {
+        n_head,
+        n_head_kv: 2,
+        head_dim,
+        eps: 1e-6,
+        rope: Rope {
+            n_dims: 32.min(head_dim),
             freq_base: 10000.0,
             sections: [6, 5, 5, 0],
             interleaved: true,
@@ -557,6 +719,35 @@ fn hybrid_moe_matches() {
     // No slots: every expert on the CPU.
     let g0 = hybrid(0);
     let w0 = g0.prepare_moe(&d, &v).unwrap();
+    // A row's output does not depend on the other rows of its batch (the f32 path; the q8_1
+    // path of production below): 8 rows at once against 4 + 4.
+    for exact in [true, false] {
+        let mut o = CudaOptions::new(1 << 30);
+        o.experts = ExpertPlacement::Hybrid { slots_per_layer: 0 };
+        o.cpu_threads = 3;
+        o.exact_matvec = exact;
+        let g = CudaBackend::with_options(0, o).unwrap();
+        let w = g.prepare_moe(&d, &v).unwrap();
+        let x = vals(8 * ne, 77, 1.0);
+        let run = |x: &[f32], n: usize| {
+            let (_, xg) = both(&g, x);
+            let mut y = g.alloc(n * ne).unwrap();
+            g.moe_ffn(&d, &w, &xg, &mut y, n).unwrap();
+            down(&g, &y, n * ne)
+        };
+        let all = run(&x, 8);
+        let mut halves = run(&x[..4 * ne], 4);
+        halves.extend(run(&x[4 * ne..], 4));
+        let diff = all
+            .iter()
+            .zip(&halves)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            diff, 0.0,
+            "hybrid CPU experts, exact {exact}: 8 rows vs 4 + 4"
+        );
+    }
     for n in [1usize, 6] {
         let x = vals(n * ne, 10 + n as u32, 1.0);
         close(
@@ -1097,4 +1288,16 @@ fn rewind_matches_fresh_sequence() {
     o.kv_host = true;
     o.kv_cache_blocks = 1024;
     rewind_case(&CudaBackend::with_options(0, o).unwrap(), "cuda q8_0 ram");
+}
+
+/// The readback through mapped memory (spin on a flag) returns what the GPU wrote. Its round
+/// trip is printed, not asserted (other GPU tests run at the same time): alone on the GPU 21.6 µs
+/// spinning, 9.5 µs with a blocking copy (docs/bench/2026-12-10-decode-sync.md).
+#[test]
+fn readback_round_trip() {
+    let Some(g) = gpu() else { return };
+    let (spin, copy) = g.bench_readback(2000).unwrap();
+    eprintln!(
+        "readback round trip: spin on mapped memory {spin:.1} µs, blocking copy {copy:.1} µs"
+    );
 }

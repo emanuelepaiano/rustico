@@ -176,6 +176,201 @@ pub fn has_mmvq(ty: GgmlType) -> bool {
     mmvq_names(ty).is_some()
 }
 
+/// Type suffix of the int8 tensor-core kernels (`mmq.cu`) of `ty`.
+fn mmq_type(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q4_0 => "q4_0",
+        GgmlType::Q8_0 => "q8_0",
+        GgmlType::IQ4_NL => "iq4_nl",
+        GgmlType::Q4_K => "q4_k",
+        GgmlType::Q5_K => "q5_k",
+        GgmlType::Q6_K => "q6_k",
+        GgmlType::IQ2_XXS => "iq2_xxs",
+        GgmlType::IQ2_XS => "iq2_xs",
+        GgmlType::IQ2_S => "iq2_s",
+        GgmlType::IQ3_XXS => "iq3_xxs",
+        GgmlType::IQ3_S => "iq3_s",
+        GgmlType::IQ1_S => "iq1_s",
+        GgmlType::IQ1_M => "iq1_m",
+        GgmlType::IQ4_XS => "iq4_xs",
+        _ => return None,
+    })
+}
+
+/// An MMQ tile shape: `warps` × 16 weight rows by `bn` tokens.
+#[derive(Clone, Copy, Debug)]
+struct MmqCfg {
+    warps: usize,
+    bn: usize,
+}
+
+impl MmqCfg {
+    fn rows(self) -> usize {
+        16 * self.warps
+    }
+    /// Dynamic shared memory (`MmqSmem<BM, BN>` in mmq.cu).
+    fn smem(self) -> u32 {
+        const KC: usize = 256; // MMQ_KC
+        let (bm, bn, spc) = (self.rows(), self.bn, KC / 32);
+        ((bm + bn) * (KC + 16) + bm * (2 * spc + 1) * 4 + (bm + 2 * bn) * (spc + 1) * 4) as u32
+    }
+    fn name(self, ty: GgmlType, grouped: bool) -> String {
+        format!(
+            "mmq_{}{}_{}_{}",
+            if grouped { "grouped_" } else { "" },
+            mmq_type(ty).expect("checked"),
+            self.warps,
+            self.bn
+        )
+    }
+}
+
+/// The tile shape for `rows × n` outputs: the large tiles above 64 tokens when they still give
+/// two blocks per SM, else the small ones (`RUSTICO_MMQ_CFG=4x64|8x128` forces one, for measurements).
+fn mmq_cfg(k: &Kernels, rows: usize, n: usize) -> MmqCfg {
+    const SMALL: MmqCfg = MmqCfg { warps: 4, bn: 64 };
+    const LARGE: MmqCfg = MmqCfg { warps: 8, bn: 128 };
+    match std::env::var("RUSTICO_MMQ_CFG").as_deref() {
+        Ok("4x64") => return SMALL,
+        Ok("8x128") => return LARGE,
+        _ => {}
+    }
+    let sms = k.device().info().sm_count.max(1) as usize;
+    if n > SMALL.bn && rows.div_ceil(LARGE.rows()) * n.div_ceil(LARGE.bn) >= 2 * sms {
+        LARGE
+    } else {
+        SMALL
+    }
+}
+
+/// The kernel `name` of module mmq, with its dynamic shared memory allowed (above 48 KiB it
+/// must be set per function).
+fn mmq_function(k: &Kernels, name: String, smem: u32) -> Result<cudarc::driver::CudaFunction> {
+    let name: &'static str = MMQ_NAMES.with(|m| {
+        *m.borrow_mut()
+            .entry(name.clone())
+            .or_insert_with(|| Box::leak(name.into_boxed_str()))
+    });
+    let f = k.function("mmq", name)?;
+    f.set_attribute(
+        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        smem as i32,
+    )
+    .map_err(|e| CudaError::Kernel(format!("{name}: shared memory {smem}: {e:?}")))?;
+    Ok(f)
+}
+
+thread_local! {
+    /// Interned kernel names (the kernel cache is keyed by `&'static str`).
+    static MMQ_NAMES: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
+        Default::default();
+}
+
+/// Whether the MMQ kernels can multiply `ty` with `cols` columns on this device (int8 tensor
+/// cores of sm_80+, whole 256-column stages).
+pub fn has_mmq(k: &Kernels, ty: GgmlType, cols: usize) -> bool {
+    let (major, _) = k.device().info().compute_capability;
+    major >= 8 && cols % 256 == 0 && mmq_type(ty).is_some()
+}
+
+/// `y[t] = W · x[t]` for `n` tokens with the int8 tensor-core kernel, `xq` the q8_1 activations
+/// (`n × cols / 32` blocks). Check [`has_mmq`] first.
+pub(crate) fn mmq_view(
+    k: &Kernels,
+    y: &mut CudaViewMut<'_, u8>,
+    w: &WView<'_>,
+    xq: &CudaView<'_, u8>,
+    n: usize,
+    s: &Stream,
+) -> Result<()> {
+    if n == 0 || w.rows == 0 {
+        return Ok(());
+    }
+    if !has_mmq(k, w.ty, w.cols) || xq.len() < n * w.cols / 32 * Q8_1_BYTES {
+        return Err(CudaError::Kernel(format!(
+            "mmq: bad shape or type {}",
+            w.ty
+        )));
+    }
+    need(y.len(), n * w.rows)?;
+    let c = mmq_cfg(k, w.rows, n);
+    let f = mmq_function(k, c.name(w.ty, false), c.smem())?;
+    let (nr, nc, rb, nn) = (w.rows as u32, w.cols as u32, w.row_bytes as u32, n as u32);
+    let cfg = LaunchConfig {
+        grid_dim: (w.rows.div_ceil(c.rows()) as u32, n.div_ceil(c.bn) as u32, 1),
+        block_dim: (32 * c.warps as u32, 1, 1),
+        shared_mem_bytes: c.smem(),
+    };
+    let mut b = s.inner.launch_builder(&f);
+    b.arg(y).arg(&w.data).arg(xq);
+    b.arg(&nr).arg(&nc).arg(&rb).arg(&nn);
+    // SAFETY: matches `mmq_*(float*, const u8*, const u8*, uint rows, uint cols,
+    // uint row_bytes, uint n)`; the weight view holds `rows × row_bytes` bytes of whole blocks
+    // (cols a multiple of 256, checked), xq `n × cols / 32` q8_1 blocks and y `n × rows` f32
+    // (checked); rows past the matrix are clamped and tokens past `n` read as zero and are not
+    // written; the shared memory is the kernel's `MmqSmem` for this tile shape (allowed above).
+    unsafe { b.launch(cfg) }?;
+    Ok(())
+}
+
+/// Experts of one layer in one launch (arrays as device bytes: `wptr` u64, the others u32):
+/// group `z < groups` multiplies the matrix at `wptr[z]`
+/// (`rows × cols` of type `ty`) by the q8_1 rows `tok[off[z] .. off[z+1]]` of `xq` and writes
+/// rows `out_row[off[z] ..]` of `y` (leading dimension `ldy`). `max_group` bounds
+/// `off[z+1] − off[z]`.
+///
+/// # Safety
+/// `wptr`, `off` (groups + 1 entries), `tok` and `out_row` are device arrays as described, every
+/// matrix pointer addresses `rows × row_bytes` bytes that stay alive until the kernel has run,
+/// every `tok` entry is a row of `xq` and every `out_row` entry a row of `y`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mmq_grouped(
+    k: &Kernels,
+    y: &mut CudaViewMut<'_, u8>,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    ldy: usize,
+    wptr: &CudaView<'_, u8>,
+    xq: &CudaView<'_, u8>,
+    off: &CudaView<'_, u8>,
+    tok: &CudaView<'_, u8>,
+    out_row: &CudaView<'_, u8>,
+    groups: usize,
+    max_group: usize,
+    s: &Stream,
+) -> Result<()> {
+    if groups == 0 || max_group == 0 {
+        return Ok(());
+    }
+    if !has_mmq(k, ty, cols) || wptr.len() < 8 * groups || off.len() < 4 * (groups + 1) {
+        return Err(CudaError::Kernel(format!(
+            "mmq_grouped: bad shape or type {ty}"
+        )));
+    }
+    let row_bytes = cols / ty.block_size() as usize * ty.type_size() as usize;
+    let c = mmq_cfg(k, rows, max_group);
+    let f = mmq_function(k, c.name(ty, true), c.smem())?;
+    let (nr, nc, rb, ld) = (rows as u32, cols as u32, row_bytes as u32, ldy as u32);
+    let cfg = LaunchConfig {
+        grid_dim: (
+            rows.div_ceil(c.rows()) as u32,
+            max_group.div_ceil(c.bn) as u32,
+            groups as u32,
+        ),
+        block_dim: (32 * c.warps as u32, 1, 1),
+        shared_mem_bytes: c.smem(),
+    };
+    let mut b = s.inner.launch_builder(&f);
+    b.arg(y).arg(wptr).arg(xq).arg(off).arg(tok).arg(out_row);
+    b.arg(&nr).arg(&nc).arg(&rb).arg(&ld);
+    // SAFETY: matches `mmq_grouped_*(float*, const u64*, const u8*, const uint*, const uint*,
+    // const uint*, uint rows, uint cols, uint row_bytes, uint ldy)`; the arrays are as the
+    // caller guarantees; blocks past a group's tokens return before touching memory.
+    unsafe { b.launch(cfg) }?;
+    Ok(())
+}
+
 /// Bytes of one q8_1 block (f16 scale, f16 scaled sum, 32 int8).
 pub const Q8_1_BYTES: usize = 36;
 
@@ -241,7 +436,7 @@ pub(crate) fn mmvq_view(
     } else {
         2
     };
-    let warps = if nc <= 4 { 4 } else { 2 };
+    let warps = 4; // the kernel's nwarps (the same at every NC: batch-invariant rows)
     let f = k.function("mmvq", name)?;
     let (nr, ncol, rb, nn) = (w.rows as u32, w.cols as u32, w.row_bytes as u32, n as u32);
     let cfg = LaunchConfig {
@@ -412,6 +607,32 @@ impl QMatrix {
 
     /// A matrix over `data`, which holds (or will hold, once an upload completes) the GGUF bytes
     /// of `rows` rows of `cols` values of type `ty`.
+    /// A matrix in bytes `off ..` of a buffer shared with others (several experts uploaded in
+    /// one copy).
+    pub(crate) fn from_shared(
+        ty: GgmlType,
+        cols: usize,
+        rows: usize,
+        chunk: Arc<DeviceBuf>,
+        off: usize,
+    ) -> Result<Self> {
+        let row_bytes = row_bytes_of(ty, cols)?;
+        let len = rows * row_bytes;
+        if chunk.bytes() < off + len {
+            return Err(CudaError::Size {
+                need: off + len,
+                have: chunk.bytes(),
+            });
+        }
+        Ok(Self {
+            ty,
+            rows,
+            cols,
+            row_bytes,
+            data: Storage::Shared { chunk, off, len },
+        })
+    }
+
     pub fn from_buffer(ty: GgmlType, cols: usize, rows: usize, data: DeviceBuf) -> Result<Self> {
         let row_bytes = row_bytes_of(ty, cols)?;
         if data.bytes() < rows * row_bytes {
@@ -636,6 +857,9 @@ pub struct Blas {
     /// Also keeps the SGEMM in full f32: otherwise it runs on TF32 tensor cores (10-bit
     /// mantissa products, f32 accumulation), several times faster for the prefill.
     pub exact: bool,
+    /// Batches above the matvec range on the int8 tensor-core kernels (MMQ) where the type has
+    /// one; otherwise dequantized tiles + SGEMM. Off with `RUSTICO_NO_MMQ=1` (A/B measurements).
+    pub mmq: bool,
     /// Math mode last set on the handle (true: TF32).
     tf32: Option<bool>,
 }
@@ -651,6 +875,7 @@ impl Blas {
             inner,
             scratch: pool.alloc(TILE_BYTES, s)?,
             exact: false,
+            mmq: std::env::var("RUSTICO_NO_MMQ").map_or(true, |v| v != "1"),
             tf32: None,
         })
     }
@@ -746,6 +971,15 @@ pub(crate) fn matmul_view_upto(
             return Ok(());
         }
         return matvec_view(k, y, w, x, n, s);
+    }
+    if !blas.exact && blas.mmq && has_mmq(k, w.ty, w.cols) {
+        let xq_len = n * w.cols / 32 * Q8_1_BYTES;
+        if xq_len <= TILE_BYTES {
+            let mut xq = blas.scratch.raw_mut().slice_mut(..xq_len);
+            quantize_q8_1(k, &mut xq, x, n, w.cols, s)?;
+            let xq = blas.scratch.raw().slice(..xq_len);
+            return mmq_view(k, y, w, &xq, n, s);
+        }
     }
     need(x.len(), n * w.cols)?;
     need(y.len(), n * w.rows)?;

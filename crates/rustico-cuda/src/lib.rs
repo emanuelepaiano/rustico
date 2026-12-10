@@ -7,9 +7,11 @@
 mod backend;
 mod device;
 mod experts;
+mod hostio;
 pub mod hwbench;
 mod kernels;
 pub mod ops;
+mod paged;
 mod pool;
 pub mod quant;
 
@@ -20,6 +22,7 @@ pub use backend::{
 pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
 pub use experts::{CudaOptions, ExpertPlacement};
 pub use kernels::{KernelBuild, Kernels, kernel_build};
+pub use paged::PagedStats;
 pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};
 pub use quant::{ARENA_ALIGN, ARENA_CHUNK, ARENA_OWN_MIN, Blas, QMatrix, WeightArena};
 pub use rustico_cpu::kernels::experts::HostOptions;

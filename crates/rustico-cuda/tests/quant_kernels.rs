@@ -326,10 +326,10 @@ fn bench_quant_products() {
         let (ty, bytes, _) = matrix_from_fixture(name, rows, upr);
         let cols = bytes.len() / rows / ty.type_size() as usize * ty.block_size() as usize;
         let qm = QMatrix::upload(&g.pool, &g.s, ty, cols, rows, &bytes).unwrap();
-        for n in [1usize, 8, 512] {
+        for n in [1usize, 8, 64, 512] {
             let xb = g.up(&data(n * cols, 3));
             let mut yb = g.pool.alloc(n * rows * 4, &g.s).unwrap();
-            let iters = if n == 512 { 5 } else { 100 };
+            let iters = if n >= 64 { 10 } else { 100 };
             quant::matmul(&g.k, &mut blas, &mut yb, &qm, &xb, n, &g.s).unwrap();
             g.s.record(&t0).unwrap();
             for _ in 0..iters {
@@ -402,6 +402,44 @@ fn mmvq_matches_q8_1() {
                 rows,
                 cols,
                 tol,
+            );
+        }
+    }
+    g.pool.trim();
+}
+
+/// The int8 tensor-core product (MMQ, batches above the matvec range) of every type that has
+/// one, against the exact product of the dequantized weights with the q8_1-rounded activations.
+/// 70 rows and up to 130 tokens: partial row and token tiles.
+#[test]
+fn mmq_matches_q8_1() {
+    let Some(g) = gpu() else { return };
+    let mut blas = Blas::new(&g.pool, &g.s).unwrap();
+    for name in [
+        "q4_0", "q8_0", "iq4_nl", "q4_K", "q5_K", "q6_K", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs",
+        "iq3_s", "iq1_s", "iq1_m", "iq4_xs",
+    ] {
+        let rows = 70;
+        let (ty, _) = fixture(name);
+        let upr = if ty.block_size() == 32 { 16 } else { 2 };
+        let (ty, bytes, w) = matrix_from_fixture(name, rows, upr);
+        let cols = w.len() / rows;
+        assert!(quant::has_mmq(&g.k, ty, cols), "{name}");
+        let qm = QMatrix::upload(&g.pool, &g.s, ty, cols, rows, &bytes).unwrap();
+        for n in [17usize, 64, 130] {
+            let x = data(n * cols, 3 + n as u32);
+            let xb = g.up(&x);
+            let mut yb = g.pool.alloc(n * rows * 4, &g.s).unwrap();
+            quant::matmul(&g.k, &mut blas, &mut yb, &qm, &xb, n, &g.s).unwrap();
+            let got = g.down(&yb, n * rows);
+            check_product(
+                &format!("mmq {name} × {n} tokens"),
+                &got,
+                &w,
+                &q8_1_values(&x),
+                rows,
+                cols,
+                1e-5,
             );
         }
     }

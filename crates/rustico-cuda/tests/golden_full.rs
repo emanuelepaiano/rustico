@@ -141,6 +141,7 @@ fn full_model_on_gpu_matches_llama_cpp() {
     let kv = match std::env::var("RUSTICO_KV").as_deref() {
         Ok("f32") => GgmlType::F32,
         Ok("f16") => GgmlType::F16,
+        Ok("q4_0") => GgmlType::Q4_0,
         _ => GgmlType::Q8_0,
     };
     let mut po = rustico_moe::PlanOptions::new(5_800 << 20, 4096);
@@ -169,21 +170,45 @@ fn full_model_on_gpu_matches_llama_cpp() {
         }
     );
 
+    // `RUSTICO_GOLDEN_BATCH=1`: each prompt in one batch instead of token by token.
+    let batch = std::env::var("RUSTICO_GOLDEN_BATCH").is_ok_and(|v| v == "1");
+    eprintln!(
+        "{}",
+        if batch {
+            "prompts in one batch"
+        } else {
+            "token by token"
+        }
+    );
     let (mut all, mut all_cuda) = (Stats::default(), Stats::default());
     let t0 = std::time::Instant::now();
     for name in &names {
         let cpu = load("cpu", name);
         let cuda = load("cuda", name);
         let mut st = model.new_state().unwrap();
-        let mut ws = model.workspace(1).unwrap();
-        let mut logits = vec![0.0f32; d.n_vocab];
         let (mut ours, mut theirs) = (Stats::default(), Stats::default());
-        for (t, &id) in cpu.tokens.iter().enumerate() {
+        if batch {
+            // The whole prompt in one forward pass (the prefill kernels: MMQ, grouped experts).
+            let n = cpu.tokens.len();
+            let mut ws = model.workspace(n).unwrap();
+            let mut logits = vec![0.0f32; n * d.n_vocab];
             model
-                .forward(&mut st, &mut ws, &[id], Logits::Last, &mut logits)
+                .forward(&mut st, &mut ws, &cpu.tokens, Logits::All, &mut logits)
                 .unwrap();
-            ours.add(cpu.row(t), &logits);
-            theirs.add(cpu.row(t), cuda.row(t));
+            for t in 0..n {
+                ours.add(cpu.row(t), &logits[t * d.n_vocab..(t + 1) * d.n_vocab]);
+                theirs.add(cpu.row(t), cuda.row(t));
+            }
+        } else {
+            let mut ws = model.workspace(1).unwrap();
+            let mut logits = vec![0.0f32; d.n_vocab];
+            for (t, &id) in cpu.tokens.iter().enumerate() {
+                model
+                    .forward(&mut st, &mut ws, &[id], Logits::Last, &mut logits)
+                    .unwrap();
+                ours.add(cpu.row(t), &logits);
+                theirs.add(cpu.row(t), cuda.row(t));
+            }
         }
         eprintln!("{name:20} rustico GPU: {}", ours.line());
         eprintln!("{:20} llama CUDA:  {}", "", theirs.line());

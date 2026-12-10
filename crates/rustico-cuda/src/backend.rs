@@ -28,8 +28,10 @@ use rustico_moe::CacheStats;
 
 use crate::device::{Device, MappedHost, Stream};
 use crate::experts::{CudaOptions, ExpertCache, ExpertPlacement, HostExperts, HostTensor};
+use crate::hostio::{Readback, UploadRing};
 use crate::kernels::Kernels;
 use crate::ops;
+use crate::paged::{PagedRows, PagedStats};
 use crate::pool::{DeviceBuf, MemPool, PoolStats};
 use crate::quant::{self, Blas, QMatrix, WeightArena};
 use crate::{CudaError, Result};
@@ -56,6 +58,14 @@ pub struct CudaBackend {
     kv_window: Mutex<Option<(DeviceBuf, DeviceBuf)>>,
     /// Counters of the decode K/V block caches (u64: blocks served from the caches, copied).
     kv_block_stats: Mutex<Option<DeviceBuf>>,
+    /// Page size of the paged K/V rows in VRAM (`None`: rows from the pool, grown by copy).
+    kv_page: Option<usize>,
+    kv_paged_stats: std::sync::Arc<Mutex<PagedStats>>,
+    /// Small uploads through page-locked memory, asynchronous (D-020).
+    upload_ring: Mutex<UploadRing>,
+    /// Readback through mapped memory with a spin-wait (measured against blocking copies by
+    /// [`Self::bench_readback`]; the router uses the copies, faster).
+    readback: Mutex<Option<Readback>>,
 }
 
 /// Where the MoE time goes (seconds, summed over the calls).
@@ -158,7 +168,15 @@ pub struct DeltaNetState {
 enum KvRows {
     Device(DeviceBuf),
     Host(MappedHost),
+    /// VRAM pages mapped on demand in a reserved range (`paged`, APP.md §6.1).
+    Paged(PagedRows),
 }
+
+/// Page-locked ring of the small uploads (4 segments).
+const UPLOAD_RING_BYTES: usize = 4 << 20;
+
+/// Rows of address space a paged K/V cache reserves at first (more on demand, by copy).
+const KV_RESERVE_ROWS: usize = 1 << 16;
 
 /// A layer's decode cache of K/V blocks in VRAM (rows in RAM; `kvc_plan` keeps it on the GPU).
 struct KvBlockCache {
@@ -255,6 +273,18 @@ const KV_WINDOW_MIN_BATCH: usize = 16;
 /// Expert products use the integer-dot kernels up to this many tokens per expert.
 const EXPERT_MMVQ_MAX: usize = 32;
 
+/// Tokens from which the DeltaNet recurrence runs in chunks (below: one token at a time).
+const DN_CHUNK_MIN: usize = 16;
+
+/// (tokens per chunk, state columns per block) of the chunked DeltaNet kernel
+/// (`RUSTICO_DN_CHUNK=32x64` for the other compiled shape).
+fn dn_chunk_cfg() -> (usize, usize) {
+    match std::env::var("RUSTICO_DN_CHUNK").as_deref() {
+        Ok("32x64") => (32, 64),
+        _ => (16, 64),
+    }
+}
+
 impl CudaBackend {
     /// The backend on device `ordinal`, allocating at most `vram_budget` bytes.
     /// Every weight in VRAM.
@@ -288,8 +318,13 @@ impl CudaBackend {
                 )
             }
         };
+        let kv_page = if opts.paged_kv && !opts.kv_host {
+            crate::paged::page_size(&device)
+        } else {
+            None
+        };
         Ok(Self {
-            device,
+            device: device.clone(),
             stream,
             k,
             pool,
@@ -302,6 +337,10 @@ impl CudaBackend {
             engram_stats: Mutex::new(None),
             kv_window: Mutex::new(None),
             kv_block_stats: Mutex::new(None),
+            kv_page,
+            kv_paged_stats: Default::default(),
+            upload_ring: Mutex::new(UploadRing::new(&device, UPLOAD_RING_BYTES)?),
+            readback: Mutex::new(None),
         })
     }
 
@@ -448,6 +487,43 @@ impl CudaBackend {
         Ok(Some((v[0], v[1])))
     }
 
+    /// Address space reserved, pages mapped and rows written of the paged K/V caches (`None`:
+    /// not paged).
+    pub fn kv_paged_stats(&self) -> Option<PagedStats> {
+        self.kv_page?;
+        Some(*lock(&self.kv_paged_stats))
+    }
+
+    /// Mean round trip (µs) of reading 256 f32 the GPU just wrote — with the spinning
+    /// readback through mapped memory (the router path) and with a blocking copy — over
+    /// `iters` tries: the synchronization cost per layer of the decode.
+    pub fn bench_readback(&self, iters: usize) -> Result<(f64, f64)> {
+        let s = &self.stream;
+        let mut src = self.scratch(256)?;
+        let mut lg = vec![0.0f32; 256];
+        let mut time = |spin: bool| -> Result<f64> {
+            let mut total = 0.0;
+            for i in 0..iters {
+                self.synchronize()?;
+                ops::fill_f32(&self.k, &mut src, i as f32, 256, s)?;
+                let t0 = std::time::Instant::now();
+                if spin {
+                    self.read_router(&src, &mut lg, None)?;
+                } else {
+                    src.download(&mut lg, s)?;
+                }
+                total += t0.elapsed().as_secs_f64();
+                if lg[255] != i as f32 {
+                    return Err(invalid(format!("readback: {} instead of {i}", lg[255])));
+                }
+            }
+            Ok(total * 1e6 / iters as f64)
+        };
+        let spin = time(true)?;
+        let copy = time(false)?;
+        Ok((spin, copy))
+    }
+
     pub fn pool_stats(&self) -> PoolStats {
         self.pool.stats()
     }
@@ -475,8 +551,68 @@ impl CudaBackend {
         let mut b = self
             .pool
             .alloc((std::mem::size_of_val(v)).max(4), &self.stream)?;
-        b.upload(v, &self.stream)?;
+        self.upload_into(&mut b, v)?;
         Ok(b)
+    }
+
+    /// Copies `v` to the start of `b`: small data through the page-locked ring (asynchronous),
+    /// the rest from pageable memory.
+    fn upload_into<T: crate::Scalar>(&self, b: &mut DeviceBuf, v: &[T]) -> Result<()> {
+        let s = &self.stream;
+        b.check_len::<T>(v.len())?;
+        // SAFETY: `T: Scalar` is plain old data: its bytes can be read as u8.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v))
+        };
+        // SAFETY: b holds at least `bytes.len()` bytes (checked) and lives in the pool, which
+        // reuses a block only in stream order after it is dropped.
+        if !bytes.is_empty() && unsafe { lock(&self.upload_ring).upload(bytes, b.dptr(s), s)? } {
+            return Ok(());
+        }
+        b.upload(v, s)
+    }
+
+    /// The router logits (`logits`, n × ne) and, for the CPU experts, the tokens (`x`, n ×
+    /// width) on the host: one wait per layer, spinning on mapped memory.
+    fn read_router(
+        &self,
+        logits: &DeviceBuf,
+        lg: &mut [f32],
+        x: Option<(&DeviceBuf, &mut [f32])>,
+    ) -> Result<()> {
+        let s = &self.stream;
+        let xb = x.as_ref().map_or(0, |(_, v)| 4 * v.len());
+        let need = 4 * lg.len() + xb + 32;
+        let mut rb = lock(&self.readback);
+        if rb.as_ref().is_none_or(|r| r.capacity() < need) {
+            *rb = None;
+            *rb = Some(Readback::new(&self.device, need.max(1 << 20))?);
+        }
+        let rb = rb.as_mut().expect("made above");
+        let mut srcs = vec![(logits.dptr(s), 4 * lg.len())];
+        if let Some((xd, _)) = &x {
+            srcs.push((xd.dptr(s), xb));
+        }
+        let f = self.f("signal_flag")?;
+        let data = rb.fetch(&srcs, s, |flag, v| {
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(&flag).arg(&v);
+            // SAFETY: matches `signal_flag(volatile uint*, uint)`; `flag` is the device address
+            // of the readback's mapped memory (its first word).
+            unsafe { b.launch(LaunchConfig::for_num_elems(1)) }?;
+            Ok(())
+        })?;
+        let lb = 4 * lg.len();
+        // SAFETY: f32 has no invalid bit patterns; the source ranges are whole f32 rows.
+        let as_f32 = |b: &[u8], out: &mut [f32]| unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr() as *mut u8, 4 * out.len())
+        };
+        as_f32(&data[..lb], lg);
+        if let Some((_, xv)) = x {
+            let o = lb.next_multiple_of(16);
+            as_f32(&data[o..o + xb], xv);
+        }
+        Ok(())
     }
 
     fn vector(&self, t: &QTensor<'_>) -> Result<DeviceBuf> {
@@ -573,6 +709,158 @@ impl CudaBackend {
         )
     }
 
+    /// The MMQ switch of the cuBLAS handle (off in exact mode or with `RUSTICO_NO_MMQ=1`).
+    fn blas_mmq(&self) -> bool {
+        let blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+        blas.mmq && !blas.exact
+    }
+
+    /// Whether the experts `segs` (all of one type per product) can run on the grouped MMQ
+    /// kernels.
+    fn experts_mmq_ok(
+        &self,
+        segs: &[(GpuExpert<'_>, usize, usize)],
+        ff: usize,
+        width: usize,
+    ) -> bool {
+        let Some((g0, _, _)) = segs.first() else {
+            return false;
+        };
+        let t = g0.mats.map(|m| m.ty);
+        let blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+        !blas.exact
+            && blas.mmq
+            && quant::has_mmq(&self.k, t[0], width)
+            && quant::has_mmq(&self.k, t[1], width)
+            && quant::has_mmq(&self.k, t[2], ff)
+            && segs.iter().all(|(g, _, _)| g.mats.map(|m| m.ty) == t)
+    }
+
+    /// The experts `segs` (expert, first row, rows), covering a contiguous range of rows of the
+    /// gathered tokens, with the grouped MMQ kernels: gate and up products in two launches, the
+    /// SwiGLU with its q8_1 quantization, the down products in one more; outputs to the same
+    /// rows of `eo`. `xq`: the gathered tokens in q8_1. Check [`Self::experts_mmq_ok`] first.
+    fn experts_mmq(
+        &self,
+        segs: &[(GpuExpert<'_>, usize, usize)],
+        xq: &DeviceBuf,
+        ff: usize,
+        width: usize,
+        eo: &mut DeviceBuf,
+    ) -> Result<()> {
+        let s = &self.stream;
+        let lo = segs.iter().map(|x| x.1).min().unwrap_or(0);
+        let hi = segs.iter().map(|x| x.1 + x.2).max().unwrap_or(0);
+        let (ng, nr) = (segs.len(), hi - lo);
+        if nr == 0 {
+            return Ok(());
+        }
+        let t = segs[0].0.mats.map(|m| m.ty);
+        let max_group = segs.iter().map(|x| x.2).max().unwrap_or(0);
+        // [gate | up | down pointers, u64] [offsets, ng + 1] [absolute rows] [relative rows]
+        let mut pack: Vec<u32> = Vec::with_capacity(6 * ng + ng + 1 + 2 * nr);
+        for z in [0, 1, 2] {
+            for (g, _, _) in segs {
+                let p = g.mats[z].device_ptr(g.r0[z], s);
+                pack.extend([p as u32, (p >> 32) as u32]);
+            }
+        }
+        let o_off = pack.len();
+        let mut acc = 0u32;
+        pack.push(0);
+        for (_, start, cnt) in segs {
+            debug_assert_eq!(
+                *start,
+                lo + acc as usize,
+                "segments are contiguous and in order"
+            );
+            acc += *cnt as u32;
+            pack.push(acc);
+        }
+        let o_abs = pack.len();
+        pack.extend(lo as u32..hi as u32);
+        let o_rel = pack.len();
+        pack.extend(0..nr as u32);
+        let packed = self.upload_new(&pack)?;
+        let pv = packed.raw();
+        let ptrs = |z: usize| pv.slice(z * ng * 8..(z + 1) * ng * 8);
+        let off = pv.slice(o_off * 4..(o_off + ng + 1) * 4);
+        let abs = pv.slice(o_abs * 4..(o_abs + nr) * 4);
+        let rel = pv.slice(o_rel * 4..(o_rel + nr) * 4);
+        let mut gu = self.scratch(2 * nr * ff)?;
+        {
+            let gm = gu.raw_mut();
+            let (mut gate, mut up) = gm.split_at_mut(nr * ff * 4);
+            // SAFETY: the pointers address the gate/up matrices of the segments' experts
+            // (`ff × width` rows from r0, types t[0]/t[1]), alive until the kernels have run
+            // (VRAM weights, cache slots under the caller's lock, or streamed groups the caller
+            // keeps until the next group); `off` has ng + 1 entries bounding `abs`/`rel` (nr
+            // each); abs rows are rows of xq, rel rows of the nr-row outputs.
+            unsafe {
+                quant::mmq_grouped(
+                    &self.k,
+                    &mut gate,
+                    t[0],
+                    ff,
+                    width,
+                    ff,
+                    &ptrs(0),
+                    &xq.raw().slice(..),
+                    &off,
+                    &abs,
+                    &rel,
+                    ng,
+                    max_group,
+                    s,
+                )?;
+                quant::mmq_grouped(
+                    &self.k,
+                    &mut up,
+                    t[1],
+                    ff,
+                    width,
+                    ff,
+                    &ptrs(1),
+                    &xq.raw().slice(..),
+                    &off,
+                    &abs,
+                    &rel,
+                    ng,
+                    max_group,
+                    s,
+                )?;
+            }
+        }
+        let mut aq = self.pool.alloc(nr * ff / 32 * quant::Q8_1_BYTES, s)?;
+        quant::swiglu_q8_1(
+            &self.k,
+            &mut aq.raw_mut().slice_mut(..),
+            &gu.raw().slice(..),
+            nr * ff,
+            s,
+        )?;
+        // SAFETY: as above for the down matrices (`width × ff`, type t[2]); rel rows are rows of
+        // aq, abs rows of eo (which holds at least hi rows of width).
+        unsafe {
+            quant::mmq_grouped(
+                &self.k,
+                &mut eo.raw_mut().slice_mut(..),
+                t[2],
+                width,
+                ff,
+                width,
+                &ptrs(2),
+                &aq.raw().slice(..),
+                &off,
+                &rel,
+                &abs,
+                ng,
+                max_group,
+                s,
+            )
+        }
+    }
+
     /// RoPE positions (t, h, w, e) for tokens at `pos0 ..`: text uses (p, p, p, 0).
     fn positions(&self, pos0: usize, n: usize) -> Result<DeviceBuf> {
         let p: Vec<i32> = (pos0..pos0 + n)
@@ -585,8 +873,15 @@ impl CudaBackend {
         if need <= st.cap {
             return Ok(());
         }
-        let mut cap = need.max(2 * st.cap).max(256);
-        if self.opts.max_ctx >= need {
+        // Paged rows: the pages for `need` rows, on demand; otherwise a copy into a buffer at
+        // least twice as large (the whole context when it is known).
+        let paged = matches!(st.k, KvRows::Paged(_));
+        let mut cap = if paged {
+            need
+        } else {
+            need.max(2 * st.cap).max(256)
+        };
+        if !paged && self.opts.max_ctx >= need {
             cap = cap.max(self.opts.max_ctx);
         }
         let cap = cap.next_multiple_of(d.kpool);
@@ -606,6 +901,7 @@ impl CudaBackend {
         let grown_kv = |old: &KvRows, rb: usize, rows: usize, keep: usize| {
             Ok::<_, CudaError>(match old {
                 KvRows::Device(o) => KvRows::Device(grown(o, rb, rows, keep)?),
+                KvRows::Paged(_) => unreachable!("paged rows are grown in place"),
                 KvRows::Host(o) => {
                     let mut b = self.device.alloc_mapped(rows * rb)?;
                     if keep > 0 {
@@ -618,10 +914,50 @@ impl CudaBackend {
             })
         };
         let blocks = st.len / d.kpool;
-        st.k = grown_kv(&st.k, krb, cap, st.len)?;
-        st.v = grown_kv(&st.v, vrb, cap, st.len)?;
-        st.pooled = grown(&st.pooled, 4 * ihd, cap / d.kpool, blocks)?;
-        st.kvc = None; // sized for the old context (the rows it holds are still valid, few)
+        if paged {
+            let page = self.kv_page.expect("paged rows need a page size");
+            for (rows, rb) in [(&mut st.k, krb), (&mut st.v, vrb)] {
+                let KvRows::Paged(p) = rows else {
+                    unreachable!("K and V rows are of the same kind")
+                };
+                if cap * rb > p.reserved() {
+                    // Past the reserved range: a larger one, the rows copied (rare: the range
+                    // covers the context from the start).
+                    let bytes = (cap * rb).max(2 * p.reserved());
+                    let mut np = PagedRows::reserve(&self.pool, &self.kv_paged_stats, page, bytes)?;
+                    np.ensure(cap * rb)?;
+                    if st.len > 0 {
+                        // SAFETY: both ranges are mapped for ≥ len · rb bytes; the copy is
+                        // ordered on the stream before the old range is dropped (its drop
+                        // synchronizes the context).
+                        let r = unsafe {
+                            cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                                np.dptr(),
+                                p.dptr(),
+                                st.len * rb,
+                                s.inner.cu_stream(),
+                            )
+                        };
+                        if r != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                            return Err(CudaError::Kernel(format!("KV copy: {r:?}")));
+                        }
+                    }
+                    *rows = KvRows::Paged(np);
+                } else {
+                    p.ensure(cap * rb)?;
+                }
+            }
+        } else {
+            st.k = grown_kv(&st.k, krb, cap, st.len)?;
+            st.v = grown_kv(&st.v, vrb, cap, st.len)?;
+            st.kvc = None; // sized for the old context (the rows it holds are still valid, few)
+        }
+        // Pooled indexer keys: by doubling (small).
+        let pcap = st.pooled.bytes() / (4 * ihd);
+        if cap / d.kpool > pcap {
+            let rows = (cap / d.kpool).max(2 * pcap).max(64);
+            st.pooled = grown(&st.pooled, 4 * ihd, rows, blocks)?;
+        }
         st.cap = cap;
         Ok(())
     }
@@ -667,6 +1003,19 @@ impl CudaBackend {
     ) -> Result<()> {
         match dst {
             KvRows::Device(d) => self.kv_store_device(ty, d, row, src, n, kvd),
+            KvRows::Paged(p) => {
+                let rb = kv_row_bytes(ty, kvd)?;
+                if (row + n) * rb > p.mapped() {
+                    return Err(CudaError::Size {
+                        need: (row + n) * rb,
+                        have: p.mapped(),
+                    });
+                }
+                // SAFETY: rows row .. row + n of the range are mapped (checked above).
+                unsafe { self.kv_store_ptr(ty, p.dptr() + (row * rb) as u64, src, n, kvd) }?;
+                p.set_used((row + n) * rb);
+                Ok(())
+            }
             KvRows::Host(h) => {
                 let rb = kv_row_bytes(ty, kvd)?;
                 let mut tmp = self.pool.alloc(n * rb, &self.stream)?;
@@ -692,6 +1041,7 @@ impl CudaBackend {
             let ptr = |r: &KvRows| match r {
                 KvRows::Device(d) => d.dptr(s),
                 KvRows::Host(h) => h.dptr(),
+                KvRows::Paged(p) => p.dptr(),
             };
             return Ok((ptr(&st.k), ptr(&st.v)));
         };
@@ -843,22 +1193,55 @@ impl CudaBackend {
             return dst.copy_f32_range(row * kvd, src, 0, n * kvd, s);
         }
         let rb = kv_row_bytes(ty, kvd)?;
+        dst.check_len::<u8>((row + n) * rb)?;
+        // SAFETY: the buffer holds rows ..= row + n (checked above).
+        unsafe { self.kv_store_ptr(ty, dst.dptr(s) + (row * rb) as u64, src, n, kvd) }
+    }
+
+    /// `n` f32 rows of `src` as rows of type `ty` at device address `dst`.
+    ///
+    /// # Safety
+    /// `dst` must address `n` writable rows of `kv_row_bytes(ty, kvd)` bytes, alive until the
+    /// stream reaches the copy.
+    unsafe fn kv_store_ptr(
+        &self,
+        ty: GgmlType,
+        dst: u64,
+        src: &DeviceBuf,
+        n: usize,
+        kvd: usize,
+    ) -> Result<()> {
+        let s = &self.stream;
+        let rb = kv_row_bytes(ty, kvd)?;
         let total = n * kvd;
         src.check_len::<f32>(total)?;
-        dst.check_len::<u8>((row + n) * rb)?;
-        let name = if ty == GgmlType::F16 {
-            "kv_store_f16"
-        } else {
-            "kv_store_q8_0"
+        if ty == GgmlType::F32 {
+            // SAFETY: dst holds n rows of 4·kvd bytes (contract), src n · kvd f32.
+            let r = unsafe {
+                cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                    dst,
+                    src.dptr(s),
+                    n * rb,
+                    s.inner.cu_stream(),
+                )
+            };
+            if r != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                return Err(CudaError::Kernel(format!("KV copy: {r:?}")));
+            }
+            return Ok(());
+        }
+        let name = match ty {
+            GgmlType::F16 => "kv_store_f16",
+            GgmlType::Q4_0 => "kv_store_q4_0",
+            _ => "kv_store_q8_0",
         };
         let f = self.f(name)?;
         let t = total as u64;
-        let mut dv = dst.raw_mut().slice_mut(row * rb..(row + n) * rb);
         let mut b = s.inner.launch_builder(&f);
-        b.arg(&mut dv).arg(src.raw()).arg(&t);
-        // SAFETY: matches `kv_store_*(u8*, const float*, u64)`; src holds n × kvd f32, the
-        // destination slice n rows of `rb` bytes (kvd a multiple of 32, checked by
-        // `kv_row_bytes`), so q8_0 warps cover whole blocks.
+        b.arg(&dst).arg(src.raw()).arg(&t);
+        // SAFETY: matches `kv_store_*(u8*, const float*, u64)` (a device pointer by value);
+        // src holds n × kvd f32, dst n rows of `rb` bytes (the contract; kvd a multiple of 32,
+        // checked by `kv_row_bytes`), so the q8_0 / q4_0 warps cover whole blocks.
         unsafe { b.launch(self.k.grid_1d(total)) }?;
         Ok(())
     }
@@ -870,16 +1253,41 @@ fn kv_row_bytes(ty: GgmlType, kvd: usize) -> Result<usize> {
         GgmlType::F32 => Ok(4 * kvd),
         GgmlType::F16 => Ok(2 * kvd),
         GgmlType::Q8_0 if kvd % 32 == 0 => Ok(kvd / 32 * 34),
+        GgmlType::Q4_0 if kvd % 32 == 0 => Ok(kvd / 32 * 18),
         _ => Err(invalid(format!(
             "KV cache type {ty} (kv dim {kvd}) not supported"
         ))),
     }
 }
 
+/// The tensor-core prefill attention (`qsa_flash_*`) over caches of types `k` / `v`, if built.
+fn flash_name(k: GgmlType, v: GgmlType) -> Option<&'static str> {
+    use GgmlType::{F16, F32, Q4_0, Q8_0};
+    Some(match (k, v) {
+        (F32, F32) => "qsa_flash_f32_f32",
+        (F16, F16) => "qsa_flash_f16_f16",
+        (Q8_0, Q8_0) => "qsa_flash_q8_0_q8_0",
+        (F16, Q8_0) => "qsa_flash_f16_q8_0",
+        (Q8_0, F16) => "qsa_flash_q8_0_f16",
+        (Q4_0, Q4_0) => "qsa_flash_q4_0_q4_0",
+        (Q8_0, Q4_0) => "qsa_flash_q8_0_q4_0",
+        (F16, Q4_0) => "qsa_flash_f16_q4_0",
+        (Q4_0, Q8_0) => "qsa_flash_q4_0_q8_0",
+        (Q4_0, F16) => "qsa_flash_q4_0_f16",
+        _ => return None,
+    })
+}
+
+/// Batches from which the attention runs on `qsa_flash_*` (prefill).
+const FLASH_MIN_BATCH: usize = 16;
+/// Dynamic shared memory of `qsa_flash_*` (its layout in blocks.cu).
+const FLASH_SMEM: usize =
+    32 * 264 * 2 + 256 * 72 * 2 + 32 * 72 * 2 + 32 * 65 * 4 + 3 * 32 * 4 + 64 * 8;
+
 /// Kernels of the attention over caches of types `k` / `v`: whole (one block per head and
 /// token) and split over the cells (decode).
 fn attend_names(k: GgmlType, v: GgmlType) -> Result<(&'static str, &'static str)> {
-    use GgmlType::{F16, F32, Q8_0};
+    use GgmlType::{F16, F32, Q4_0, Q8_0};
     Ok(match (k, v) {
         (F32, F32) => ("qsa_attend_f32_f32", "qsa_attend_part_f32_f32"),
         (F32, F16) => ("qsa_attend_f32_f16", "qsa_attend_part_f32_f16"),
@@ -890,6 +1298,11 @@ fn attend_names(k: GgmlType, v: GgmlType) -> Result<(&'static str, &'static str)
         (Q8_0, F32) => ("qsa_attend_q8_0_f32", "qsa_attend_part_q8_0_f32"),
         (Q8_0, F16) => ("qsa_attend_q8_0_f16", "qsa_attend_part_q8_0_f16"),
         (Q8_0, Q8_0) => ("qsa_attend_q8_0_q8_0", "qsa_attend_part_q8_0_q8_0"),
+        (Q4_0, Q4_0) => ("qsa_attend_q4_0_q4_0", "qsa_attend_part_q4_0_q4_0"),
+        (Q8_0, Q4_0) => ("qsa_attend_q8_0_q4_0", "qsa_attend_part_q8_0_q4_0"),
+        (F16, Q4_0) => ("qsa_attend_f16_q4_0", "qsa_attend_part_f16_q4_0"),
+        (Q4_0, Q8_0) => ("qsa_attend_q4_0_q8_0", "qsa_attend_part_q4_0_q8_0"),
+        (Q4_0, F16) => ("qsa_attend_q4_0_f16", "qsa_attend_part_q4_0_f16"),
         _ => return Err(invalid(format!("KV cache types {k}/{v} not supported"))),
     })
 }
@@ -1115,16 +1528,30 @@ impl Backend for CudaBackend {
 
     fn new_attention_state(&self, d: &QsaDims) -> Result<AttentionState> {
         let z = || self.pool.alloc_zeros::<f32>(1, &self.stream);
-        let kv = || -> Result<KvRows> {
+        // The context's rows when known (the slot's), else a first range grown on demand.
+        let rows = if self.opts.max_ctx > 0 {
+            self.opts.max_ctx
+        } else {
+            KV_RESERVE_ROWS
+        };
+        let kv = |ty: GgmlType| -> Result<KvRows> {
             Ok(if self.opts.kv_host {
                 KvRows::Host(self.device.alloc_mapped(4)?)
+            } else if let Some(page) = self.kv_page {
+                let rb = kv_row_bytes(ty, d.kv_dim())?;
+                KvRows::Paged(PagedRows::reserve(
+                    &self.pool,
+                    &self.kv_paged_stats,
+                    page,
+                    rows * rb,
+                )?)
             } else {
                 KvRows::Device(z()?)
             })
         };
         Ok(AttentionState {
-            k: kv()?,
-            v: kv()?,
+            k: kv(self.opts.cache_k)?,
+            v: kv(self.opts.cache_v)?,
             idx_raw: self
                 .pool
                 .alloc_zeros::<f32>(d.kpool * d.idx_head_dim, &self.stream)?,
@@ -1425,7 +1852,37 @@ impl Backend for CudaBackend {
             unsafe { b.launch(grid2(2 * d.n_k_heads, n, row_threads(hd), 0)) }?;
         }
         let mut o = self.scratch(n * vd)?;
-        {
+        if hd == 128 && n >= DN_CHUNK_MIN {
+            // Prefill: the chunked (WY) form, the state in registers across the chunks.
+            let (c, cols) = dn_chunk_cfg();
+            let name = if c == 32 {
+                "dn_delta_chunked_32_64"
+            } else {
+                "dn_delta_chunked_16_64"
+            };
+            let f = self.f(name)?;
+            let smem = ((2 * c * 132 + c * cols + 2 * c * c + 4 * c) * 4) as u32;
+            f.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                smem as i32,
+            )
+            .map_err(|e| CudaError::Kernel(format!("{name}: shared memory {smem}: {e:?}")))?;
+            let (nk, nvu, chu, nn) = (u32_of(d.n_k_heads)?, u32_of(nv)?, u32_of(ch)?, u32_of(n)?);
+            let cfg = LaunchConfig {
+                grid_dim: (nv as u32, (hd / cols) as u32, 1),
+                block_dim: (2 * cols as u32, 1, 1),
+                shared_mem_bytes: smem,
+            };
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(o.raw_mut()).arg(state.ssm.raw_mut()).arg(conv.raw());
+            b.arg(g.raw()).arg(beta.raw());
+            b.arg(&nk).arg(&nvu).arg(&chu).arg(&nn);
+            // SAFETY: matches `dn_delta_chunked_*(float*, float*, const float*, const float*,
+            // const float*, uint×4)`; o holds n × nv·128, the state nv × 128², conv n × ch, g and
+            // beta n × nv; block (h, y) owns columns [y·cols, y·cols + cols) of head h's state;
+            // the dynamic shared memory is the kernel's layout for (c, cols), allowed above.
+            unsafe { b.launch(cfg) }?;
+        } else {
             let f = self.f("dn_delta")?;
             let (nk, nvu, hdu, chu, nn) = (
                 u32_of(d.n_k_heads)?,
@@ -1645,7 +2102,108 @@ impl Backend for CudaBackend {
             None => (None, None, 0),
         };
         let mut o = self.scratch(n * d.q_dim())?;
-        if hd <= ATTEND_SPLIT_MAX_HD
+        let flash = flash_name(self.opts.cache_k, self.opts.cache_v).filter(|_| {
+            n >= FLASH_MIN_BATCH
+                && hd == 256
+                && nh % nkv == 0
+                && 32 % (nh / nkv) == 0
+                && 64 % kp == 0
+                && self.k.device().info().compute_capability.0 >= 8
+                && self.opts.flash_attention.unwrap_or(!self.opts.exact_matvec)
+        });
+        if let Some(fname) = flash {
+            // Prefill: tiles of 32 / g tokens over the union of their cells (tensor cores).
+            let qt = 32 / (nh / nkv);
+            let ntiles = n.div_ceil(qt);
+            let nblk_all = (pos0 + n - 1) / kp + 1;
+            let union = match &selection {
+                Some((cells, counts, cs)) => {
+                    let nwords = nblk_all.div_ceil(32);
+                    let ustride = nblk_all.min(qt * (d.top_k / kp + 1));
+                    let planes = qt * nwords * 4;
+                    if planes > 96 << 10 {
+                        return Err(invalid(format!(
+                            "flash attention: {nblk_all} blocks exceed the shared bit planes"
+                        )));
+                    }
+                    let mut ub = self.pool.alloc(ntiles * ustride * 4, s)?;
+                    let mut um = self.pool.alloc(ntiles * ustride * 4, s)?;
+                    let mut uc = self.pool.alloc(ntiles * 4, s)?;
+                    let f = self.f("qsa_tile_blocks")?;
+                    if planes > 48 << 10 {
+                        f.set_attribute(
+                            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            planes as i32,
+                        )
+                        .map_err(|e| CudaError::Kernel(format!("qsa_tile_blocks: {e:?}")))?;
+                    }
+                    let (stu, nu, qtu, kpu, nwu, usu) = (
+                        u32_of(*cs)?,
+                        u32_of(n)?,
+                        u32_of(qt)?,
+                        u32_of(kp)?,
+                        u32_of(nwords)?,
+                        u32_of(ustride)?,
+                    );
+                    let mut b = s.inner.launch_builder(&f);
+                    b.arg(ub.raw_mut()).arg(um.raw_mut()).arg(uc.raw_mut());
+                    b.arg(cells.raw()).arg(counts.raw());
+                    b.arg(&stu).arg(&nu).arg(&qtu).arg(&kpu).arg(&nwu).arg(&usu);
+                    let cfg = LaunchConfig {
+                        grid_dim: (ntiles as u32, 1, 1),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: planes as u32,
+                    };
+                    // SAFETY: matches `qsa_tile_blocks(uint*, uint*, uint*, const int*, const
+                    // uint*, uint×6)`; cells hold n × cs cells (each < pos0 + n, so its block <
+                    // nblk_all ≤ 32·nwords) and counts n entries; ub / um hold ntiles × ustride,
+                    // uc ntiles; the shared memory is qt bit planes of nwords words.
+                    unsafe { b.launch(cfg) }?;
+                    Some((ub, um, uc, ustride))
+                }
+                None => None,
+            };
+            let f = self.f(fname)?;
+            f.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                FLASH_SMEM as i32,
+            )
+            .map_err(|e| CudaError::Kernel(format!("{fname}: {e:?}")))?;
+            let (nu, kpu) = (u32_of(n)?, u32_of(kp)?);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(o.raw_mut()).arg(q.raw()).arg(gate.raw());
+            b.arg(&kptr).arg(&vptr);
+            let usu;
+            match &union {
+                Some((ub, um, uc, us)) => {
+                    usu = u32_of(*us)?;
+                    b.arg(ub.raw()).arg(um.raw()).arg(uc.raw()).arg(&usu);
+                }
+                None => {
+                    usu = 0;
+                    b.arg(&NULL).arg(&NULL).arg(&NULL).arg(&usu);
+                }
+            }
+            b.arg(&p0)
+                .arg(&nu)
+                .arg(&nhu)
+                .arg(&nkvu)
+                .arg(&krb)
+                .arg(&vrb)
+                .arg(&kpu);
+            let cfg = LaunchConfig {
+                grid_dim: (nkv as u32, ntiles as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: FLASH_SMEM as u32,
+            };
+            // SAFETY: matches `qsa_flash_*(float*, const float*, const float*, const u8*, const
+            // u8*, const uint*, const uint*, const uint*, uint×5, u64, u64, uint)`; o, q, gate
+            // hold n × nh·256 f32; kptr / vptr address ≥ pos0 + n rows of krb / vrb bytes (the
+            // cells read are ≤ pos0 + n − 1); the union lists (if any) are those written above
+            // for ntiles tiles of qt tokens; nh / nkv divides 32, kp divides 64; the shared
+            // memory is the kernel's layout (FLASH_SMEM), allowed above.
+            unsafe { b.launch(cfg) }?;
+        } else if hd <= ATTEND_SPLIT_MAX_HD
             && hd % 32 == 0
             && nh % nkv == 0
             && nh / nkv <= ATTEND_SPLIT_MAX_GROUP
@@ -1794,11 +2352,13 @@ impl Backend for CudaBackend {
         let mut logits = self.scratch(n * ne)?;
         self.mm(&w.router, x, &mut logits, n)?;
         let mut lg = vec![0.0f32; n * ne];
+        let hybrid = matches!(w.routed, Routed::Host(_));
+        // The CPU experts need the tokens on the host (decode path only).
+        // Blocking copies: 9.5 µs round trip against 21.6 for the spinning readback through
+        // mapped memory (`readback_round_trip`; the driver already spins on small copies).
         let t0 = std::time::Instant::now();
         logits.download(&mut lg, s)?;
         self.tick(0, t0);
-        let hybrid = matches!(w.routed, Routed::Host(_));
-        // The CPU experts need the tokens on the host (decode path only).
         let xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
             let mut v = vec![0.0f32; n * width];
             x.download(&mut v, s)?;
@@ -2025,6 +2585,85 @@ impl Backend for CudaBackend {
                         s,
                     )?
                 };
+            } else if self.experts_mmq_ok(&segments, ff, width)
+                || !stream_segs.is_empty() && segments.is_empty() && self.blas_mmq()
+            {
+                // Prefill: the experts of the layer in three launches (int8 tensor cores).
+                let mut xq = self.pool.alloc(n_gpu * width / 32 * quant::Q8_1_BYTES, s)?;
+                quant::quantize_q8_1(
+                    &self.k,
+                    &mut xq.raw_mut().slice_mut(..),
+                    &xg.raw().slice(..),
+                    n_gpu,
+                    width,
+                    s,
+                )?;
+                if !segments.is_empty() {
+                    self.experts_mmq(&segments, &xq, ff, width, &mut eo)?;
+                }
+                if !stream_segs.is_empty() {
+                    let (Routed::Host(h), Some(c)) = (&w.routed, cache.as_mut()) else {
+                        unreachable!("streamed experts are host experts")
+                    };
+                    let gsz = self.opts.prefill_group.max(1);
+                    let groups: Vec<&[(usize, usize, usize)]> = stream_segs.chunks(gsz).collect();
+                    let ids_of =
+                        |g: &[(usize, usize, usize)]| g.iter().map(|x| x.0).collect::<Vec<_>>();
+                    let mut cur =
+                        c.stream_group(&self.device, &self.pool, s, h, &ids_of(groups[0]), 0)?;
+                    for k in 0..groups.len() {
+                        let next = match groups.get(k + 1) {
+                            Some(g) => Some(c.stream_group(
+                                &self.device,
+                                &self.pool,
+                                s,
+                                h,
+                                &ids_of(g),
+                                (k + 1) % 2,
+                            )?),
+                            None => None,
+                        };
+                        let segs: Vec<(GpuExpert<'_>, usize, usize)> = cur
+                            .iter()
+                            .zip(groups[k])
+                            .map(|(m, &(_, start, cnt))| {
+                                (
+                                    GpuExpert {
+                                        mats: [&m[0], &m[1], &m[2]],
+                                        r0: [0, 0, 0],
+                                    },
+                                    start,
+                                    cnt,
+                                )
+                            })
+                            .collect();
+                        if self.experts_mmq_ok(&segs, ff, width) {
+                            self.experts_mmq(&segs, &xq, ff, width, &mut eo)?;
+                        } else {
+                            let (mut up, mut gate) =
+                                (self.scratch(n_gpu * ff)?, self.scratch(n_gpu * ff)?);
+                            let mut act = self.scratch(n_gpu * ff)?;
+                            for (g, start, cnt) in &segs {
+                                let (start, cnt) = (*start, *cnt);
+                                self.mm_rows_expert(
+                                    g.mats[1], g.r0[1], ff, &xg, start, &mut up, start, cnt,
+                                )?;
+                                self.mm_rows_expert(
+                                    g.mats[0], g.r0[0], ff, &xg, start, &mut gate, start, cnt,
+                                )?;
+                                self.swiglu_rows(&mut act, &gate, &up, start * ff, cnt * ff)?;
+                                self.mm_rows_expert(
+                                    g.mats[2], g.r0[2], width, &act, start, &mut eo, start, cnt,
+                                )?;
+                            }
+                        }
+                        drop(segs);
+                        match next {
+                            Some(nx) => cur = nx,
+                            None => break,
+                        }
+                    }
+                }
             } else {
                 let (mut up, mut gate) = (self.scratch(n_gpu * ff)?, self.scratch(n_gpu * ff)?);
                 let mut act = self.scratch(n_gpu * ff)?;
@@ -2120,7 +2759,7 @@ impl Backend for CudaBackend {
             cpu.run(&h.view(), xh, &cpu_pairs, &mut out);
             self.tick(1, t0);
             let mut co = self.scratch(out.len())?;
-            co.upload(&out, s)?;
+            self.upload_into(&mut co, &out)?;
             eo.copy_f32_range(n_gpu * width, &co, 0, out.len(), s)?;
         }
         // Cache admissions: uploads on their own stream, used from a later step.

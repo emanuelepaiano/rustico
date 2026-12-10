@@ -48,6 +48,13 @@ pub struct CudaOptions {
     /// Small batches with the f32 matvec (the reference's arithmetic) instead of the
     /// integer-dot kernel on q8_1 activations (ggml's mmvq, the default).
     pub exact_matvec: bool,
+    /// Prefill attention (≥ 16 tokens, head_dim 256) on f16 tensor cores over the union of a
+    /// token tile's cells (`qsa_flash_*`); off: the f32 kernel per token. Default on unless
+    /// `exact_matvec`.
+    pub flash_attention: Option<bool>,
+    /// K/V rows in VRAM paged: address space reserved for the context, pages (2 MiB) mapped as
+    /// it grows, no copy (CUDA virtual memory; off or unsupported: grown by doubling and copy).
+    pub paged_kv: bool,
     /// K and V cache types: F32, F16 or Q8_0 (GGUF block layout).
     pub cache_k: GgmlType,
     pub cache_v: GgmlType,
@@ -84,6 +91,8 @@ impl CudaOptions {
             admit_margin: 1.0,
             max_uploads_per_layer: 1,
             exact_matvec: false,
+            flash_attention: None,
+            paged_kv: true,
             cache_k: GgmlType::F32,
             cache_v: GgmlType::F32,
             max_ctx: 0,
@@ -292,7 +301,10 @@ impl ExpertCache {
         which: usize,
     ) -> Result<Vec<[QMatrix; 3]>> {
         let sizes = h.tensors().map(|t| t.view().expert_bytes());
-        let total = sizes.iter().sum::<usize>() * es.len();
+        // Each matrix at a 256-byte aligned offset, the same in the staging and the device copy.
+        let padded = sizes.map(|n| n.next_multiple_of(256));
+        let per: usize = padded.iter().sum();
+        let total = per * es.len();
         while self.stream_staging.len() <= which {
             self.stream_staging.push(Staging {
                 buf: device.alloc_pinned::<u8>(total.max(1))?,
@@ -308,7 +320,6 @@ impl ExpertCache {
         }
         let host = st.buf.as_mut_slice()?;
         // RAM → pinned copy on a few threads (one thread reaches ~half the RAM bandwidth).
-        let per: usize = sizes.iter().sum();
         let tensors = h.tensors();
         std::thread::scope(|sc| {
             let chunk = es.len().div_ceil(COPY_THREADS).max(1);
@@ -316,9 +327,9 @@ impl ExpertCache {
                 sc.spawn(move || {
                     let mut off = 0;
                     for &e in ids {
-                        for (t, &n) in tensors.iter().zip(&sizes) {
+                        for ((t, &n), &p) in tensors.iter().zip(&sizes).zip(&padded) {
                             dst[off..off + n].copy_from_slice(t.expert(e));
-                            off += n;
+                            off += p;
                         }
                     }
                 });
@@ -329,17 +340,26 @@ impl ExpertCache {
         let s = &self.upload_stream;
         s.wait(&ev)?;
         let host = st.buf.as_slice()?;
+        // One copy for the whole group (per-matrix copies of ~0.4 MB reach ~2/3 of the PCIe
+        // bandwidth).
+        let mut buf = pool.alloc(total.max(1), s)?;
+        // SAFETY: the staging buffer is page-locked and is not written again before the event
+        // recorded below has completed (checked when the buffer is reused).
+        unsafe { buf.upload_async_raw(&host[..total], s)? };
+        let buf = std::sync::Arc::new(buf);
         let mut out = Vec::with_capacity(es.len());
         let mut off = 0;
         for _ in es {
             let mut mats = Vec::with_capacity(3);
-            for (t, &n) in h.tensors().iter().zip(&sizes) {
-                let mut b = pool.alloc(n, s)?;
-                // SAFETY: the staging buffer is page-locked and is not written again before the
-                // event recorded below has completed (checked when the buffer is reused).
-                unsafe { b.upload_async_raw(&host[off..off + n], s)? };
-                mats.push(QMatrix::from_buffer(t.ty, t.cols, t.rows, b)?);
-                off += n;
+            for (t, &p) in h.tensors().iter().zip(&padded) {
+                mats.push(QMatrix::from_shared(
+                    t.ty,
+                    t.cols,
+                    t.rows,
+                    buf.clone(),
+                    off,
+                )?);
+                off += p;
             }
             out.push(mats.try_into().ok().expect("three matrices"));
         }

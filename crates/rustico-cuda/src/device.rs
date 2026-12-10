@@ -247,6 +247,11 @@ impl MappedHost {
         self.dptr
     }
 
+    /// Host address of the first byte (page-locked, valid while `self` lives).
+    pub(crate) fn host_ptr(&self) -> *mut u8 {
+        self.host as *mut u8
+    }
+
     /// Queues a copy of `bytes` bytes from device address `src` to offset `off`.
     pub(crate) fn copy_from_device(
         &mut self,

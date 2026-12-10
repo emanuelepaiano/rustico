@@ -386,7 +386,9 @@ __device__ void mmvq_impl(float *y, const u8 *w, const u8 *xq, unsigned int rows
                           unsigned int cols, unsigned int row_bytes, unsigned int n,
                           unsigned int chunk) {
     constexpr int qk = MV<T>::qk, qi = MV<T>::qi, vdr = MV<T>::vdr, ts = MV<T>::ts;
-    constexpr int nwarps = NC <= 4 ? 4 : 2;
+    // The same split of K at every NC: a row's sum is the same whatever the batch it is in
+    // (decode of several sequences, verification of drafted tokens), up to 16 rows.
+    constexpr int nwarps = 4;
     constexpr int rpb = NC == 1 ? MV<T>::r1 : 2;
     constexpr int bpi = vdr * nwarps * 32 / qi;  // blocks per iteration
     const int tid = 32 * threadIdx.y + threadIdx.x;
@@ -488,7 +490,7 @@ extern "C" __global__ void swiglu_q8_1(u8 *y, const float *gu, unsigned long lon
 }
 
 #define MMVQ_NC(NAME, T, NC)                                                                    \
-    extern "C" __global__ void __launch_bounds__((NC <= 4 ? 4 : 2) * 32, 1)                       \
+    extern "C" __global__ void __launch_bounds__(4 * 32, 1)                       \
         mmvq_##NAME##_##NC(float *y, const u8 *w, const u8 *xq, unsigned int rows,              \
                            unsigned int cols, unsigned int row_bytes, unsigned int n) {           \
         mmvq_impl<T, NC>(y, w, xq, rows, cols, row_bytes, n, blockIdx.y);                         \

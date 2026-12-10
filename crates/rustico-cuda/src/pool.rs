@@ -164,6 +164,35 @@ impl MemPool {
         })
     }
 
+    /// Counts `bytes` of device memory allocated outside the pool (paged KV rows) against the
+    /// budget, releasing the cached blocks first if they do not fit.
+    pub(crate) fn charge(&self, bytes: usize) -> Result<()> {
+        let mut st = self.lock();
+        if st.stats.reserved + bytes > st.stats.budget {
+            // As in `alloc`: cached blocks may still be read by queued work.
+            self.device.synchronize()?;
+            st.trim();
+        }
+        if st.stats.reserved + bytes > st.stats.budget {
+            return Err(CudaError::OutOfBudget {
+                requested: bytes,
+                in_use: st.stats.in_use,
+                budget: st.stats.budget,
+            });
+        }
+        st.stats.reserved += bytes;
+        st.stats.in_use += bytes;
+        st.stats.peak_in_use = st.stats.peak_in_use.max(st.stats.in_use);
+        Ok(())
+    }
+
+    /// Returns `bytes` of a [`Self::charge`] (the memory has been freed).
+    pub(crate) fn uncharge(&self, bytes: usize) {
+        let mut st = self.lock();
+        st.stats.reserved -= bytes;
+        st.stats.in_use -= bytes;
+    }
+
     /// A zeroed buffer of `len` elements of `T`.
     pub fn alloc_zeros<T: Scalar>(&self, len: usize, stream: &Stream) -> Result<DeviceBuf> {
         let mut b = self.alloc(len * std::mem::size_of::<T>(), stream)?;

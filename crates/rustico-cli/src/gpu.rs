@@ -39,10 +39,10 @@ pub struct GpuArgs {
     /// Experimental: upload up to N experts of the next layer predicted by its router.
     #[arg(long, default_value_t = 0)]
     pub prefetch_experts: usize,
-    /// K cache type: f32, f16 or q8_0.
+    /// K cache type: f32, f16, q8_0 or q4_0.
     #[arg(long, default_value = "q8_0")]
     pub cache_type_k: String,
-    /// V cache type: f32, f16 or q8_0.
+    /// V cache type: f32, f16, q8_0 or q4_0.
     #[arg(long, default_value = "q8_0")]
     pub cache_type_v: String,
     /// Where the K/V rows of the attention layers live: vram; ram (pinned; decode reads the
@@ -53,6 +53,10 @@ pub struct GpuArgs {
     /// (4 K and V rows each; ≥ 1024 to be used; 0: off, decode reads every kept cell from RAM).
     #[arg(long, default_value_t = 4096)]
     pub kv_cache_blocks: usize,
+    /// K/V rows in VRAM grown by doubling and copy instead of paged (address space reserved
+    /// for the context, 2 MiB pages mapped on demand).
+    #[arg(long)]
+    pub no_paged_kv: bool,
 }
 
 impl GpuArgs {
@@ -120,6 +124,7 @@ mod imp {
         o.engram_cache = po.engram_cache as usize;
         o.prefetch_experts = a.prefetch_experts;
         o.kv_host = po.kv_ram;
+        o.paged_kv = !a.no_paged_kv;
         o.kv_cache_blocks = if po.kv_ram { a.kv_cache_blocks } else { 0 };
         let model = Model::load(CudaBackend::with_options(0, o)?, m, cfg)?;
         let warm = match &a.expert_stats {
@@ -156,6 +161,17 @@ mod imp {
                 "K/V block cache: {:.1}% of the decode blocks served from VRAM ({served} served, \
                  {copied} copied from RAM)",
                 100.0 * served as f64 / (served + copied).max(1) as f64
+            );
+        }
+        if let Some(p) = model.backend().kv_paged_stats() {
+            let mib = |b: usize| b as f64 / (1 << 20) as f64;
+            eprintln!(
+                "paged K/V: peak {:.1} MiB of pages, {} pages mapped; now {:.1} MiB of rows in \
+                 {:.1} MiB of pages",
+                mib(p.peak_mapped),
+                p.pages_mapped,
+                mib(p.used),
+                mib(p.mapped)
             );
         }
         if let Some(e) = model.backend().engram_stats() {
