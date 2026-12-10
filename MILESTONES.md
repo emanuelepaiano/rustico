@@ -98,19 +98,15 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Arena unica per i pesi residenti in VRAM (prima ogni tensore era arrotondato a 2 MiB dal pool: ~0.5 GiB persi) e token embedding in RAM — `WeightArena`, `Backend::prepare_embedding`; cache esperti pianificata 1.86 → 2.29 GiB (gli esperti escono dalla VRAM con il MoE ibrido)
 - [x] Esperti in RAM (mmap) + staging pinned; opzione `mlock` — `HostBytes`, staging pinned a 4 buffer per gli upload in cache
 - [x] Kernel CPU ottimizzati: matvec quantizzato AVX2 sui blocchi GGUF con prefetch software, thread pool pinnato — `rustico_cpu::kernels` (Q8_K, 7 tipi, AVX2 bit-identico allo scalare), `threads::ThreadPool`, `CpuExperts`; **obiettivo 80% non raggiunto: ~50% della banda (9–10 GB/s), limite di calcolo** come llama.cpp (`docs/bench/2026-12-10-cpu-experts.md`)
-- [ ] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda
 - [x] Esperti in memoria anonima con hugepages (THP/hugetlbfs) copiati all'avvio; confronto con mmap 4 KB — `HostBytes`/`HostOptions`; nessuna differenza misurabile (kernel limitato dal calcolo): default mmap
 - [x] Calibrazione n° thread CPU (core fisici che saturano la banda) — `calibrate_threads` (meno thread entro il 5% del migliore); misurato: 7–8 core fisici, hyperthread peggiorano
 - [x] Decode: router su GPU → split esperti cached(GPU) / cold(CPU) in parallelo → merge — `moe_ffn` ibrido; op esatta (3e-7 contro il riferimento con arrotondamento ggml), golden 4 layer ok, modello intero 18.8 tok/s (`docs/bench/2026-12-10-hybrid-moe.md`)
 - [x] Cache esperti in VRAM: slab per layer, LFU con decadimento, upload asincrono su stream dedicato — `rustico_moe::CachePolicy` + slot per layer (un buffer del pool per matrice, < 1 MiB: nessuno spreco), stesso numero di slot per layer dal piano
 - [x] Persistenza statistiche di frequenza esperti e warm-up all'avvio — `--expert-stats FILE`; hit rate 56.6% a freddo → 87.5% con warm-up
 - [x] Prefill: streaming esperti layer-per-layer su GPU con double buffering — gruppi di 16 esperti, 2 staging pinned sullo stream di upload, copia RAM → pinned su 4 thread; il piano conta i gruppi in streaming (`docs/bench/2026-12-10-kv-64k.md`)
-- [ ] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — oggi SGEMM TF32 su tile dequantizzati, un lancio per esperto: pp512 @64k 107 tok/s contro 394 di llama.cpp
 - [x] Auto-calibrazione soglie (CPU vs upload, `prefill_gpu_min_tokens`) all'avvio — `rustico_moe::prefill_gpu_threshold` da tempo CPU per coppia esperto-token (pagine scaldate prima) e banda PCIe pinned misurata; 43 token sulla macchina di riferimento
 - [x] Prefetch esperti layer successivo (sperimentale, dietro flag) — `--prefetch-experts N`: router del layer successivo sull'input corrente, upload in anticipo; test ibrido ok, beneficio non misurato (default 0)
-- [ ] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer
 - [x] Matvec GPU a banda piena: porting di ggml mmvq (attivazioni q8_1 + `dp4a`) per gli 11 tipi del modello, esperti raggruppati per layer, niente eventi cudarc per uso — decode 18.8 → 34.2 tok/s a ctx 4096 (`docs/bench/2026-12-10-mmvq.md`)
-- [ ] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto solo per i logit (32 righe alla volta, `LOGIT_ROWS`)
 - [x] Cache KV quantizzata f16 / q8_0 (layout GGUF), allocata una volta per il contesto pianificato; `--cache-type-k/v` (default q8_0 come la baseline)
 - [x] Attenzione sparsa su GPU a 64k: selezione top-k dei blocchi su GPU (`qsa_select`), attenzione divisa sulle celle per testa KV con riquadri in shared memory + combine — decode a 16k 16.1 → 33.5 tok/s
 - [x] Engram su disco: tabella letta via mmap dal GGUF (`MADV_RANDOM`), cache di righe CLOCK in RAM con budget (`--engram-cache`, 256 MiB), prefetch `MADV_WILLNEED` delle righe all'inizio del forward — `rustico_cpu::engram::EngramRows`
@@ -118,14 +114,15 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 
 **Uscita:** Qwen4-35B-A3B GSQ-RCO-IQ3_XXS gira in ≤ 6 GB VRAM a 64k; golden test ok; decode ≥ 35 tok/s @ 64k senza speculative (baseline llama.cpp 30.1, profilo Performance).
 
-Stato dell'uscita (2026-12-10): ≤ 6 GB a 64k ✅ (device 5.7–5.9 GB); golden ✅; decode a 64k ≥
+**M4 chiusa il 2026-12-10** (D-029 accettata). Le voci non bloccanti rimaste aperte sono spostate in
+M5 ("Prestazioni rimandate da M4"). Stato dell'uscita: ≤ 6 GB a 64k ✅ (device 5.7–5.9 GB); golden ✅; decode a 64k ≥
 llama.cpp nelle stesse condizioni ✅ (26.1 contro 18.3 tok/s); **35 tok/s assoluti a 64k ❌**: la
-GPU del laptop va in throttling termico (900 MHz) durante il riempimento, vedi D-029.
+GPU del laptop va in throttling termico (900 MHz) durante il riempimento, D-029: l'uscita è valutata contro llama.cpp nelle stesse condizioni.
 
 ## M5 — Engine, API e contesti lunghi
 - [ ] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
 - [ ] Paged KV cache con blocchi allineati all'indexer (4 token), allocazione on-demand, statistiche
-- [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V)
+- [ ] KV quantizzata (f16/q8_0/q4_0 separati per K/V) — f16 e q8_0 fatti in M4 (backend CUDA); manca q4_0
 - [ ] Sparse attention prefill (FlashAttention con maschera da indexer) ottimizzata
 - [ ] Gated DeltaNet chunked per il prefill (forma a blocchi WY / come ggml-cuda), al posto della ricorrenza token per token (D-022)
 - [ ] Stati DeltaNet gestiti per sessione
@@ -137,6 +134,12 @@ GPU del laptop va in throttling termico (900 MHz) durante il riempimento, vedi D
 - [ ] Bench decode/prefill a 4k/16k/32k/64k → `docs/bench/`
 
 **Uscita:** 64k di contesto stabile in VRAM sulla macchina di riferimento, decode @ 64k ≥ 35 tok/s; API compatibile con client OpenAI.
+
+**Prestazioni rimandate da M4** (non bloccanti, D-029):
+- [ ] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda
+- [ ] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — oggi SGEMM TF32 su tile dequantizzati, un lancio per esperto: pp512 @64k 127 tok/s contro 394 di llama.cpp
+- [ ] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer
+- [ ] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto solo per i logit (32 righe alla volta, `LOGIT_ROWS`)
 
 ## M6 — Cache in RAM e su disco
 - [ ] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico
