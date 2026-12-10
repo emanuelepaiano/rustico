@@ -200,7 +200,7 @@ pub fn forward_token(
     w.idx_k.matvec(x, &mut raw)?;
     cache.idx_k_raw.extend_from_slice(&raw);
     cache.len += 1;
-    if cache.len % d.kpool == 0 {
+    if cache.len.is_multiple_of(d.kpool) {
         let start = cache.len - d.kpool;
         let mut pk = vec![0.0; ihd];
         pool_key(

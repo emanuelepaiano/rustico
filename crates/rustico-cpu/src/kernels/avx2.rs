@@ -290,49 +290,48 @@ mod x86 {
     #[target_feature(enable = "avx2,fma")]
     unsafe fn iq1_m_avx2(row: &[u8], y: &[BlockQ8K]) -> f32 {
         let ones = _mm256_set1_epi8(1);
+        // Group l of a sub-block: qh byte l / 2, index shift 8 (even l) or 4, delta bit 0x08 or
+        // 0x80.
+        let dup = _mm_setr_epi8(0, 0, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+        let shift = _mm_setr_epi32(8, 4, 8, 4);
+        let m700 = _mm_set1_epi32(0x700);
+        let dbit = _mm_setr_epi32(8, 0x80, 8, 0x80);
+        // Group l of 8 values = i16 lanes 4l .. 4l + 4: each i32 delta lane spread over 4.
+        let spread = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
         let mut sumf = 0f32;
         for (x, y) in row.chunks_exact(B_IQ1_M).zip(y) {
-            let (qs, qh, sc) = (&x[0..32], &x[32..48], &x[48..56]);
+            let xp = x.as_ptr();
             let (mut acc1, mut acc2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
             for ib in 0..8 {
-                let ls = scalar::iq1m_ls(sc, ib);
-                let grp = [0, 1, 2, 3].map(|l| scalar::iq1m_group(&qs[4 * ib..], &qh[2 * ib..], l));
-                let ix = _mm_setr_epi32(
-                    grp[0].0 as i32,
-                    grp[1].0 as i32,
-                    grp[2].0 as i32,
-                    grp[3].0 as i32,
-                );
-                // SAFETY: IQ1_M indices are 11 bits, below the grid's 2048 rows.
-                let gv = unsafe { gather64(&IQ1S_GRID, ix) };
-                let q8 = q8_at(y, ib);
-                // Grid values are −1, 0 or 1: sign_epi8 is the product.
-                let p = _mm256_maddubs_epi16(ones, _mm256_sign_epi8(q8, gv));
-                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p, scales2(ls[0], ls[1])));
-                let s = _mm256_maddubs_epi16(ones, q8);
-                let w = |l: usize| (ls[l / 2] * grp[l].1) as i16;
-                let dv = _mm256_setr_epi16(
-                    w(0),
-                    w(0),
-                    w(0),
-                    w(0),
-                    w(1),
-                    w(1),
-                    w(1),
-                    w(1),
-                    w(2),
-                    w(2),
-                    w(2),
-                    w(2),
-                    w(3),
-                    w(3),
-                    w(3),
-                    w(3),
-                );
-                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(s, dv));
+                // SAFETY: a block has 56 bytes: qs at 0 (32, 4 per sub-block), qh at 32 (16, 2
+                // per sub-block), scales at 48 (8); the indices are 11 bits (< 2048 grid rows).
+                unsafe {
+                    let qs = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+                        (xp.add(4 * ib) as *const i32).read_unaligned(),
+                    ));
+                    let qh2 = (xp.add(32 + 2 * ib) as *const u16).read_unaligned() as i32;
+                    let h = _mm_cvtepu8_epi32(_mm_shuffle_epi8(_mm_cvtsi32_si128(qh2), dup));
+                    let idx = _mm_or_si128(qs, _mm_and_si128(_mm_sllv_epi32(h, shift), m700));
+                    // Grid values −1, 0, 1, shifted to 0, 1, 2 for the unsigned operand.
+                    let g = _mm256_add_epi8(gather64(&IQ1S_GRID, idx), ones);
+                    // −1 where the group's delta is negative, else 1 (both i16 halves of an i32
+                    // per group).
+                    let neg = _mm_cmpeq_epi32(_mm_and_si128(h, dbit), dbit);
+                    let dl = _mm_or_si128(neg, _mm_set1_epi32(0x0001_0001));
+                    let dl = _mm256_permutevar8x32_epi32(_mm256_castsi128_si256(dl), spread);
+                    let q8 = q8_at(y, ib);
+                    // Pair sums: |s| ≤ 254, |p| ≤ 508: exact in i16.
+                    let s = _mm256_maddubs_epi16(ones, q8);
+                    let p = _mm256_sub_epi16(_mm256_maddubs_epi16(g, q8), s);
+                    let ls = scalar::iq1m_ls(&x[48..56], ib);
+                    let sc = scales2(ls[0], ls[1]);
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p, sc));
+                    let sd = _mm256_sign_epi16(s, dl);
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(sd, sc));
+                }
             }
             let (sumi1, sumi2) = (hsum(acc1), hsum(acc2));
-            sumf += scalar::iq1m_scale(sc) * y.d * (sumi1 as f32 + 0.125 * sumi2 as f32);
+            sumf += scalar::iq1m_scale(&x[48..56]) * y.d * (sumi1 as f32 + 0.125 * sumi2 as f32);
         }
         sumf
     }

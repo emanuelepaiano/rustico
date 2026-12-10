@@ -8,8 +8,11 @@
 //! - [`scalar`]: the reference, one function per type, the integer sums of the C code.
 //! - [`avx2`]: the same integer sums with AVX2, so its results are **bit-identical** to the
 //!   scalar ones (same float operations in the same order); chosen at run time.
+//! - [`avx512`]: two sub-blocks per vector, VNNI and mask-register signs; also bit-identical;
+//!   preferred when the CPU has AVX-512 F/BW/VL/VNNI.
 
 mod avx2;
+mod avx512;
 pub mod experts;
 pub mod scalar;
 
@@ -70,18 +73,24 @@ pub fn supported(ty: GgmlType) -> bool {
     scalar::dot_fn(ty).is_some()
 }
 
-/// The fastest dot product of `ty` on this CPU (AVX2 if present, else the scalar reference).
+/// The fastest dot product of `ty` on this CPU (AVX-512, else AVX2, else the scalar reference).
 pub fn dot_fn(ty: GgmlType) -> Option<DotFn> {
-    if avx2::available() {
-        if let Some(f) = avx2::dot_fn(ty) {
-            return Some(f);
-        }
+    if let Some(f) = avx512::dot_fn(ty) {
+        return Some(f);
+    }
+    if avx2::available()
+        && let Some(f) = avx2::dot_fn(ty)
+    {
+        return Some(f);
     }
     scalar::dot_fn(ty)
 }
 
 /// Which implementation [`dot_fn`] picks for `ty`.
 pub fn implementation(ty: GgmlType) -> &'static str {
+    if avx512::dot_fn(ty).is_some() {
+        return "avx512";
+    }
     match (avx2::available(), avx2::dot_fn(ty).is_some(), supported(ty)) {
         (true, true, _) => "avx2",
         (_, _, true) => "scalar",

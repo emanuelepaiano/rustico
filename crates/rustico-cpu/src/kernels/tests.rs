@@ -127,15 +127,38 @@ fn avx2_is_bit_identical_to_scalar() {
         return;
     }
     for ty in TYPES {
-        assert_eq!(implementation(ty), "avx2");
-        for seed in 0..20u64 {
-            let nb = 1 + (seed as usize % 8);
-            let row = rand_row(ty, nb, seed * 7 + ty as u64);
-            let y = q8(&rand_x(nb * QK_K, seed + 100));
-            let a = scalar::dot_fn(ty).unwrap()(&row, &y);
-            let b = dot_fn(ty).unwrap()(&row, &y);
-            assert_eq!(a.to_bits(), b.to_bits(), "{ty:?} seed {seed}: {a} vs {b}");
-        }
+        // (`implementation` is "avx512" on CPUs with AVX-512: the AVX2 kernels are taken here
+        // directly.)
+        assert!(matches!(implementation(ty), "avx2" | "avx512"));
+        bit_identical(ty, avx2::dot_fn(ty).unwrap());
+    }
+}
+
+fn bit_identical(ty: GgmlType, f: DotFn) {
+    for seed in 0..20u64 {
+        let nb = 1 + (seed as usize % 8);
+        let row = rand_row(ty, nb, seed * 7 + ty as u64);
+        let y = q8(&rand_x(nb * QK_K, seed + 100));
+        let a = scalar::dot_fn(ty).unwrap()(&row, &y);
+        let b = f(&row, &y);
+        assert_eq!(a.to_bits(), b.to_bits(), "{ty:?} seed {seed}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn avx512_is_bit_identical_to_scalar() {
+    if !avx512::available() {
+        eprintln!("no AVX-512 VNNI: skipped");
+        return;
+    }
+    for ty in TYPES {
+        // Q4_K stays on AVX2 (faster).
+        let Some(f) = avx512::dot_fn(ty) else {
+            assert_eq!((ty, implementation(ty)), (GgmlType::Q4_K, "avx2"));
+            continue;
+        };
+        assert_eq!(implementation(ty), "avx512");
+        bit_identical(ty, f);
     }
 }
 
@@ -280,10 +303,10 @@ fn kernel_throughput() {
         let w = rand_row(ty, nb * rows, 1);
         let y = q8(&rand_x(nb * QK_K, 2));
         let rb = w.len() / rows;
-        for (name, f) in [
-            ("scalar", scalar::dot_fn(ty).unwrap()),
-            ("best", dot_fn(ty).unwrap()),
-        ] {
+        let mut fns = vec![("scalar", scalar::dot_fn(ty).unwrap())];
+        fns.extend(avx2::dot_fn(ty).map(|f| ("avx2", f)));
+        fns.extend(avx512::dot_fn(ty).map(|f| ("avx512", f)));
+        for (name, f) in fns {
             let mut out = vec![0f32; rows];
             let t0 = std::time::Instant::now();
             let reps = 200;

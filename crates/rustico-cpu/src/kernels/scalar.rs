@@ -188,7 +188,7 @@ pub(crate) fn iq1m_scale(sc: &[u8]) -> f32 {
 pub(crate) fn iq1m_group(qs: &[u8], qh: &[u8], l: usize) -> (usize, i32) {
     let h = qh[l / 2] as usize;
     let idx = qs[l] as usize | ((h << (8 - 4 * (l % 2))) & 0x700);
-    let mask = if l % 2 == 0 { 0x08 } else { 0x80 };
+    let mask = if l.is_multiple_of(2) { 0x08 } else { 0x80 };
     (idx, if h & mask != 0 { -1 } else { 1 })
 }
 

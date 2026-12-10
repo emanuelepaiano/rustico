@@ -129,7 +129,7 @@ fn worker(sh: &Shared, i: usize, n: usize) {
                 break g;
             }
             spins = spins.wrapping_add(1);
-            if spins % 1024 == 0 && start.elapsed() > sh.spin {
+            if spins.is_multiple_of(1024) && start.elapsed() > sh.spin {
                 sh.parked[i].store(true, Ordering::Release);
                 // Re-check after announcing: `run` unparks only threads marked parked.
                 if sh.generation.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Relaxed)

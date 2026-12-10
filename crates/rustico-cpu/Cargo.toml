@@ -3,7 +3,8 @@ name = "rustico-cpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# AVX-512 intrinsics (kernels/avx512.rs) are stable from 1.89.
+rust-version = "1.89"
 
 [dependencies]
 libc = "0.2"

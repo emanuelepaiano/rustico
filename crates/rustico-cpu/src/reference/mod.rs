@@ -116,7 +116,7 @@ impl RopeExt for Rope {
     fn apply(&self, x: &mut [f32], head_dim: usize, cache: &[(f32, f32)]) {
         let half = self.n_dims / 2;
         assert_eq!(cache.len(), half);
-        assert!(self.n_dims <= head_dim && x.len() % head_dim == 0);
+        assert!(self.n_dims <= head_dim && x.len().is_multiple_of(head_dim));
         for h in x.chunks_mut(head_dim) {
             for (i, &(c, s)) in cache.iter().enumerate() {
                 let (x0, x1) = (h[i], h[i + half]);
