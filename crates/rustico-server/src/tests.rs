@@ -1,0 +1,322 @@
+use axum::body::Body;
+use axum::http::Request as Http;
+use http_body_util::BodyExt;
+use rustico_engine::scheduler::{Forward, Scheduler, SchedulerConfig};
+use rustico_gguf::writer::GgufWriter;
+use rustico_gguf::{GgufHeader, Value as GV, ValueType};
+use tower::ServiceExt;
+
+use super::*;
+
+/// GPT-2 byte → char table (tokens 0..256 are the bytes).
+fn byte_chars() -> Vec<char> {
+    let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32)
+        .chain(0xA1..=0xAC)
+        .chain(0xAE..=0xFF)
+        .collect();
+    let mut cs = bs.clone();
+    let mut n = 0;
+    for b in 0..256u32 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut t = vec![' '; 256];
+    for (b, c) in bs.into_iter().zip(cs) {
+        t[b as usize] = char::from_u32(c).unwrap();
+    }
+    t
+}
+
+const EOG: u32 = 256;
+
+fn toy_tokenizer() -> Tokenizer {
+    let mut tokens: Vec<String> = byte_chars().iter().map(|c| c.to_string()).collect();
+    tokens.push("<|im_end|>".into());
+    let n = tokens.len();
+    let mut types = vec![GV::I32(1); n];
+    types[n - 1] = GV::I32(3);
+    let s = |v: &str| GV::String(v.into());
+    let bytes = GgufWriter::new()
+        .add_kv("general.architecture", s("toy"))
+        .add_kv("tokenizer.ggml.model", s("gpt2"))
+        .add_kv("tokenizer.ggml.pre", s("qwen35"))
+        .add_kv(
+            "tokenizer.ggml.tokens",
+            GV::Array(ValueType::String, tokens.iter().map(|t| s(t)).collect()),
+        )
+        .add_kv(
+            "tokenizer.ggml.token_type",
+            GV::Array(ValueType::I32, types),
+        )
+        .add_kv(
+            "tokenizer.ggml.merges",
+            GV::Array(ValueType::String, vec![]),
+        )
+        .add_kv("tokenizer.ggml.eos_token_id", GV::U32(EOG))
+        .to_bytes();
+    let h = GgufHeader::parse(&bytes, bytes.len() as u64).unwrap();
+    Tokenizer::from_gguf(&h).unwrap()
+}
+
+/// Generates the bytes of `PATTERN` cyclically from the position; `!` in the prompt makes it
+/// answer `EOG` after 3 tokens.
+const PATTERN: &[u8] = b"abcdefgh";
+
+#[derive(Debug, thiserror::Error)]
+#[error("never")]
+struct Never;
+
+struct Fake;
+
+impl Forward for Fake {
+    type State = Vec<u32>;
+    type Error = Never;
+    fn n_vocab(&self) -> usize {
+        257
+    }
+    fn max_batch(&self) -> usize {
+        16
+    }
+    fn new_state(&mut self) -> Result<Vec<u32>, Never> {
+        Ok(Vec::new())
+    }
+    fn forward(
+        &mut self,
+        st: &mut Vec<u32>,
+        tokens: &[u32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), Never> {
+        st.extend_from_slice(tokens);
+        if let Some(out) = logits {
+            out.fill(0.0);
+            let early = st.contains(&(b'!' as u32));
+            let start = st
+                .iter()
+                .position(|&t| t == b'a' as u32)
+                .unwrap_or(st.len());
+            let t = if early && st.len() - start.min(st.len()) >= 3 && start < st.len() {
+                EOG
+            } else {
+                PATTERN[st.len() % PATTERN.len()] as u32
+            };
+            out[t as usize] = 1.0;
+        }
+        Ok(())
+    }
+}
+
+/// The router over a scheduler running on a thread; the closure gets the router.
+fn with_server<R>(api_key: Option<&str>, f: impl AsyncFnOnce(Router) -> R) -> R {
+    let sched = Scheduler::new(
+        Fake,
+        SchedulerConfig {
+            n_slots: 2,
+            n_ctx: 64,
+            prefill_chunk: 16,
+        },
+    )
+    .unwrap();
+    let client = sched.client();
+    std::thread::scope(|sc| {
+        sc.spawn(move || sched.run());
+        let state = Arc::new(AppState::new(
+            client,
+            toy_tokenizer(),
+            None,
+            ServerConfig {
+                model_name: "toy".into(),
+                n_ctx: 64,
+                n_slots: 2,
+                api_key: api_key.map(Into::into),
+            },
+        ));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let r = rt.block_on(f(router(state.clone())));
+        state.client.shutdown();
+        r
+    })
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, String) {
+    let req = Http::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(if method == "GET" {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        })
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn expected(prompt_len: usize, n: usize) -> String {
+    (prompt_len..prompt_len + n)
+        .map(|i| PATTERN[i % PATTERN.len()] as char)
+        .collect()
+}
+
+#[test]
+fn completion_plain_stop_and_eog() {
+    with_server(None, async |app| {
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 5, "temperature": 0}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["choices"][0]["text"], expected(3, 5));
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        assert_eq!(v["usage"]["prompt_tokens"], 3);
+        assert_eq!(v["usage"]["completion_tokens"], 5);
+        assert_eq!(v["model"], "toy");
+
+        // "defgh" from position 3: the stop "fg" leaves "de".
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 20, "temperature": 0, "stop": ["zz", "fg"]}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["choices"][0]["text"], "de");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["usage"]["prompt_tokens"], 3);
+
+        // Text prompt "!a": EOG after 3 tokens from the 'a'; the EOG is not shown.
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": "!a", "max_tokens": 20, "temperature": 0}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["choices"][0]["text"], expected(2, 2));
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    });
+}
+
+#[test]
+fn completion_stream() {
+    with_server(None, async |app| {
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2], "max_tokens": 6, "temperature": 0, "stream": true,
+                   "stream_options": {"include_usage": true}}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let datas: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .collect();
+        assert_eq!(*datas.last().unwrap(), "[DONE]");
+        let chunks: Vec<Value> = datas[..datas.len() - 1]
+            .iter()
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["text"].as_str())
+            .collect();
+        assert_eq!(text, expected(2, 6));
+        let fin: Vec<&Value> = chunks
+            .iter()
+            .filter(|c| !c["choices"][0]["finish_reason"].is_null())
+            .collect();
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["choices"][0]["finish_reason"], "length");
+        let usage = chunks.last().unwrap();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["total_tokens"], 8);
+    });
+}
+
+#[test]
+fn tokenize_models_health_and_errors() {
+    with_server(None, async |app| {
+        let (s, body) = call(&app, "GET", "/health", json!(null)).await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, r#"{"status":"ok"}"#));
+        let (_, body) = call(&app, "POST", "/tokenize", json!({"content": "hi"})).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["tokens"], json!([104, 105]));
+        let (_, body) = call(&app, "POST", "/detokenize", json!({"tokens": [104, 105]})).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["content"],
+            "hi"
+        );
+        let (_, body) = call(&app, "GET", "/v1/models", json!(null)).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["data"][0]["id"],
+            "toy"
+        );
+        // no Content-Type: still JSON
+        let req = Http::builder()
+            .method("POST")
+            .uri("/tokenize")
+            .body(Body::from(r#"{"content": "a"}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let (s, body) = call(&app, "POST", "/tokenize", json!({"nope": 1})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("bad JSON body"), "{body}");
+        let (s, _) = call(&app, "POST", "/detokenize", json!({"tokens": [999]})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": vec![1; 65]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            json!({"messages": []}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(body.contains("chat template"));
+    });
+}
+
+#[test]
+fn api_key_is_required_except_for_health() {
+    with_server(Some("sekret"), async |app| {
+        let (s, _) = call(&app, "GET", "/health", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call(&app, "GET", "/v1/models", json!(null)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let req = Http::builder()
+            .uri("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer sekret")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    });
+}

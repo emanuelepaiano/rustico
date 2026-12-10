@@ -5,6 +5,7 @@ mod inspect;
 mod load;
 mod perplexity;
 mod run;
+mod serve;
 
 use std::path::PathBuf;
 
@@ -69,8 +70,11 @@ enum Cmd {
         /// Text to tokenize; `@path` reads a file.
         text: String,
     },
-    /// Generate text from a prompt (CPU reference graph: correct but slow, no CUDA yet).
+    /// Generate text from one or more prompts (GPU with the hybrid MoE; --cpu: reference).
     Run(run::Args),
+    /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
+    /// and /health, /props, /tokenize, /detokenize.
+    Serve(serve::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
     Perplexity(perplexity::Args),
     /// Print GGUF metadata, tensor layout and memory breakdown (Markdown).
@@ -159,6 +163,7 @@ fn main() -> Result<()> {
             reasoning_effort,
         ),
         Cmd::Run(a) => run::run(&a),
+        Cmd::Serve(a) => serve::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {
             model,

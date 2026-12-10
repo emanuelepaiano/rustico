@@ -1,0 +1,145 @@
+//! `rustico serve`: the HTTP API (`rustico-server`) over the scheduler, with the model on the GPU
+//! (hybrid MoE, as `rustico run`) or on the CPU reference backend (`--cpu`).
+//!
+//! The scheduler loop runs on this thread, next to the model; the HTTP server runs on its own
+//! thread and only holds a client of the scheduler.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use rustico_backend::Backend;
+use rustico_cpu::CpuBackend;
+use rustico_engine::ModelRunner;
+use rustico_engine::scheduler::{Scheduler, SchedulerConfig};
+use rustico_model::qwen4exp::Model;
+use rustico_server::{AppState, ServerConfig};
+use rustico_tokenizer::{ChatTemplate, Tokenizer};
+
+use crate::gpu::GpuArgs;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// First (or only) .gguf file of the model.
+    #[arg(long)]
+    model: PathBuf,
+    /// Extra split files with non-standard names.
+    #[arg(long = "split", value_name = "FILE")]
+    splits: Vec<PathBuf>,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Required as `Authorization: Bearer <key>` (default: none; also RUSTICO_API_KEY).
+    #[arg(long, env = "RUSTICO_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    /// Model name reported by the API (default: the file name).
+    #[arg(long)]
+    alias: Option<String>,
+    /// Prompt tokens per prefill forward pass (a long prompt yields to the decoding requests
+    /// between chunks).
+    #[arg(long, default_value_t = 512)]
+    batch: usize,
+    /// Threads for the reference CPU backend (default: all).
+    #[arg(short, long)]
+    threads: Option<usize>,
+    /// Run on the CPU reference backend (slow) instead of the GPU.
+    #[arg(long)]
+    cpu: bool,
+    #[command(flatten)]
+    gpu: GpuArgs,
+}
+
+pub fn run(a: &Args) -> Result<()> {
+    let threads = match a.threads {
+        Some(n) => n,
+        None => std::thread::available_parallelism()?.get(),
+    };
+    rustico_cpu::reference::set_threads(threads);
+    let t_load = Instant::now();
+    let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+    if a.cpu {
+        let model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        return serve(a, &m, &model, t_load);
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let r = serve(a, &m, &model, t_load);
+        crate::gpu::finish(&a.gpu, &model, &m)?;
+        r
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: use --cpu")
+}
+
+fn serve<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    model: &Model<'_, B>,
+    t_load: Instant,
+) -> Result<()>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    if a.batch == 0 {
+        bail!("--batch must be at least 1");
+    }
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = ChatTemplate::from_gguf(m.header(), &tok)?;
+    let cfg = SchedulerConfig {
+        n_slots: a.gpu.parallel.max(1),
+        n_ctx: a.gpu.slot_ctx(),
+        prefill_chunk: a.batch,
+    };
+    let sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
+    let name = a.alias.clone().unwrap_or_else(|| {
+        a.model
+            .file_name()
+            .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+    });
+    let state = AppState::new(
+        sched.client(),
+        tok,
+        chat,
+        ServerConfig {
+            model_name: name,
+            n_ctx: cfg.n_ctx,
+            n_slots: cfg.n_slots,
+            api_key: a.api_key.clone(),
+        },
+    );
+    eprintln!(
+        "loaded in {:.1} s on {}; {} slot(s) of {} positions; listening on http://{addr} \
+         (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64(),
+        model.backend().name(),
+        cfg.n_slots,
+        cfg.n_ctx
+    );
+    let stats = std::thread::scope(|sc| {
+        let server = sc.spawn(move || rustico_server::serve(state, addr));
+        let stats = sched.run();
+        (stats, server.join())
+    });
+    let (stats, server) = stats;
+    match server {
+        Ok(r) => r.context("HTTP server")?,
+        Err(_) => bail!("the HTTP server thread panicked"),
+    }
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(())
+}

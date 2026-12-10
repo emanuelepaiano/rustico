@@ -1,1 +1,637 @@
-//! HTTP API (OpenAI and llama.cpp compatible), router and web dashboard.
+//! HTTP API over the engine's scheduler (axum).
+//!
+//! OpenAI-compatible: `/v1/chat/completions` and `/v1/completions` (with SSE streaming),
+//! `/v1/models`. llama.cpp-like: `/health`, `/props`, `/tokenize`, `/detokenize`.
+//!
+//! The model runs in the scheduler loop ([`rustico_engine::Scheduler::run`]) on its own thread;
+//! the server only holds a [`Client`]. Each request reads its events on a blocking task, which
+//! turns tokens into text (complete UTF-8 characters, stop strings held back) and passes
+//! [`Piece`]s to the async handler. A client that goes away drops the chain and the request is
+//! cancelled in the scheduler.
+
+pub mod api;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{FromRequest, Request as HttpRequest, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rustico_engine::scheduler::{Client, Event, FinishReason, Request};
+use rustico_engine::{SamplerParams, StopMatcher};
+use rustico_tokenizer::{ChatTemplate, Tokenizer};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use api::{
+    ChatRequest, CompletionRequest, DetokenizeRequest, GenParams, Prompt, Timings, TokenizeRequest,
+    Usage,
+};
+
+/// Server settings.
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    /// Name reported by `/v1/models` and in the responses.
+    pub model_name: String,
+    /// Positions per slot.
+    pub n_ctx: usize,
+    pub n_slots: usize,
+    /// Required as `Authorization: Bearer …` on every endpoint but `/health`.
+    pub api_key: Option<String>,
+}
+
+/// What the handlers share.
+pub struct AppState {
+    pub client: Client,
+    pub tokenizer: Tokenizer,
+    pub chat: Option<ChatTemplate>,
+    pub cfg: ServerConfig,
+    /// End-of-generation tokens: they end a request and are not shown.
+    eog: Vec<u32>,
+    created: u64,
+    next_id: AtomicU64,
+}
+
+impl AppState {
+    pub fn new(
+        client: Client,
+        tokenizer: Tokenizer,
+        chat: Option<ChatTemplate>,
+        cfg: ServerConfig,
+    ) -> Self {
+        let eog = (0..tokenizer.n_vocab() as u32)
+            .filter(|&t| tokenizer.is_eog(t))
+            .collect();
+        Self {
+            client,
+            tokenizer,
+            chat,
+            cfg,
+            eog,
+            created: unix_now(),
+            next_id: AtomicU64::new(0),
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// An error answered as `{"error": {"message", "type"}}`.
+#[derive(Debug)]
+pub struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let kind = if self.0.is_server_error() {
+            "server_error"
+        } else if self.0 == StatusCode::UNAUTHORIZED {
+            "authentication_error"
+        } else {
+            "invalid_request_error"
+        };
+        (
+            self.0,
+            Json(json!({"error": {"message": self.1, "type": kind, "code": self.0.as_u16()}})),
+        )
+            .into_response()
+    }
+}
+
+/// A JSON body whatever the `Content-Type` (llama.cpp's server accepts `curl -d '{…}'`, sent as
+/// a form).
+pub struct JsonBody<T>(pub T);
+
+impl<T: serde::de::DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: HttpRequest, state: &S) -> Result<Self, ApiError> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| ApiError::bad(e.to_string()))?;
+        serde_json::from_slice(&bytes)
+            .map(JsonBody)
+            .map_err(|e| ApiError::bad(format!("bad JSON body: {e}")))
+    }
+}
+
+/// The routes, with the API key check when one is configured.
+pub fn router(state: Arc<AppState>) -> Router {
+    let api = Router::new()
+        .route("/v1/models", get(models))
+        .route("/props", get(props))
+        .route("/tokenize", post(tokenize))
+        .route("/detokenize", post(detokenize))
+        .route("/v1/completions", post(completions))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route_layer(middleware::from_fn_with_state(state.clone(), auth));
+    Router::new()
+        .route("/health", get(health))
+        .merge(api)
+        .with_state(state)
+}
+
+/// Serves on `addr` until Ctrl-C, then asks the scheduler to stop. Blocks.
+pub fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let state = Arc::new(state);
+    let r = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!("listening on {}", listener.local_addr()?);
+        axum::serve(listener, router(state.clone()))
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+    });
+    state.client.shutdown();
+    r
+}
+
+async fn auth(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    req: HttpRequest,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(key) = &st.cfg.api_key {
+        let given = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if given != Some(key.as_str()) {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into()));
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [{
+            "id": st.cfg.model_name,
+            "object": "model",
+            "created": st.created,
+            "owned_by": "rustico",
+            "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
+        }],
+    }))
+}
+
+async fn props(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let d = SamplerParams::default();
+    Json(json!({
+        "model_alias": st.cfg.model_name,
+        "n_ctx": st.cfg.n_ctx,
+        "total_slots": st.cfg.n_slots,
+        "chat_template": st.chat.is_some(),
+        "default_generation_settings": {
+            "n_ctx": st.cfg.n_ctx,
+            "params": {
+                "temperature": d.temperature, "top_k": d.top_k, "top_p": d.top_p,
+                "min_p": d.min_p, "repeat_last_n": d.penalty_last_n,
+                "repeat_penalty": d.repeat_penalty, "presence_penalty": d.presence_penalty,
+                "frequency_penalty": d.frequency_penalty,
+            },
+        },
+        "build_info": concat!("rustico ", env!("CARGO_PKG_VERSION")),
+    }))
+}
+
+async fn tokenize(
+    State(st): State<Arc<AppState>>,
+    JsonBody(r): JsonBody<TokenizeRequest>,
+) -> Json<Value> {
+    let tok = &st.tokenizer;
+    let ids = tok.encode(&r.content, r.add_special, r.parse_special.unwrap_or(true));
+    if r.with_pieces {
+        let pieces: Vec<Value> = ids
+            .iter()
+            .map(|&id| {
+                let b = tok.token_bytes(id, true);
+                let piece = match String::from_utf8(b) {
+                    Ok(s) => Value::String(s),
+                    Err(e) => Value::from(e.into_bytes()),
+                };
+                json!({"id": id, "piece": piece})
+            })
+            .collect();
+        Json(json!({"tokens": pieces}))
+    } else {
+        Json(json!({"tokens": ids}))
+    }
+}
+
+async fn detokenize(
+    State(st): State<Arc<AppState>>,
+    JsonBody(r): JsonBody<DetokenizeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let n = st.tokenizer.n_vocab();
+    if let Some(&t) = r.tokens.iter().find(|&&t| t as usize >= n) {
+        return Err(ApiError::bad(format!("token {t} ≥ n_vocab {n}")));
+    }
+    Ok(Json(
+        json!({"content": st.tokenizer.decode(&r.tokens, true)}),
+    ))
+}
+
+/// What the blocking reader passes to the handler.
+#[derive(Debug)]
+enum Piece {
+    Text(String),
+    Done {
+        reason: &'static str,
+        usage: Usage,
+        timings: Timings,
+    },
+    Error(String),
+}
+
+/// Submits the request and starts the reader that turns its events into [`Piece`]s.
+fn start(
+    st: &Arc<AppState>,
+    prompt: Vec<u32>,
+    p: &GenParams,
+) -> Result<UnboundedReceiver<Piece>, ApiError> {
+    let n_vocab = st.tokenizer.n_vocab();
+    if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab) {
+        return Err(ApiError::bad(format!("token {t} ≥ n_vocab {n_vocab}")));
+    }
+    if prompt.is_empty() {
+        return Err(ApiError::bad("empty prompt"));
+    }
+    if prompt.len() > st.cfg.n_ctx {
+        return Err(ApiError::bad(format!(
+            "the prompt has {} tokens, the context {}",
+            prompt.len(),
+            st.cfg.n_ctx
+        )));
+    }
+    let n_prompt = prompt.len();
+    let req = Request {
+        stop_tokens: st.eog.clone(),
+        logit_bias: p.logit_bias.clone(),
+        ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
+    };
+    let h = st
+        .client
+        .submit(req)
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    let (tx, rx) = unbounded_channel();
+    let st = st.clone();
+    let stops = p.stop.clone();
+    tokio::task::spawn_blocking(move || read_events(&st, h, n_prompt, stops, tx));
+    Ok(rx)
+}
+
+/// Runs on a blocking thread until the request ends or the handler goes away (dropping `h`
+/// cancels the request).
+fn read_events(
+    st: &AppState,
+    h: rustico_engine::RequestHandle,
+    n_prompt: usize,
+    stops: Vec<String>,
+    tx: UnboundedSender<Piece>,
+) {
+    let tok = &st.tokenizer;
+    let mut stop = StopMatcher::new(stops);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut generated = 0usize;
+    let mut cached = 0usize;
+    let started = std::time::Instant::now();
+    let mut first: Option<std::time::Instant> = None;
+    for ev in h.events.iter() {
+        match ev {
+            Event::Started { cached: c, .. } => cached = c,
+            Event::Token(t) => {
+                generated += 1;
+                first.get_or_insert_with(std::time::Instant::now);
+                if st.eog.binary_search(&t).is_ok() {
+                    continue;
+                }
+                pending.extend(tok.token_bytes(t, false));
+                let valid = utf8_prefix(&pending);
+                if valid == 0 {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
+                pending.drain(..valid);
+                let r = stop.push(&text);
+                if !r.text.is_empty() && tx.send(Piece::Text(r.text)).is_err() {
+                    return;
+                }
+                if r.stop.is_some() {
+                    // The stop string ended the request: report it ourselves; dropping `h`
+                    // cancels it in the scheduler.
+                    let now = std::time::Instant::now();
+                    let f = first.unwrap_or(now);
+                    let timings = timings(cached, n_prompt, f - started, now - f, generated);
+                    let _ = tx.send(Piece::Done {
+                        reason: "stop",
+                        usage: Usage {
+                            prompt_tokens: n_prompt,
+                            completion_tokens: generated,
+                            total_tokens: n_prompt + generated,
+                        },
+                        timings,
+                    });
+                    return;
+                }
+            }
+            Event::Done(f) => {
+                let mut rest = String::from_utf8_lossy(&pending).into_owned();
+                let r = stop.push(&rest);
+                rest = r.text;
+                if r.stop.is_none() {
+                    rest.push_str(&stop.finish());
+                }
+                if !rest.is_empty() && tx.send(Piece::Text(rest)).is_err() {
+                    return;
+                }
+                let reason = match (r.stop, f.reason) {
+                    (Some(_), _) | (None, FinishReason::Stop) => "stop",
+                    (None, _) => "length",
+                };
+                let usage = Usage {
+                    prompt_tokens: f.prompt_tokens,
+                    completion_tokens: f.generated,
+                    total_tokens: f.prompt_tokens + f.generated,
+                };
+                let timings = timings(
+                    f.cached_tokens,
+                    f.prompt_tokens,
+                    f.prefill,
+                    f.decode,
+                    f.generated,
+                );
+                let _ = tx.send(Piece::Done {
+                    reason,
+                    usage,
+                    timings,
+                });
+                return;
+            }
+            Event::Error(e) => {
+                let _ = tx.send(Piece::Error(e));
+                return;
+            }
+        }
+    }
+    let _ = tx.send(Piece::Error("the scheduler has stopped".into()));
+}
+
+/// Length of the longest prefix of complete UTF-8 characters (invalid bytes are let through, to
+/// be replaced).
+fn utf8_prefix(b: &[u8]) -> usize {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => b.len(),
+    }
+}
+
+fn timings(
+    cached: usize,
+    prompt: usize,
+    prefill: std::time::Duration,
+    decode: std::time::Duration,
+    generated: usize,
+) -> Timings {
+    let prompt_n = prompt - cached;
+    let (pms, dms) = (prefill.as_secs_f64() * 1e3, decode.as_secs_f64() * 1e3);
+    let per_s = |n: usize, ms: f64| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
+    Timings {
+        cache_n: cached,
+        prompt_n,
+        prompt_ms: pms,
+        prompt_per_second: per_s(prompt_n, pms),
+        predicted_n: generated,
+        predicted_ms: dms,
+        // the first token comes with the prompt
+        predicted_per_second: per_s(generated.saturating_sub(1), dms),
+    }
+}
+
+/// The two response shapes.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Completion,
+    Chat,
+}
+
+impl Kind {
+    fn id(self, st: &AppState) -> String {
+        let n = st.next_id.fetch_add(1, Ordering::Relaxed);
+        match self {
+            Kind::Completion => format!("cmpl-{n}"),
+            Kind::Chat => format!("chatcmpl-{n}"),
+        }
+    }
+
+    fn chunk(self, id: &str, model: &str, text: Option<&str>, finish: Option<&str>) -> Value {
+        let created = unix_now();
+        match self {
+            Kind::Completion => json!({
+                "id": id, "object": "text_completion", "created": created, "model": model,
+                "choices": [{"index": 0, "text": text.unwrap_or(""), "logprobs": null,
+                             "finish_reason": finish}],
+            }),
+            Kind::Chat => {
+                let delta = match text {
+                    Some(t) => json!({"content": t}),
+                    None if finish.is_none() => json!({"role": "assistant", "content": ""}),
+                    None => json!({}),
+                };
+                json!({
+                    "id": id, "object": "chat.completion.chunk", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                })
+            }
+        }
+    }
+
+    fn full(
+        self,
+        id: &str,
+        model: &str,
+        text: String,
+        finish: &str,
+        u: Usage,
+        t: Timings,
+    ) -> Value {
+        let created = unix_now();
+        let choice = match self {
+            Kind::Completion => json!({"index": 0, "text": text, "logprobs": null,
+                                       "finish_reason": finish}),
+            Kind::Chat => json!({"index": 0, "message": {"role": "assistant", "content": text},
+                                 "finish_reason": finish}),
+        };
+        let object = match self {
+            Kind::Completion => "text_completion",
+            Kind::Chat => "chat.completion",
+        };
+        json!({
+            "id": id, "object": object, "created": created, "model": model,
+            "choices": [choice], "usage": u, "timings": t,
+        })
+    }
+}
+
+async fn completions(
+    State(st): State<Arc<AppState>>,
+    JsonBody(r): JsonBody<CompletionRequest>,
+) -> Result<Response, ApiError> {
+    let p = r
+        .fields
+        .params(st.tokenizer.n_vocab())
+        .map_err(ApiError::bad)?;
+    let prompt = match r.prompt {
+        Prompt::Tokens(t) => t,
+        Prompt::Text(s) => st.tokenizer.encode(&s, true, true),
+        Prompt::Texts(v) if v.len() == 1 => st.tokenizer.encode(&v[0], true, true),
+        Prompt::Texts(_) => return Err(ApiError::bad("only one prompt per request")),
+    };
+    respond(st, Kind::Completion, prompt, p).await
+}
+
+async fn chat_completions(
+    State(st): State<Arc<AppState>>,
+    JsonBody(r): JsonBody<ChatRequest>,
+) -> Result<Response, ApiError> {
+    let p = r
+        .fields
+        .params(st.tokenizer.n_vocab())
+        .map_err(ApiError::bad)?;
+    let Some(ct) = &st.chat else {
+        return Err(ApiError::bad("the model has no chat template"));
+    };
+    let mut vars = json!({"messages": r.messages, "add_generation_prompt": true});
+    if let Some(t) = r.tools {
+        vars["tools"] = t;
+    }
+    if let Some(e) = r.reasoning_effort {
+        vars["reasoning_effort"] = e.into();
+    }
+    for (k, v) in r.chat_template_kwargs.into_iter().flatten() {
+        vars[k] = v;
+    }
+    let text = ct
+        .render(&vars)
+        .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
+    let prompt = st.tokenizer.encode(&text, true, true);
+    respond(st, Kind::Chat, prompt, p).await
+}
+
+async fn respond(
+    st: Arc<AppState>,
+    kind: Kind,
+    prompt: Vec<u32>,
+    p: GenParams,
+) -> Result<Response, ApiError> {
+    let mut rx = start(&st, prompt, &p)?;
+    let id = kind.id(&st);
+    let model = st.cfg.model_name.clone();
+    if !p.stream {
+        let mut text = String::new();
+        while let Some(piece) = rx.recv().await {
+            match piece {
+                Piece::Text(t) => text.push_str(&t),
+                Piece::Done {
+                    reason,
+                    usage,
+                    timings,
+                } => {
+                    return Ok(
+                        Json(kind.full(&id, &model, text, reason, usage, timings)).into_response()
+                    );
+                }
+                Piece::Error(e) => {
+                    return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e));
+                }
+            }
+        }
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "generation ended without a result".into(),
+        ));
+    }
+
+    // Streaming: a task turns pieces into SSE events; if the client leaves, `out` is dropped,
+    // the task stops, `rx` is dropped and the reader cancels the request.
+    let (out, events) = unbounded_channel::<Result<SseEvent, Infallible>>();
+    let include_usage = p.include_usage;
+    tokio::spawn(async move {
+        let send = |v: Value| {
+            out.send(Ok(SseEvent::default().data(v.to_string())))
+                .is_ok()
+        };
+        if kind == Kind::Chat && !send(kind.chunk(&id, &model, None, None)) {
+            return;
+        }
+        while let Some(piece) = rx.recv().await {
+            match piece {
+                Piece::Text(t) => {
+                    if !send(kind.chunk(&id, &model, Some(&t), None)) {
+                        return;
+                    }
+                }
+                Piece::Done {
+                    reason,
+                    usage,
+                    timings,
+                } => {
+                    let mut last = kind.chunk(&id, &model, None, Some(reason));
+                    last["timings"] = json!(timings);
+                    if !send(last) {
+                        return;
+                    }
+                    if include_usage {
+                        let mut u = kind.chunk(&id, &model, None, None);
+                        u["choices"] = json!([]);
+                        u["usage"] = json!(usage);
+                        if !send(u) {
+                            return;
+                        }
+                    }
+                    break;
+                }
+                Piece::Error(e) => {
+                    send(json!({"error": {"message": e, "type": "server_error"}}));
+                    break;
+                }
+            }
+        }
+        let _ = out.send(Ok(SseEvent::default().data("[DONE]")));
+    });
+    Ok(Sse::new(UnboundedReceiverStream::new(events))
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests;
