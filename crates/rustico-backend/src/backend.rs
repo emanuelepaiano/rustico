@@ -247,6 +247,18 @@ pub trait Backend {
         Ok(())
     }
 
+    /// The `n` most read Engram table rows as `(row, reads)`, most read first (default: none).
+    /// Persisted between runs and handed back to [`Self::engram_warm`].
+    fn engram_hot_rows(&self, _w: &Self::Engram<'_>, _n: usize) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
+
+    /// Adds the statistics of earlier runs and loads the hottest rows into the backend's row
+    /// cache; returns the rows loaded (default: nothing).
+    fn engram_warm(&self, _w: &Self::Engram<'_>, _prior: &[(u32, u32)]) -> usize {
+        0
+    }
+
     /// Engram on `n` consecutive `tokens`: adds the n-gram memory to the residual `res`
     /// (`n × count × n_embd`).
     fn engram(

@@ -2951,6 +2951,14 @@ impl Backend for CudaBackend {
         Ok(())
     }
 
+    fn engram_hot_rows(&self, w: &EngramWeights<'_>, n: usize) -> Vec<(u32, u32)> {
+        lock(&w.rows).hot_rows(n)
+    }
+
+    fn engram_warm(&self, w: &EngramWeights<'_>, prior: &[(u32, u32)]) -> usize {
+        lock(&w.rows).warm(prior)
+    }
+
     fn engram(
         &self,
         p: &EngramParams,

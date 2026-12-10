@@ -6,4 +6,5 @@
 //! KV rows) and the optional recurrent-state checkpoint are opaque values with a size.
 
 pub mod disk;
+pub mod engram_stats;
 pub mod prefix;

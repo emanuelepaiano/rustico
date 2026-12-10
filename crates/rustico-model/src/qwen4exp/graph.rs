@@ -283,6 +283,23 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
+    /// The `n` most read Engram table rows (see [`Backend::engram_hot_rows`]); empty without
+    /// Engram.
+    pub fn engram_hot_rows(&self, n: usize) -> Vec<(u32, u32)> {
+        match &self.engram {
+            Some((_, _, w)) => self.backend.engram_hot_rows(w, n),
+            None => Vec::new(),
+        }
+    }
+
+    /// Warms the Engram row cache from earlier runs' statistics; returns the rows loaded.
+    pub fn engram_warm(&self, prior: &[(u32, u32)]) -> usize {
+        match &self.engram {
+            Some((_, _, w)) => self.backend.engram_warm(w, prior),
+            None => 0,
+        }
+    }
+
     /// The MoE blocks, layer by layer.
     pub fn moe_layers(&self) -> impl Iterator<Item = &B::Moe<'m>> {
         self.layers.iter().map(|l| &l.ffn)

@@ -68,6 +68,11 @@ pub struct Args {
     /// actions answer 501. `erase` always works.
     #[arg(long)]
     slot_save_path: Option<PathBuf>,
+    /// File of the persisted Engram access statistics: the hottest rows are loaded into the RAM
+    /// row cache at start-up and the file is rewritten at shutdown (default with
+    /// `--kv-disk-cache`: `engram.stats` in that directory's model subfolder).
+    #[arg(long)]
+    engram_stats: Option<PathBuf>,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -144,6 +149,18 @@ where
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         sched.enable_slot_files(disk_tag(a, false), a.kv_disk_zstd)?;
     }
+    let engram_file = engram_stats_file(a);
+    if let Some(f) = &engram_file {
+        let t = Instant::now();
+        if let Some(prior) = rustico_kv::engram_stats::load(f, engram_tag(a)) {
+            let n = model.engram_warm(&prior);
+            eprintln!(
+                "engram: {n} hot rows loaded into the row cache from {} ({:.1} s)",
+                f.display(),
+                t.elapsed().as_secs_f64()
+            );
+        }
+    }
     let name = a.alias.clone().unwrap_or_else(|| {
         a.model
             .file_name()
@@ -175,6 +192,15 @@ where
         (stats, server.join())
     });
     let (stats, server) = stats;
+    if let Some(f) = &engram_file {
+        let rows = model.engram_hot_rows(ENGRAM_STATS_ROWS);
+        if !rows.is_empty() {
+            match rustico_kv::engram_stats::save(f, engram_tag(a), &rows) {
+                Ok(()) => eprintln!("engram: {} hot rows saved to {}", rows.len(), f.display()),
+                Err(e) => eprintln!("engram: cannot save {}: {e}", f.display()),
+            }
+        }
+    }
     match server {
         Ok(r) => r.context("HTTP server")?,
         Err(_) => bail!("the HTTP server thread panicked"),
@@ -194,10 +220,12 @@ where
     Ok(())
 }
 
-/// What makes a cached block valid: the model files (name, size, mtime), the KV types and the
-/// block size when `with_block` (cache blocks; a slot file does not depend on it).
-fn disk_tag(a: &Args, with_block: bool) -> u64 {
-    let files: Vec<String> = std::iter::once(&a.model)
+/// Rows of the Engram statistics kept in the file.
+const ENGRAM_STATS_ROWS: usize = 1 << 20;
+
+/// The model files: name, size and mtime of each.
+fn model_files(a: &Args) -> String {
+    std::iter::once(&a.model)
         .chain(&a.splits)
         .map(|p| {
             let m = std::fs::metadata(p).ok();
@@ -213,9 +241,28 @@ fn disk_tag(a: &Args, with_block: bool) -> u64 {
                 m.map_or(0, |m| m.len())
             )
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// What makes the Engram statistics valid: the model alone.
+fn engram_tag(a: &Args) -> u64 {
+    rustico_kv::disk::tag_of(&["engram", &model_files(a)])
+}
+
+fn engram_stats_file(a: &Args) -> Option<PathBuf> {
+    a.engram_stats.clone().or_else(|| {
+        a.kv_disk_cache
+            .as_ref()
+            .map(|d| d.join(format!("engram-{:016x}.stats", engram_tag(a))))
+    })
+}
+
+/// What makes a cached block valid: the model files, the KV types and the block size when
+/// `with_block` (cache blocks; a slot file does not depend on it).
+fn disk_tag(a: &Args, with_block: bool) -> u64 {
     rustico_kv::disk::tag_of(&[
-        &files.join("|"),
+        &model_files(a),
         &a.gpu.cache_type_k,
         &a.gpu.cache_type_v,
         &if with_block {

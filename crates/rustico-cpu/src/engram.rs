@@ -32,8 +32,13 @@ pub struct EngramRows<'m> {
     referenced: Vec<bool>,
     index: HashMap<u32, u32>,
     hand: usize,
+    /// Reads of each row (this run, plus the prior of earlier runs): the persisted statistics.
+    counts: HashMap<u32, u32>,
     pub stats: EngramStats,
 }
+
+/// Rows whose count is tracked at most (beyond it only already known rows are counted).
+const MAX_TRACKED_ROWS: usize = 8 << 20;
 
 impl<'m> EngramRows<'m> {
     /// Rows of `cols` values of type `ty` in `data` (`rows × row_bytes`), with a cache of at most
@@ -52,8 +57,71 @@ impl<'m> EngramRows<'m> {
             referenced: vec![false; slots],
             index: HashMap::with_capacity(slots),
             hand: 0,
+            counts: HashMap::new(),
             stats: EngramStats::default(),
         }
+    }
+
+    fn count(&mut self, r: u32) {
+        let full = self.counts.len() >= MAX_TRACKED_ROWS;
+        match self.counts.get_mut(&r) {
+            Some(c) => *c = c.saturating_add(1),
+            None if !full => {
+                self.counts.insert(r, 1);
+            }
+            None => {}
+        }
+    }
+
+    /// The `n` most read rows with their counts, most read first.
+    pub fn hot_rows(&self, n: usize) -> Vec<(u32, u32)> {
+        let mut v: Vec<(u32, u32)> = self.counts.iter().map(|(&r, &c)| (r, c)).collect();
+        // Ties by row number: the same statistics always give the same file.
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
+
+    /// Adds the counts of an earlier run (`prior`) and loads the hottest rows of the total into
+    /// the cache, as many as it has slots; returns how many rows it loaded. The kernel is
+    /// asked to read the pages first, so the copies find them (mostly) in the page cache.
+    pub fn warm(&mut self, prior: &[(u32, u32)]) -> usize {
+        for &(r, c) in prior {
+            if (r as usize) < self.rows() {
+                let e = self.counts.entry(r).or_insert(0);
+                *e = e.saturating_add(c);
+            }
+        }
+        let want: Vec<u32> = self
+            .hot_rows(self.slot_row.len())
+            .into_iter()
+            .map(|(r, _)| r)
+            .filter(|r| !self.index.contains_key(r))
+            .collect();
+        for &r in &want {
+            advise(self.row(r), libc::MADV_WILLNEED);
+        }
+        let rb = self.row_bytes;
+        let mut loaded = 0;
+        for r in want {
+            // Empty slots only: the warm-up never evicts what a request has read.
+            let Some(s) = (0..self.slot_row.len())
+                .cycle()
+                .skip(self.hand)
+                .take(self.slot_row.len())
+                .find(|&s| self.slot_row[s] == u32::MAX)
+            else {
+                break;
+            };
+            self.hand = (s + 1) % self.slot_row.len();
+            self.slot_row[s] = r;
+            self.referenced[s] = true;
+            self.index.insert(r, s as u32);
+            let src = self.row(r);
+            self.slab[s * rb..(s + 1) * rb].copy_from_slice(src);
+            loaded += 1;
+        }
+        loaded
     }
 
     pub fn rows(&self) -> usize {
@@ -81,6 +149,7 @@ impl<'m> EngramRows<'m> {
             return Err(format!("engram: row {r} ≥ {}", self.rows()));
         }
         let rb = self.row_bytes;
+        self.count(r);
         let bytes: &[u8] = match self.index.get(&r) {
             Some(&s) => {
                 self.stats.hits += 1;
@@ -179,5 +248,44 @@ mod tests {
         c.read(0, &mut out).unwrap();
         assert_eq!(out, vec![1.0; 32]);
         assert_eq!(c.stats.misses, 2);
+    }
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::*;
+
+    fn table(rows: usize) -> Vec<u8> {
+        (0..rows * 4)
+            .flat_map(|i| (i as f32).to_le_bytes())
+            .collect()
+    }
+
+    /// Counts follow the reads, the hottest rows come first, and a fresh cache warmed with them
+    /// serves those rows as hits.
+    #[test]
+    fn hot_rows_and_warm_up() {
+        let data = table(50);
+        let mut a = EngramRows::new(GgmlType::F32, 4, &data, 16 * 4);
+        let mut out = [0.0f32; 4];
+        for (r, n) in [(3u32, 5), (9, 3), (4, 3), (20, 1)] {
+            for _ in 0..n {
+                a.read(r, &mut out).unwrap();
+            }
+        }
+        assert_eq!(a.hot_rows(3), vec![(3, 5), (4, 3), (9, 3)]);
+        assert_eq!(out, [80.0, 81.0, 82.0, 83.0]);
+        // A new run: 2 slots only, prior statistics of the old one.
+        let mut b = EngramRows::new(GgmlType::F32, 4, &data, 2 * 16);
+        let prior = a.hot_rows(10);
+        assert_eq!(b.warm(&prior), 2);
+        b.read(3, &mut out).unwrap();
+        b.read(4, &mut out).unwrap();
+        assert_eq!((b.stats.hits, b.stats.misses), (2, 0));
+        assert_eq!(out, [16.0, 17.0, 18.0, 19.0]);
+        b.read(9, &mut out).unwrap();
+        assert_eq!(b.stats.misses, 1);
+        // Rows past the table in a stale file are ignored.
+        assert_eq!(b.warm(&[(1000, 9)]), 0);
     }
 }
