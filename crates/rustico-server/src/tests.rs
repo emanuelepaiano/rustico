@@ -73,6 +73,7 @@ struct Fake;
 
 impl Forward for Fake {
     type State = Vec<u32>;
+    type Checkpoint = Vec<u32>;
     type Error = Never;
     fn n_vocab(&self) -> usize {
         257
@@ -106,6 +107,13 @@ impl Forward for Fake {
         }
         Ok(())
     }
+    fn checkpoint(&mut self, st: &Vec<u32>) -> Result<Vec<u32>, Never> {
+        Ok(st.clone())
+    }
+    fn rewind(&mut self, st: &mut Vec<u32>, cp: &Vec<u32>) -> Result<(), Never> {
+        st.clone_from(cp);
+        Ok(())
+    }
 }
 
 /// The router over a scheduler running on a thread; the closure gets the router.
@@ -116,6 +124,7 @@ fn with_server<R>(api_key: Option<&str>, f: impl AsyncFnOnce(Router) -> R) -> R 
             n_slots: 2,
             n_ctx: 64,
             prefill_chunk: 16,
+            prompt_checkpoints: true,
         },
     )
     .unwrap();

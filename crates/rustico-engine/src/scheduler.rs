@@ -33,6 +33,8 @@ use crate::sampler::{Sampler, SamplerParams};
 pub trait Forward {
     /// The state of one sequence.
     type State;
+    /// A sequence at one position, to come back to (see [`Forward::rewind`]).
+    type Checkpoint;
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn n_vocab(&self) -> usize;
@@ -48,6 +50,10 @@ pub trait Forward {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error>;
+    /// The sequence `st` at its current position.
+    fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
+    /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
+    fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error>;
 }
 
 /// What a client asks for.
@@ -125,6 +131,11 @@ pub struct SchedulerConfig {
     pub n_ctx: usize,
     /// Prompt tokens per prefill forward pass (capped by [`Forward::max_batch`]).
     pub prefill_chunk: usize,
+    /// Checkpoint each slot at the end of its prompt (with the logits there): a later prompt
+    /// that starts with it (the same prompt again, a chat whose last answer was changed) goes
+    /// back to it instead of starting over. Costs a host copy of the recurrent states per
+    /// request (~63 MB on Qwen4-35B-A3B).
+    pub prompt_checkpoints: bool,
 }
 
 /// Counters since the scheduler started.
@@ -135,6 +146,9 @@ pub struct SchedulerStats {
     pub requests_failed: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
+    /// Prompt checkpoints taken, and requests that went back to one.
+    pub checkpoints: u64,
+    pub rewinds: u64,
     pub generated_tokens: u64,
     pub prefill_time: Duration,
     pub decode_time: Duration,
@@ -182,17 +196,48 @@ struct Active {
     queued: Duration,
 }
 
-struct Slot<S> {
+/// A slot's checkpoint at the end of a prompt.
+struct Mark<C> {
+    /// `tokens[..pos]` of the slot.
+    pos: usize,
+    cp: C,
+    /// Logits of the last token of the prompt.
+    logits: Vec<f32>,
+}
+
+struct Slot<S, C> {
     state: Option<S>,
     /// Tokens evaluated into `state`, in order.
     tokens: Vec<u32>,
+    mark: Option<Mark<C>>,
     active: Option<Active>,
 }
 
-impl<S> Slot<S> {
+impl<S, C> Slot<S, C> {
     fn reset(&mut self) {
         self.state = None;
         self.tokens.clear();
+        self.mark = None;
+    }
+}
+
+/// How a slot can take a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reuse {
+    /// From an empty state.
+    Fresh,
+    /// The slot's tokens are a strict prefix of the prompt: go on from them.
+    Extend(usize),
+    /// The slot's checkpoint covers the first `n` tokens of the prompt: go back to it.
+    Rewind(usize),
+}
+
+impl Reuse {
+    fn tokens(self) -> usize {
+        match self {
+            Reuse::Fresh => 0,
+            Reuse::Extend(n) | Reuse::Rewind(n) => n,
+        }
     }
 }
 
@@ -280,7 +325,7 @@ impl Client {
 pub struct Scheduler<F: Forward> {
     model: F,
     cfg: SchedulerConfig,
-    slots: Vec<Slot<F::State>>,
+    slots: Vec<Slot<F::State, F::Checkpoint>>,
     queue: VecDeque<Job>,
     /// Admission order of the busy slots (prefill goes to the oldest).
     order: VecDeque<usize>,
@@ -308,6 +353,7 @@ impl<F: Forward> Scheduler<F> {
             .map(|_| Slot {
                 state: None,
                 tokens: Vec::new(),
+                mark: None,
                 active: None,
             })
             .collect();
@@ -477,14 +523,31 @@ impl<F: Forward> Scheduler<F> {
         }
     }
 
-    /// The tokens of `slot` reusable for `prompt`: all of them if they are a strict prefix of it.
-    fn reusable(slot: &Slot<F::State>, prompt: &[u32]) -> usize {
+    /// How `slot` can take `prompt`: on from its tokens if they are a strict prefix of it, back
+    /// to its checkpoint if that covers a prefix of it (the whole prompt included: the logits are
+    /// kept), the longer of the two.
+    fn reusable(slot: &Slot<F::State, F::Checkpoint>, prompt: &[u32]) -> Reuse {
+        if slot.state.is_none() {
+            return Reuse::Fresh;
+        }
         let t = &slot.tokens;
-        if slot.state.is_some() && !t.is_empty() && t.len() < prompt.len() && prompt.starts_with(t)
-        {
+        let extend = if !t.is_empty() && t.len() < prompt.len() && prompt.starts_with(t) {
             t.len()
         } else {
             0
+        };
+        let rewind = match &slot.mark {
+            Some(m) if m.pos > extend && m.pos <= prompt.len() && prompt[..m.pos] == t[..m.pos] => {
+                m.pos
+            }
+            _ => 0,
+        };
+        if rewind > 0 {
+            Reuse::Rewind(rewind)
+        } else if extend > 0 {
+            Reuse::Extend(extend)
+        } else {
+            Reuse::Fresh
         }
     }
 
@@ -495,25 +558,43 @@ impl<F: Forward> Scheduler<F> {
             let best = free.max_by_key(|&i| {
                 let s = &self.slots[i];
                 (
-                    Self::reusable(s, &job.req.prompt),
+                    Self::reusable(s, &job.req.prompt).tokens(),
                     s.state.is_none(),
                     std::cmp::Reverse(i),
                 )
             });
             let Some(i) = best else { break };
             let job = self.queue.pop_front().expect("front exists");
-            let cached = Self::reusable(&self.slots[i], &job.req.prompt);
+            let reuse = Self::reusable(&self.slots[i], &job.req.prompt);
+            let cached = reuse.tokens();
             let slot = &mut self.slots[i];
-            if cached == 0 {
-                // Free the old state before allocating the new one.
-                slot.reset();
-                match self.model.new_state() {
-                    Ok(s) => slot.state = Some(s),
-                    Err(e) => {
+            match reuse {
+                Reuse::Fresh => {
+                    // Free the old state before allocating the new one.
+                    slot.reset();
+                    match self.model.new_state() {
+                        Ok(s) => slot.state = Some(s),
+                        Err(e) => {
+                            self.stats.requests_failed += 1;
+                            let _ = job.events.send(Event::Error(format!("new state: {e}")));
+                            continue;
+                        }
+                    }
+                }
+                Reuse::Extend(_) => {}
+                Reuse::Rewind(n) => {
+                    let st = slot.state.as_mut().expect("checked by reusable");
+                    let m = slot.mark.as_ref().expect("checked by reusable");
+                    if n < slot.tokens.len()
+                        && let Err(e) = self.model.rewind(st, &m.cp)
+                    {
+                        slot.reset();
                         self.stats.requests_failed += 1;
-                        let _ = job.events.send(Event::Error(format!("new state: {e}")));
+                        let _ = job.events.send(Event::Error(format!("rewind: {e}")));
                         continue;
                     }
+                    slot.tokens.truncate(n);
+                    self.stats.rewinds += 1;
                 }
             }
             let _ = job.events.send(Event::Started { slot: i, cached });
@@ -544,6 +625,13 @@ impl<F: Forward> Scheduler<F> {
             unreachable!("prefill of a decoding slot")
         };
         let prompt = &a.job.req.prompt;
+        if next == prompt.len() {
+            // The whole prompt is the slot's checkpoint: its logits are kept.
+            let m = slot.mark.as_ref().expect("admitted by its checkpoint");
+            self.logits.copy_from_slice(&m.logits);
+            self.sample(i);
+            return 0;
+        }
         let end = (next + chunk).min(prompt.len());
         let last = end == prompt.len();
         let st = slot.state.as_mut().expect("busy slot has a state");
@@ -558,6 +646,20 @@ impl<F: Forward> Scheduler<F> {
         }
         slot.tokens.extend_from_slice(&prompt[next..end]);
         let n = end - next;
+        if last && self.cfg.prompt_checkpoints {
+            // A failed checkpoint only loses the reuse.
+            slot.mark = match self.model.checkpoint(&*st) {
+                Ok(cp) => {
+                    self.stats.checkpoints += 1;
+                    Some(Mark {
+                        pos: end,
+                        cp,
+                        logits: self.logits.clone(),
+                    })
+                }
+                Err(_) => None,
+            };
+        }
         if last {
             self.sample(i);
         } else {

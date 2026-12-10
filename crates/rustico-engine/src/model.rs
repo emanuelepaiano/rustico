@@ -1,7 +1,7 @@
 //! [`Forward`] for the production graph ([`rustico_model::qwen4exp::Model`]) on any backend.
 
 use rustico_backend::Backend;
-use rustico_model::qwen4exp::{GraphError, Logits, Model, State, Workspace};
+use rustico_model::qwen4exp::{Checkpoint, GraphError, Logits, Model, State, Workspace};
 
 use crate::scheduler::Forward;
 
@@ -30,6 +30,7 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     type State = State<B>;
+    type Checkpoint = Checkpoint;
     type Error = GraphError<B::Error>;
 
     fn n_vocab(&self) -> usize {
@@ -58,5 +59,13 @@ where
                 .model
                 .forward(st, &mut self.ws, tokens, Logits::None, &mut []),
         }
+    }
+
+    fn checkpoint(&mut self, st: &State<B>) -> Result<Checkpoint, Self::Error> {
+        self.model.checkpoint(st)
+    }
+
+    fn rewind(&mut self, st: &mut State<B>, cp: &Checkpoint) -> Result<(), Self::Error> {
+        self.model.rewind(st, cp)
     }
 }

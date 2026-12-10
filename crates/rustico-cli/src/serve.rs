@@ -41,6 +41,10 @@ pub struct Args {
     /// between chunks).
     #[arg(long, default_value_t = 512)]
     batch: usize,
+    /// Do not checkpoint each slot at the end of its prompt (a later prompt starting with it
+    /// would then be read again; the checkpoint is a ~63 MB host copy per request).
+    #[arg(long)]
+    no_prompt_checkpoints: bool,
     /// Threads for the reference CPU backend (default: all).
     #[arg(short, long)]
     threads: Option<usize>,
@@ -95,6 +99,7 @@ where
         n_slots: a.gpu.parallel.max(1),
         n_ctx: a.gpu.slot_ctx(),
         prefill_chunk: a.batch,
+        prompt_checkpoints: !a.no_prompt_checkpoints,
     };
     let sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
     let name = a.alias.clone().unwrap_or_else(|| {
@@ -133,12 +138,14 @@ where
     }
     eprintln!(
         "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
-         cache), {} generated",
+         cache, {} rewinds to {} prompt checkpoints), {} generated",
         stats.requests_done,
         stats.requests_cancelled,
         stats.requests_failed,
         stats.prompt_tokens,
         stats.cached_tokens,
+        stats.rewinds,
+        stats.checkpoints,
         stats.generated_tokens
     );
     Ok(())

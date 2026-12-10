@@ -146,6 +146,7 @@ where
         n_slots,
         n_ctx: a.gpu.slot_ctx(),
         prefill_chunk: PROMPT_BATCH,
+        prompt_checkpoints: false,
     };
     let mut sched = Scheduler::new(ModelRunner::new(model, PROMPT_BATCH)?, cfg)?;
     let stop_tokens: Vec<u32> = (0..model.dims.n_vocab as u32)

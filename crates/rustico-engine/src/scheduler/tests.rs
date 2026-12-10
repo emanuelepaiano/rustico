@@ -16,6 +16,7 @@ struct Fake {
     /// (state id, tokens) of every pass.
     calls: Vec<(usize, usize)>,
     states: usize,
+    rewinds: usize,
 }
 
 struct FakeState {
@@ -32,6 +33,7 @@ fn next_of(hist: &[u32]) -> u32 {
 
 impl Forward for Fake {
     type State = FakeState;
+    type Checkpoint = (usize, Vec<u32>);
     type Error = FakeError;
     fn n_vocab(&self) -> usize {
         V
@@ -64,6 +66,19 @@ impl Forward for Fake {
         }
         Ok(())
     }
+    fn checkpoint(&mut self, st: &FakeState) -> Result<(usize, Vec<u32>), FakeError> {
+        Ok((st.id, st.hist.clone()))
+    }
+    fn rewind(&mut self, st: &mut FakeState, cp: &(usize, Vec<u32>)) -> Result<(), FakeError> {
+        assert_eq!(st.id, cp.0, "checkpoint of another sequence");
+        assert!(
+            st.hist.starts_with(&cp.1),
+            "checkpoint not on this sequence"
+        );
+        st.hist.clone_from(&cp.1);
+        self.rewinds += 1;
+        Ok(())
+    }
 }
 
 /// What a sequential greedy generation gives.
@@ -92,6 +107,7 @@ fn sched(n_slots: usize, n_ctx: usize, chunk: usize) -> Scheduler<Fake> {
             n_slots,
             n_ctx,
             prefill_chunk: chunk,
+            prompt_checkpoints: true,
         },
     )
     .unwrap()
@@ -280,4 +296,68 @@ fn run_loop_serves_threads_and_shuts_down() {
     });
     assert_eq!(stats.requests_done, 4);
     assert_eq!(stats.generated_tokens, 28);
+}
+
+#[test]
+fn goes_back_to_the_prompt_checkpoint() {
+    let mut s = sched(1, 256, 4);
+    let c = s.client();
+    let p: Vec<u32> = (0..11).collect();
+    let h = c.submit(req(p.clone(), 6)).unwrap();
+    drain(&mut s);
+    let (o1, _) = collect(&h).unwrap();
+    let calls = s.model().calls.len();
+    // The same prompt again: no forward pass before the first token, same output.
+    let h = c.submit(req(p.clone(), 6)).unwrap();
+    drain(&mut s);
+    assert!(matches!(
+        h.events.recv().unwrap(),
+        Event::Started { cached: 11, .. }
+    ));
+    let (o2, f) = collect(&h).unwrap();
+    assert_eq!((o2.clone(), f.cached_tokens), (o1.clone(), 11));
+    assert_eq!(s.model().calls.len() - calls, 5); // only the 5 decode steps
+    // A branch: the prompt, then other text than the answer.
+    let mut b = p.clone();
+    b.extend_from_slice(&[40, 41, 42]);
+    let h = c.submit(req(b.clone(), 4)).unwrap();
+    drain(&mut s);
+    let (o3, f) = collect(&h).unwrap();
+    assert_eq!(o3, reference(&b, 4, &[]));
+    assert_eq!(f.cached_tokens, 11);
+    // A prompt that diverges inside the checkpointed prefix starts over.
+    let mut d = p.clone();
+    d[5] = 44;
+    let h = c.submit(req(d.clone(), 3)).unwrap();
+    drain(&mut s);
+    let (o4, f) = collect(&h).unwrap();
+    assert_eq!((o4, f.cached_tokens), (reference(&d, 3, &[]), 0));
+    assert_eq!(s.model().states, 2);
+    assert_eq!(s.model().rewinds, 2);
+    assert_eq!((s.stats().rewinds, s.stats().checkpoints), (2, 3));
+}
+
+#[test]
+fn checkpoints_off_reads_the_prompt_again() {
+    let fake = Fake {
+        max_batch: 8,
+        ..Fake::default()
+    };
+    let mut s = Scheduler::new(
+        fake,
+        SchedulerConfig {
+            n_slots: 1,
+            n_ctx: 64,
+            prefill_chunk: 8,
+            prompt_checkpoints: false,
+        },
+    )
+    .unwrap();
+    let c = s.client();
+    for _ in 0..2 {
+        let h = c.submit(req(vec![1, 2, 3], 2)).unwrap();
+        drain(&mut s);
+        assert_eq!(collect(&h).unwrap().1.cached_tokens, 0);
+    }
+    assert_eq!(s.stats().checkpoints, 0);
 }
