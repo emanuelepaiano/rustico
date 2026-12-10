@@ -105,6 +105,11 @@ pub fn run(a: &Args) -> Result<()> {
         };
         let fill = prefill(&mut st, &mut ws, d, &mut toks)?;
         let mut tg = f64::NAN;
+        // `RUSTICO_PROFILE_TG=1`: capture only the generation (nsys --capture-range=cudaProfilerApi).
+        let profile = std::env::var("RUSTICO_PROFILE_TG").is_ok_and(|v| v == "1");
+        if profile {
+            model.backend().profiler(true)?;
+        }
         if a.tg > 0 {
             let t = Instant::now();
             for _ in 0..a.tg {
@@ -112,6 +117,9 @@ pub fn run(a: &Args) -> Result<()> {
                 model.forward(&mut st, &mut ws, &tok, Logits::Last, &mut logits)?;
             }
             tg = a.tg as f64 / t.elapsed().as_secs_f64();
+        }
+        if profile {
+            model.backend().profiler(false)?;
         }
         let pp = if a.pp > 0 {
             a.pp as f64 / prefill(&mut st, &mut ws, a.pp, &mut toks)?

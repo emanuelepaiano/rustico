@@ -466,13 +466,60 @@ __device__ void qsa_attend_impl(float *out, const float *q, const float *gate, c
     }
 }
 
-// Decode attention, split over the cells (flash-decoding): block (h, t, j) takes cells
-// j·ATT_SPLIT .. (j + 1)·ATT_SPLIT of token t, head h and writes its unnormalized output, max
-// logit and exp-sum to part[(t·nh + h)·nsplit + j] (hd + 2 f32); `qsa_attend_combine` merges
-// them. Warps share the cells both for the logits and for the values (a lane holds hd / 32
-// output dims), so a token uses nh · nsplit blocks instead of nh. hd ≤ 256, a multiple of 32.
-#define ATT_SPLIT 256
+// Attention split over the cells (flash-decoding): block (kvh, t, j) takes cells
+// j·ATT_SPLIT .. (j + 1)·ATT_SPLIT of token t for the g = nh / nkv query heads of KV head kvh,
+// and writes per head its unnormalized output, max logit and exp-sum to
+// part[(t·nh + h)·nsplit + j] (hd + 2 f32); `qsa_attend_combine` merges them. The block stages
+// tiles of ATT_TILE key (then value) rows in shared memory, all threads loading at once (a warp
+// walking its cells one by one waits a global latency per cell); a warp per cell computes the
+// logits of the g heads, a warp per head its softmax and values (a lane holds hd / 32 output
+// dims). 256 threads (att_stage assumes it); hd ≤ 256, a multiple of 32; g ≤ 8.
+#define ATT_SPLIT 64
+#define ATT_TILE 16
 #define ATT_MAX_HD 256
+#define ATT_MAX_GROUP 8
+// Stages rows rows[tb .. tb + tn) (columns col .. col + hd) of a KV cache into tile as f32. A
+// thread keeps one column (256 / hd rows per pass); all its raw loads are issued unconditionally
+// (rows past tn reread row tb) before any conversion, so they are in flight together.
+template <int T>
+__device__ __forceinline__ void att_stage(float (*tile)[ATT_MAX_HD], const kv_u8 *c,
+                                          unsigned long long rb,
+                                          const unsigned long long *rows, unsigned int tb,
+                                          unsigned int tn, unsigned long long col,
+                                          unsigned int hd) {
+    const unsigned int rpp = 256 / hd;
+    const unsigned int r0 = threadIdx.x / hd, i = threadIdx.x % hd;
+    if (r0 >= rpp) return;
+    const unsigned long long ci = col + i;
+    unsigned int raw[ATT_TILE];
+    unsigned short sc[ATT_TILE];
+#pragma unroll
+    for (unsigned int r = 0; r < ATT_TILE; ++r) {
+        const unsigned int row = r0 + r * rpp;
+        const kv_u8 *base = c + rows[tb + (row < tn ? row : 0)] * rb;
+        if (T == KV_F32) {
+            raw[r] = ((const unsigned int *)base)[ci];
+        } else if (T == KV_F16) {
+            raw[r] = ((const unsigned short *)base)[ci];
+        } else {
+            const kv_u8 *b = base + (ci / 32) * 34;
+            sc[r] = *(const unsigned short *)b;
+            raw[r] = (unsigned int)(int)(signed char)b[2 + ci % 32];
+        }
+    }
+#pragma unroll
+    for (unsigned int r = 0; r < ATT_TILE; ++r) {
+        const unsigned int row = r0 + r * rpp;
+        if (row < tn) {
+            float v;
+            if (T == KV_F32) v = __uint_as_float(raw[r]);
+            else if (T == KV_F16) v = kv_h2f((unsigned short)raw[r]);
+            else v = kv_h2f(sc[r]) * (float)(int)raw[r];
+            tile[row][i] = v;
+        }
+    }
+}
+
 template <int KT, int VT>
 __device__ void qsa_attend_part_impl(float *part, const float *q, const kv_u8 *kc,
                                      const kv_u8 *vc, const int *cells,
@@ -480,92 +527,138 @@ __device__ void qsa_attend_part_impl(float *part, const float *q, const kv_u8 *k
                                      unsigned int pos0, unsigned int nh, unsigned int nkv,
                                      unsigned int hd, unsigned long long krb,
                                      unsigned long long vrb, unsigned int nsplit) {
-    __shared__ float qs[ATT_MAX_HD], lg[ATT_SPLIT], red[4][ATT_MAX_HD];
-    __shared__ float scratch[32];
-    const unsigned int h = blockIdx.x, t = blockIdx.y, j = blockIdx.z;
-    const unsigned int kvh = h / (nh / nkv);
+    __shared__ float qs[ATT_MAX_GROUP][ATT_MAX_HD], lg[ATT_MAX_GROUP][ATT_SPLIT];
+    __shared__ float tile[ATT_TILE][ATT_MAX_HD];
+    __shared__ unsigned long long rows[ATT_SPLIT];
+    const unsigned int kvh = blockIdx.x, t = blockIdx.y, j = blockIdx.z;
+    const unsigned int g = nh / nkv, h0 = kvh * g;
     const unsigned int nc = cells ? ncells[t] : pos0 + t + 1;
     const int *ct = cells ? cells + (unsigned long long)t * cell_stride : nullptr;
-    const unsigned long long qoff = (unsigned long long)t * nh * hd + h * hd;
-    float *pt = part + ((unsigned long long)(t * nh + h) * nsplit + j) * (hd + 2);
+    const unsigned int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
     const unsigned int c0 = j * ATT_SPLIT;
     const unsigned int c1 = min(nc, c0 + ATT_SPLIT);
     if (c0 >= nc) {  // uniform over the block
-        for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) pt[i] = 0.0f;
-        if (threadIdx.x == 0) {
-            pt[hd] = NEG_INF;
-            pt[hd + 1] = 0.0f;
+        for (unsigned int hh = warp; hh < g; hh += nw) {
+            float *pt = part + ((unsigned long long)(t * nh + h0 + hh) * nsplit + j) * (hd + 2);
+            for (unsigned int i = lane; i < hd; i += 32) pt[i] = 0.0f;
+            if (lane == 0) {
+                pt[hd] = NEG_INF;
+                pt[hd + 1] = 0.0f;
+            }
         }
         return;
     }
-    for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) qs[i] = q[qoff + i];
+    const unsigned int len = c1 - c0;
+    const float *qt = q + (unsigned long long)t * nh * hd + (unsigned long long)h0 * hd;
+    for (unsigned int i = threadIdx.x; i < g * hd; i += blockDim.x) qs[i / hd][i % hd] = qt[i];
+    for (unsigned int c = threadIdx.x; c < len; c += blockDim.x)
+        rows[c] = ct ? (unsigned long long)ct[c0 + c] : c0 + c;
     __syncthreads();
     const float scale = 1.0f / sqrtf((float)hd);
-    const unsigned int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32;
-    for (unsigned int c = c0 + warp; c < c1; c += nw) {
-        const unsigned long long p = ct ? (unsigned long long)ct[c] : c;
-        float d = 0.0f;
-        for (unsigned int i = lane; i < hd; i += 32) d += qs[i] * kv_at<KT>(kc, krb, p, kvh * hd + i);
-        d = warp_sum(d);
-        if (lane == 0) lg[c - c0] = d * scale;
-    }
-    __syncthreads();
-    float mx = NEG_INF;
-    for (unsigned int c = threadIdx.x; c < c1 - c0; c += blockDim.x) mx = fmaxf(mx, lg[c]);
-    mx = block_max(mx, scratch);
-    float sum = 0.0f;
-    for (unsigned int c = threadIdx.x; c < c1 - c0; c += blockDim.x) {
-        const float e = expf(lg[c] - mx);
-        lg[c] = e;
-        sum += e;
-    }
-    sum = block_sum(sum, scratch);  // syncs: every lg[c] is written
-    float acc[ATT_MAX_HD / 32];
     const unsigned int nd = hd / 32;
+    const unsigned long long col = (unsigned long long)kvh * hd;
+    // Logits, a tile of key rows at a time.
+    for (unsigned int tb = 0; tb < len; tb += ATT_TILE) {
+        const unsigned int tn = min(ATT_TILE, len - tb);
+        att_stage<KT>(tile, kc, krb, rows, tb, tn, col, hd);
+        __syncthreads();
+        for (unsigned int ci = warp; ci < tn; ci += nw) {
+            float d[ATT_MAX_GROUP];
+#pragma unroll
+            for (unsigned int hh = 0; hh < ATT_MAX_GROUP; ++hh) {
+                d[hh] = 0.0f;
+                if (hh < g) {
+#pragma unroll
+                    for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k)
+                        if (k < nd) d[hh] += qs[hh][lane + 32 * k] * tile[ci][lane + 32 * k];
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+#pragma unroll
+                for (unsigned int hh = 0; hh < ATT_MAX_GROUP; ++hh)
+                    d[hh] += __shfl_xor_sync(0xffffffffu, d[hh], off);
+            if (lane == 0)
+#pragma unroll
+                for (unsigned int hh = 0; hh < ATT_MAX_GROUP; ++hh)
+                    if (hh < g) lg[hh][tb + ci] = d[hh] * scale;
+        }
+        __syncthreads();
+    }
+    // Softmax of the split, a warp per head (g ≤ nw: one head per warp at most).
+    float mx = NEG_INF, sum = 0.0f;
+    const bool head = warp < g;
+    if (head) {
+        for (unsigned int c = lane; c < len; c += 32) mx = fmaxf(mx, lg[warp][c]);
+        mx = warp_max(mx);
+        for (unsigned int c = lane; c < len; c += 32) {
+            const float e = expf(lg[warp][c] - mx);
+            lg[warp][c] = e;
+            sum += e;
+        }
+        sum = warp_sum(sum);
+    }
+    // Values, a tile of rows at a time.
+    float acc[ATT_MAX_HD / 32];
 #pragma unroll
     for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k) acc[k] = 0.0f;
-    for (unsigned int c = c0 + warp; c < c1; c += nw) {
-        const unsigned long long p = ct ? (unsigned long long)ct[c] : c;
-        const float e = lg[c - c0];
+    for (unsigned int tb = 0; tb < len; tb += ATT_TILE) {
+        const unsigned int tn = min(ATT_TILE, len - tb);
+        __syncthreads();  // the previous tile is consumed; lg holds the exponentials
+        att_stage<VT>(tile, vc, vrb, rows, tb, tn, col, hd);
+        __syncthreads();
+        if (head)
+            for (unsigned int ci = 0; ci < tn; ++ci) {
+                const float e = lg[warp][tb + ci];
+#pragma unroll
+                for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k)
+                    if (k < nd) acc[k] += e * tile[ci][lane + 32 * k];
+            }
+    }
+    if (head) {
+        float *pt = part + ((unsigned long long)(t * nh + h0 + warp) * nsplit + j) * (hd + 2);
 #pragma unroll
         for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k)
-            if (k < nd) acc[k] += e * kv_at<VT>(vc, vrb, p, kvh * hd + lane + 32 * k);
-    }
-#pragma unroll
-    for (unsigned int k = 0; k < ATT_MAX_HD / 32; ++k)
-        if (k < nd) red[warp][lane + 32 * k] = acc[k];
-    __syncthreads();
-    for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) {
-        float v = 0.0f;
-        for (unsigned int w = 0; w < nw; ++w) v += red[w][i];
-        pt[i] = v;
-    }
-    if (threadIdx.x == 0) {
-        pt[hd] = mx;
-        pt[hd + 1] = sum;
+            if (k < nd) pt[lane + 32 * k] = acc[k];
+        if (lane == 0) {
+            pt[hd] = mx;
+            pt[hd + 1] = sum;
+        }
     }
 }
 
 // out[t, h] = Σ_j acc_j·e^(m_j − M) / Σ_j s_j·e^(m_j − M) · σ(gate) over the splits of
-// `qsa_attend_part_*` (block (h, t)).
+// `qsa_attend_part_*` (block (h, t)); the split weights e^(m_j − M) computed once in shared
+// memory (at most ATT_MAX_SPLITS splits, else recomputed per output).
+#define ATT_MAX_SPLITS 1024
 extern "C" __global__ void qsa_attend_combine(float *out, const float *part, const float *gate,
                                               unsigned int nh, unsigned int hd,
                                               unsigned int nsplit) {
+    __shared__ float wj[ATT_MAX_SPLITS];
+    __shared__ float scratch[32];
     const unsigned int h = blockIdx.x, t = blockIdx.y;
     const float *pt = part + (unsigned long long)(t * nh + h) * nsplit * (hd + 2);
     float m = NEG_INF;
-    for (unsigned int j = 0; j < nsplit; ++j) m = fmaxf(m, pt[j * (hd + 2) + hd]);
+    for (unsigned int j = threadIdx.x; j < nsplit; j += blockDim.x)
+        m = fmaxf(m, pt[j * (hd + 2) + hd]);
+    m = block_max(m, scratch);
     float den = 0.0f;
-    for (unsigned int j = 0; j < nsplit; ++j) {
+    for (unsigned int j = threadIdx.x; j < nsplit; j += blockDim.x) {
         const float *pj = pt + j * (hd + 2);
-        if (pj[hd + 1] > 0.0f) den += pj[hd + 1] * expf(pj[hd] - m);
+        const float w = pj[hd + 1] > 0.0f ? expf(pj[hd] - m) : 0.0f;
+        if (j < ATT_MAX_SPLITS) wj[j] = w;
+        den += pj[hd + 1] * w;
     }
+    den = block_sum(den, scratch);  // syncs: every wj is written
     const unsigned long long qoff = (unsigned long long)t * nh * hd + h * hd;
     for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) {
         float a = 0.0f;
         for (unsigned int j = 0; j < nsplit; ++j) {
             const float *pj = pt + j * (hd + 2);
-            if (pj[hd + 1] > 0.0f) a += pj[i] * expf(pj[hd] - m);
+            const float w = j < ATT_MAX_SPLITS
+                                ? wj[j]
+                                : (pj[hd + 1] > 0.0f ? expf(pj[hd] - m) : 0.0f);
+            a += pj[i] * w;
         }
         out[qoff + i] = a / den * sigmoidf_(gate[qoff + i]);
     }
@@ -580,7 +673,7 @@ extern "C" __global__ void qsa_attend_combine(float *out, const float *part, con
         qsa_attend_impl<KT, VT>(out, q, gate, kc, vc, cells, ncells, cell_stride, pos0, nh, nkv,  \
                                 hd, krb, vrb);                                                    \
     }                                                                                             \
-    extern "C" __global__ void __launch_bounds__(128) qsa_attend_part_##NAME(                     \
+    extern "C" __global__ void __launch_bounds__(256) qsa_attend_part_##NAME(                     \
         float *part, const float *q, const kv_u8 *kc, const kv_u8 *vc, const int *cells,          \
         const unsigned int *ncells, unsigned int cell_stride, unsigned int pos0,                  \
         unsigned int nh, unsigned int nkv, unsigned int hd, unsigned long long krb,               \

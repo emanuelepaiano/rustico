@@ -660,3 +660,82 @@ fn block_selection_matches_host() {
         }
     }
 }
+
+/// Decode time of the sparse attention op with the model's dimensions (16 heads, 2 KV heads,
+/// hd 256, indexer 4 × 128, top-k 2048, q8_0 cache) at a 16k-token context: short, to stay
+/// below the laptop GPU's thermal throttling.
+/// `cargo test --release -p rustico-cuda --test backend_ops bench_sparse -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_sparse_attention_decode() {
+    if Device::count() == 0 {
+        return;
+    }
+    let mut o = CudaOptions::new(3 << 30);
+    (o.cache_k, o.cache_v, o.max_ctx) = (GgmlType::Q8_0, GgmlType::Q8_0, 16384 + 512);
+    let g = CudaBackend::with_options(0, o).unwrap();
+    let d = QsaDims {
+        n_head: 16,
+        n_head_kv: 2,
+        head_dim: 256,
+        eps: 1e-6,
+        rope: Rope {
+            n_dims: 64,
+            freq_base: 10000000.0,
+            sections: [11, 11, 10, 0],
+            interleaved: true,
+        },
+        idx_n_head: 4,
+        idx_head_dim: 128,
+        kpool: 4,
+        top_k: 2048,
+    };
+    let ne = 2048;
+    let (qd, kvd, ihd) = (d.q_dim(), d.kv_dim(), d.idx_head_dim);
+    let q = bytes(ne * 2 * qd, 1, 0.02);
+    let k = bytes(ne * kvd, 2, 0.02);
+    let vv = bytes(ne * kvd, 3, 0.02);
+    let qn = bytes(d.head_dim, 4, 1.0);
+    let kn = bytes(d.head_dim, 5, 1.0);
+    let ow = bytes(qd * ne, 6, 0.02);
+    let iq = bytes(ne * d.idx_n_head * ihd, 7, 0.02);
+    let ik = bytes(ne * ihd, 8, 0.02);
+    let iqn = bytes(ihd, 9, 1.0);
+    let ikn = bytes(ihd, 10, 1.0);
+    let v = QsaViews {
+        q: view("q", &q, [ne, 2 * qd, 1]),
+        k: view("k", &k, [ne, kvd, 1]),
+        v: view("v", &vv, [ne, kvd, 1]),
+        q_norm: view("qn", &qn, [d.head_dim, 1, 1]),
+        k_norm: view("kn", &kn, [d.head_dim, 1, 1]),
+        o: view("o", &ow, [qd, ne, 1]),
+        idx_q: view("iq", &iq, [ne, d.idx_n_head * ihd, 1]),
+        idx_k: view("ik", &ik, [ne, ihd, 1]),
+        idx_q_norm: view("iqn", &iqn, [ihd, 1, 1]),
+        idx_k_norm: view("ikn", &ikn, [ihd, 1, 1]),
+    };
+    let w = g.prepare_attention(&d, &v).unwrap();
+    let mut st = g.new_attention_state(&d).unwrap();
+    let (_, x) = both(&g, &vals(512 * ne, 11, 1.0));
+    let mut y = g.alloc(512 * ne).unwrap();
+    for _ in 0..32 {
+        g.sparse_attention(&d, &w, &x, &mut st, &mut y, 512)
+            .unwrap();
+    }
+    let (_, x1) = both(&g, &vals(ne, 12, 1.0));
+    let mut y1 = g.alloc(ne).unwrap();
+    let mut out = vec![0f32; ne];
+    g.download(&y, &mut vec![0f32; 512 * ne]).unwrap();
+    let reps = 200;
+    let t = std::time::Instant::now();
+    for _ in 0..reps {
+        g.sparse_attention(&d, &w, &x1, &mut st, &mut y1, 1)
+            .unwrap();
+    }
+    g.download(&y1, &mut out).unwrap();
+    let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+    eprintln!(
+        "sparse attention decode at {} cached: {us:.0} µs/call",
+        st.len()
+    );
+}

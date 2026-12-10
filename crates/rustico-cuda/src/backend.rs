@@ -211,12 +211,14 @@ const NULL: u64 = 0;
 /// `qsa_attend` keeps the query and the logits of all its cells in 48 KiB of shared memory.
 const ATTEND_SMEM: usize = 48 << 10;
 /// Decode attention splits the cells over blocks of this many (`qsa_attend_part_*`)...
-const ATTEND_SPLIT: usize = 256;
-/// Expert products use the integer-dot kernels up to this many tokens per expert.
-const EXPERT_MMVQ_MAX: usize = 32;
+const ATTEND_SPLIT: usize = 64;
 /// ...for heads up to this dimension, this many tokens per launch.
 const ATTEND_SPLIT_MAX_HD: usize = 256;
+/// ...and up to this many query heads per KV head.
+const ATTEND_SPLIT_MAX_GROUP: usize = 8;
 const ATTEND_SPLIT_CHUNK: usize = 64;
+/// Expert products use the integer-dot kernels up to this many tokens per expert.
+const EXPERT_MMVQ_MAX: usize = 32;
 
 impl CudaBackend {
     /// The backend on device `ordinal`, allocating at most `vram_budget` bytes.
@@ -309,6 +311,21 @@ impl CudaBackend {
         Ok((0..n)
             .map(|t| c[t * stride..t * stride + k[t] as usize].to_vec())
             .collect())
+    }
+
+    /// Starts or stops the CUDA profiler's capture (`nsys --capture-range=cudaProfilerApi`).
+    pub fn profiler(&self, on: bool) -> Result<()> {
+        use cudarc::driver::sys;
+        // SAFETY: plain driver calls on the current context, no arguments.
+        let r = unsafe {
+            if on {
+                sys::cuProfilerStart()
+            } else {
+                sys::cuProfilerStop()
+            }
+        };
+        r.result()?;
+        Ok(())
     }
 
     /// Engram row cache statistics (None without Engram weights prepared).
@@ -1304,7 +1321,11 @@ impl Backend for CudaBackend {
             None => (None, None, 0),
         };
         let mut o = self.scratch(n * d.q_dim())?;
-        if hd <= ATTEND_SPLIT_MAX_HD && hd % 32 == 0 {
+        if hd <= ATTEND_SPLIT_MAX_HD
+            && hd % 32 == 0
+            && nh % nkv == 0
+            && nh / nkv <= ATTEND_SPLIT_MAX_GROUP
+        {
             // The cells split over blocks of ATTEND_SPLIT, then merged; tokens in chunks so the
             // partial results stay small.
             let nsplit = max_cells.div_ceil(ATTEND_SPLIT).max(1);
@@ -1336,8 +1357,8 @@ impl Backend for CudaBackend {
                 b.arg(&stride).arg(&p0c).arg(&nhu).arg(&nkvu).arg(&hdu);
                 b.arg(&krb).arg(&vrb).arg(&nsu);
                 let cfg = LaunchConfig {
-                    grid_dim: (nh as u32, m as u32, nsplit as u32),
-                    block_dim: (128, 1, 1),
+                    grid_dim: (nkv as u32, m as u32, nsplit as u32),
+                    block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
                 // SAFETY: matches `qsa_attend_part_*(float*, const float*, const u8*, const u8*,
@@ -1345,7 +1366,8 @@ impl Backend for CudaBackend {
                 // nsplit × (hd + 2) f32, the views tokens t0 .. t0 + m of q (nh·hd each), of
                 // the cells (stride each) and counts; every cell is < len rows of the caches
                 // (rows of krb / vrb bytes); a token has at most max_cells ≤ nsplit ·
-                // ATTEND_SPLIT cells; hd ≤ 256 and a multiple of 32 (the kernel's arrays).
+                // ATTEND_SPLIT cells; hd ≤ 256 and a multiple of 32, nh / nkv ≤ 8 (the kernel's
+                // arrays).
                 unsafe { b.launch(cfg) }?;
                 let mut ov = o.raw_mut().slice_mut(t0 * qd * 4..(t0 + m) * qd * 4);
                 let gv = gate.raw().slice(t0 * qd * 4..(t0 + m) * qd * 4);
