@@ -5,10 +5,10 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M4 — MoE offloading ibrido** (M3 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M4: decode GPU veloce (mmvq, workspace, sync) |
+| Prossima voce | M4: conferma di D-029 (uscita valutata contro llama.cpp); poi prefill MMQ, CUDA graphs, AVX-512 |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
-| Test | 108 test verdi (19 su GPU) + 20 golden sul modello reale (2 su GPU); `scripts/check.sh` ok |
-| Ultimo benchmark | `docs/bench/baseline-llamacpp.md` (2026-12-09): llama.cpp decode 37.4 tok/s @0, 30.1 @64k (IQ3_XXS, miglior config) |
+| Test | `scripts/check.sh` ok (125 test); backend_ops 8 su GPU + 1 micro-benchmark ignorato; golden GPU ok |
+| Ultimo benchmark | `docs/bench/2026-12-10-kv-64k.md`: tg 42.96 @0, 40.13 @4k, 25.84 @64k (llama.cpp stesse condizioni 18.29); pp 127 @64k (llama.cpp 394); 5.7 GB di VRAM |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -17,7 +17,7 @@
 | M1 GGUF + tokenizer | ✅ (resta opzionale: file MTP separato) |
 | M2 CPU reference | ✅ blocchi e grafo completo fatti; top-1 identico a llama.cpp su p1; sampler identico a llama.cpp; `rustico run` genera come llama.cpp in greedy; harness golden (top-1 94.1%, CUDA 94.7%); perplexity −0.34% da llama.cpp; qualità dei quant misurata (IQ3_XXS +1.85% PPL, UD-Q4_K_M +0.31%) |
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
-| M4 MoE offload | 🔄 planner di placement fatto (validato sulla VRAM misurata) |
+| M4 MoE offload | 🔄 voci principali fatte; 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | — |
 | M6 Cache RAM/disco | — |
 | M7 Speculative (n-gram, MTP) | — |
@@ -37,6 +37,47 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M4: KV quantizzata, attenzione sparsa su GPU, prefill in streaming, Engram su disco, `rustico bench`
+- Fatto:
+  - Cache KV f32/f16/q8_0 (layout `block_q8_0`), allocata una volta a `--ctx`; `--cache-type-k/v`
+    (default q8_0).
+  - `qsa_select`: selezione top-k dei blocchi su GPU (radix select, compattazione ordinata, pareggi
+    al blocco più basso come l'host).
+  - Attenzione divisa sulle celle (`qsa_attend_part_*` + `qsa_attend_combine`), per testa KV, con
+    righe K/V in riquadri in shared memory; usata anche nel prefill a blocchi di 64 token.
+  - Prefill: esperti non in cache in streaming a gruppi di 16 con doppio staging pinned; copia
+    su 4 thread; esperti in mmvq fino a 32 token; SGEMM TF32 fuori dal modo esatto (D-028).
+  - Logit calcolati a blocchi di 32 righe (`LOGIT_ROWS`): il workspace non scala col batch.
+  - Engram: `rustico_cpu::engram::EngramRows`, cache CLOCK di righe con budget, `MADV_RANDOM` e
+    prefetch `MADV_WILLNEED` all'inizio del forward.
+  - Soglia `prefill_gpu_min_tokens` calibrata all'avvio (`rustico_moe::prefill_gpu_threshold`).
+  - Prefetch sperimentale degli esperti del layer successivo (`--prefetch-experts`).
+  - `rustico bench` (stile llama-bench, `--depth`, JSON); `RUSTICO_PROFILE_TG=1` limita la cattura
+    nsys alla generazione.
+- File: `crates/rustico-cuda/{kernels/blocks.cu,src/backend.rs,src/experts.rs,src/quant.rs}`,
+  `crates/rustico-cpu/src/engram.rs`, `crates/rustico-moe/src/{plan.rs,threshold.rs}`,
+  `crates/rustico-cli/src/{bench.rs,gpu.rs}`, `crates/rustico-model/src/qwen4exp/graph.rs`,
+  `docs/bench/2026-12-10-kv-64k.md`.
+- Test/bench:
+  - `backend_ops` (attenzione f32/f16/q8_0 contro CPU, caso denso, selezione = host con pareggi,
+    ibrido con prefetch e streaming) ok; `quant_kernels` (TF32 2e-3) ok; `scripts/check.sh` ok.
+  - `golden_full` KV q8_0: top-1 93.5%, KL 2.66e-2 (D-017 ok); `golden_gpu` ok.
+  - `rustico bench`, piano a 64k: tg 42.96 / 40.13 / 25.84 tok/s a 0 / 4k / 64k; pp 238 / 215 /
+    127. A 64k, uno dopo l'altro: llama.cpp tg 18.29, pp 394.
+  - Throttling termico: clock SM 900 MHz dopo ~45 s di carico (nvidia-smi); profilo 4k vs 64k:
+    tutti i kernel −35–45%.
+  - Micro-benchmark attenzione: decode 144 → 91 µs, prefill 5.5 → 3.5 ms per 64 token.
+- Problemi: prefill 3.1× più lento di llama.cpp; 35 tok/s @64k non raggiunti (D-029 proposta).
+- Prossimo passo: decisione su D-029; porting di ggml MMQ per il prefill; CUDA graphs.
+
+### 2026-12-10 — M4: mmvq, esperti raggruppati, ordinamento manuale degli stream
+- Fatto: porting di ggml mmvq per 11 tipi (`kernels/mmvq.cu`), `mmvq_grouped` per tutti gli esperti
+  di un layer in un lancio, `swiglu_q8_1`; tracciamento eventi di cudarc disattivato e stream di
+  upload ordinato a mano (`start_upload` attende lo stream di calcolo, pool sincronizzato prima del
+  trim).
+- Test/bench: `quant_kernels::mmvq_matches_q8_1` ≤ 7e-6; `golden_full` top-1 94.5%; decode a
+  ctx 4096 18.8 → 34.2 tok/s (`docs/bench/2026-12-10-mmvq.md`).
 
 ### 2026-12-10 — M4: MoE ibrido (cache esperti VRAM + esperti mancati su CPU)
 - Fatto:
@@ -970,6 +1011,17 @@
   arrotonda a 512 B, e ogni slot ha il suo tracciamento cudarc degli stream). Gli esperti mancati
   in decode vanno alla CPU; dal batch `prefill_gpu_min_tokens` (32) gli esperti usati vengono
   caricati per il layer (streaming semplice, senza double buffering per ora).
+- **D-028 (2026-12-10)** — Percorsi veloci di default sulla GPU, esatti dietro `exact_matvec`:
+  matvec mmvq su attivazioni q8_1 (≤ 16 token, esperti fino a 32), SGEMM in TF32 (prodotti a
+  mantissa 10 bit, accumulo f32) e cache KV q8_0 (come la baseline llama.cpp `-ctk/-ctv q8_0`).
+  I test di confronto con il riferimento CPU girano in modo esatto; i percorsi veloci hanno test
+  propri (TF32 2e-3, q8_0 2e-2) e passano i golden sul modello intero entro D-017.
+- **D-029 (2026-12-10, proposta)** — Il criterio d'uscita di M4 "decode ≥ 35 tok/s a 64k" non è
+  misurabile in modo stabile su questo laptop: dopo ~45 s di carico la GPU va in throttling
+  termico (clock SM 1700 → 900 MHz) e il riempimento a 64k dura minuti. Proposta: valutarlo come
+  confronto con llama.cpp nelle stesse condizioni (stessa macchina, raffreddamento di 180 s prima
+  di ciascuno, uno dopo l'altro), già soddisfatto: 26.1 contro 18.3 tok/s. Il numero assoluto resta
+  l'obiettivo da avvicinare riducendo il lavoro GPU per token. Da confermare dall'utente.
 
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
@@ -984,12 +1036,18 @@
 - [x] CUDA Toolkit 13.2 compatibile con il driver 595.x (installato). Compatibilità con `cudarc` da verificare quando `rustico-cuda` userà NVRTC/cuBLAS.
 - [x] APP.md §10: soglie assolute top-1/KL irraggiungibili anche per llama.cpp CUDA vs CPU; criterio relativo di D-017 confermato e riportato in APP.md.
 - [ ] Licenza del progetto da scegliere (MIT / Apache-2.0).
-- [ ] Decode GPU non ottimizzato (D-020): matvec a ~1/3 della banda, sincronizzazioni host per
-  layer (router, score dei blocchi), scratch presi dal pool e piccoli `Vec` host per op (nessuna
-  allocazione driver una volta a regime, ma non è ancora "zero allocazioni" come chiede AGENTS §4),
-  ~10 lanci per blocco. Da chiudere in M4 con mmvq, workspace pre-allocati e CUDA graphs.
-- [ ] Il backend CUDA fa crescere la KV per raddoppio (fino a 2× il necessario): va pre-allocata a
-  `ctx` secondo il piano.
+- [ ] Decode GPU (D-020): matvec a banda piena (mmvq) e selezione dei blocchi su GPU fatti; restano
+  la sincronizzazione host del router per layer, scratch presi dal pool e piccoli `Vec` host per
+  op (nessuna allocazione driver a regime, ma non "zero allocazioni" come chiede AGENTS §4), e i
+  CUDA graphs.
+- [x] Il backend CUDA faceva crescere la KV per raddoppio: ora la alloca una volta a `--ctx`
+  (`CudaOptions::max_ctx`).
+- [ ] Prefill GPU 3.7× più lento di llama.cpp a 64k (107 contro 394 tok/s): SGEMM su tile
+  dequantizzati, un lancio per esperto. Leva: porting di ggml MMQ, esperti raggruppati.
+- [ ] Throttling termico della GPU (laptop): 86–89 °C e clock SM a 900 MHz dopo ~45 s di carico
+  (D-029). I benchmark lunghi vanno confrontati con llama.cpp nelle stesse condizioni.
+- [ ] `qsa_attend_part`: ~40 µs per chiamata nel calcolo dei logit non spiegati dal conteggio
+  delle istruzioni; servono i contatori hardware (`ncu`, richiede permessi di amministratore).
 - [ ] Kernel CPU degli esperti al ~50% della banda RAM (limite di calcolo dei tipi IQ con AVX2);
   leva: AVX-512 VNNI/VBMI (voce M4). IQ1_M (layer 0) ancora a 0.4 GB/s.
 - [ ] Throttling termico della CPU (fino a −55% sul decode in Balanced dopo run lunghi): benchmark sempre con `scripts/bench-llamacpp.sh` / profilo Performance; valutare il decode sostenuto nel target O9.

@@ -104,15 +104,23 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Decode: router su GPU → split esperti cached(GPU) / cold(CPU) in parallelo → merge — `moe_ffn` ibrido; op esatta (3e-7 contro il riferimento con arrotondamento ggml), golden 4 layer ok, modello intero 18.8 tok/s (`docs/bench/2026-12-10-hybrid-moe.md`)
 - [x] Cache esperti in VRAM: slab per layer, LFU con decadimento, upload asincrono su stream dedicato — `rustico_moe::CachePolicy` + slot per layer (un buffer del pool per matrice, < 1 MiB: nessuno spreco), stesso numero di slot per layer dal piano
 - [x] Persistenza statistiche di frequenza esperti e warm-up all'avvio — `--expert-stats FILE`; hit rate 56.6% a freddo → 87.5% con warm-up
-- [ ] Prefill: streaming esperti layer-per-layer su GPU con double buffering + grouped GEMM
-- [ ] Auto-calibrazione soglie (CPU vs upload, `prefill_gpu_min_tokens`) all'avvio o via `bench`
-- [ ] Prefetch esperti layer successivo (sperimentale, dietro flag)
+- [x] Prefill: streaming esperti layer-per-layer su GPU con double buffering — gruppi di 16 esperti, 2 staging pinned sullo stream di upload, copia RAM → pinned su 4 thread; il piano conta i gruppi in streaming (`docs/bench/2026-12-10-kv-64k.md`)
+- [ ] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — oggi SGEMM TF32 su tile dequantizzati, un lancio per esperto: pp512 @64k 107 tok/s contro 394 di llama.cpp
+- [x] Auto-calibrazione soglie (CPU vs upload, `prefill_gpu_min_tokens`) all'avvio — `rustico_moe::prefill_gpu_threshold` da tempo CPU per coppia esperto-token (pagine scaldate prima) e banda PCIe pinned misurata; 43 token sulla macchina di riferimento
+- [x] Prefetch esperti layer successivo (sperimentale, dietro flag) — `--prefetch-experts N`: router del layer successivo sull'input corrente, upload in anticipo; test ibrido ok, beneficio non misurato (default 0)
 - [ ] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer
-- [ ] Matvec GPU a banda piena: porting di ggml mmvq (attivazioni q8_1 + `dp4a`) per i tipi del modello; workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020)
-- [ ] Engram su disco: tabella letta via mmap/`pread` dal GGUF, cache LRU in RAM con budget, prefetch appena il token è campionato (necessario: modello + Engram 34.8 GiB non stanno in RAM)
-- [ ] `rustico bench` (pp/tg, JSON + markdown) e confronto con baseline M0
+- [x] Matvec GPU a banda piena: porting di ggml mmvq (attivazioni q8_1 + `dp4a`) per gli 11 tipi del modello, esperti raggruppati per layer, niente eventi cudarc per uso — decode 18.8 → 34.2 tok/s a ctx 4096 (`docs/bench/2026-12-10-mmvq.md`)
+- [ ] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto solo per i logit (32 righe alla volta, `LOGIT_ROWS`)
+- [x] Cache KV quantizzata f16 / q8_0 (layout GGUF), allocata una volta per il contesto pianificato; `--cache-type-k/v` (default q8_0 come la baseline)
+- [x] Attenzione sparsa su GPU a 64k: selezione top-k dei blocchi su GPU (`qsa_select`), attenzione divisa sulle celle per testa KV con riquadri in shared memory + combine — decode a 16k 16.1 → 33.5 tok/s
+- [x] Engram su disco: tabella letta via mmap dal GGUF (`MADV_RANDOM`), cache di righe CLOCK in RAM con budget (`--engram-cache`, 256 MiB), prefetch `MADV_WILLNEED` delle righe all'inizio del forward — `rustico_cpu::engram::EngramRows`
+- [x] `rustico bench` (pp/tg a profondità, stile llama-bench, JSON + markdown) e confronto con la baseline — decode a 64k 1.43× llama.cpp nelle stesse condizioni termiche (`docs/bench/2026-12-10-kv-64k.md`)
 
 **Uscita:** Qwen4-35B-A3B GSQ-RCO-IQ3_XXS gira in ≤ 6 GB VRAM a 64k; golden test ok; decode ≥ 35 tok/s @ 64k senza speculative (baseline llama.cpp 30.1, profilo Performance).
+
+Stato dell'uscita (2026-12-10): ≤ 6 GB a 64k ✅ (device 5.7–5.9 GB); golden ✅; decode a 64k ≥
+llama.cpp nelle stesse condizioni ✅ (26.1 contro 18.3 tok/s); **35 tok/s assoluti a 64k ❌**: la
+GPU del laptop va in throttling termico (900 MHz) durante il riempimento, vedi D-029.
 
 ## M5 — Engine, API e contesti lunghi
 - [ ] Scheduler: slot/sessioni, continuous batching, chunked prefill, cancellazione
