@@ -1164,6 +1164,35 @@ fn rewind_case<B: Backend>(b: &B, what: &str) {
     // 13 + 26 positions now: the mark at 53 is past the end.
     assert!(b.rewind_attention(&d, &mut a, &m53).is_err());
 
+    // Export / import: a prefix of 12 rows (3 blocks) copied into other sequences, in one piece
+    // and in two, then the same batches on both = the same outputs, bit for bit.
+    let pre = [(7, 21), (5, 22)];
+    let mut src = b.new_attention_state(&d).unwrap();
+    attend(b, &d, &w, &mut src, &pre, ne);
+    assert!(
+        b.export_attention(&d, &src, 0, 13).is_err(),
+        "{what}: unaligned"
+    );
+    let whole = b.export_attention(&d, &src, 0, 12).unwrap();
+    let (lo, hi) = (
+        b.export_attention(&d, &src, 0, 8).unwrap(),
+        b.export_attention(&d, &src, 8, 12).unwrap(),
+    );
+    let want = attend(b, &d, &w, &mut src, &after, ne);
+    let mut c1 = b.new_attention_state(&d).unwrap();
+    b.import_attention(&d, &mut c1, 0, &whole).unwrap();
+    let mut c2 = b.new_attention_state(&d).unwrap();
+    b.import_attention(&d, &mut c2, 0, &lo).unwrap();
+    assert!(
+        b.import_attention(&d, &mut c2, 0, &hi).is_err(),
+        "{what}: wrong position"
+    );
+    b.import_attention(&d, &mut c2, 8, &hi).unwrap();
+    for (c, name) in [(&mut c1, "whole"), (&mut c2, "two parts")] {
+        let got = attend(b, &d, &w, c, &after, ne);
+        assert_eq!(got, want, "{what}: attention after import ({name})");
+    }
+
     // DeltaNet: the whole state is copied.
     let dd = DeltaNetDims {
         n_k_heads: 2,
@@ -1288,6 +1317,16 @@ fn rewind_matches_fresh_sequence() {
     o.kv_host = true;
     o.kv_cache_blocks = 1024;
     rewind_case(&CudaBackend::with_options(0, o).unwrap(), "cuda q8_0 ram");
+    // q4_0 rows in plain VRAM, and f16 / q8_0 in paged VRAM.
+    for (k, v, paged, name) in [
+        (GgmlType::Q4_0, GgmlType::Q4_0, false, "cuda q4_0"),
+        (GgmlType::F16, GgmlType::Q8_0, true, "cuda f16/q8_0 paged"),
+    ] {
+        let mut o = CudaOptions::new(1 << 30);
+        (o.cache_k, o.cache_v, o.max_ctx, o.paged_kv) = (k, v, 400, paged);
+        o.exact_matvec = true;
+        rewind_case(&CudaBackend::with_options(0, o).unwrap(), name);
+    }
 }
 
 /// The readback through mapped memory (spin on a flag) returns what the GPU wrote. Its round

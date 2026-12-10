@@ -869,6 +869,15 @@ impl CudaBackend {
         self.upload_new(&p)
     }
 
+    /// Device address of the first byte of a cache's rows.
+    fn kv_rows_dptr(&self, r: &KvRows) -> u64 {
+        match r {
+            KvRows::Device(d) => d.dptr(&self.stream),
+            KvRows::Host(h) => h.dptr(),
+            KvRows::Paged(p) => p.dptr(),
+        }
+    }
+
     fn grow_attention(&self, d: &QsaDims, st: &mut AttentionState, need: usize) -> Result<()> {
         if need <= st.cap {
             return Ok(());
@@ -1619,6 +1628,109 @@ impl Backend for CudaBackend {
         }
         s.len = m.len;
         // The decode block cache may hold copies of rows that will be written again.
+        s.kvc = None;
+        Ok(())
+    }
+
+    fn export_attention(
+        &self,
+        d: &QsaDims,
+        s: &AttentionState,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<u8>> {
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        if from > to || from % kp != 0 || to % kp != 0 || to > s.len {
+            return Err(invalid(format!(
+                "export_attention: rows {from}..{to} (kpool {kp}) of a cache of {}",
+                s.len
+            )));
+        }
+        let (krb, vrb) = (
+            kv_row_bytes(self.opts.cache_k, kvd)?,
+            kv_row_bytes(self.opts.cache_v, kvd)?,
+        );
+        let (rows, blocks) = (to - from, to / kp - from / kp);
+        let (kn, vn, pn) = (rows * krb, rows * vrb, blocks * ihd * 4);
+        let mut out = vec![0u8; kn + vn + pn];
+        let (ko, rest) = out.split_at_mut(kn);
+        let (vo, po) = rest.split_at_mut(vn);
+        // Queued writes to the rows finish first; the copies below are ordered after them.
+        for (dst, base, off) in [
+            (ko, self.kv_rows_dptr(&s.k), from * krb),
+            (vo, self.kv_rows_dptr(&s.v), from * vrb),
+            (po, s.pooled.dptr(&self.stream), from / kp * ihd * 4),
+        ] {
+            if dst.is_empty() {
+                continue;
+            }
+            // SAFETY: the source range lies inside the cache (`to` ≤ len, rows allocated up to
+            // `cap`; pooled keys exist for every complete block); the destination is a host
+            // slice of the same length; the stream is synchronized below before it is read.
+            unsafe {
+                cudarc::driver::result::memcpy_dtoh_async(
+                    dst,
+                    base + off as u64,
+                    self.stream.inner.cu_stream(),
+                )?
+            };
+        }
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
+    fn import_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut AttentionState,
+        from: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        let (krb, vrb) = (
+            kv_row_bytes(self.opts.cache_k, kvd)?,
+            kv_row_bytes(self.opts.cache_v, kvd)?,
+        );
+        let block_bytes = kp * (krb + vrb) + ihd * 4;
+        if from != s.len || from % kp != 0 || data.len() % block_bytes != 0 {
+            return Err(invalid(format!(
+                "import_attention: {} bytes at {from} into a cache of {}",
+                data.len(),
+                s.len
+            )));
+        }
+        let rows = data.len() / block_bytes * kp;
+        if rows == 0 {
+            return Ok(());
+        }
+        self.grow_attention(d, s, from + rows)?;
+        let (kb, rest) = data.split_at(rows * krb);
+        let (vb, pb) = rest.split_at(rows * vrb);
+        let pooled = s.pooled.dptr(&self.stream);
+        for (src, base, off) in [
+            (kb, self.kv_rows_dptr(&s.k), from * krb),
+            (vb, self.kv_rows_dptr(&s.v), from * vrb),
+            (pb, pooled, from / kp * ihd * 4),
+        ] {
+            // SAFETY: `grow_attention` made room for `from + rows` rows and the pooled keys of
+            // `blocks` more blocks, so the destination range is allocated; `src` is pageable
+            // host memory, copied synchronously by the driver.
+            unsafe {
+                cudarc::driver::result::memcpy_htod_async(
+                    base + off as u64,
+                    src,
+                    self.stream.inner.cu_stream(),
+                )?
+            };
+        }
+        if let KvRows::Paged(p) = &mut s.k {
+            p.set_used((from + rows) * krb);
+        }
+        if let KvRows::Paged(p) = &mut s.v {
+            p.set_used((from + rows) * vrb);
+        }
+        self.stream.synchronize()?;
+        s.len = from + rows;
         s.kvc = None;
         Ok(())
     }

@@ -216,6 +216,65 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn export_attention(
+        &self,
+        d: &QsaDims,
+        s: &QsaCache,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<u8>, WeightError> {
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        if from > to || !from.is_multiple_of(kp) || !to.is_multiple_of(kp) || to > s.len {
+            return Err(shape(
+                "export_attention",
+                format!("rows {from}..{to} (kpool {kp}) of a cache of {}", s.len),
+            ));
+        }
+        let parts = [
+            &s.k[from * kvd..to * kvd],
+            &s.v[from * kvd..to * kvd],
+            &s.pooled[from / kp * ihd..to / kp * ihd],
+        ];
+        let mut out = Vec::with_capacity(4 * parts.iter().map(|p| p.len()).sum::<usize>());
+        for p in parts {
+            out.extend(p.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        Ok(out)
+    }
+
+    fn import_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut QsaCache,
+        from: usize,
+        data: &[u8],
+    ) -> Result<(), WeightError> {
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        let block_bytes = 4 * (2 * kp * kvd + ihd);
+        let rows = data.len() / block_bytes * kp;
+        let ok = from == s.len && from.is_multiple_of(kp) && data.len().is_multiple_of(block_bytes);
+        if !ok {
+            return Err(shape(
+                "import_attention",
+                format!("{} bytes at {from} into a cache of {}", data.len(), s.len),
+            ));
+        }
+        let f = |b: &[u8]| -> Vec<f32> {
+            b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let (kb, rest) = data.split_at(4 * rows * kvd);
+        let (vb, pb) = rest.split_at(4 * rows * kvd);
+        s.k.extend(f(kb));
+        s.v.extend(f(vb));
+        s.pooled.extend(f(pb));
+        // Whole blocks only: the raw keys of the incomplete block are empty.
+        s.idx_k_raw.resize((from + rows) * ihd, 0.0);
+        s.len = from + rows;
+        Ok(())
+    }
+
     fn save_engram(&self, s: &EngramState) -> Result<EngramMark, WeightError> {
         Ok(EngramMark {
             prev: s.prev.clone(),

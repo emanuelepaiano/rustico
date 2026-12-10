@@ -284,6 +284,28 @@ pub trait Backend {
         s: &mut Self::AttentionState,
         m: &AttentionMark,
     ) -> Result<(), Self::Error>;
+    /// Rows `from..to` of the layer's cache (K, V and the pooled indexer keys of those
+    /// blocks) as opaque backend bytes, to [`Self::import_attention`] into another sequence of
+    /// the **same backend, options and model** (prefix cache, slot save). `from` and `to` are
+    /// multiples of `d.kpool` and `to` ≤ the cache length. Rows keep the cache's own format
+    /// (quantized rows are copied, not converted), so a restore is exact.
+    fn export_attention(
+        &self,
+        d: &QsaDims,
+        s: &Self::AttentionState,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<u8>, Self::Error>;
+    /// Appends rows exported with [`Self::export_attention`] at position `from`, which must be
+    /// the cache's length (rewind first to reuse a longer cache). The length becomes `from` plus
+    /// the rows imported.
+    fn import_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut Self::AttentionState,
+        from: usize,
+        data: &[u8],
+    ) -> Result<(), Self::Error>;
     fn save_engram(&self, s: &Self::EngramState) -> Result<EngramMark, Self::Error>;
     fn load_engram(&self, s: &mut Self::EngramState, m: &EngramMark) -> Result<(), Self::Error>;
 }

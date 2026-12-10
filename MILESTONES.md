@@ -155,8 +155,8 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [~] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto per i logit (`LOGIT_ROWS`) e per gli upload piccoli (ring pinned, nessuna differenza misurabile); restano gli scratch dal pool (prerequisito dei CUDA graphs, D-035)
 
 ## M6 — Cache in RAM e su disco
-- [ ] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico
-- [ ] Tier L1 RAM con eviction LRU e budget configurabile
+- [~] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico — fatto l'indice (`rustico-kv::prefix`: hash chain, lookup al checkpoint più lungo, 10 test); fatto anche `Backend::export/import_attention` (CPU+CUDA, test bit-exact); mancano `Model::export_kv/import_kv` e l'integrazione nello scheduler
+- [~] Tier L1 RAM con eviction LRU e budget configurabile — fatta la struttura (`PrefixCache`: LRU sulle foglie, budget in byte, statistiche di hit); manca il flag `--prefix-cache-ram`
 - [ ] Tier L2 disco: formato versionato (header con hash modello, tipo KV, versione), zstd opzionale
 - [ ] Checkpoint degli stati DeltaNet allineati ai blocchi (riuso del prefisso solo nei punti di checkpoint)
 - [ ] Engram: statistiche di accesso persistite e warm-up della cache RAM all'avvio; tier VRAM opzionale per le righe più calde

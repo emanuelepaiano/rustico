@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M6. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | M6: `Model::export_kv/import_kv` (blob per layer + checkpoint ricorrenti) e integrazione di `PrefixCache` in `Scheduler::admit`. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -19,7 +19,7 @@
 | M3 CUDA base | ✅ `CudaBackend` completo; modello reale troncato (4 layer) full-GPU = CPU a 1.5e-6, top-1 identico; prima versione non ottimizzata (85 tok/s sui 4 layer) |
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
-| M6 Cache RAM/disco | — |
+| M6 Cache RAM/disco | 🔄 avviata: indice prefix cache + L1 LRU in `rustico-kv`; `Backend::export_attention`/`import_attention` (CPU e CUDA) testati; manca il collegamento nel modello e nello scheduler |
 | M7 Speculative (n-gram, MTP) | — |
 | M8 Dashboard | — |
 | M9 Router | — |
@@ -37,6 +37,40 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-10 — M6: export/import delle righe KV nel Backend
+- Fatto: `Backend::export_attention(d, s, from, to) -> Vec<u8>` e `import_attention(d, s, from, data)`
+  (`rustico-backend/src/backend.rs`). Il blob contiene K, V e le chiavi pooled dei blocchi
+  dell'indicizzatore nel formato nativo della cache (le righe quantizzate sono copiate, non
+  riconvertite: il ripristino è esatto); `from`/`to` multipli di `kpool`, l'import richiede
+  `from == len`. CPU: f32 little-endian. CUDA: copie di byte host↔device su un indirizzo unico
+  per righe in VRAM, in RAM mappata e paginate (`kv_rows_dptr`); `set_used` sulle pagine; la cache
+  dei blocchi di decode viene invalidata.
+- Test: `rewind_matches_fresh_sequence` esteso (CPU, CUDA f32, q8_0 in RAM, q4_0, f16/q8_0
+  paginata): prefisso di 12 righe esportato e importato intero o in due pezzi, poi gli stessi
+  batch su sorgente e copia → output identici bit per bit; offset non allineato e posizione
+  sbagliata rifiutati. `cargo test --workspace --release` verde (backend_ops 14 + 1 ignorato),
+  clippy -D warnings e fmt ok.
+- Problemi aperti / decisioni da prendere: lo stato DeltaNet è grande (da misurare: un
+  checkpoint = tutti gli strati ricorrenti scaricati su host), quindi i checkpoint vanno presi
+  ogni N blocchi, non a ogni blocco; il prefill deve fermarsi sui confini di checkpoint.
+- Prossimo passo: `Model::export_kv/import_kv` in `graph.rs` (un blob per strato di attenzione +
+  `Checkpoint` ricorrente), nuovi metodi in `Forward`, `PrefixCache` in `Scheduler::admit`.
+
+### 2026-12-10 — M6: indice della prefix cache e tier L1
+- Fatto: `crates/rustico-kv/src/prefix.rs`: `PrefixCache<P, C>` generica su payload (righe KV) e
+  checkpoint (stati ricorrenti). Chiave di blocco = hash concatenato (FNV-1a + splitmix) col
+  blocco precedente; i token del blocco sono memorizzati e verificati (collisioni rilevate).
+  `lookup` restituisce il prefisso più lungo che termina su un blocco con checkpoint (il modello
+  è ibrido: lo stato DeltaNet si riusa solo lì); eviction LRU solo sulle foglie, mai in mezzo a
+  una catena; budget in byte; statistiche di hit-rate in token.
+- Test: `cargo test -p rustico-kv` 10 verdi, clippy -D warnings e fmt ok. Non eseguiti test su
+  GPU/modello: questa sessione non tocca ancora backend né scheduler.
+- Problemi aperti: il riuso tra slot diversi richiede di copiare le righe KV (e l'indicizzatore)
+  fuori dal backend; oggi `mark_attention`/`rewind_attention` valgono solo nella stessa sequenza.
+- Prossimo passo: aggiungere a `Backend` `export_attention(range) -> bytes` / `import_attention`
+  (CPU, poi CUDA con KV f16/q8_0/q4_0 e paginata), poi usare `PrefixCache` in `Scheduler::admit`
+  con checkpoint ai confini di blocco.
 
 ### 2026-12-10 — M5: completamento (MMQ, DeltaNet chunked, flash attention, KV q4_0 e paginata, batch multi-sequenza, priorità, AVX-512)
 - Fatto:
