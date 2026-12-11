@@ -863,7 +863,10 @@ name = "rustico-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "rustico-backend",
+ "rustico-cpu",
  "rustico-gguf",
+ "rustico-model",
  "rustico-quant",
  "shaderc",
  "thiserror",

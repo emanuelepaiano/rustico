@@ -18,7 +18,7 @@ float blk(uint base, uint lane, uint b) {
         const float dl = d * float(int(ls) - 32);
         const uint q = w[wo + 2u + lane];
         const uint xi = (b * 256u + 32u * ib + j0) >> 2;
-        return dl * (dot(kv4(lo4(q)), x4[xi]) + dot(kv4(hi4(q)), x4[xi + 4u]));
+        return dl * (dot(kv4(lo4(q)), x4[XB4 + xi]) + dot(kv4(hi4(q)), x4[XB4 + xi + 4u]));
     }
 }
 

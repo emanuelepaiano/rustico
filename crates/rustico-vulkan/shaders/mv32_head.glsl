@@ -8,6 +8,8 @@ layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform P { uint rows; uint cols; } p;
+// token of this workgroup (gl_WorkGroupID.y): x and y are n x cols and n x rows
+uint XB = 0u, XB4 = 0u;
 
 // 32 bits at any byte offset.
 uint ldw(uint off) {

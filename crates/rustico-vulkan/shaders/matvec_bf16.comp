@@ -7,7 +7,7 @@ float partial(uint base, uint lane, uint nb) {
     float acc = 0.0;
     for (uint b = 0u; b < nb; b++) {
         const float v = uintBitsToFloat(u16(base + b * 64u + 2u * lane) << 16);
-        acc += v * x[b * 32u + lane];
+        acc += v * x[XB + b * 32u + lane];
     }
     return acc;
 }

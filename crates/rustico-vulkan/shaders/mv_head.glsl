@@ -13,6 +13,8 @@ layout(std430, binding = 0) readonly buffer W { uint8_t w[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform P { uint rows; uint cols; } p;
+// token of this workgroup (gl_WorkGroupID.y): x and y are n x cols and n x rows
+uint XB = 0u, XB4 = 0u;
 
 uint u8(uint o) { return uint(w[o]); }
 int i8(uint o) { return int(int8_t(w[o])); }

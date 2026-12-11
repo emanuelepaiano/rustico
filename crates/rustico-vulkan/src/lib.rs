@@ -1,11 +1,13 @@
 //! Vulkan backend of rustico (M12): device, memory, compute pipelines and the shaders of
 //! `shaders/*.comp`. No `ash` type appears in the public API (AGENTS.md rule 5, extended).
 
+mod backend;
 mod device;
 mod memory;
 mod pipeline;
 pub mod tables;
 
+pub use backend::{VkBackendError, VulkanBackend};
 pub use device::{CoopMatrixShape, DeviceInfo, VkDevice, enumerate};
 pub use memory::Buffer;
 pub use pipeline::Pipeline;

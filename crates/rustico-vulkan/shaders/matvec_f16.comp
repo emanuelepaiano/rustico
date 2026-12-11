@@ -1,0 +1,12 @@
+#version 450
+#include "mv_head.glsl"
+#define BLOCK_BYTES 64u
+#define BLOCK_VALS 32u
+// F16 rows: the "block" is 32 values (64 bytes); lane l takes value l of each.
+float partial(uint base, uint lane, uint nb) {
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; b++)
+        acc += f16(base + b * 64u + 2u * lane) * x[XB + b * 32u + lane];
+    return acc;
+}
+#include "mv_main.glsl"

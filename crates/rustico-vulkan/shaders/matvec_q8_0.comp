@@ -10,7 +10,7 @@ float partial(uint base, uint lane, uint nb) {
         const uint o = base + b * BLOCK_BYTES;
         const float s = f16at(o);
         const uint xi = (b * 32u + 8u * part) >> 2;
-        acc += s * (dot(sbytes4(ldw(o + 2u + 8u * part)), x4[xi]) + dot(sbytes4(ldw(o + 6u + 8u * part)), x4[xi + 1u]));
+        acc += s * (dot(sbytes4(ldw(o + 2u + 8u * part)), x4[XB4 + xi]) + dot(sbytes4(ldw(o + 6u + 8u * part)), x4[XB4 + xi + 1u]));
     }
     return acc;
 }

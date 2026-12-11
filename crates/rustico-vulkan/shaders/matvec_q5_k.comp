@@ -30,7 +30,7 @@ float partial(uint base, uint lane, uint nb) {
             const float v0 = float((q & 15u) + (((qh >> (2u * c)) & 1u) << 4));
             const float v1 = float((q >> 4) + (((qh >> (2u * c + 1u)) & 1u) << 4));
             const uint xi = b * 256u + 64u * c + lane;
-            acc += (d * s0 * v0 - dmin * m0) * x[xi] + (d * s1 * v1 - dmin * m1) * x[xi + 32u];
+            acc += (d * s0 * v0 - dmin * m0) * x[XB + xi] + (d * s1 * v1 - dmin * m1) * x[XB + xi + 32u];
         }
     }
     return acc;

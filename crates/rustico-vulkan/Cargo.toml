@@ -9,9 +9,15 @@ rust-version.workspace = true
 ash = "0.38"
 thiserror.workspace = true
 rustico-quant = { path = "../rustico-quant" }
+rustico-gguf = { path = "../rustico-gguf" }
+rustico-backend = { path = "../rustico-backend" }
+rustico-cpu = { path = "../rustico-cpu" }
 
 [build-dependencies]
 shaderc = "0.8"
 
+[features]
+golden = []
+
 [dev-dependencies]
-rustico-gguf = { path = "../rustico-gguf" }
+rustico-model = { path = "../rustico-model" }

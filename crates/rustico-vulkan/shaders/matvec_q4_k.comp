@@ -27,8 +27,8 @@ float partial(uint base, uint lane, uint nb) {
             sm(o, 2u * c + 1u, s1, m1);
             const uint q = u8(o + 16u + 32u * c + lane);
             const uint xi = b * 256u + 64u * c + lane;
-            acc += (d * s0 * float(q & 15u) - dmin * m0) * x[xi]
-                 + (d * s1 * float(q >> 4) - dmin * m1) * x[xi + 32u];
+            acc += (d * s0 * float(q & 15u) - dmin * m0) * x[XB + xi]
+                 + (d * s1 * float(q >> 4) - dmin * m1) * x[XB + xi + 32u];
         }
     }
     return acc;

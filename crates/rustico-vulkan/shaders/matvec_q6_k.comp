@@ -22,7 +22,7 @@ float blk(uint base, uint lane, uint b) {
         const vec4 q_lo = lo4(ql) + 16.0 * bits4(qh, 2u * k) - 32.0;
         const vec4 q_hi = hi4(ql) + 16.0 * bits4(qh, 4u + 2u * k) - 32.0;
         const uint xi = (b * 256u + 128u * h + 32u * k + 4u * wi) >> 2;
-        return d * (s_lo * dot(q_lo, x4[xi]) + s_hi * dot(q_hi, x4[xi + 16u]));
+        return d * (s_lo * dot(q_lo, x4[XB4 + xi]) + s_hi * dot(q_hi, x4[XB4 + xi + 16u]));
     }
 }
 
