@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustico — un LLM da 35B sulla tua GPU da 6 GB</title>
+<meta name="description" content="rustico è un motore di inferenza in Rust per modelli Mixture-of-Experts su GPU consumer: esperti in RAM, parti calde in VRAM. API compatibile OpenAI, dashboard, Docker. Apache 2.0.">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="home">
+<div id="site-header"></div>
+
+<main>
+  <!-- HERO -->
+  <section class="grain">
+    <div class="max-w-6xl mx-auto px-4 pt-16 pb-20 grid lg:grid-cols-2 gap-12 items-center">
+      <div class="min-w-0">
+        <span class="inline-flex items-center gap-2 rounded-full bg-rust-100 text-rust-700 text-xs font-semibold px-3 py-1">
+          Apache 2.0 · v0.1.0 · Linux x86-64
+        </span>
+        <h1 class="mt-5 text-4xl sm:text-5xl font-extrabold tracking-tight text-stone-900 leading-[1.1]">
+          Un modello da <span class="text-rust-600">35 miliardi</span> di parametri<br>sulla tua GPU da 6&nbsp;GB.
+        </h1>
+        <p class="mt-5 text-lg text-stone-600 leading-relaxed max-w-xl">
+          <strong class="text-stone-900">rustico</strong> è un motore di inferenza scritto in Rust per modelli
+          <em>Mixture-of-Experts</em>. Gli esperti vivono in RAM, quelli caldi in una cache in VRAM, il resto
+          lo calcola la CPU. Il risultato: Qwen4-35B-A3B a 34–38 token al secondo su una RTX&nbsp;3060 Laptop.
+        </p>
+        <div class="mt-8 flex flex-wrap gap-3">
+          <a href="install.html" class="inline-flex items-center rounded-lg bg-rust-600 hover:bg-rust-700 text-white font-semibold px-5 py-3 shadow-sm">Installa in 5 minuti</a>
+          <a href="examples.html" class="inline-flex items-center rounded-lg border border-stone-300 bg-white hover:border-rust-500 text-stone-800 font-semibold px-5 py-3">Esempi su 6 e 12 GB</a>
+          <a href="https://github.com/emanuelepaiano/rustico" class="inline-flex items-center rounded-lg px-3 py-3 font-semibold text-stone-600 hover:text-rust-700">Codice su GitHub →</a>
+        </div>
+      </div>
+
+      <div class="min-w-0">
+        <pre class="code !my-0 !text-[.8rem] shadow-xl"><span class="c"># compila (rileva GPU e architettura da solo)</span>
+<span class="p">$</span> make check &amp;&amp; make build
+
+<span class="c"># avvia il server OpenAI-compatibile</span>
+<span class="p">$</span> ./target/release/rustico serve --model $M <span class="f">\
+    --profile</span> coding <span class="f">--vram-budget</span> 5.8G
+
+listening on http://127.0.0.1:8080
+
+<span class="c"># ...e usa il tuo client di sempre</span>
+<span class="p">$</span> curl localhost:8080/v1/chat/completions <span class="f">\
+    -H</span> 'Content-Type: application/json' <span class="f">-d</span> '{
+    "messages":[{"role":"user","content":"Ciao!"}]}'</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- NUMERI -->
+  <section class="border-y border-lecce-200 bg-white">
+    <div class="max-w-6xl mx-auto px-4 py-10 grid grid-cols-2 lg:grid-cols-4 gap-8 text-center">
+      <div><div class="text-3xl font-extrabold text-rust-600">34–38</div><div class="mt-1 text-sm text-stone-600">tok/s in decode, da 4k a 64k di contesto</div></div>
+      <div><div class="text-3xl font-extrabold text-rust-600">64k</div><div class="mt-1 text-sm text-stone-600">token di contesto in 5,4&nbsp;GB di VRAM</div></div>
+      <div><div class="text-3xl font-extrabold text-rust-600">9 / 9</div><div class="mt-1 text-sm text-stone-600">test «ago nel pagliaio» a 16k, 32k, 64k</div></div>
+      <div><div class="text-3xl font-extrabold text-rust-600">1,43×</div><div class="mt-1 text-sm text-stone-600">decode a 64k rispetto a llama.cpp (stessa macchina)</div></div>
+    </div>
+    <p class="max-w-6xl mx-auto px-4 pb-6 text-xs text-stone-500 text-center">
+      Misure su RTX 3060 Laptop 6&nbsp;GB, 38&nbsp;GB DDR4, quant GSQ-RCO-IQ3_XXS. I benchmark datati sono in
+      <a class="underline hover:text-rust-700" href="https://github.com/emanuelepaiano/rustico/tree/main/docs/bench">docs/bench</a>; le velocità oscillano col throttling termico del portatile.
+    </p>
+  </section>
+
+  <!-- FUNZIONI -->
+  <section class="max-w-6xl mx-auto px-4 pt-20">
+    <h2 class="text-3xl font-bold tracking-tight text-stone-900">Cosa fa</h2>
+    <p class="mt-2 text-stone-600 max-w-2xl">Un solo binario, nessun framework ML: dal file GGUF alle risposte in streaming.</p>
+    <div class="mt-10 grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🧩</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Offloading MoE ibrido</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Attention e parti dense in VRAM, esperti in RAM, una cache LFU degli esperti caldi in VRAM. Gli esperti mancanti li calcola la CPU (AVX2/AVX-512) mentre la GPU va avanti.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">📜</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Contesti lunghi</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">KV cache paginata e quantizzata (q8_0, q4_0), attenzione sparsa, flash attention. 64k token entrano in 6&nbsp;GB; oltre, la KV può stare in RAM.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🗄️</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Cache a livelli</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Prefix cache in RAM e su disco: system prompt e file ripetuti non si rielaborano. Sul test misurato il primo token dopo un prefisso di 7k token passa da 23 s a 4 s.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🔌</div>
+        <h3 class="mt-3 font-semibold text-stone-900">API OpenAI-compatibile</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed"><code class="i">/v1/chat/completions</code>, streaming, logprobs, reasoning separato, immagini. Provata con il client Python ufficiale OpenAI.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">📊</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Dashboard e tuning</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Playground, grafici live, mappa degli esperti in cache, metriche Prometheus. <code class="i">rustico tune</code> sceglie i flag <em>misurando</em>, non indovinando.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🚦</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Router e Docker</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Instrada altri modelli verso llama.cpp, vLLM o Ollama con fallback e circuit breaker. Immagine Docker con utente non root e healthcheck.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- COME FUNZIONA -->
+  <section class="max-w-6xl mx-auto px-4 pt-24">
+    <h2 class="text-3xl font-bold tracking-tight text-stone-900">Come ci sta in 6 GB</h2>
+    <p class="mt-2 text-stone-600 max-w-3xl">
+      Qwen4-35B-A3B ha 256 esperti per layer ma ne attiva solo 8 a ogni token (~3B parametri attivi su 35B).
+      rustico mette ogni cosa nel posto giusto in base a quanto spesso serve.
+    </p>
+    <div class="mt-10 grid md:grid-cols-3 gap-5 text-sm">
+      <div class="rounded-xl border-2 border-rust-500 bg-rust-50 p-6">
+        <div class="text-xs font-bold uppercase tracking-wider text-rust-700">VRAM · 6 GB</div>
+        <ul class="mt-3 space-y-1.5 text-stone-700 list-disc pl-5">
+          <li>attention, DeltaNet, router, shared expert</li>
+          <li>KV cache quantizzata (0,65&nbsp;GB a 64k)</li>
+          <li><strong>cache degli esperti caldi</strong> (~2,1–2,7&nbsp;GiB)</li>
+        </ul>
+      </div>
+      <div class="rounded-xl border-2 border-stone-300 bg-white p-6">
+        <div class="text-xs font-bold uppercase tracking-wider text-stone-600">RAM · ~32 GB</div>
+        <ul class="mt-3 space-y-1.5 text-stone-700 list-disc pl-5">
+          <li>tutti gli esperti routed (~11,3&nbsp;GiB)</li>
+          <li>embedding dei token</li>
+          <li>la CPU calcola gli esperti non in cache, leggendoli dove stanno</li>
+        </ul>
+      </div>
+      <div class="rounded-xl border-2 border-stone-300 bg-white p-6">
+        <div class="text-xs font-bold uppercase tracking-wider text-stone-600">Disco · NVMe</div>
+        <ul class="mt-3 space-y-1.5 text-stone-700 list-disc pl-5">
+          <li>tabella Engram (20&nbsp;GiB), letta a richiesta</li>
+          <li>cache LRU in RAM per le righe usate</li>
+          <li>tier su disco della prefix cache</li>
+        </ul>
+      </div>
+    </div>
+    <p class="mt-6 text-sm text-stone-600 max-w-3xl">
+      Un esperto in decode costa meno da calcolare sulla CPU che da spostare via PCIe: per questo gli esperti non
+      in cache non vengono copiati sulla GPU. Con più VRAM la cache cresce e il lavoro sulla CPU diminuisce
+      (<a href="examples.html" class="text-rust-700 underline">esempi con 6 e 12&nbsp;GB</a>).
+      Il dettaglio è nella <a class="text-rust-700 underline" href="docs.html#architettura">documentazione</a>.
+    </p>
+  </section>
+
+  <!-- NOME -->
+  <section class="max-w-6xl mx-auto px-4 pt-24">
+    <div class="rounded-2xl bg-stone-900 text-stone-200 p-8 sm:p-12 grid md:grid-cols-5 gap-8 items-center">
+      <div class="md:col-span-3">
+        <h2 class="text-2xl font-bold text-white">Perché «rustico»?</h2>
+        <p class="mt-4 leading-relaxed text-stone-300">
+          Il <strong class="text-white">rustico leccese</strong> è la sfoglia di pasta con pomodoro, mozzarella e besciamella
+          che a Lecce si mangia a colazione o a ogni ora del giorno: semplice, tascabile, sorprendentemente sostanzioso.
+          Più o meno quello che si chiede a un motore che deve far stare un modello grande in una GPU piccola.
+          E poi suona come <em>Rust</em>, il linguaggio in cui è scritto.
+        </p>
+      </div>
+      <div class="md:col-span-2 text-sm text-stone-400 border-l border-stone-700 pl-6">
+        <div class="text-white font-semibold">Emanuele Paiano</div>
+        <div class="mt-1">autore e manutentore</div>
+        <div class="mt-4">Software libero con licenza <a class="underline text-stone-200" href="https://www.apache.org/licenses/LICENSE-2.0">Apache&nbsp;2.0</a>. Contributi benvenuti.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ONESTA' -->
+  <section class="max-w-6xl mx-auto px-4 pt-24">
+    <h2 class="text-3xl font-bold tracking-tight text-stone-900">Stato del progetto, senza giri di parole</h2>
+    <div class="mt-8 grid md:grid-cols-2 gap-6 text-sm">
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <h3 class="font-semibold text-stone-900">Funziona</h3>
+        <ul class="mt-3 space-y-2 text-stone-700 list-disc pl-5">
+          <li>Backend CUDA completo, verificato contro llama.cpp (logit top-1, perplexity, KL).</li>
+          <li>Server, scheduler a slot, prefix cache, router, dashboard, Docker (immagine verificata).</li>
+          <li>Vision (<code class="i">mmproj</code>) e tuning automatico.</li>
+        </ul>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <h3 class="font-semibold text-stone-900">Limiti attuali</h3>
+        <ul class="mt-3 space-y-2 text-stone-700 list-disc pl-5">
+          <li>Supporta un solo modello: <strong>Qwen4-35B-A3B</strong> (architettura GGUF <code class="i">qwen4exp</code>).</li>
+          <li>Solo Linux x86-64. Backend Vulkan e SYCL (Intel) sperimentali; ROCm non c'è ancora.</li>
+          <li>Il decoding speculativo c'è ma su questo hardware non accelera: è spento di default.</li>
+          <li>Le prestazioni con 12&nbsp;GB di VRAM non sono ancora state misurate (<a class="underline text-rust-700" href="examples.html#12gb">dettagli</a>).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="site-footer"></div>
+<script src="assets/site.js"></script>
+</body>
+</html>

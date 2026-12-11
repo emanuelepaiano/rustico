@@ -1,0 +1,53 @@
+/* Stili condivisi del sito rustico (Tailwind arriva dal CDN; qui solo ciò che non conviene esprimere a classi). */
+html { scroll-behavior: smooth; scroll-padding-top: 5rem; }
+body { font-feature-settings: "cv02","cv03","cv04","cv11"; }
+
+pre.code {
+  position: relative; background: #1c1917; color: #e7e0d2; border-radius: .75rem;
+  padding: 1rem 1.1rem; overflow-x: auto; font-size: .84rem; line-height: 1.6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin: 1rem 0;
+  border: 1px solid #292524;
+}
+pre.code .c { color: #8c8577; }          /* commento */
+pre.code .p { color: #e8915a; }          /* prompt / comando */
+pre.code .f { color: #e6c07b; }          /* flag */
+.copy-btn {
+  position: absolute; top: .5rem; right: .5rem; font: 600 .7rem/1 system-ui, sans-serif;
+  color: #d6cfc0; background: #3a3531; border: 0; border-radius: .4rem; padding: .35rem .55rem;
+  cursor: pointer; opacity: 0; transition: opacity .15s;
+}
+pre.code:hover .copy-btn, .copy-btn:focus { opacity: 1; }
+.copy-btn:hover { background: #57504a; }
+
+code.i {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .86em;
+  background: #efe6d3; color: #7c2d0a; padding: .08rem .35rem; border-radius: .3rem;
+}
+
+/* Prosa della documentazione */
+.prose-r h2 { font-size: 1.6rem; font-weight: 700; margin: 3rem 0 .75rem; color: #1c1917; letter-spacing: -.01em; }
+.prose-r h3 { font-size: 1.15rem; font-weight: 650; margin: 2rem 0 .5rem; color: #292524; }
+.prose-r p, .prose-r li { color: #44403c; line-height: 1.75; }
+.prose-r p { margin: .75rem 0; }
+.prose-r ul { list-style: disc; padding-left: 1.4rem; margin: .75rem 0; }
+.prose-r ol { list-style: decimal; padding-left: 1.4rem; margin: .75rem 0; }
+.prose-r li { margin: .3rem 0; }
+.prose-r a { color: #b4440f; text-decoration: underline; text-underline-offset: 2px; }
+.prose-r table { width: 100%; border-collapse: collapse; font-size: .9rem; margin: 1rem 0; display: block; overflow-x: auto; }
+.prose-r th { text-align: left; background: #f1e9d6; color: #44403c; padding: .55rem .75rem; border-bottom: 2px solid #e2d6bb; white-space: nowrap; }
+.prose-r td { padding: .55rem .75rem; border-bottom: 1px solid #ece3cd; vertical-align: top; color: #44403c; }
+.prose-r td:first-child { white-space: nowrap; }
+
+.note { border-left: 4px solid #d98a3d; background: #fbf1dc; border-radius: 0 .6rem .6rem 0; padding: .8rem 1rem; margin: 1.2rem 0; color: #5a3a12; font-size: .93rem; line-height: 1.65; }
+.note.warn { border-color: #b4440f; background: #fbe9df; color: #6b2a0b; }
+.note.ok { border-color: #5b8a4b; background: #eef4e6; color: #2f4a25; }
+
+.tab-btn[aria-selected="true"] { background: #b4440f; color: #fff; border-color: #b4440f; }
+.tab-panel[hidden] { display: none; }
+
+.toc a { display: block; padding: .28rem .75rem; border-left: 2px solid transparent; color: #57534e; font-size: .88rem; }
+.toc a:hover { color: #b4440f; }
+.toc a.active { color: #b4440f; border-left-color: #b4440f; font-weight: 600; }
+
+/* sfondo con una grana leggera, come la pietra leccese */
+.grain { background-image: radial-gradient(#e6d9bd 1px, transparent 1px); background-size: 22px 22px; }
