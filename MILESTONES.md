@@ -214,7 +214,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [~] Feature flag `cuda` / `cpu-only`; build e test CPU-only in CI — `--no-default-features` builda e testa senza nvcc; `.github/workflows/ci.yml` (non ancora girato su GitHub)
 - [~] Spike ROCm/HIP: hipify dei kernel principali, compilazione condizionale — solo analisi: niente hipcc né GPU AMD qui; hipify non eseguito
 - [x] Spike Vulkan: matvec quantizzato in compute shader — `tools/vulkan-spike` (wgpu/WGSL): matvec Q8_0 nel layout GGUF corretto su Intel UHD (err rel 1.7e-5); velocità non rappresentativa
-- [~] ADR con decisione sul secondo backend — ADR-004 *proposta* (Vulkan prima, ROCm dopo), da confermare
+- [x] ADR con decisione sul secondo backend — ADR-004 accettata (Vulkan prima, ROCm dopo)
 
 **Uscita:** documento di decisione e almeno un kernel funzionante su un secondo backend.
 

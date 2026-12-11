@@ -1,6 +1,6 @@
 # ADR-004 — Secondo backend: Vulkan prima, ROCm dopo
 
-- Stato: **proposta** (2026-12-11), da confermare dall'utente
+- Stato: **accettata** (2026-12-11, confermata dall'utente)
 - Riferimenti: APP.md O3 e §4.2, MILESTONES M11, ADR-002
 
 ## Contesto
@@ -41,7 +41,7 @@ eseguito, il ROCm è solo analisi del codice.
 - **ROCm/HIP**: non eseguito (niente toolchain né GPU AMD). Dall'audit: la traduzione meccanica
   (hipify) copre quasi tutto tranne i due punti `mma.sync` e l'assunzione warp = 32.
 
-## Decisione proposta
+## Decisione
 
 1. **Secondo backend: Vulkan**, perché gira su AMD, Intel e NVIDIA con un solo codice, ed è
    l'unico che ho potuto provare qui. Implementazione: shader scritti a mano (WGSL/GLSL→SPIR-V); `wgpu`

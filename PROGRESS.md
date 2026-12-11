@@ -47,8 +47,8 @@
   4096×2048 su Intel UHD via Vulkan, errore relativo max 1.7e-5, 5.2 ms (1.7 GB/s, non ottimizzato).
 - Non fatto: ROCm (niente hipcc/GPU AMD → solo analisi); il CI non è stato eseguito su GitHub;
   la build Docker di M10 è ancora da verificare dall'utente.
-- Decisione da confermare (D-042): secondo backend = Vulkan, ROCm poi.
-- Prossimo passo: conferma dell'ADR-004; poi il backlog.
+- Decisione confermata dall'utente (D-042): secondo backend = Vulkan, ROCm poi.
+- Prossimo passo: backlog (o un backend Vulkan completo, una milestone a sé).
 
 ### 2026-12-11 — M10: Docker, packaging, documentazione
 - Fatto: `docker/Dockerfile` (cargo-chef, `CUDA_ARCHS` build-arg, runtime con utente non root,
