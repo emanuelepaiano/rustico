@@ -1,7 +1,6 @@
 {
   "4": "Milestones & Bench Docs",
   "5": "MMVQ & Quant Kernels",
-  "6": "CPU SIMD Quant Kernels",
   "7": "Backend Trait",
   "8": "GGML Types",
   "9": "CUDA Quantized Matmul",
@@ -26,7 +25,6 @@
   "41": "Golden Harness & Template",
   "42": "Scheduler Tests",
   "44": "Model Config",
-  "46": "C++ Reference Tools",
   "49": "GGUF Writer",
   "50": "Architecture & ADRs",
   "51": "BPE Tokenizer",
@@ -58,7 +56,6 @@
   "97": "CPU Experts Bench Doc",
   "98": "Expert Access Doc",
   "99": "Session Prompt Docs",
-  "101": "Tokenizer C++ Ref",
   "102": "Activation Dump Scripts",
   "103": "CUDA Basic Kernels Doc",
   "104": "Check Script",
