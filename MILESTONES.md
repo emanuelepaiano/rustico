@@ -11,7 +11,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
                                                                          │
              M9 Router ◄─ M8 Dashboard ◄─ M7 Speculative ◄─ M6 Cache ◄─ M5 Engine+API+Long ctx
                 │
-                └─► M10 Docker & release ─► M11 Multi-backend prep
+                └─► M10 Docker & release ─► M11 Multi-backend prep ─► M12 Vulkan + Intel
 ```
 
 ---
@@ -217,6 +217,22 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [x] ADR con decisione sul secondo backend — ADR-004 accettata (Vulkan prima, ROCm dopo)
 
 **Uscita:** documento di decisione e almeno un kernel funzionante su un secondo backend.
+
+---
+
+## M12 — Backend Vulkan e stack Intel (pianificata, ADR-004/ADR-005)
+Dipende da M11 (decisione presa) e, per le voci Arc, da hardware Intel discreto.
+- [ ] Parametrizzare `plan.rs` per backend (allocatore, riserva di contesto, memoria unificata) e portare `RUSTICO_WARP` a costante per backend
+- [ ] Crate `rustico-vulkan`: istanza/dispositivo/code, allocatore, upload dei pesi GGUF, selezione dell'adattatore per capacità
+- [ ] Kernel base (norm, rope, softmax, attivazioni) con riferimento CPU e tolleranza documentata
+- [ ] Matvec quantizzati per i tipi GGUF del modello (Q8_0, IQ3_XXS, …) leggendo il layout originale; micro-benchmark per tipo
+- [ ] Blocchi del trait: DeltaNet, attenzione sparsa, MoE (esperti CPU/GPU), Engram, HC; golden test contro il riferimento CPU
+- [ ] Variante `dp4a` (`VK_KHR_shader_integer_dot_product`) e variante matrici cooperative (XMX) scelte a runtime
+- [ ] iGPU Intel: memoria unificata senza cache VRAM; **misura contro la sola CPU** prima di ottimizzare (D: la banda è condivisa)
+- [ ] Arc discreta: confronto Vulkan vs backend SYCL di llama.cpp sullo stesso modello, salvato in `docs/bench/`
+- [ ] Decisione su SYCL/Level Zero in base a quel confronto (soglia in ADR-005); altrimenti si chiude con Vulkan
+
+**Uscita:** `rustico serve --backend vulkan` genera lo stesso output greedy del riferimento CPU su una GPU Intel; numeri di confronto con llama.cpp salvati.
 
 ---
 

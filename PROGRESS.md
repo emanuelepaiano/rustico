@@ -38,6 +38,11 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — Piano stack Intel
+- Fatto: `docs/adr/ADR-005-intel-stack.md` (proposta) e milestone M12 in MILESTONES.md: Intel passa dal
+  backend Vulkan; SYCL/Level Zero solo dopo un confronto misurato su una Arc. Nessun codice, nessuna misura.
+- Aperto: serve una GPU Arc (o accesso) per le voci Arc; sull'iGPU di sviluppo si può solo verificare la correttezza.
+
 ### 2026-12-11 — M11: preparazione multi-backend
 - Fatto: audit del trait `Backend` e decisione proposta in `docs/adr/ADR-004-second-backend.md`;
   spike Vulkan `tools/vulkan-spike` (fuori workspace, come `expert-sim`; dipendenze `wgpu`,
