@@ -277,7 +277,7 @@ Riferimento: `llama.cpp/tools/mtmd` (`models/qwen3vl.cpp`, `mtmd-image.cpp`, `mt
 Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embedding (due conv 16×16, somma, + bias) → riordino a blocchi 2×2
 → + position embedding 48×48 interpolato bilineare (align-corners) → 27 blocchi (LN, QKV+bias, RoPE 2D visione, attenzione piena, FFN GELU)
 → `post_ln` → merge 4 patch (4608) → `mm.0` GELU `mm.2` → N token da 2048, tra `<|vision_start|>` e `<|vision_end|>`.
-- [ ] Caricamento mmproj (config + tensori) e preprocessing immagine (decodifica PNG/JPEG, smart-resize bicubico, normalizzazione)
+- [x] Caricamento config mmproj e preprocessing immagine (`rustico-vision`: decodifica PNG/JPEG, smart-resize, bicubico Pillow bit-identico, normalizzazione); il caricamento dei tensori arriva con l'encoder
 - [ ] Encoder di riferimento CPU f32, con golden contro `llama-mtmd-debug` (immagine grigia e arcobaleno)
 - [ ] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento
 - [ ] Lato LLM: embedding delle immagini al posto dei token, posizioni mRoPE (t fisso, h/w dalla griglia dopo il merge), prefill con embedding esterni

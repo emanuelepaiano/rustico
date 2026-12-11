@@ -38,6 +38,15 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M15 voce 1: crate `rustico-vision` (config + preprocessing)
+- Nuovo crate: `VisionConfig::from_header` (mmproj, rifiuta deepstack e proiettori diversi da `qwen3vl_merger`; limiti pixel 8192..2116·1024 come mtmd),
+  `decode` (PNG/JPEG con la crate `image`, solo decoder; dipendenza nuova, permissiva MIT/Apache), `Preprocessor` (smart-resize half-even, resize bicubico
+  Pillow a punto fisso 22 bit, normalizzazione CHW). 4 test unitari + 1 `#[ignore]` sul vero mmproj (letto: 27 layer, 1152, patch 16, 48×48 posizioni).
+- Resize **identico byte per byte a Pillow** su 5 coppie di dimensioni (su/giù/una dimensione): `scripts/vision_resize_check.py`.
+- Non verificato: il confronto pixel a pixel con llama.cpp su una foto reale (`llama-mtmd-debug` lavora solo su immagini sintetiche): si farà confrontando
+  il numero di token e poi l'output dell'encoder nella voce 2.
+- Prossimo: voce 2, encoder CPU f32 con golden contro `llama-mtmd-debug -p encode`.
+
 ### 2026-12-11 — Contesto 200k e piano della vision (M15)
 - Contesto: non serviva lavoro. `rustico serve` con UD-Q4_K_M e `--ctx 200000` parte (piano: K/V in RAM pinned, 2075 MiB; indexer 260 MiB
   in VRAM, 20 slot esperti/layer) e risponde (`/props`: `n_ctx` 200000). Misure di velocità a 128k/256k già in `docs/bench/2026-12-10-kv-ram.md`
