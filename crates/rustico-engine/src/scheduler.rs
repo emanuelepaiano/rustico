@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustico_kv::disk::{BlockFile, DiskCache, DiskStats};
 use rustico_kv::prefix::{PrefixCache, PrefixStats, chain_keys};
@@ -60,6 +60,11 @@ pub trait Forward {
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error>;
+
+    /// Memory and cache gauges of the device, for monitoring (default: nothing).
+    fn device_report(&self) -> rustico_backend::DeviceReport {
+        rustico_backend::DeviceReport::default()
+    }
 
     // ---- speculative decoding (optional) -------------------------------------------------------
 
@@ -353,6 +358,34 @@ impl SpecCosts {
     }
 }
 
+/// One finished request, for the history of a dashboard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RequestRecord {
+    pub id: u64,
+    /// Seconds since the Unix epoch when it ended.
+    pub finished_unix: u64,
+    pub finish: Finish,
+}
+
+/// Everything a monitor can see of the scheduler, as of its last update (about once per step).
+#[derive(Clone, Debug, Default)]
+pub struct Telemetry {
+    pub stats: SchedulerStats,
+    pub load: Load,
+    /// Last finished requests, oldest first.
+    pub recent: Vec<RequestRecord>,
+    /// Speculation: the configuration and the measured costs, if on.
+    pub spec: Option<(SpecConfig, SpecCosts)>,
+    pub device: rustico_backend::DeviceReport,
+    /// Seconds since the scheduler was made.
+    pub uptime_s: f64,
+    pub n_slots: usize,
+    pub n_ctx: usize,
+}
+
+/// Requests kept in [`Telemetry::recent`].
+const RECENT: usize = 100;
+
 /// Counters since the scheduler started.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SchedulerStats {
@@ -411,7 +444,6 @@ pub struct Load {
 
 struct Job {
     /// Same as [`RequestHandle::id`].
-    #[allow(dead_code)]
     id: u64,
     req: Request,
     events: Sender<Event>,
@@ -560,6 +592,7 @@ pub struct Client {
     rejected: Arc<AtomicU64>,
     max_queue: usize,
     metrics: Arc<std::sync::Mutex<CacheMetrics>>,
+    telemetry: Arc<std::sync::Mutex<Telemetry>>,
 }
 
 /// One submitted request: its events and its cancellation flag.
@@ -645,6 +678,14 @@ impl Client {
         *self.metrics.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What the scheduler last published about itself (see [`Telemetry`]).
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Asks the loop to return once the requests already submitted are done.
     pub fn shutdown(&self) {
         let _ = self.tx.send(Msg::Shutdown);
@@ -692,6 +733,10 @@ pub struct Scheduler<F: Forward> {
     spec: Option<SpecConfig>,
     spec_logits: Vec<f32>,
     spec_costs: SpecCosts,
+    recent: std::collections::VecDeque<RequestRecord>,
+    started: Instant,
+    device: rustico_backend::DeviceReport,
+    device_at: Option<Instant>,
 }
 
 /// The n-gram caches fed by finished requests, saved every few of them.
@@ -749,6 +794,7 @@ impl<F: Forward> Scheduler<F> {
                 rejected: Arc::new(AtomicU64::new(0)),
                 max_queue: cfg.max_queue,
                 metrics: Arc::new(std::sync::Mutex::new(CacheMetrics::default())),
+                telemetry: Arc::new(std::sync::Mutex::new(Telemetry::default())),
             },
             shutdown: false,
             stats: SchedulerStats::default(),
@@ -757,6 +803,10 @@ impl<F: Forward> Scheduler<F> {
             ngram: None,
             spec: None,
             spec_logits: Vec::new(),
+            recent: std::collections::VecDeque::new(),
+            started: Instant::now(),
+            device: rustico_backend::DeviceReport::default(),
+            device_at: None,
             spec_costs: SpecCosts {
                 accept: 0.5,
                 ..SpecCosts::default()
@@ -910,7 +960,29 @@ impl<F: Forward> Scheduler<F> {
         }
     }
 
-    fn publish_metrics(&self) {
+    fn publish_metrics(&mut self) {
+        if self
+            .device_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.device = self.model.device_report();
+            self.device_at = Some(Instant::now());
+        }
+        let t = Telemetry {
+            stats: self.stats,
+            load: self.load(),
+            recent: self.recent.iter().copied().collect(),
+            spec: self.spec.map(|c| (c, self.spec_costs)),
+            device: self.device.clone(),
+            uptime_s: self.started.elapsed().as_secs_f64(),
+            n_slots: self.cfg.n_slots,
+            n_ctx: self.cfg.n_ctx,
+        };
+        *self
+            .client
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = t;
         let m = self.cache_metrics();
         *self
             .client
@@ -1814,6 +1886,16 @@ impl<F: Forward> Scheduler<F> {
         s.prefill_time += f.prefill;
         s.decode_time += f.decode;
         let _ = a.job.events.send(Event::Done(f));
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(RequestRecord {
+            id: a.job.id,
+            finished_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            finish: f,
+        });
         self.publish_metrics();
         if reason != FinishReason::Cancelled
             && let Some(n) = self.ngram.as_mut()

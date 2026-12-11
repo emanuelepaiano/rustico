@@ -1333,6 +1333,41 @@ impl Backend for CudaBackend {
     type AttentionState = AttentionState;
     type EngramState = EngramState;
 
+    fn report(&self) -> rustico_backend::DeviceReport {
+        let mib = |b: usize| b as f64;
+        let p = self.pool.stats();
+        let mut g = vec![
+            ("vram_pool_budget_bytes".to_string(), mib(p.budget)),
+            ("vram_pool_in_use_bytes".to_string(), mib(p.in_use)),
+            ("vram_pool_peak_bytes".to_string(), mib(p.peak_in_use)),
+            ("vram_pool_cached_bytes".to_string(), mib(p.cached)),
+        ];
+        let mut heatmap = None;
+        if let Some(c) = &self.cache {
+            let c = lock(c);
+            let s = c.stats();
+            g.push(("expert_cache_hits".into(), s.hits as f64));
+            g.push(("expert_cache_misses".into(), s.misses as f64));
+            g.push(("expert_cache_hit_bytes".into(), s.hit_bytes as f64));
+            g.push(("expert_cache_miss_bytes".into(), s.miss_bytes as f64));
+            g.push(("expert_cache_uploads".into(), s.uploads as f64));
+            g.push(("expert_cache_upload_bytes".into(), s.upload_bytes as f64));
+            let (layers, experts, resident, score) = c.policy.snapshot();
+            heatmap = Some(rustico_backend::Heatmap {
+                layers,
+                experts,
+                resident,
+                score,
+            });
+        }
+        if let Some(k) = self.kv_paged_stats() {
+            g.push(("kv_paged_mapped_bytes".into(), mib(k.mapped)));
+            g.push(("kv_paged_used_bytes".into(), mib(k.used)));
+            g.push(("kv_paged_peak_bytes".into(), mib(k.peak_mapped)));
+        }
+        rustico_backend::DeviceReport { gauges: g, heatmap }
+    }
+
     fn name(&self) -> &str {
         "cuda"
     }

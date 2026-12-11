@@ -10,6 +10,7 @@
 //! cancelled in the scheduler.
 
 pub mod api;
+mod monitor;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -144,6 +145,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/detokenize", post(detokenize))
         .route("/slots/{id}", post(slot_action))
         .route("/cache/stats", get(cache_stats))
+        .route("/metrics", get(monitor::metrics))
+        .route("/api/stats", get(monitor::stats))
+        .route("/api/stats/stream", get(monitor::stream))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
@@ -275,7 +279,10 @@ async fn slot_action(
 
 /// Hit rates and sizes of the cache tiers (prefix L1/L2, slots, n-gram).
 async fn cache_stats(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let m = st.client.cache_metrics();
+    Json(cache_json(&st.client.cache_metrics()))
+}
+
+pub(crate) fn cache_json(m: &rustico_engine::CacheMetrics) -> Value {
     let rate = |hit: u64, all: u64| {
         if all == 0 {
             0.0
@@ -306,7 +313,7 @@ async fn cache_stats(State(st): State<Arc<AppState>>) -> Json<Value> {
             "drafted_tokens": s.drafted_tokens, "hit_rate": s.hit_rate(),
         })
     });
-    Json(json!({
+    json!({
         "prompt_tokens": m.prompt_tokens,
         "slot_cached_tokens": m.slot_cached_tokens,
         "slot_hit_rate": rate(m.slot_cached_tokens, m.prompt_tokens),
@@ -316,7 +323,7 @@ async fn cache_stats(State(st): State<Arc<AppState>>) -> Json<Value> {
         "prefix_ram": prefix,
         "prefix_disk": disk,
         "ngram": ngram,
-    }))
+    })
 }
 
 async fn props(State(st): State<Arc<AppState>>) -> Json<Value> {

@@ -97,6 +97,26 @@ impl CachePolicy {
         self.expert_bytes[layer] = expert_bytes;
     }
 
+    /// Residency and current scores of the layers that have slots: `(layers, experts, resident,
+    /// score)`, row-major.
+    pub fn snapshot(&self) -> (usize, usize, Vec<u8>, Vec<f32>) {
+        let n = self
+            .layers
+            .iter()
+            .map(|l| l.slot_of.len())
+            .max()
+            .unwrap_or(0);
+        let mut resident = vec![0u8; self.layers.len() * n];
+        let mut score = vec![0f32; self.layers.len() * n];
+        for (il, l) in self.layers.iter().enumerate() {
+            for e in 0..l.slot_of.len() {
+                resident[il * n + e] = u8::from(l.slot_of[e].is_some());
+                score[il * n + e] = self.score_now(il, e as u32);
+            }
+        }
+        (self.layers.len(), n, resident, score)
+    }
+
     pub fn n_layers(&self) -> usize {
         self.layers.len()
     }

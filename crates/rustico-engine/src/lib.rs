@@ -9,7 +9,8 @@ pub mod stop;
 pub use model::ModelRunner;
 pub use sampler::{Sampler, SamplerParams};
 pub use scheduler::{
-    CacheMetrics, Client, Event, Finish, FinishReason, Forward, Request, RequestHandle, Scheduler,
-    SchedulerConfig, SchedulerStats, SlotInfo, SlotOp, SpecConfig, SubmitError,
+    CacheMetrics, Client, Event, Finish, FinishReason, Forward, Request, RequestHandle,
+    RequestRecord, Scheduler, SchedulerConfig, SchedulerStats, SlotInfo, SlotOp, SpecConfig,
+    SpecCosts, SubmitError, Telemetry,
 };
 pub use stop::StopMatcher;

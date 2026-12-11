@@ -17,6 +17,25 @@ use crate::blocks::{
     QsaDims, QsaViews,
 };
 
+/// What a backend can tell about its memory and caches (for dashboards): named gauges (bytes
+/// or counts) and, with an expert cache, one row per layer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceReport {
+    pub gauges: Vec<(String, f64)>,
+    /// Expert cache: layers × experts, row-major.
+    pub heatmap: Option<Heatmap>,
+}
+
+/// Residency and decayed use count of every expert of every cached layer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Heatmap {
+    pub layers: usize,
+    pub experts: usize,
+    /// 1 if the expert is in the VRAM cache.
+    pub resident: Vec<u8>,
+    pub score: Vec<f32>,
+}
+
 /// Where a sparse-attention layer stood (see [`Backend::mark_attention`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionMark {
@@ -75,6 +94,11 @@ pub trait Backend {
     type EngramState;
 
     fn name(&self) -> &str;
+
+    /// Memory and cache gauges (default: nothing).
+    fn report(&self) -> DeviceReport {
+        DeviceReport::default()
+    }
 
     // ---- buffers -------------------------------------------------------------------------------
 

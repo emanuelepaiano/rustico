@@ -366,3 +366,61 @@ fn cache_stats_endpoint_reports_zero_tiers_when_off() {
         assert_eq!(v["prefix_hit_rate"], 0.0);
     });
 }
+
+#[test]
+fn monitoring_endpoints_report_requests() {
+    with_server(None, async |app| {
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": "abc", "max_tokens": 5, "temperature": 0}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        // The scheduler publishes at the end of the request: give it a moment.
+        let mut v = Value::Null;
+        for _ in 0..50 {
+            let (s, body) = call(&app, "GET", "/api/stats", json!(null)).await;
+            assert_eq!(s, StatusCode::OK, "{body}");
+            v = serde_json::from_str(&body).unwrap();
+            if v["stats"]["requests_done"] == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(v["stats"]["requests_done"], 1, "{v}");
+        assert_eq!(v["stats"]["generated_tokens"], 5);
+        assert_eq!(v["n_slots"], 2);
+        let r = &v["recent"][0];
+        assert_eq!(r["reason"], "length");
+        assert_eq!(r["generated"], 5);
+        assert!(r["ttft_ms"].as_f64().unwrap() >= 0.0);
+
+        let (s, text) = call(&app, "GET", "/metrics", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            text.contains("# TYPE rustico_generated_tokens_total counter"),
+            "{text}"
+        );
+        assert!(text.contains("rustico_generated_tokens_total 5"), "{text}");
+        assert!(
+            text.contains("rustico_requests_total{status=\"done\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rustico_slots{state=\"decoding\"} 0"),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn monitoring_requires_the_api_key() {
+    with_server(Some("k"), async |app| {
+        for uri in ["/metrics", "/api/stats", "/api/stats/stream"] {
+            let (s, _) = call(&app, "GET", uri, json!(null)).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    });
+}

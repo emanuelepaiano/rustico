@@ -102,6 +102,10 @@ where
         self.model.rewind(st, cp)
     }
 
+    fn device_report(&self) -> rustico_backend::DeviceReport {
+        self.model.backend().report()
+    }
+
     fn spec_supported(&self) -> bool {
         true
     }
