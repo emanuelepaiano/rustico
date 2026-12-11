@@ -1041,3 +1041,40 @@ fn mtp_needs_a_model_with_a_head() {
     });
     assert!(r.is_err());
 }
+
+#[test]
+fn logprobs_events_precede_their_tokens() {
+    let mut s = spec_sched(false);
+    let prompt: Vec<u32> = (0..6).collect();
+    let h = s
+        .client()
+        .submit(Request {
+            top_logprobs: 3,
+            ..req(prompt, 4)
+        })
+        .unwrap();
+    drain(&mut s);
+    let mut probs = 0;
+    type Lp = (u32, f32, Vec<(u32, f32)>);
+    let mut last_lp: Option<Lp> = None;
+    for ev in h.events.try_iter() {
+        match ev {
+            Event::Logprobs { id, token, top } => {
+                assert_eq!(top.len(), 3);
+                assert!(top.windows(2).all(|w| w[0].1 >= w[1].1), "best first");
+                assert!(top.iter().all(|t| t.1 <= 0.0));
+                last_lp = Some((id, token, top));
+            }
+            Event::Token(t) => {
+                let (id, lp, top) = last_lp.take().expect("logprobs before the token");
+                assert_eq!(id, t);
+                // The fake puts nearly all the mass on one token: greedy picks it.
+                assert_eq!(top[0].0, t);
+                assert!((lp - top[0].1).abs() < 1e-6);
+                probs += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(probs, 4);
+}

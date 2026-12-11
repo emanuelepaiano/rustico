@@ -53,6 +53,10 @@ pub struct GenFields {
     pub stream: bool,
     pub stream_options: Option<StreamOptions>,
     pub n: Option<usize>,
+    /// `true` (chat) or a count (completions), with `top_logprobs`: stream the probabilities of
+    /// the generated tokens (streaming only).
+    pub logprobs: Option<serde_json::Value>,
+    pub top_logprobs: Option<usize>,
     /// Scheduling priority, higher first (extension; default 0).
     pub priority: Option<i32>,
 }
@@ -104,6 +108,8 @@ pub struct GenParams {
     pub include_usage: bool,
     /// Scheduling priority (extension; higher first).
     pub priority: i32,
+    /// Most likely tokens reported per generated token (0: none).
+    pub top_logprobs: usize,
 }
 
 impl GenFields {
@@ -160,6 +166,12 @@ impl GenFields {
                 .as_ref()
                 .is_some_and(|o| o.include_usage),
             priority: self.priority.unwrap_or(0),
+            top_logprobs: match (&self.logprobs, self.top_logprobs) {
+                (Some(serde_json::Value::Bool(true)), n) => n.unwrap_or(1),
+                (Some(serde_json::Value::Number(n)), _) => n.as_u64().unwrap_or(0) as usize,
+                _ => 0,
+            }
+            .min(20),
         })
     }
 }

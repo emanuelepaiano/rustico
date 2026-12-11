@@ -153,6 +153,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/health", get(health))
+        .route("/", get(dashboard))
+        .route("/ui", get(dashboard))
         .merge(api)
         .with_state(state)
 }
@@ -192,6 +194,15 @@ async fn auth(
         }
     }
     Ok(next.run(req).await)
+}
+
+/// The dashboard and playground: one page, embedded in the binary (no build step). It is public;
+/// its API calls carry the key the user types in.
+async fn dashboard() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("ui/index.html"),
+    )
 }
 
 async fn health() -> Json<Value> {
@@ -387,6 +398,12 @@ async fn detokenize(
 #[derive(Debug)]
 enum Piece {
     Text(String),
+    /// Probabilities of the token whose text follows (streaming with `logprobs`).
+    Probs {
+        token: String,
+        logprob: f32,
+        top: Vec<(String, f32)>,
+    },
     Done {
         reason: &'static str,
         usage: Usage,
@@ -420,6 +437,7 @@ fn start(
         stop_tokens: st.eog.clone(),
         logit_bias: p.logit_bias.clone(),
         priority: p.priority,
+        top_logprobs: if p.stream { p.top_logprobs } else { 0 },
         ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
     };
     let h = st.client.submit(req).map_err(|e| match e {
@@ -452,6 +470,18 @@ fn read_events(
     for ev in h.events.iter() {
         match ev {
             Event::Started { cached: c, .. } => cached = c,
+            Event::Logprobs { id, token, top } => {
+                let text =
+                    |t: u32| String::from_utf8_lossy(&tok.token_bytes(t, false)).into_owned();
+                let piece = Piece::Probs {
+                    token: text(id),
+                    logprob: token,
+                    top: top.iter().map(|&(t, l)| (text(t), l)).collect(),
+                };
+                if tx.send(piece).is_err() {
+                    return;
+                }
+            }
             Event::Token(t) => {
                 generated += 1;
                 first.get_or_insert_with(std::time::Instant::now);
@@ -577,6 +607,23 @@ impl Kind {
         }
     }
 
+    /// The `logprobs` of a chunk about one token, in the endpoint's own format.
+    fn logprobs(self, token: &str, logprob: f32, top: &[(String, f32)]) -> Value {
+        match self {
+            Kind::Chat => json!({"content": [{
+                "token": token, "logprob": logprob, "bytes": null,
+                "top_logprobs": top.iter()
+                    .map(|(t, l)| json!({"token": t, "logprob": l, "bytes": null}))
+                    .collect::<Vec<_>>(),
+            }]}),
+            Kind::Completion => json!({
+                "tokens": [token], "token_logprobs": [logprob],
+                "top_logprobs": [top.iter().map(|(t, l)| (t.clone(), json!(l)))
+                    .collect::<serde_json::Map<_, _>>()],
+            }),
+        }
+    }
+
     fn chunk(self, id: &str, model: &str, text: Option<&str>, finish: Option<&str>) -> Value {
         let created = unix_now();
         match self {
@@ -686,6 +733,7 @@ async fn respond(
         while let Some(piece) = rx.recv().await {
             match piece {
                 Piece::Text(t) => text.push_str(&t),
+                Piece::Probs { .. } => {}
                 Piece::Done {
                     reason,
                     usage,
@@ -722,6 +770,20 @@ async fn respond(
             match piece {
                 Piece::Text(t) => {
                     if !send(kind.chunk(&id, &model, Some(&t), None)) {
+                        return;
+                    }
+                }
+                Piece::Probs {
+                    token,
+                    logprob,
+                    top,
+                } => {
+                    let mut c = kind.chunk(&id, &model, None, None);
+                    c["choices"][0]["logprobs"] = kind.logprobs(&token, logprob, &top);
+                    if kind == Kind::Chat {
+                        c["choices"][0]["delta"] = json!({});
+                    }
+                    if !send(c) {
                         return;
                     }
                 }

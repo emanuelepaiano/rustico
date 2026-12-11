@@ -38,6 +38,23 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M8: monitoraggio, dashboard e playground
+- Fatto: `Telemetry` pubblicata dallo scheduler (statistiche, carico, ultime 100 richieste, costi
+  della speculazione, `DeviceReport` del backend ogni secondo); `Backend::report` (CUDA: pool VRAM,
+  cache esperti, K/V paginato, heatmap residenza/frequenza da `CachePolicy::snapshot`);
+  endpoint `/metrics`, `/api/stats`, `/api/stats/stream`; pagina unica `crates/rustico-server/src/ui/
+  index.html` (dashboard + playground) servita da `/` e `/ui`; `Request::top_logprobs` ed
+  `Event::Logprobs` (probabilità del modello, prima del sampling) esposti in streaming come
+  `logprobs` OpenAI (chat e completions).
+- Scelta: `include_str!` invece di `rust-embed` (una sola pagina, zero dipendenze, nessun build
+  step); la pagina è pubblica, le chiamate API portano la chiave digitata nella UI.
+- Test: 5 test nuovi (server: metrics/stats, chiave, dashboard autosufficiente, logprobs;
+  motore: logprobs), workspace/clippy verdi. Verificato nel browser sul modello reale: grafici,
+  heatmap (40 layer × 256 esperti), tabella richieste, chat con tooltip delle probabilità.
+- Problemi: mancano RAM host e memoria pinned nel pannello memoria; logprobs non in modalità non
+  streaming; durante la speculazione le probabilità sono quelle del modello alla posizione.
+- Prossimo passo: M9 (router) o completare il pannello memoria.
+
 ### 2026-12-11 — M7: drafter MTP (`--spec mtp`)
 - Fatto: `Backend::hc_concat` (CPU + kernel CUDA, test di confronto), `Model::load_mtp/enable_mtp/
   mtp_advance/mtp_draft` (cache propria per sequenza, reset a rewind/restore), `Forward::

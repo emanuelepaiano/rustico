@@ -190,7 +190,7 @@ where
         for (k, h) in handles.iter().enumerate() {
             for ev in h.events.try_iter() {
                 match ev {
-                    Event::Started { .. } => {}
+                    Event::Started { .. } | Event::Logprobs { .. } => {}
                     Event::Token(t) => {
                         generated[k].push(t);
                         if !tok.is_eog(t) {

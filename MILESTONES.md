@@ -180,12 +180,12 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 **Uscita:** output identico in greedy; speedup ≥ 15% medio e ≥ 30% su codice; **decode @ 64k con MTP ≥ 40 tok/s (obiettivo O9)**.
 
 ## M8 — Dashboard web e playground
-- [ ] Endpoint `/metrics` (Prometheus) e `/api/stats/stream` (SSE)
-- [ ] Dashboard embedded (`rust-embed`): grafici live decode/prefill tok/s, TTFT, ITL
-- [ ] Pannello memoria (VRAM/RAM/pinned/KV) e heatmap esperti (residenza + frequenza)
-- [ ] Pannello cache (prefix tier hit, n-gram) e speculative (acceptance)
-- [ ] Playground: chat + completion, parametri sampling, streaming, tok/s per richiesta, top-n prob
-- [ ] Storico richieste recenti con tempi
+- [x] Endpoint `/metrics` (Prometheus), `/api/stats` (JSON) e `/api/stats/stream` (SSE, 2 Hz) — protetti dalla API key
+- [x] Dashboard embedded (`include_str!` di una pagina sola, nessuna dipendenza nuova né build Node): grafici live decode/prefill tok/s, TTFT, ITL — `GET /` e `/ui`
+- [~] Pannello memoria e heatmap esperti (residenza + frequenza): fatti pool VRAM, K/V paginato, upload esperti, heatmap layer×esperto; **mancano RAM host e memoria pinned** (il backend non le riporta ancora)
+- [x] Pannello cache (prefix tier hit, n-gram) e speculative (acceptance, costi misurati)
+- [x] Playground: chat + completion, parametri sampling, streaming, tok/s per richiesta, top-n prob (`logprobs`/`top_logprobs`, solo in streaming; tooltip per token)
+- [x] Storico richieste recenti con tempi (ultime 100: coda, TTFT, prefill/decode tok/s)
 
 **Uscita:** dashboard usabile da browser servita dal binario, nessun build step Node obbligatorio.
 

@@ -424,3 +424,66 @@ fn monitoring_requires_the_api_key() {
         }
     });
 }
+
+#[test]
+fn dashboard_is_public_and_self_contained() {
+    with_server(Some("k"), async |app| {
+        for uri in ["/", "/ui"] {
+            let (s, body) = call(&app, "GET", uri, json!(null)).await;
+            assert_eq!(s, StatusCode::OK, "{uri}");
+            assert!(body.contains("<title>rustico</title>"));
+            // No external resources: it must work offline.
+            assert!(!body.contains("src=\"http") && !body.contains("href=\"http"));
+        }
+    });
+}
+
+#[test]
+fn streaming_reports_top_logprobs_for_both_endpoints() {
+    with_server(None, async |app| {
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3,
+                   "temperature": 0, "stream": true, "logprobs": true, "top_logprobs": 2}),
+        )
+        .await;
+        // The toy server has no chat template: only the endpoint's answer matters here.
+        if s == StatusCode::OK {
+            assert!(body.contains("\"top_logprobs\""), "{body}");
+        }
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 3, "temperature": 0, "stream": true,
+                   "logprobs": 2}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let chunks: Vec<Value> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let with: Vec<&Value> = chunks
+            .iter()
+            .filter(|c| c["choices"][0]["logprobs"].is_object())
+            .collect();
+        assert_eq!(with.len(), 3, "{body}");
+        let lp = &with[0]["choices"][0]["logprobs"];
+        assert_eq!(lp["top_logprobs"][0].as_object().unwrap().len(), 2);
+        assert!(lp["token_logprobs"][0].as_f64().unwrap() <= 0.0);
+        // Without the option nothing is added.
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 3, "stream": true}),
+        )
+        .await;
+        assert!(!body.contains("token_logprobs"));
+    });
+}

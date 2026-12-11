@@ -195,6 +195,9 @@ pub struct Request {
     pub logit_bias: Vec<(u32, f32)>,
     /// Higher first: admission into a slot and the prefill chunk of each step (0: default).
     pub priority: i32,
+    /// Report the log-probability of each generated token and of this many most likely ones
+    /// ([`Event::Logprobs`]); 0: off.
+    pub top_logprobs: usize,
 }
 
 impl Request {
@@ -206,6 +209,7 @@ impl Request {
             stop_tokens: Vec::new(),
             logit_bias: Vec::new(),
             priority: 0,
+            top_logprobs: 0,
         }
     }
 }
@@ -245,6 +249,14 @@ pub enum Event {
     Started {
         slot: usize,
         cached: usize,
+    },
+    /// Sent just before the [`Event::Token`] it describes, if [`Request::top_logprobs`] > 0:
+    /// natural-log probabilities of the model (before sampling parameters) of that token and of
+    /// the most likely ones, best first.
+    Logprobs {
+        id: u32,
+        token: f32,
+        top: Vec<(u32, f32)>,
     },
     Token(u32),
     Done(Finish),
@@ -1055,6 +1067,7 @@ impl<F: Forward> Scheduler<F> {
         // Drop our own sender, so the loop ends once the last external client is gone.
         let (dummy, _) = mpsc::channel();
         self.client.tx = dummy;
+        self.publish_metrics();
         loop {
             if self.idle() {
                 if self.shutdown {
@@ -1062,7 +1075,10 @@ impl<F: Forward> Scheduler<F> {
                 }
                 match self.rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(m) => self.accept(m),
-                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.publish_metrics();
+                        continue;
+                    }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -1668,6 +1684,10 @@ impl<F: Forward> Scheduler<F> {
     fn emit(&mut self, i: usize, t: u32) -> bool {
         let slot = &mut self.slots[i];
         let a = slot.active.as_mut().expect("busy slot");
+        if a.job.req.top_logprobs > 0 {
+            let (token, top) = top_logprobs(&self.logits, t, a.job.req.top_logprobs);
+            let _ = a.job.events.send(Event::Logprobs { id: t, token, top });
+        }
         a.sampler.accept(t);
         a.generated += 1;
         a.first_token.get_or_insert_with(Instant::now);
@@ -1918,6 +1938,25 @@ impl<F: Forward> Scheduler<F> {
     }
 }
 
+/// Log-probabilities of `token` and of the `n` most likely tokens under `logits`.
+fn top_logprobs(logits: &[f32], token: u32, n: usize) -> (f32, Vec<(u32, f32)>) {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let lse = max + logits.iter().map(|&l| (l - max).exp()).sum::<f32>().ln();
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(n + 1);
+    for (i, &l) in logits.iter().enumerate() {
+        if top.len() == n && l <= top[n - 1].1 {
+            continue;
+        }
+        let at = top.partition_point(|&(_, v)| v >= l);
+        top.insert(at, (i as u32, l));
+        top.truncate(n);
+    }
+    for t in &mut top {
+        t.1 -= lse;
+    }
+    (logits[token as usize] - lse, top)
+}
+
 /// Collects a request's events until it ends: the generated tokens and how it finished.
 pub fn collect(h: &RequestHandle) -> Result<(Vec<u32>, Finish), String> {
     let mut out = Vec::new();
@@ -1925,6 +1964,7 @@ pub fn collect(h: &RequestHandle) -> Result<(Vec<u32>, Finish), String> {
         match ev {
             Event::Started { .. } => {}
             Event::Token(t) => out.push(t),
+            Event::Logprobs { .. } => {}
             Event::Done(f) => return Ok((out, f)),
             Event::Error(e) => return Err(e),
         }
