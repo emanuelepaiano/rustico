@@ -38,6 +38,16 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M14 (5/5): suggerimenti online
+- Fatto: `rustico-server/src/advice.rs` (7 regole sullo snapshot di monitoraggio, soglie minime di evidenza: 60 s e 10
+  richieste), campo `advice` in `/api/stats`, `GET /api/advice`, scheda «Suggestions» nella dashboard; 6 test unitari + 1
+  d'integrazione.
+- Provato sul modello reale: 12 richieste simultanee da ~2400 token su 1 slot → scattano `queueing` (attesa mediana 55 s),
+  `prefix-cache-off` (0% riusato) ed `expert-cache-cold` (7%). Errore trovato e corretto nel provarlo: `queueing` suggeriva
+  `--parallel 2` anche se il prompt più lungo non entrava in 2 slot; ora suggerisce anche il `--ctx` necessario.
+- Limiti: i suggerimenti sono indizi (non sanno se i prefissi sono condivisi); le soglie sono scelte ragionate, non calibrate.
+- M14 chiusa tranne il replay di una traccia reale in `tune` e la prova di `tune` con gli altri profili.
+
 ### 2026-12-11 — M14 (2–4/5): `rustico tune`
 - Fatto: `rustico-cli/src/tune.rs` — candidati dal planner, avvio di veri `rustico serve` figli (cache nuove), carico
   sintetico per profilo via HTTP (client std, nessuna dipendenza nuova) con i tempi del server, punteggio pesato per

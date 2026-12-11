@@ -253,7 +253,7 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 - [x] `rustico tune`: sonda hardware + ricerca analitica col planner (ctx, KV, budget) senza caricare il modello — candidati dal planner (profilo, KV q4_0, budget più grande, batch 1024), `--plan-only`
 - [x] Misura di 2–4 candidati con A/B alternati, rilevamento del throttling, replay di una traccia di richieste (TTFT, hit prefix cache, tok/s) — server figli con cache nuove, carico sintetico, profilo misurato due volte (rumore); provato: `docs/bench/2026-12-11-tune-coding-quick.md`
 - [x] Obiettivo per profilo (chat: TTFT; coding: tok/s a profondità + hit; agent: hit + throughput parallelo) e report in `docs/bench/` — pesi per profilo, verdetto con margine max(5%, rumore); report in `$RUSTICO_CACHE`
-- [ ] Suggerimenti online dalla dashboard (es. hit rate basso → alza la prefix cache)
+- [x] Suggerimenti online dalla dashboard (es. hit rate basso → alza la prefix cache) — `advice.rs`, scheda nella dashboard e `/api/advice`; 7 regole con soglia minima di evidenza
 
 **Uscita:** `rustico tune --profile coding` produce la riga di comando migliore misurata e un report; nessun flag dell'utente viene sovrascritto.
 

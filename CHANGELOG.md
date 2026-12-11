@@ -8,6 +8,7 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ### Aggiunto
 - `rustico serve --profile chat|coding|agent|batch` e `rustico profiles`.
+- Suggerimenti online (`/api/advice`, scheda nella dashboard) dalle richieste reali.
 - `rustico tune`: candidati dal planner, misura su un carico sintetico del profilo, verdetto con margine di rumore.
 
 ## [0.1.0] — 2026-12-11

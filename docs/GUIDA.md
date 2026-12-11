@@ -225,6 +225,24 @@ Il punteggio pesa ciò che conta per il profilo: chat (decode 50%, prefill warm 
 misura velocità e cache, non la qualità delle risposte. Ci vogliono alcuni minuti per candidato; durante la misura non usare
 la GPU per altro e fissa l'alimentazione (vedi §7.4).
 
+### Suggerimenti dal server in funzione
+
+Mentre il server lavora, la dashboard mostra una scheda **Suggestions** (e `GET /api/advice` la stessa lista in JSON)
+quando le richieste reali indicano un flag da cambiare. Ogni suggerimento riporta le prove (numeri veri) e tace finché
+non ce ne sono abbastanza: almeno un minuto di uptime e 10 richieste concluse.
+
+| Regola | Scatta quando | Suggerisce |
+|--------|---------------|------------|
+| `ram-low` | RAM disponibile < 2 GiB o < 5% | ridurre `--prefix-cache-ram`, chiudere altri programmi (rischio swap) |
+| `rejected` | richieste rifiutate con 429 | `--max-queue`, `--parallel` |
+| `queueing` | attesa mediana per uno slot > 2 s | `--parallel N+1` (e `--ctx` se il prompt più lungo non ci sta in N+1 slot) |
+| `context-pressure` | richieste finite per contesto, o ≥ 20% a meno del 10% dal limite | `--ctx` più grande o meno `--parallel` |
+| `prefix-cache-off` | cache spenta, prompt mediano ≥ 1000 token e < 30% riusato | `--prefix-cache-ram`, `--kv-disk-cache` |
+| `prefix-cache-full` | cache RAM al 90%+ con molte espulsioni | più `--prefix-cache-ram` o il tier su disco |
+| `expert-cache-cold` | < 60% dei byte degli esperti dalla cache VRAM (dopo ≥ 2 GiB di traffico) | `--expert-stats`, `--ctx` minore, KV `q4_0`, `rustico tune` |
+
+Sono **indizi, non misure**: non sanno se le tue richieste condividono davvero un prefisso. Per decidere con i numeri usa `rustico tune`.
+
 ## 5. Router verso altri motori
 
 Per mandare altri modelli a llama.cpp, vLLM, Ollama o a un'API OpenAI-compatibile in HTTP:

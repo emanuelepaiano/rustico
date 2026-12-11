@@ -199,6 +199,7 @@ Resta come opzione corretta ma spenta di default.</div>
 <ul>
 <li><b>Prometheus</b> (<code>/metrics</code>): richieste, token di prompt/generati/da cache, secondi di prefill/decode, slot, speculativo, prefix cache, n-gram, memoria host, gauge del dispositivo (pool, cache esperti, KV, pinned) e, col router, <code>rustico_router_*</code> per upstream.</li>
 <li><b>JSON</b> (<code>/api/stats</code>) e <b>SSE</b> (<code>/api/stats/stream</code>): snapshot completo, usato dalla dashboard.</li>
+<li><b>Suggerimenti</b> (<code>/api/advice</code>, campo <code>advice</code> dello snapshot): regole su richieste, cache e memoria (<code>advice.rs</code>), con prove e soglie minime di evidenza.</li>
 <li><b>Dashboard</b>: grafici nel tempo, mappa degli esperti in cache (40 layer × 256), pannello memoria (VRAM, RAM host, pinned), tabella richieste recenti, tabella upstream, playground con probabilità dei token.</li>
 </ul>
 

@@ -554,3 +554,21 @@ fn a_router_in_front_of_the_local_model_keeps_serving_it() {
         );
     });
 }
+
+#[test]
+fn advice_endpoint_and_snapshot_agree_and_start_empty() {
+    with_server(None, async |app| {
+        let (s, body) = call(&app, "GET", "/api/advice", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v.is_array());
+        // A young server with no traffic has nothing to suggest, except what needs no history.
+        assert!(
+            v.as_array().unwrap().iter().all(|a| a["id"] == "ram-low"),
+            "{v}"
+        );
+        let (_, body) = call(&app, "GET", "/api/stats", json!(null)).await;
+        let st: Value = serde_json::from_str(&body).unwrap();
+        assert!(st["advice"].is_array());
+    });
+}

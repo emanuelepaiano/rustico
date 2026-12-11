@@ -9,6 +9,7 @@
 //! [`Piece`]s to the async handler. A client that goes away drops the chain and the request is
 //! cancelled in the scheduler.
 
+mod advice;
 pub mod api;
 mod monitor;
 pub mod router;
@@ -158,6 +159,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/cache/stats", get(cache_stats))
         .route("/metrics", get(monitor::metrics))
         .route("/api/stats", get(monitor::stats))
+        .route("/api/advice", get(monitor::advice))
         .route("/api/stats/stream", get(monitor::stream))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     let api = if state.router.is_some() {

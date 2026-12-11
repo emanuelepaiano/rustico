@@ -99,6 +99,16 @@ pub(crate) fn host_memory() -> Option<HostMemory> {
 
 /// The snapshot shown by the dashboard.
 pub(crate) fn snapshot(st: &AppState) -> Value {
+    let mut v = raw_snapshot(st);
+    let advice: Vec<Value> = crate::advice::advise(&v)
+        .iter()
+        .map(|a| a.to_json())
+        .collect();
+    v["advice"] = Value::Array(advice);
+    v
+}
+
+fn raw_snapshot(st: &AppState) -> Value {
     let t: Telemetry = st.client.telemetry();
     let s = &t.stats;
     let spec = t.spec.map(|(c, k)| {
@@ -149,6 +159,11 @@ pub(crate) fn snapshot(st: &AppState) -> Value {
         })),
         "recent": t.recent.iter().rev().map(record_json).collect::<Vec<_>>(),
     })
+}
+
+/// Only the suggestions (see [`crate::advice`]).
+pub(crate) async fn advice(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(snapshot(&st)["advice"].take())
 }
 
 pub(crate) async fn stats(State(st): State<Arc<AppState>>) -> Json<Value> {
