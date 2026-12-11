@@ -28,5 +28,6 @@ rustico-moe = { path = "../rustico-moe" }
 rustico-server = { path = "../rustico-server" }
 rustico-spec = { path = "../rustico-spec" }
 rustico-tokenizer = { path = "../rustico-tokenizer" }
+rustico-vision = { path = "../rustico-vision" }
 rustico-cuda = { path = "../rustico-cuda", optional = true }
 serde_json = "1.0.157"

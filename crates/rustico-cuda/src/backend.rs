@@ -206,6 +206,8 @@ pub struct AttentionState {
     pooled: DeviceBuf,
     cap: usize,
     len: usize,
+    /// Explicit RoPE positions for the next attention call (see `set_rope_positions`).
+    rope_ext: Option<Vec<i32>>,
 }
 
 pub struct EngramState {
@@ -1606,7 +1608,13 @@ impl Backend for CudaBackend {
             kvc: None,
             cap: 0,
             len: 0,
+            rope_ext: None,
         })
+    }
+
+    fn set_rope_positions(&self, st: &mut AttentionState, pos: Option<Vec<i32>>) -> Result<()> {
+        st.rope_ext = pos;
+        Ok(())
     }
 
     fn new_engram_state(&self, p: &EngramParams) -> Result<EngramState> {
@@ -2152,7 +2160,16 @@ impl Backend for CudaBackend {
         let (ihd, nih, kp) = (d.idx_head_dim, d.idx_n_head, d.kpool);
         let pos0 = st.len;
         self.grow_attention(d, st, pos0 + n)?;
-        let pos = self.positions(pos0, n)?;
+        let pos = match st.rope_ext.take() {
+            Some(p) if p.len() == 4 * n => self.upload_new(&p)?,
+            Some(p) => {
+                return Err(invalid(format!(
+                    "sparse_attention: {} rope position values for {n} tokens",
+                    p.len()
+                )));
+            }
+            None => self.positions(pos0, n)?,
+        };
 
         // Query (normed, rotated) and output gate.
         let mut qg = self.scratch(n * 2 * d.q_dim())?;

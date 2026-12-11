@@ -153,6 +153,16 @@ pub trait Backend {
     fn new_attention_state(&self, d: &QsaDims) -> Result<Self::AttentionState, Self::Error>;
     fn new_engram_state(&self, p: &EngramParams) -> Result<Self::EngramState, Self::Error>;
 
+    /// RoPE positions `(t, h, w, e)` per token (`4 · n` values) for the **next**
+    /// [`Self::sparse_attention`] call on `st`, which consumes them; `None` leaves the default
+    /// (text: the position is the row of the cache). Needed for image tokens, whose positions
+    /// are not their rows (M15).
+    fn set_rope_positions(
+        &self,
+        st: &mut Self::AttentionState,
+        pos: Option<Vec<i32>>,
+    ) -> Result<(), Self::Error>;
+
     // ---- ops ----------------------------------------------------------------------------------
 
     /// Rows `tokens` of the embedding `w` into `out` (`n × w.cols`).

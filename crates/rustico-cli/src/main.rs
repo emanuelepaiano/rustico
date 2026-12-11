@@ -1,5 +1,6 @@
 mod bench;
 mod bench_experts;
+mod describe;
 mod gpu;
 mod inspect;
 mod load;
@@ -75,6 +76,8 @@ enum Cmd {
     },
     /// Generate text from one or more prompts (GPU with the hybrid MoE; --cpu: reference).
     Run(run::Args),
+    /// Describe an image with the vision tower and the model (M15, experimental).
+    Describe(describe::Args),
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
     /// and /health, /props, /tokenize, /detokenize.
     Serve(Box<serve::Args>),
@@ -192,6 +195,7 @@ fn main() -> Result<()> {
             reasoning_effort,
         ),
         Cmd::Run(a) => run::run(&a),
+        Cmd::Describe(a) => describe::run(&a),
         Cmd::Serve(a) => serve::run(
             *a,
             matches.subcommand_matches("serve").expect("serve matches"),

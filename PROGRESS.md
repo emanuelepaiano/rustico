@@ -38,6 +38,16 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M15 voce 4: l'immagine arriva al modello
+- `rustico-model`: `Media{start, gh, gw, embeds}` in `State` (`push_media`), `rope_positions` (t,h,w per i token immagine; il testo dopo riparte da `p + max(gh,gw)`),
+  iniezione degli embedding dopo `embed` in `forward` e `forward_multi`. 4 test sulle posizioni, anche a pezzi (chunk di prefill uguale al tutto).
+- `Backend::set_rope_positions` (nuovo metodo richiesto): CUDA tiene le posizioni nell'`AttentionState` e le consuma al prossimo `sparse_attention`; il backend CPU di riferimento le rifiuta.
+- `rustico describe --model … --mmproj … --image f.png -p "…"`: encoder CPU (14 s per 192 token) + modello su GPU, greedy. Provato su un'immagine 512×384 con
+  quadrato giallo, cerchio rosso e testo «RUSTICO» su blu (UD-Q4_K_M): descrizione corretta di forme, colori, posizione e testo; prefill 220 token in 6.7 s, decode 24.8 tok/s.
+- Limiti noti: una sola immagine per prompt nel CLI; i checkpoint su disco non salvano le immagini (il server dovrà escludere cache disco/prefix per le richieste con immagini,
+  o includere l'hash dell'immagine nelle chiavi); MTP dopo un'immagine usa posizioni di testo (bozze peggiori, mai output sbagliati). Non confrontato con `llama-mtmd-cli`
+  su logit (solo valutazione qualitativa).
+
 ### 2026-12-11 — M15 voce 2: encoder CPU f32
 - `rustico-vision/src/encoder.rs`: patch embedding (due conv sommate), riordino a blocchi 2×2, position embedding 48×48 interpolato (bilineare, angoli allineati),
   27 blocchi (LayerNorm, QKV, RoPE visione: metà dei 36 angoli dalla y, metà dalla x, base 10000; attenzione piena; FFN GELU tanh), post-LN, merge 4 token, mm.0 GELU mm.2.

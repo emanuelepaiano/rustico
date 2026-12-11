@@ -689,6 +689,7 @@ dependencies = [
  "rustico-server",
  "rustico-spec",
  "rustico-tokenizer",
+ "rustico-vision",
  "serde_json",
 ]
 

@@ -13,6 +13,7 @@ use rustico_backend::blocks::{EngramParams, MtpViews, QsaDims};
 use rustico_backend::{AttentionMark, Backend, EngramMark, ViewError};
 use rustico_gguf::GgufModel;
 
+use super::media::{self, Media};
 use super::{Dims, MixerViews, ModelViews, load_mtp};
 use crate::ModelConfig;
 
@@ -115,6 +116,35 @@ pub struct State<B: Backend> {
     spec: Option<Spec<B>>,
     /// The MTP block's state, with [`Model::load_mtp`].
     mtp: Option<MtpState<B>>,
+    /// Images of the sequence, by row (see [`Media`]).
+    media: Vec<Media>,
+}
+
+impl<B: Backend> State<B> {
+    /// Registers an image whose placeholder tokens are the rows `media.start ..` of the sequence;
+    /// it must come after the rows run so far and after the previous image.
+    pub fn push_media(&mut self, media: Media) -> Result<(), String> {
+        if media.gh == 0 || media.gw == 0 {
+            return Err("image without tokens".into());
+        }
+        if media.start < self.pos || self.media.last().is_some_and(|m| media.start < m.end()) {
+            return Err(format!(
+                "image at row {} overlaps rows already run ({}) or the previous image",
+                media.start, self.pos
+            ));
+        }
+        self.media.push(media);
+        Ok(())
+    }
+
+    /// Forgets the images (a new sequence in the same state).
+    pub fn clear_media(&mut self) {
+        self.media.clear();
+    }
+
+    pub fn has_media(&self) -> bool {
+        !self.media.is_empty()
+    }
 }
 
 /// What [`Model::spec_begin`] keeps to go back: copies of the DeltaNet states made in the
@@ -406,6 +436,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             pos: 0,
             spec: None,
             mtp,
+            media: Vec::new(),
         })
     }
 
@@ -867,6 +898,55 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
+    /// Overwrites the embeddings of the image tokens among rows `a .. a + n` of `st`, which sit at
+    /// row `row0` of `x`.
+    fn inject_media(
+        &self,
+        st: &State<B>,
+        a: usize,
+        n: usize,
+        x: &mut B::Buffer,
+        row0: usize,
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, e, be) = (&self.backend, self.dims.n_embd, GraphError::Backend);
+        for (m, at, from, rows) in media::overlaps(&st.media, a, n) {
+            if m.embeds.len() != m.n() * e {
+                return Err(GraphError::Usage(format!(
+                    "image of {} tokens has {} embedding values, need {}",
+                    m.n(),
+                    m.embeds.len(),
+                    m.n() * e
+                )));
+            }
+            let mut tmp = b.alloc(rows * e).map_err(be)?;
+            b.upload(&m.embeds[from * e..(from + rows) * e], &mut tmp)
+                .map_err(be)?;
+            b.copy_rows(&tmp, 0, x, row0 + at, rows, e).map_err(be)?;
+        }
+        Ok(())
+    }
+
+    /// Hands the RoPE positions of rows `a .. a + n` of `st` to its attention layers, when images
+    /// make them differ from the rows.
+    fn set_positions(
+        &self,
+        st: &mut State<B>,
+        a: usize,
+        n: usize,
+    ) -> Result<(), GraphError<B::Error>> {
+        let Some(p) = media::rope_positions(&st.media, a, n) else {
+            return Ok(());
+        };
+        for ls in &mut st.layers {
+            if let LayerState::Sparse(s) = ls {
+                self.backend
+                    .set_rope_positions(s, Some(p.clone()))
+                    .map_err(GraphError::Backend)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs several sequences in one pass: `seqs[i]` is a state and its next tokens (at most the
     /// workspace's `max_batch` in all). The rows of every sequence go through the shared ops
     /// (embeddings, hyper-connections, MoE with its expert weights read once, output head)
@@ -945,6 +1025,13 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             }
         }
         b.embed(&self.tok_embd, &tokens, x).map_err(be)?;
+        for ((st, toks), &o) in seqs.iter_mut().zip(&offs) {
+            if st.has_media() {
+                let a = st.pos;
+                self.inject_media(st, a, toks.len(), x, o)?;
+                self.set_positions(st, a, toks.len())?;
+            }
+        }
         b.hc_init(hc, x, res, n).map_err(be)?;
         for (il, l) in self.layers.iter().enumerate() {
             if let Some((el, p, w)) = &self.engram
@@ -1050,6 +1137,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             b.engram_prefetch(p, w, tokens, es).map_err(be)?;
         }
         b.embed(&self.tok_embd, tokens, &mut ws.x).map_err(be)?;
+        if st.has_media() {
+            let a = st.pos;
+            self.inject_media(st, a, n, &mut ws.x, 0)?;
+            self.set_positions(st, a, n)?;
+        }
         b.hc_init(hc, &ws.x, &mut ws.res, n).map_err(be)?;
         for (il, (l, ls)) in self.layers.iter().zip(&mut st.layers).enumerate() {
             if let (Some((el, p, w)), Some(es)) = (&self.engram, &mut st.engram)
