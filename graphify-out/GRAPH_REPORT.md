@@ -1,17 +1,17 @@
 # Graph Report - rustico  (2026-12-11)
 
 ## Corpus Check
-- 206 files · ~338,745 words
+- 209 files · ~346,374 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 24 file(s) not represented in the graph (top: .bin 17, (none) 3, .toml 2)
 
 ## Summary
-- 3316 nodes · 7887 edges · 159 communities (131 shown, 28 thin omitted)
-- Extraction: 96% EXTRACTED · 4% INFERRED · 0% AMBIGUOUS · INFERRED: 314 edges (avg confidence: 0.84)
+- 3380 nodes · 7981 edges · 158 communities (131 shown, 27 thin omitted)
+- Extraction: 96% EXTRACTED · 4% INFERRED · 0% AMBIGUOUS · INFERRED: 319 edges (avg confidence: 0.84)
 - Token cost: 614,234 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `5d36193c`
+- Built from commit: `dc19d835`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -37,11 +37,11 @@
 - CPU Backend
 - mmq.cu
 - CPU Golden Block Tests
-- GPU Backend Op Tests
+- backend_ops.rs
 - Sampler
 - GGUF File & Header
 - plan.rs
-- Chat Template
+- kernels/tests.rs
 - GGUF Tests & Splits
 - avx2.rs
 - Scheduler Core
@@ -53,18 +53,18 @@
 - kernels/experts.rs
 - disk.rs
 - Reference DeltaNet
-- paged.rs
-- path
+- Fake
+- CachePolicy
 - respond
 - GGUF Errors & Parsing
 - Golden Harness & Template
 - Scheduler Tests
 - Device
 - ModelConfig
-- Result
+- instant
 - expert_trace.cpp
 - GgufModel
-- AttentionState
+- GraphError
 - GGUF Writer
 - Architecture & ADRs
 - rustico-tokenizer/src/lib.rs
@@ -74,16 +74,16 @@
 - HcDims
 - HostBuffer
 - Plan Results
-- chat.rs
+- q8_at
 - Cmd
-- rustico-cuda/src/lib.rs
+- src/kernels.rs
 - Activation Dump Tool
-- reference/model.rs
+- .bad
 - common.cuh
 - paged.rs
-- CudaError
+- ops.rs
 - gpu.rs
-- .enable_speculative
+- Router
 - Forward
 - Template Reference Tools
 - bench_experts.rs
@@ -93,7 +93,7 @@
 - MemPool
 - CUDA Backend Bench Doc
 - Progress Reference Blocks
-- .run_batch
+- Guida pratica a rustico
 - Reference Run Bench
 - QsaDims
 - Progress KV in RAM
@@ -104,19 +104,19 @@
 - Hybrid MoE Bench Doc
 - Progress Hybrid MoE
 - Prefill GPU Threshold
-- src/engram.rs
+- expert-sim/src/main.rs
 - 2026-12-10 — KV quantizzata, attenzione sparsa su GPU, 64k in 6 GB, `rustico bench`
-- Quant Quality Bench
+- AppState
 - Dequant C Reference
 - Progress Backend & Arena
 - Expert Trace Tool
 - Sampler Reference Tool
 - Progress Goals & Quant
 - quant_kernels.rs
-- CPU Experts Bench Doc
-- Expert Access Doc
+- golden.rs
+- rustico-cli/src/main.rs
 - rustico
-- serve.rs
+- golden_backend.rs
 - ids
 - Activation Dump Scripts
 - CUDA Basic Kernels Doc
@@ -133,10 +133,10 @@
 - ngram.rs
 - RouterConfig
 - quant.cu
-- HostBytes
+- rustico-cpu/src/hwbench.rs
 - vulkan-spike/src/main.rs
 - rustico
-- golden_dequant.rs
+- .new
 - stop.rs
 - ADR-004 — Secondo backend: Vulkan prima, ROCm dopo
 - PinnedBuf<T>
@@ -146,21 +146,21 @@
 - 2026-12-10 — Scheduler e server: decode con più sequenze
 - read_events
 - Fake
-- 2026-12-10 — Contesti lunghi: needle-in-a-haystack, stress 64k, bench 4k–64k
+- ADR-005 — Stack Intel (piano futuro)
 - Entry<P, C>
 - 2026-12-10 — Sincronizzazioni del decode: router, upload piccoli, lanci
-- FinishReason
+- Workspace
 - 2026-12-10 — Kernel CPU AVX-512 (VNNI) e IQ1_M vettoriale
 - 2026-12-10 — Batch multi-sequenza, priorità e limite della coda (scheduler M5 b, c)
-- .reusable
+- 7. Setup e tuning su hardware diverso
 - 2026-12-10 — KV q4_0 e KV paginata
 - Mode
-- super
+- LayerState
 - QsaDims
-- src/experts.rs
+- rustico-cuda/src/backend.rs
 - Speculative decoding con drafter n-gram (M7, prima parte)
 - LocalKind
-- golden_sampler.rs
+- .partition_special
 - Prefix cache L1 (RAM) — `scripts/prefix_cache_check.py`
 - vulkan-spike
 - golden_logits.rs
@@ -168,7 +168,6 @@
 - .from_gguf
 - Tokenizer
 - TokenType
-- ngram_build.rs
 - [0.1.0] — 2026-12-11
 
 ## God Nodes (most connected - your core abstractions)
@@ -180,7 +179,7 @@
 6. `Stream` - 65 edges
 7. `QsaDims` - 54 edges
 8. `GgufModel` - 52 edges
-9. `Backend` - 52 edges
+9. `Backend` - 51 edges
 10. `Device` - 46 edges
 
 ## Surprising Connections (you probably didn't know these)
@@ -199,23 +198,23 @@
 - 1-file cycle: `crates/rustico-cli/src/gpu.rs -> crates/rustico-cli/src/gpu.rs`
 - 1-file cycle: `crates/rustico-cpu/src/reference/mod.rs -> crates/rustico-cpu/src/reference/mod.rs`
 - 1-file cycle: `crates/rustico-cli/src/bench.rs -> crates/rustico-cli/src/bench.rs`
-- 2-file cycle: `crates/rustico-cuda/src/backend.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/backend.rs`
-- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/pool.rs -> crates/rustico-cuda/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-model/src/qwen4exp/graph.rs -> crates/rustico-model/src/qwen4exp/mod.rs -> crates/rustico-model/src/qwen4exp/graph.rs`
 - 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/paged.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/pool.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/backend.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/backend.rs`
 - 2-file cycle: `crates/rustico-engine/src/lib.rs -> crates/rustico-engine/src/stop.rs -> crates/rustico-engine/src/lib.rs`
 - 2-file cycle: `crates/rustico-engine/src/lib.rs -> crates/rustico-engine/src/sampler.rs -> crates/rustico-engine/src/lib.rs`
-- 2-file cycle: `crates/rustico-model/src/qwen4exp/graph.rs -> crates/rustico-model/src/qwen4exp/mod.rs -> crates/rustico-model/src/qwen4exp/graph.rs`
 - 2-file cycle: `crates/rustico-server/src/api.rs -> crates/rustico-server/src/lib.rs -> crates/rustico-server/src/api.rs`
-- 2-file cycle: `crates/rustico-cuda/src/device.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/device.rs`
 - 2-file cycle: `crates/rustico-cuda/src/experts.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/experts.rs`
 - 2-file cycle: `crates/rustico-gguf/src/lib.rs -> crates/rustico-gguf/src/split.rs -> crates/rustico-gguf/src/lib.rs`
-- 2-file cycle: `crates/rustico-backend/src/lib.rs -> crates/rustico-backend/src/tensor.rs -> crates/rustico-backend/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/kernels.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/kernels.rs`
+- 2-file cycle: `crates/rustico-cuda/src/device.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/device.rs`
 - 2-file cycle: `crates/rustico-moe/src/lib.rs -> crates/rustico-moe/src/threshold.rs -> crates/rustico-moe/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/kernels.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/kernels.rs`
+- 2-file cycle: `crates/rustico-backend/src/lib.rs -> crates/rustico-backend/src/tensor.rs -> crates/rustico-backend/src/lib.rs`
 - 3-file cycle: `crates/rustico-backend/src/backend.rs -> crates/rustico-backend/src/tensor.rs -> crates/rustico-backend/src/lib.rs -> crates/rustico-backend/src/backend.rs`
-- 3-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/pool.rs -> crates/rustico-cuda/src/lib.rs`
-- 3-file cycle: `crates/rustico-cuda/src/device.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/device.rs`
+- 3-file cycle: `crates/rustico-cuda/src/backend.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/backend.rs`
+- 3-file cycle: `crates/rustico-cuda/src/experts.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/experts.rs`
 
 ## Hyperedges (group relationships)
 - **APP.md section 3 vs real GGUF discoveries** — docs_model_qwen4_35b_a3b_app_md_section3, docs_model_qwen4_35b_a3b_engram_ple, docs_model_qwen4_35b_a3b_mtp_nextn_layer, docs_model_qwen4_35b_a3b_attention_layer_layout, docs_model_qwen4_35b_a3b_deltanet, docs_model_qwen4_35b_a3b_hyper_connections, docs_model_qwen4_35b_a3b_indexer, docs_model_qwen4_35b_a3b_rope_sections [EXTRACTED 1.00]
@@ -234,19 +233,19 @@
 - **Per-layer block components of qwen4exp (mixer + hyper-connections + MoE FFN)** — docs_model_qwen4_35b_a3b_tensors_deltanet_tensors, docs_model_qwen4_35b_a3b_tensors_full_attention_tensors, docs_model_qwen4_35b_a3b_tensors_indexer_tensors, docs_model_qwen4_35b_a3b_tensors_hyper_connection_tensors, docs_model_qwen4_35b_a3b_tensors_router_tensor, docs_model_qwen4_35b_a3b_tensors_routed_expert_tensors, docs_model_qwen4_35b_a3b_tensors_shared_expert_tensors [INFERRED 0.85]
 - **Tokenizer golden fixtures vs llama.cpp** — tests_golden_tokenizer_expected_expected_token_ids, tests_golden_tokenizer_attrs_token_attributes, tests_golden_tokenizer_expected_special_token_parsing [INFERRED 0.95]
 
-## Communities (159 total, 28 thin omitted)
+## Communities (158 total, 27 thin omitted)
 
 ### Community 0 - "CudaBackend"
-Cohesion: 0.05
-Nodes (31): attend_names(), ATTEND_SMEM, ATTEND_SPLIT, ATTEND_SPLIT_CHUNK, ATTEND_SPLIT_MAX_GROUP, ATTEND_SPLIT_MAX_HD, AttentionWeights, CudaBackend (+23 more)
+Cohesion: 0.06
+Nodes (21): attend_names(), AttentionState, AttentionWeights, CudaBackend, DeltaNetState, DeltaNetWeights, EngramState, EngramWeights (+13 more)
 
 ### Community 1 - "State"
-Cohesion: 0.05
-Nodes (18): ModelRunner, ModelRunner<'_, 'm, B>, Checkpoint, checkpoint_bytes_round_trip(), GraphError, Backend, Usage, View (+10 more)
+Cohesion: 0.11
+Nodes (3): ModelRunner<'_, 'm, B>, Checkpoint, State
 
 ### Community 2 - "rustico-quant/src/lib.rs"
-Cohesion: 0.08
-Nodes (46): bf16_to_f32(), block_iq1_m(), block_iq1_s(), block_iq2_s(), block_iq2_xs(), block_iq2_xxs(), block_iq3_s(), block_iq3_xxs() (+38 more)
+Cohesion: 0.06
+Nodes (53): bf16_to_f32(), block_iq1_m(), block_iq1_s(), block_iq2_s(), block_iq2_xs(), block_iq2_xxs(), block_iq3_s(), block_iq3_xxs() (+45 more)
 
 ### Community 3 - "basic_kernels.rs"
 Cohesion: 0.07
@@ -261,8 +260,8 @@ Cohesion: 0.19
 Nodes (22): dp4a(), f2h(), __forceinline__(), get_int_b2(), get_int_b4(), get_int_from_table_16(), h2f(), half_at() (+14 more)
 
 ### Community 6 - "router.rs"
-Cohesion: 0.08
-Nodes (10): Candidate, error(), Health, Router, secs(), splitmix(), Target, Local (+2 more)
+Cohesion: 0.09
+Nodes (13): AliasCfg, Candidate, error(), Health, splitmix(), Target, Local, Remote (+5 more)
 
 ### Community 7 - "Backend Trait"
 Cohesion: 0.08
@@ -273,8 +272,8 @@ Cohesion: 0.05
 Nodes (37): GgmlType, BF16, F16, F32, F64, F8_E4M3, I16, I32 (+29 more)
 
 ### Community 9 - "CUDA Quantized Matmul"
-Cohesion: 0.08
-Nodes (49): Rope, Stream, Kernels, add_assign_f32(), axpy_f32(), fill_f32(), get_rows(), grid_rows() (+41 more)
+Cohesion: 0.07
+Nodes (44): Stream, Kernels, add_assign_f32(), axpy_f32(), fill_f32(), swiglu_f32(), Blas, dequant() (+36 more)
 
 ### Community 10 - "router_tests.rs"
 Cohesion: 0.22
@@ -285,8 +284,8 @@ Cohesion: 0.12
 Nodes (21): att_stage(), bsum(), dn_l2_norm(), dn_norm_gated(), engram_gate(), fa_pack(), kv_at(), kv_f2h() (+13 more)
 
 ### Community 12 - "threads.rs"
-Cohesion: 0.14
-Nodes (10): CpuExperts, Job, part(), parts_cover_the_range(), physical_cores(), pin_to(), runs_every_thread_once_per_job(), Shared (+2 more)
+Cohesion: 0.17
+Nodes (9): Job, part(), parts_cover_the_range(), physical_cores(), pin_to(), runs_every_thread_once_per_job(), Shared, ThreadPool (+1 more)
 
 ### Community 13 - "rustico-server/src/tests.rs"
 Cohesion: 0.14
@@ -301,16 +300,16 @@ Cohesion: 0.11
 Nodes (38): APP.md section 3 model spec, Layer layout from attention.recurrent_layers / compress_ratios metadata, docs/bench/hw.md RAM bandwidth measurement, Decision D-004 (Engram on NVMe), Gated DeltaNet linear attention (16 groups, 32 V heads, state 128), Engram = PLE per-layer embedding (n-gram hash table, injected at layer 1), Routed expert bytes per decode token (~378 MB; ~50 tok/s CPU ceiling), Qwen4-35B-A3B GGUF dump (target model) (+30 more)
 
 ### Community 16 - "Engine Scheduler & Run"
-Cohesion: 0.07
-Nodes (36): Active, CacheMetrics, Client, collect(), Event, Error, Logprobs, Started (+28 more)
+Cohesion: 0.06
+Nodes (40): Active, CacheMetrics, Client, collect(), Event, Error, Logprobs, Started (+32 more)
 
 ### Community 17 - "EngramParams"
-Cohesion: 0.17
-Nodes (11): EngramParams, hash_rows(), conv_step(), dilated_conv_reads_every_ngram_size_steps(), EngramState, EngramWeights<'a>, forward_token(), gates() (+3 more)
+Cohesion: 0.14
+Nodes (13): EngramParams, hash_rows(), WEIGHT_SUM_MIN, conv_step(), dilated_conv_reads_every_ngram_size_steps(), EngramWeights, EngramWeights<'a>, forward_token() (+5 more)
 
 ### Community 18 - "CPU Backend"
-Cohesion: 0.08
-Nodes (12): batched_ops_equal_reference(), CpuBackend, fits(), shape(), DeltaNetState, WeightError, Quant, Shape (+4 more)
+Cohesion: 0.09
+Nodes (12): batched_ops_equal_reference(), CpuBackend, fits(), shape(), DeltaNetState, EngramState, WeightError, Quant (+4 more)
 
 ### Community 19 - "mmq.cu"
 Cohesion: 0.16
@@ -318,39 +317,39 @@ Nodes (25): __forceinline__(), grid4(), grid8(), h2f(), half_at(), ld16(), ld32(
 
 ### Community 20 - "CPU Golden Block Tests"
 Cohesion: 0.23
-Nodes (29): route(), silu(), swiglu_ffn(), forward(), Act, act_dir(), bf16_roundtrip(), compare() (+21 more)
+Nodes (28): route(), sigmoid(), forward(), Act, act_dir(), bf16_roundtrip(), compare(), deltanet_matches_llama_cpp() (+20 more)
 
-### Community 21 - "GPU Backend Op Tests"
-Cohesion: 0.13
-Nodes (31): attend(), bench_sparse_attention_decode(), bench_sparse_attention_with(), block_selection_matches_host(), both(), bytes(), close(), close_tol() (+23 more)
+### Community 21 - "backend_ops.rs"
+Cohesion: 0.05
+Nodes (62): ALL, cache_dir(), Change, chat_has_no_disk_tier_and_agents_run_two_sequences(), coding_wants_long_contexts_and_big_persistent_prefix_caches(), every_profile_fits_the_reference_contexts(), flags(), flags_typed_by_the_user_are_never_overridden() (+54 more)
 
 ### Community 22 - "Sampler"
-Cohesion: 0.13
-Nodes (12): bias_and_penalties_follow_llama_cpp(), by_logit(), Cand, clock_seed(), draw_follows_distribution_and_seed(), filters_keep_expected_sets(), greedy_takes_first_maximum(), Mt19937 (+4 more)
+Cohesion: 0.11
+Nodes (15): bias_and_penalties_follow_llama_cpp(), by_logit(), Cand, clock_seed(), draw_follows_distribution_and_seed(), filters_keep_expected_sets(), greedy_takes_first_maximum(), Mt19937 (+7 more)
 
 ### Community 23 - "GGUF File & Header"
-Cohesion: 0.09
-Nodes (6): GgufFile, GgufHeader, MAX_ARRAY_DEPTH, MAX_DIMS, Reader, TensorInfo
+Cohesion: 0.11
+Nodes (3): GgufFile, GgufHeader, TensorInfo
 
 ### Community 24 - "plan.rs"
 Cohesion: 0.12
 Nodes (24): ARENA_ALIGN, ARENA_CHUNK, ARENA_OWN_MIN, BUDGET, budget_errors_and_cap(), buffers(), dims(), GEMM_TILE (+16 more)
 
-### Community 25 - "Chat Template"
-Cohesion: 0.17
-Nodes (8): ChatTemplateError, Parse, Raised, Render, Error, raise_exception_is_reported(), Raised, renders_with_python_methods_and_tojson()
+### Community 25 - "kernels/tests.rs"
+Cohesion: 0.15
+Nodes (31): available(), dot_fn(), available(), dot_fn(), dot_fn(), DotFn, implementation(), matvec_rows() (+23 more)
 
 ### Community 26 - "GGUF Tests & Splits"
 Cohesion: 0.13
 Nodes (23): KEY_SPLIT_COUNT, KEY_SPLIT_NO, KEY_SPLIT_TENSORS, parse_split_path(), split_err(), split_path(), split_u64(), bad_alignment_rejected() (+15 more)
 
 ### Community 27 - "avx2.rs"
-Cohesion: 0.06
-Nodes (84): apply_signs(), available(), dot_fn(), gather64(), hsum(), iq1_m_avx2(), iq2_s_avx2(), iq2_xs_avx2() (+76 more)
+Cohesion: 0.13
+Nodes (33): entry!, apply_signs(), detected(), dot_scaled(), iq1_m_512(), iq2_s_512(), iq2_xs_512(), iq2_xxs_512() (+25 more)
 
 ### Community 28 - "Scheduler Core"
-Cohesion: 0.15
-Nodes (5): Done, Token, Load, Scheduler<F>, top_logprobs()
+Cohesion: 0.10
+Nodes (7): ConfigError, Done, Scheduler<F>, top_logprobs(), Work, Decode, Prefill
 
 ### Community 29 - "dn_delta"
 Cohesion: 0.12
@@ -366,35 +365,35 @@ Nodes (25): Decode time estimate model (t_token = G + ctx + sync + (1-hit)W/BW),
 
 ### Community 32 - "Inspect & KV Offload CLI"
 Cohesion: 0.12
-Nodes (18): cache_type(), clip(), collapse(), collapse_and_ranges(), config(), fmt_dims(), GIB, md_cell() (+10 more)
+Nodes (17): cache_type(), clip(), collapse(), collapse_and_ranges(), fmt_dims(), GIB, md_cell(), MIB (+9 more)
 
 ### Community 33 - "Perplexity"
-Cohesion: 0.06
-Nodes (25): Args, BATCH, chunk_nll(), run(), CHUNKS, CTX, LLAMA_CPU, LLAMA_CUDA (+17 more)
+Cohesion: 0.13
+Nodes (17): Args, BATCH, chunk_nll(), run(), CHUNKS, CTX, LLAMA_CPU, LLAMA_CUDA (+9 more)
 
 ### Community 34 - "kernels/experts.rs"
-Cohesion: 0.15
-Nodes (14): calibrate(), prefill_threshold(), calibrate_threads(), ExpertError, Shape, Unsupported, ExpertLayer, ExpertTensor (+6 more)
+Cohesion: 0.10
+Nodes (21): calibrate(), prefill_threshold(), calibrate_threads(), CpuExperts, ExpertError, Shape, Unsupported, ExpertLayer (+13 more)
 
 ### Community 35 - "disk.rs"
 Cohesion: 0.08
-Nodes (35): block(), BlockFile, Counters, damaged_or_foreign_files_are_misses(), decode(), DiskCache, DiskStats, encode() (+27 more)
+Nodes (36): Prefix, block(), BlockFile, Counters, damaged_or_foreign_files_are_misses(), decode(), DiskCache, DiskStats (+28 more)
 
 ### Community 36 - "Reference DeltaNet"
 Cohesion: 0.15
-Nodes (17): DeltaNetDims, conv_is_causal_with_state(), conv_step(), delta_rule_stores_and_recalls(), delta_step(), DeltaInputs, DeltaNetWeights<'a>, dims() (+9 more)
+Nodes (17): DeltaNetDims, conv_is_causal_with_state(), conv_step(), delta_rule_stores_and_recalls(), delta_step(), DeltaInputs, DeltaNetWeights, DeltaNetWeights<'a> (+9 more)
 
-### Community 37 - "paged.rs"
+### Community 37 - "Fake"
 Cohesion: 0.17
-Nodes (6): check(), page_size(), PagedRows, PagedStats, prop(), update()
+Nodes (3): Fake, FakeError, FakeState
 
-### Community 38 - "path"
-Cohesion: 0.14
-Nodes (6): Admission, CachePolicy, Layer, lfu_with_decay_admits_and_evicts(), STATS_MAGIC, stats_round_trip_and_warm_order()
+### Community 38 - "CachePolicy"
+Cohesion: 0.05
+Nodes (23): TABLE, Admission, CachePolicy, Layer, lfu_with_decay_admits_and_evicts(), STATS_MAGIC, stats_round_trip_and_warm_order(), ChatTemplateError (+15 more)
 
 ### Community 39 - "respond"
-Cohesion: 0.19
-Nodes (9): Usage, Kind, Chat, Completion, respond(), ServerConfig, timings(), unix_now() (+1 more)
+Cohesion: 0.25
+Nodes (7): Usage, Kind, Chat, Completion, respond(), timings(), unix_now()
 
 ### Community 40 - "GGUF Errors & Parsing"
 Cohesion: 0.18
@@ -405,28 +404,28 @@ Cohesion: 0.08
 Nodes (18): Qwen4 Jinja Chat Template (golden fixture), render_content macro, render_reasoning macro, render_tool_calls macro, render_tools macro, Golden prompt: Italian prose, Golden prompt: English prose, Golden prompt: Rust code (argmax fn) (+10 more)
 
 ### Community 42 - "Scheduler Tests"
-Cohesion: 0.10
-Nodes (36): cancel_queued_running_and_dropped(), checkpoints_off_reads_the_prompt_again(), decode_tokens_share_a_pass(), drain(), failed_forward_reports_and_frees_the_slot(), Fake, FakeError, FakeState (+28 more)
+Cohesion: 0.19
+Nodes (33): cancel_queued_running_and_dropped(), checkpoints_off_reads_the_prompt_again(), decode_tokens_share_a_pass(), drain(), failed_forward_reports_and_frees_the_slot(), finished_requests_feed_the_ngram_cache(), goes_back_to_the_prompt_checkpoint(), logprobs_events_precede_their_tokens() (+25 more)
 
 ### Community 43 - "Device"
-Cohesion: 0.05
-Nodes (14): Device, DeviceInfo, scalar!, MappedHost, pinned_add(), PINNED_NOW, PINNED_PEAK, PinnedBuf (+6 more)
+Cohesion: 0.03
+Nodes (29): MoeWeights, SharedExpertWeights, Device, DeviceInfo, Event, scalar!, MappedHost, pinned_add() (+21 more)
 
 ### Community 44 - "ModelConfig"
 Cohesion: 0.15
 Nodes (14): ConfigError, Invalid, Tensor, UnsupportedArch, EngramConfig, HyperConnConfig, IndexerConfig, LayerKind (+6 more)
 
-### Community 45 - "Result"
-Cohesion: 0.21
-Nodes (11): Cli, hw(), main(), scan(), tokenize(), best(), device_summary(), DeviceSummary (+3 more)
+### Community 45 - "instant"
+Cohesion: 0.36
+Nodes (5): best(), device_summary(), DeviceSummary, transfer_bandwidth(), TransferReport
 
 ### Community 47 - "GgufModel"
 Cohesion: 0.11
 Nodes (36): AttentionMark, DeviceReport, Heatmap, DeltaNetViews, EngramViews, HcMixViews, MoeViews, MtpViews (+28 more)
 
-### Community 48 - "AttentionState"
-Cohesion: 0.25
-Nodes (7): AttentionState, kv_row_bytes(), KvBlockCache, KvRows, Device, Host, Paged
+### Community 48 - "GraphError"
+Cohesion: 0.17
+Nodes (5): GraphError, Backend, Usage, View, Model<'m, B>
 
 ### Community 49 - "GGUF Writer"
 Cohesion: 0.19
@@ -441,64 +440,68 @@ Cohesion: 0.14
 Nodes (11): Bigram, Bpe, EOG_TEXTS, K_MERGES, K_MODEL, K_PRE, K_TOKENS, K_TYPES (+3 more)
 
 ### Community 52 - "rustico-server/src/lib.rs"
-Cohesion: 0.12
-Nodes (23): ApiError, AppState, auth(), cache_json(), cache_stats(), chat_completions(), completions(), dashboard() (+15 more)
+Cohesion: 0.16
+Nodes (9): cache_json(), cache_stats(), dashboard(), health(), models(), props(), slot_action(), SlotQuery (+1 more)
 
 ### Community 53 - "monitor.rs"
-Cohesion: 0.14
-Nodes (10): host_memory(), host_memory_is_read_from_proc_text(), HostMemory, metrics(), parse_host_memory(), proc_kb(), record_json(), snapshot() (+2 more)
+Cohesion: 0.11
+Nodes (15): FinishReason, Cancelled, Context, Length, Stop, host_memory(), host_memory_is_read_from_proc_text(), HostMemory (+7 more)
 
 ### Community 54 - "steps"
 Cohesion: 0.14
 Nodes (13): runs-on, steps, jobs, cpu-only, name, on, pull_request, push (+5 more)
 
 ### Community 55 - "HcDims"
-Cohesion: 0.13
-Nodes (15): HcDims, combine(), gated_mean(), HcMixWeights<'a>, init(), init_repeats_and_combine_scales(), mix(), mix_with_zero_projections_is_half_the_normed_mean() (+7 more)
+Cohesion: 0.08
+Nodes (33): HcDims, MtpDims, combine(), gated_mean(), HcMixWeights, HcMixWeights<'a>, init(), init_repeats_and_combine_scales() (+25 more)
 
 ### Community 56 - "HostBuffer"
-Cohesion: 0.15
-Nodes (9): HostBuffer, Pages, Huge, Small, read_bandwidth(), read_bandwidth_range(), sum(), sum_avx2() (+1 more)
+Cohesion: 0.21
+Nodes (4): HostBuffer, Pages, Huge, Small
 
 ### Community 57 - "Plan Results"
 Cohesion: 0.13
 Nodes (9): Dynamic, Experts, Line, Place, Disk, Ram, Unused, Vram (+1 more)
 
-### Community 58 - "chat.rs"
-Cohesion: 0.23
-Nodes (8): float_repr_like_python(), generation_tags_become_noops(), NAME, py_float_repr(), RAISED_PREFIX, strip_generation_tags(), tojson(), write_py_json()
+### Community 58 - "q8_at"
+Cohesion: 0.21
+Nodes (20): apply_signs(), gather64(), hsum(), iq1_m_avx2(), iq2_s_avx2(), iq2_xs_avx2(), iq2_xxs_avx2(), iq3_s_avx2() (+12 more)
 
 ### Community 59 - "Cmd"
-Cohesion: 0.17
-Nodes (11): Cmd, Bench, BenchExperts, Hw, Inspect, NgramBuild, Perplexity, Router (+3 more)
+Cohesion: 0.14
+Nodes (13): Cli, Cmd, Bench, BenchExperts, Hw, Inspect, NgramBuild, Perplexity (+5 more)
 
-### Community 60 - "rustico-cuda/src/lib.rs"
-Cohesion: 0.11
-Nodes (14): MoeProfile, MoeWeights, SharedExpertWeights, kernel_build(), KernelBuild, Fatbin, Nvrtc, ARENA_ALIGN (+6 more)
+### Community 60 - "src/kernels.rs"
+Cohesion: 0.14
+Nodes (10): Image, Fatbin, Source, kernel_build(), KernelBuild, Fatbin, Nvrtc, Module (+2 more)
 
 ### Community 61 - "Activation Dump Tool"
 Cohesion: 0.16
 Nodes (7): main(), state, buf, dir, seen, want, write_tensor()
 
-### Community 62 - "reference/model.rs"
-Cohesion: 0.16
-Nodes (20): MtpDims, view(), DeltaNetWeights, EngramWeights, HcMixWeights, Matrix, Layer, Mixer (+12 more)
+### Community 62 - ".bad"
+Cohesion: 0.27
+Nodes (11): ApiError, auth(), chat_completions(), completions(), detokenize(), JsonBody, JsonBody<T>, routed() (+3 more)
 
 ### Community 63 - "common.cuh"
 Cohesion: 0.18
 Nodes (4): rms_norm_f32(), softmax_f32(), block_max(), block_sum()
 
 ### Community 64 - "paged.rs"
-Cohesion: 0.09
-Nodes (9): main(), post(), VramPeak, check(), main(), complete(), main(), complete() (+1 more)
+Cohesion: 0.06
+Nodes (14): check(), page_size(), PagedRows, prop(), update(), main(), post(), VramPeak (+6 more)
 
-### Community 65 - "CudaError"
-Cohesion: 0.11
-Nodes (11): Image, Fatbin, Source, Module, CudaError, Driver, Kernel, NoDevice (+3 more)
+### Community 65 - "ops.rs"
+Cohesion: 0.12
+Nodes (18): Rope, CudaError, Driver, Kernel, NoDevice, OutOfBudget, Size, get_rows() (+10 more)
 
 ### Community 66 - "gpu.rs"
-Cohesion: 0.13
+Cohesion: 0.15
 Nodes (9): Args, run(), Tokens, tokens_are_in_range_and_reproducible(), finish(), GpuArgs, load(), sample_layers() (+1 more)
+
+### Community 68 - "Forward"
+Cohesion: 0.12
+Nodes (7): Forward, Reuse, Extend, Fresh, Rewind, Slot<S, C>, chain_keys()
 
 ### Community 70 - "bench_experts.rs"
 Cohesion: 0.23
@@ -517,8 +520,8 @@ Cohesion: 0.40
 Nodes (14): expert-sim, rustico-backend, rustico-cli, rustico-cpu, rustico-cuda, rustico-engine, rustico-gguf, rustico-kv (+6 more)
 
 ### Community 74 - "MemPool"
-Cohesion: 0.06
-Nodes (20): DeviceBuf, LARGE_ROUND, MemPool, PoolStats, reuse_limit(), size_class(), size_classes(), SMALL_MAX (+12 more)
+Cohesion: 0.08
+Nodes (16): DeviceBuf, LARGE_ROUND, MemPool, PoolStats, reuse_limit(), size_class(), size_classes(), SMALL_MAX (+8 more)
 
 ### Community 75 - "CUDA Backend Bench Doc"
 Cohesion: 0.22
@@ -528,57 +531,57 @@ Nodes (10): CudaBackend, Decode Bottlenecks (matvec 1/3 bandwidth, host syncs, E
 Cohesion: 0.22
 Nodes (9): reference::deltanet Gated DeltaNet, reference::ggml_round activation rounding emulation, Golden logits harness vs llama.cpp, reference::hc hyper-connections (4 streams), reference::moe router top-8 + shared expert, reference::mtp MTP layer, rustico_engine::perplexity, reference::qsa Qwen Sparse Attention (+1 more)
 
-### Community 77 - ".run_batch"
-Cohesion: 0.22
-Nodes (4): SpecCosts, Work, Decode, Prefill
+### Community 77 - "Guida pratica a rustico"
+Cohesion: 0.13
+Nodes (15): 1. Requisiti, 2. Installazione, 3. Il modello, 4.1 Una generazione da riga di comando, 4.2 Il server (consigliato per lo sviluppo), 4.3 Chiamare l'API, 4.4 Prove rapide di sviluppo, 4. Primo avvio (+7 more)
 
 ### Community 78 - "Reference Run Bench"
 Cohesion: 0.25
 Nodes (8): rustico run on CPU Reference Graph, CPU Reference Graph (rustico_cpu::reference::model, f64 accumulation), set_threads (row-split matvec threading), llama.cpp Baseline Qwen4-35B-A3B, M4 exit criterion: >= 30 tok/s @ 64k on IQ3_XXS, Thermal Benchmark Protocol (Performance profile, 180 s cooldown, alternated configs), bench-llamacpp.sh script, temp()
 
 ### Community 79 - "QsaDims"
-Cohesion: 0.12
-Nodes (12): imrope_equals_neox_for_text_positions(), Matrix<'a>, matvec_and_swiglu(), parallel_matvec_equals_serial(), PARALLEL_MIN, Rope, rope_position_zero_is_identity_and_norm_preserving(), RopeExt (+4 more)
+Cohesion: 0.11
+Nodes (15): imrope_equals_neox_for_text_positions(), Matrix<'a>, matvec_and_swiglu(), parallel_matvec_equals_serial(), PARALLEL_MIN, rms_norm_groups_per_head(), rms_norm_unit_rms(), Rope (+7 more)
 
 ### Community 80 - "Progress KV in RAM"
 Cohesion: 0.28
 Nodes (5): CudaOptions (kv_host, kv_cache_blocks, max_ctx), reference::engram (hash n-gram lookup, dilated conv), rustico_cpu::engram::EngramRows (CLOCK row cache on disk mmap), Device::alloc_mapped / MappedHost, rustico_moe::plan placement planner (--vram-budget)
 
 ### Community 81 - "Model"
-Cohesion: 0.10
-Nodes (15): argmax(), batched_backend_equals_reference(), model(), same_bits(), ModelRunner<'a, 'm, B>, Layer, Logits, All (+7 more)
+Cohesion: 0.12
+Nodes (8): ModelRunner, ModelRunner<'a, 'm, B>, Layer, Mixer, Recurrent, Sparse, Model, Mtp
 
 ### Community 82 - "CUDA Pool Bench Doc"
-Cohesion: 0.29
-Nodes (8): cudarc 0.19, CUDA Memory Pool & Transfers Benchmark, rustico-cuda Memory Pool (stream-ordered cuMemAllocAsync), OutOfBudget error, Reference Machine Hardware Measurements, Asymmetric DIMM (Intel Flex Memory) single-channel RAM, PCIe 6.3 GB/s Bottleneck (~25% of Gen4 x16), rustico hw tool
+Cohesion: 0.17
+Nodes (13): cudarc 0.19, CUDA Memory Pool & Transfers Benchmark, rustico-cuda Memory Pool (stream-ordered cuMemAllocAsync), OutOfBudget error, AVX-512 VNNI + VBMI lever, rustico bench-experts, calibrate_threads, CPU Expert Kernels (AVX2, Q8_K) Benchmark (+5 more)
 
 ### Community 83 - "Golden Logits Bench Doc"
-Cohesion: 0.25
-Nodes (8): Golden Logits Harness Results, Golden Logits Harness (rustico ref vs llama.cpp CPU), KL Divergence / top-1 agreement metric, tools/logit-dump, Unstable Positions (model amplifies minimal differences), Perplexity on wikitext-2 Benchmark, Perplexity Evaluation (llama-perplexity method, wikitext-2), APP.md §10 criterion: ±1% from llama.cpp
+Cohesion: 0.15
+Nodes (12): Golden Logits Harness Results, Golden Logits Harness (rustico ref vs llama.cpp CPU), KL Divergence / top-1 agreement metric, tools/logit-dump, Unstable Positions (model amplifies minimal differences), Perplexity on wikitext-2 Benchmark, Perplexity Evaluation (llama-perplexity method, wikitext-2), APP.md §10 criterion: ±1% from llama.cpp (+4 more)
 
 ### Community 84 - "Memory Plan Bench Doc"
-Cohesion: 0.25
-Nodes (8): Memory Plan (inspect --vram-budget) Benchmark, Indexer Raw Keys (only incomplete block kept), VRAM Memory Plan (rustico inspect --vram-budget), plan_matches_measured_vram test, Weight Arena for Resident Tensors, Decode Budget with Real Measurements, Decode Speed Levers (expert cache, sparse attention, CPU kernels, hugepages), O9 Target (>= 40 tok/s decode @ 64k)
+Cohesion: 0.20
+Nodes (10): Memory Plan (inspect --vram-budget) Benchmark, Indexer Raw Keys (only incomplete block kept), VRAM Memory Plan (rustico inspect --vram-budget), plan_matches_measured_vram test, Weight Arena for Resident Tensors, GSQ-RCO-IQ3_XXS quant, Decision D-013 (quant choice GSQ-RCO vs UD-Q4_K_M), Decode Budget with Real Measurements (+2 more)
 
 ### Community 85 - "Hybrid MoE Bench Doc"
-Cohesion: 0.32
-Nodes (8): Expert Cache (VRAM), AVX2 Q8_K Expert Kernels, Hybrid MoE First Full-Model Run, Persisted Expert Statistics Warm-up (--expert-stats), Hybrid MoE (VRAM expert cache + CPU missed experts), llama.cpp --n-cpu-moe (layer-static expert offload), LFU-decay Expert Cache Policy, Decode Cost Model t = G + E·W_cpu + ctx(d)
+Cohesion: 0.21
+Nodes (13): Expert Cache (VRAM), AVX2 Q8_K Expert Kernels, Hybrid MoE First Full-Model Run, Persisted Expert Statistics Warm-up (--expert-stats), Hybrid MoE (VRAM expert cache + CPU missed experts), llama.cpp --n-cpu-moe (layer-static expert offload), Byte Hit Rate metric, Expert Access Distribution & VRAM Cache Hit Rate (+5 more)
 
 ### Community 86 - "Progress Hybrid MoE"
 Cohesion: 0.25
 Nodes (5): rustico_moe::CachePolicy (LFU with decay), CpuExperts AVX2 expert FFN kernels (Q8_K activations), tools/expert-trace + expert-sim (expert access distribution), Prefill expert streaming with double pinned staging, threads::ThreadPool (pinned workers)
 
-### Community 88 - "src/engram.rs"
-Cohesion: 0.20
-Nodes (9): advise(), cache_returns_the_rows_and_evicts_with_clock(), EngramRows, EngramRows<'m>, EngramStats, hot_rows_and_warm_up(), MAX_TRACKED_ROWS, table() (+1 more)
+### Community 88 - "expert-sim/src/main.rs"
+Cohesion: 0.06
+Nodes (22): config(), Args, files_of(), run(), tokenizer_tag(), advise(), cache_returns_the_rows_and_evicts_with_clock(), EngramRows (+14 more)
 
 ### Community 89 - "2026-12-10 — KV quantizzata, attenzione sparsa su GPU, 64k in 6 GB, `rustico bench`"
 Cohesion: 0.11
 Nodes (22): block_scan(), kvc_copy(), kvc_plan(), qsa_attend_combine(), qsa_scores(), qsa_select(), qsa_tile_blocks(), sel_key() (+14 more)
 
-### Community 90 - "Quant Quality Bench"
+### Community 90 - "AppState"
 Cohesion: 0.29
-Nodes (6): Quant Quality: GSQ-RCO-IQ3_XXS vs UD-Q4_K_M vs UD-Q8_K_XL, GSQ-RCO-IQ3_XXS quant, UD-Q4_K_M quant, UD-Q8_K_XL reference quant, Decision D-013 (quant choice GSQ-RCO vs UD-Q4_K_M), quant-quality.sh script
+Nodes (5): AppState, router(), serve(), ServerConfig, ChatTemplate
 
 ### Community 92 - "Progress Backend & Arena"
 Cohesion: 0.29
@@ -600,21 +603,21 @@ Nodes (3): Reference quant GSQ-RCO-IQ3_XXS, llama.cpp baseline benchmark (30.1 t
 Cohesion: 0.33
 Nodes (17): bench_quant_products(), check_product(), cpu_dequant(), data(), dequant_matches_reference(), f16_bits(), fixture(), FIXTURES (+9 more)
 
-### Community 97 - "CPU Experts Bench Doc"
-Cohesion: 0.40
-Nodes (5): AVX-512 VNNI + VBMI lever, rustico bench-experts, calibrate_threads, CPU Expert Kernels (AVX2, Q8_K) Benchmark, HostOptions::hugepages (THP copy)
+### Community 97 - "golden.rs"
+Cohesion: 0.38
+Nodes (7): chat_template_fixture_is_the_model_template(), corpus(), golden_dir(), matches_llama_cpp(), parse_ids(), token_attributes_match_llama_cpp(), tokenizer()
 
-### Community 98 - "Expert Access Doc"
-Cohesion: 0.50
-Nodes (5): Byte Hit Rate metric, Expert Access Distribution & VRAM Cache Hit Rate, tools/expert-sim, tools/expert-trace, LRU Policy
+### Community 98 - "rustico-cli/src/main.rs"
+Cohesion: 0.31
+Nodes (4): hw(), main(), scan(), tokenize()
 
 ### Community 99 - "rustico"
 Cohesion: 0.18
 Nodes (10): AGENTS.md (agent instructions), APP.md (rustico specification), PROMPT.md (session start prompt), Docker, Endpoint, Flag principali di `rustico serve`, Quickstart, Router (+2 more)
 
-### Community 100 - "serve.rs"
-Cohesion: 0.29
-Nodes (8): Args, disk_tag(), engram_stats_file(), ENGRAM_STATS_ROWS, engram_tag(), model_files(), run(), serve()
+### Community 100 - "golden_backend.rs"
+Cohesion: 0.31
+Nodes (8): argmax(), batched_backend_equals_reference(), model(), same_bits(), Logits, All, Last, None
 
 ### Community 103 - "CUDA Basic Kernels Doc"
 Cohesion: 1.00
@@ -622,7 +625,7 @@ Nodes (3): CUDA Basic Kernels (rms_norm, softmax, swiglu, add_assign, rope, get_
 
 ### Community 116 - "prefix.rs"
 Cohesion: 0.10
-Nodes (22): Prefix, a_checkpoint_can_be_added_later(), block_key(), block_larger_than_budget_is_refused(), Cache, chain_keys(), chain_keys_match_insert_keys_and_depend_on_the_prefix(), CHAIN_SEED (+14 more)
+Nodes (20): a_checkpoint_can_be_added_later(), block_key(), block_larger_than_budget_is_refused(), Cache, chain_keys_match_insert_keys_and_depend_on_the_prefix(), CHAIN_SEED, Entry, evicts_least_recently_used_leaf_within_the_budget() (+12 more)
 
 ### Community 117 - "api.rs"
 Cohesion: 0.14
@@ -633,16 +636,16 @@ Cohesion: 0.10
 Nodes (21): NgramPersist, ambiguous_contexts_do_not_draft(), fnv(), full_candidate_lists_keep_the_frequent_ones(), key(), learns_continuations_and_drafts_the_longest_context(), MAGIC, MAX_CANDIDATES (+13 more)
 
 ### Community 119 - "RouterConfig"
-Cohesion: 0.14
-Nodes (12): AliasCfg, ConfigError, Invalid, Parse, LocalCfg, RouterConfig, serve_standalone(), Settings (+4 more)
+Cohesion: 0.21
+Nodes (7): ConfigError, Invalid, Parse, LocalCfg, RouterConfig, serve_standalone(), Settings
 
 ### Community 120 - "quant.cu"
 Cohesion: 0.27
 Nodes (15): dequant_impl(), __forceinline__(), gather_impl(), grid4(), grid8(), h2f(), half_at(), ld16() (+7 more)
 
-### Community 121 - "HostBytes"
-Cohesion: 0.29
-Nodes (6): HostBytes, Copied, HostBytes<'m>, Mapped, HostOptions, lock_range()
+### Community 121 - "rustico-cpu/src/hwbench.rs"
+Cohesion: 0.36
+Nodes (5): read_bandwidth(), read_bandwidth_range(), sum(), sum_avx2(), sum_scalar()
 
 ### Community 122 - "vulkan-spike/src/main.rs"
 Cohesion: 0.36
@@ -652,29 +655,29 @@ Nodes (5): f16_bits(), f16_to_f32(), main(), Rng, SHADER
 Cohesion: 0.07
 Nodes (29): CUDA_ARCHS, args, context, dockerfile, resources, RUSTICO_API_KEY, command, image (+21 more)
 
-### Community 124 - "golden_dequant.rs"
-Cohesion: 0.24
-Nodes (7): check(), Fixture, load(), golden!, q4_K(), q5_K(), q6_K()
+### Community 124 - ".new"
+Cohesion: 0.32
+Nodes (4): checkpoint_bytes_round_trip(), LayerMark, Recurrent, Sparse
 
 ### Community 125 - "stop.rs"
 Cohesion: 0.36
 Nodes (4): Released, released_text_never_contains_a_held_prefix_too_early(), run(), StopMatcher
 
 ### Community 126 - "ADR-004 — Secondo backend: Vulkan prima, ROCm dopo"
-Cohesion: 0.29
-Nodes (6): ADR-004 — Secondo backend: Vulkan prima, ROCm dopo, Audit del trait `Backend`, Conseguenze, Contesto, Decisione proposta, Spike
+Cohesion: 0.33
+Nodes (6): ADR-004 — Secondo backend: Vulkan prima, ROCm dopo, Audit del trait `Backend`, Conseguenze, Contesto, Decisione, Spike
 
 ### Community 128 - "rustico-tokenizer/src/tests.rs"
 Cohesion: 0.26
 Nodes (10): split_qwen35(), bpe_merges_by_rank(), pretokenizer_regex_cases(), s(), special_tokens(), split_covers_input(), strs(), toy() (+2 more)
 
 ### Community 129 - "run.rs"
-Cohesion: 0.27
+Cohesion: 0.31
 Nodes (5): Args, generate(), PROMPT_BATCH, run(), Utf8Stream
 
 ### Community 130 - "pathbuf"
 Cohesion: 0.12
-Nodes (13): open(), archs(), compile(), find_nvcc(), inline_includes(), main(), chat_template_fixture_is_the_model_template(), corpus() (+5 more)
+Nodes (9): open(), archs(), compile(), find_nvcc(), inline_includes(), main(), MAX_ARRAY_DEPTH, MAX_DIMS (+1 more)
 
 ### Community 131 - "2026-12-10 — Scheduler e server: decode con più sequenze"
 Cohesion: 0.50
@@ -684,17 +687,13 @@ Nodes (3): 2026-12-10 — Scheduler e server: decode con più sequenze, `rustico
 Cohesion: 0.20
 Nodes (9): Timings, Piece, Done, Error, Probs, Text, read_events(), start() (+1 more)
 
-### Community 134 - "2026-12-10 — Contesti lunghi: needle-in-a-haystack, stress 64k, bench 4k–64k"
-Cohesion: 0.50
-Nodes (3): 2026-12-10 — Contesti lunghi: needle-in-a-haystack, stress 64k, bench 4k–64k, Needle-in-a-haystack (`scripts/needle.py` contro `rustico serve`), `rustico bench --depth 4096,16384,32768,65536 --pp 512 --tg 128 --ctx 66560`
+### Community 134 - "ADR-005 — Stack Intel (piano futuro)"
+Cohesion: 0.14
+Nodes (10): ADR-005 — Stack Intel (piano futuro), Aggiornamento: hardware disponibile, Contesto, Decisione proposta, Fasce hardware, Opzioni di stack, Rischi, 2026-12-10 — Contesti lunghi: needle-in-a-haystack, stress 64k, bench 4k–64k (+2 more)
 
 ### Community 136 - "2026-12-10 — Sincronizzazioni del decode: router, upload piccoli, lanci"
 Cohesion: 0.33
 Nodes (5): 2026-12-10 — Sincronizzazioni del decode: router, upload piccoli, lanci, Dove va il tempo (nsys, 136 forward), Non fatto: CUDA graphs, Round trip di sincronizzazione (`readback_round_trip`, GPU scarica, 2000 prove), Upload piccoli via ring pinned (`hostio::UploadRing`)
-
-### Community 137 - "FinishReason"
-Cohesion: 0.33
-Nodes (6): FinishReason, Cancelled, Context, Length, Stop, reason()
 
 ### Community 138 - "2026-12-10 — Kernel CPU AVX-512 (VNNI) e IQ1_M vettoriale"
 Cohesion: 0.40
@@ -704,9 +703,9 @@ Nodes (4): 2026-12-10 — Kernel CPU AVX-512 (VNNI) e IQ1_M vettoriale, Esperti 
 Cohesion: 0.40
 Nodes (4): 2026-12-10 — Batch multi-sequenza, priorità e limite della coda (scheduler M5 b, c), Correttezza, Implementazione, Prestazioni (`rustico run -n 128 --parallel N`, totale dei token generati)
 
-### Community 140 - ".reusable"
-Cohesion: 0.40
-Nodes (4): Reuse, Extend, Fresh, Rewind
+### Community 140 - "7. Setup e tuning su hardware diverso"
+Cohesion: 0.33
+Nodes (6): 7.1 Metodo (vale ovunque), 7.2 Leve e cosa fanno, 7.3 Profili di partenza (stime, da verificare), 7.4 Calore e alimentazione (pesa quanto i flag), 7.5 Altre GPU in futuro, 7. Setup e tuning su hardware diverso
 
 ### Community 141 - "2026-12-10 — KV q4_0 e KV paginata"
 Cohesion: 0.50
@@ -716,13 +715,17 @@ Nodes (3): 2026-12-10 — KV q4_0 e KV paginata, KV paginata (default; `--no-pag
 Cohesion: 0.40
 Nodes (5): Mode, Busy429, Fail503, Ok, Stream
 
+### Community 143 - "LayerState"
+Cohesion: 0.40
+Nodes (3): LayerState, Recurrent, Sparse
+
 ### Community 144 - "QsaDims"
 Cohesion: 0.13
-Nodes (15): QsaDims, select_positions(), WEIGHT_SUM_MIN, rms_norm(), rms_norm_groups(), rms_norm_groups_per_head(), rms_norm_unit_rms(), attend() (+7 more)
+Nodes (13): QsaDims, select_positions(), rms_norm(), rms_norm_groups(), attend(), attention_is_weighted_average(), block_scores(), dims() (+5 more)
 
-### Community 145 - "src/experts.rs"
-Cohesion: 0.07
-Nodes (16): Routed, Host, Vram, Event, COPY_THREADS, CudaOptions, ExpertCache, ExpertPlacement (+8 more)
+### Community 145 - "rustico-cuda/src/backend.rs"
+Cohesion: 0.06
+Nodes (26): ATTEND_SMEM, ATTEND_SPLIT, ATTEND_SPLIT_CHUNK, ATTEND_SPLIT_MAX_GROUP, ATTEND_SPLIT_MAX_HD, dn_chunk_cfg(), DN_CHUNK_MIN, EXPERT_MMVQ_MAX (+18 more)
 
 ### Community 146 - "Speculative decoding con drafter n-gram (M7, prima parte)"
 Cohesion: 0.29
@@ -732,9 +735,9 @@ Nodes (6): hc_concat(), Correttezza, Costo di verifica per lunghezza del batch (
 Cohesion: 0.50
 Nodes (4): LocalKind, Chat, Completion, None
 
-### Community 148 - "golden_sampler.rs"
-Cohesion: 1.00
-Nodes (3): logits(), p1(), sampler_matches_llama_cpp()
+### Community 148 - ".partition_special"
+Cohesion: 0.60
+Nodes (3): Fragment, Text, Token
 
 ### Community 152 - "golden_logits.rs"
 Cohesion: 0.22
@@ -749,36 +752,32 @@ Cohesion: 0.18
 Nodes (8): Result, TokenizerError, Invalid, Missing, Unsupported, byte_to_char_table(), CATEGORY_RANGES, WHITESPACE
 
 ### Community 158 - "TokenType"
-Cohesion: 0.16
-Nodes (11): Fragment, Text, Token, TokenType, Byte, Control, Normal, Undefined (+3 more)
-
-### Community 160 - "ngram_build.rs"
-Cohesion: 0.36
-Nodes (4): Args, files_of(), run(), tokenizer_tag()
+Cohesion: 0.22
+Nodes (8): TokenType, Byte, Control, Normal, Undefined, Unknown, Unused, UserDefined
 
 ### Community 161 - "[0.1.0] — 2026-12-11"
-Cohesion: 0.40
-Nodes (4): [0.1.0] — 2026-12-11, Aggiunto, Changelog, Noto
+Cohesion: 0.29
+Nodes (6): [0.1.0] — 2026-12-11, Aggiunto, Aggiunto, Changelog, [Non rilasciato], Noto
 
 ## Knowledge Gaps
-- **278 isolated node(s):** `vulkan-spike`, `Entry<P, C>`, `Slot<S, C>`, `Backend`, `View` (+273 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 873 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **28 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **283 isolated node(s):** `Hw`, `Bench`, `BenchExperts`, `Tokenize`, `Run` (+278 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 907 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **27 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `GgmlType` connect `GGML Types` to `CudaBackend`, `rustico-quant/src/lib.rs`, `CUDA Quantized Matmul`, `super`, `src/experts.rs`, `GGUF File & Header`, `plan.rs`, `avx2.rs`, `kernels/experts.rs`, `GgufModel`, `AttentionState`, `GGUF Writer`, `rustico-cuda/src/lib.rs`, `reference/model.rs`, `GGML Rounding Reference`, `MemPool`, `QsaDims`, `src/engram.rs`, `quant_kernels.rs`, `golden_dequant.rs`?**
-  _High betweenness centrality (0.105) - this node is a cross-community bridge._
+- **Why does `GgmlType` connect `GGML Types` to `CudaBackend`, `pathbuf`, `rustico-quant/src/lib.rs`, `CUDA Quantized Matmul`, `rustico-cuda/src/backend.rs`, `GGUF File & Header`, `plan.rs`, `kernels/tests.rs`, `avx2.rs`, `kernels/experts.rs`, `CachePolicy`, `Device`, `GgufModel`, `GGUF Writer`, `HcDims`, `GGML Rounding Reference`, `QsaDims`, `expert-sim/src/main.rs`, `quant_kernels.rs`?**
+  _High betweenness centrality (0.108) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `DeviceBuf` (e.g. with `both()` and `down()`) actually correct?**
   _`DeviceBuf` has 2 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `vulkan-spike`, `Entry<P, C>`, `Slot<S, C>` to the rest of the system?**
-  _278 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **What connects `Hw`, `Bench`, `BenchExperts` to the rest of the system?**
+  _283 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `CudaBackend` be split into smaller, more focused modules?**
-  _Cohesion score 0.04851752021563342 - nodes in this community are weakly interconnected._
-- **Why does `Backend` connect `Backend Trait` to `CudaBackend`, `run.rs`, `State`, `basic_kernels.rs`, `serve.rs`, `GgufModel`, `QsaDims`, `CPU Backend`, `reference/model.rs`?**
-  _High betweenness centrality (0.045) - this node is a cross-community bridge._
+  _Cohesion score 0.05916305916305916 - nodes in this community are weakly interconnected._
+- **Why does `CudaBackend` connect `CudaBackend` to `ops.rs`, `gpu.rs`, `kernels/experts.rs`, `basic_kernels.rs`, `Backend Trait`, `CUDA Quantized Matmul`, `MemPool`, `Device`, `rustico-cuda/src/backend.rs`, `backend_ops.rs`?**
+  _High betweenness centrality (0.037) - this node is a cross-community bridge._
 - **Should `State` be split into smaller, more focused modules?**
-  _Cohesion score 0.05387861084063616 - nodes in this community are weakly interconnected._
-- **Why does `CudaBackend` connect `CudaBackend` to `gpu.rs`, `basic_kernels.rs`, `paged.rs`, `Backend Trait`, `CUDA Quantized Matmul`, `MemPool`, `Device`, `threads.rs`, `AttentionState`, `src/experts.rs`, `GPU Backend Op Tests`, `rustico-cuda/src/lib.rs`?**
-  _High betweenness centrality (0.039) - this node is a cross-community bridge._
+  _Cohesion score 0.10752688172043011 - nodes in this community are weakly interconnected._
+- **Why does `Backend` connect `Backend Trait` to `CudaBackend`, `run.rs`, `basic_kernels.rs`, `GgufModel`, `QsaDims`, `rustico-cuda/src/backend.rs`, `CPU Backend`, `Model`?**
+  _High betweenness centrality (0.033) - this node is a cross-community bridge._
