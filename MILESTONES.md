@@ -210,11 +210,11 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 **Uscita:** `docker compose up` avvia server + dashboard con GPU.
 
 ## M11 — Preparazione multi-backend
-- [ ] Audit del trait `Backend`: nessuna assunzione CUDA-specifica (warp size, stream semantics)
-- [ ] Feature flag `cuda` / `cpu-only`; build e test CPU-only in CI
-- [ ] Spike ROCm/HIP: hipify dei kernel principali, compilazione condizionale
-- [ ] Spike Vulkan: matvec quantizzato in compute shader
-- [ ] ADR con decisione sul secondo backend
+- [x] Audit del trait `Backend`: nessuna assunzione CUDA-specifica (warp size, stream semantics) — in ADR-004: trait senza tipi CUDA; assunzioni nei kernel (warp 32, `mma.sync` PTX, cuBLAS) e in `plan.rs`
+- [~] Feature flag `cuda` / `cpu-only`; build e test CPU-only in CI — `--no-default-features` builda e testa senza nvcc; `.github/workflows/ci.yml` (non ancora girato su GitHub)
+- [~] Spike ROCm/HIP: hipify dei kernel principali, compilazione condizionale — solo analisi: niente hipcc né GPU AMD qui; hipify non eseguito
+- [x] Spike Vulkan: matvec quantizzato in compute shader — `tools/vulkan-spike` (wgpu/WGSL): matvec Q8_0 nel layout GGUF corretto su Intel UHD (err rel 1.7e-5); velocità non rappresentativa
+- [~] ADR con decisione sul secondo backend — ADR-004 *proposta* (Vulkan prima, ROCm dopo), da confermare
 
 **Uscita:** documento di decisione e almeno un kernel funzionante su un secondo backend.
 

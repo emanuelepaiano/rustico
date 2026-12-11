@@ -1,0 +1,13 @@
+[package]
+name = "vulkan-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Spike M11: fuori dal workspace (come tools/expert-sim), non fa parte del percorso core.
+[workspace]
+
+[dependencies]
+wgpu = { version = "*", default-features = false, features = ["vulkan", "wgsl"] }
+pollster = "0.4"
+bytemuck = "1"

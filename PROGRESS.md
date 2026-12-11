@@ -38,6 +38,18 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M11: preparazione multi-backend
+- Fatto: audit del trait `Backend` e decisione proposta in `docs/adr/ADR-004-second-backend.md`;
+  spike Vulkan `tools/vulkan-spike` (fuori workspace, come `expert-sim`; dipendenze `wgpu`,
+  `pollster`, `bytemuck` solo lì); `.github/workflows/ci.yml` per il percorso CPU-only.
+- Misurato: `cargo build --release --no-default-features -p rustico-cli` ok (16 s) e
+  `cargo test --workspace --release --no-default-features` tutti verdi. Spike: matvec Q8_0
+  4096×2048 su Intel UHD via Vulkan, errore relativo max 1.7e-5, 5.2 ms (1.7 GB/s, non ottimizzato).
+- Non fatto: ROCm (niente hipcc/GPU AMD → solo analisi); il CI non è stato eseguito su GitHub;
+  la build Docker di M10 è ancora da verificare dall'utente.
+- Decisione da confermare (D-042): secondo backend = Vulkan, ROCm poi.
+- Prossimo passo: conferma dell'ADR-004; poi il backlog.
+
 ### 2026-12-11 — M10: Docker, packaging, documentazione
 - Fatto: `docker/Dockerfile` (cargo-chef, `CUDA_ARCHS` build-arg, runtime con utente non root,
   volumi `/models` `/cache`, `HEALTHCHECK`), `.dockerignore`, `docker/compose.yaml` (+ profilo

@@ -1,0 +1,21 @@
+# CI senza GPU: build, clippy e test del solo percorso CPU (nessun nvcc: i kernel CUDA non
+# vengono compilati qui; `--no-default-features` toglie la feature `cuda` del CLI).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo build --release --no-default-features -p rustico-cli
+      - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+      - run: cargo test --workspace --no-default-features
