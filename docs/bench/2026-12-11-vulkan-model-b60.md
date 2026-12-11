@@ -25,6 +25,10 @@ Riferimento CPU (`run --cpu`, backend di riferimento scalare, non il percorso ot
 
 Non misurato: llama.cpp SYCL sulla B60 (nessun oneAPI installato) e llama.cpp Vulkan (manca `glslc`).
 
+## Esperimento MoE per esperto nel prefill (scartato)
+
+Provati, a batch 512: (a) ordinamento degli slot per esperto prima dei matvec `_ids` (counting sort su GPU + gather/scatter delle righe): 181.7 tok/s contro 188.0; (b) GEMM raggruppato per esperto con dequantizzazione una volta per tile (`gemmx_*`, corretto: golden ≤ 2.6e-6): 177 tok/s; (c) (b) con 8 valori consecutivi per thread: 149 tok/s. Il collo non è la rilettura dei pesi ma il costo della dequantizzazione IQ per elemento (≈ 25 G valori/s); servirebbero kernel che decodificano una griglia da 8 valori per volta o le matrici cooperative. Codice rimosso.
+
 ## Correttezza
 
 `cargo test --release -p rustico-vulkan --features golden --test golden_vk -- --ignored` (con `RUSTICO_MODELS` e `RUSTICO_VK_DEVICE=<i>`): modello troncato a 4 layer (Engram, 3 DeltaNet, 1 attenzione), 52 righe di logit contro `CpuBackend`:
