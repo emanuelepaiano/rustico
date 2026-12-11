@@ -41,7 +41,7 @@
 ### 2026-12-11 — Contesto 200k e piano della vision (M15)
 - Contesto: non serviva lavoro. `rustico serve` con UD-Q4_K_M e `--ctx 200000` parte (piano: K/V in RAM pinned, 2075 MiB; indexer 260 MiB
   in VRAM, 20 slot esperti/layer) e risponde (`/props`: `n_ctx` 200000). Misure di velocità a 128k/256k già in `docs/bench/2026-12-10-kv-ram.md`
-  (GSQ-RCO: 32–35 tok/s a 128k, 31 a 256k). Non misurato: decode a 200k con UD-Q4_K_M a contesto pieno, né la qualità (needle) a quella profondità.
+  (GSQ-RCO: 32–35 tok/s a 128k, 31 a 256k). Misurato a 196k con UD-Q4_K_M: decode 24.5 tok/s, pp 140 tok/s, riempimento 22 min (`docs/bench/2026-12-11-ctx-196k-q4km.md`). Non misurata la qualità (needle) a quella profondità.
 - Vision: analizzato `mmproj` e il riferimento llama.cpp; piano a 6 voci in MILESTONES M15. Nessun codice ancora: la voce 1 (caricamento + preprocessing) è la prossima.
 
 ### 2026-12-11 — M14b: kernel CPU IQ4_XS, Q5_K, Q6_K
