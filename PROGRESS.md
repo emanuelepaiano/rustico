@@ -38,6 +38,11 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M10: primo `docker build` (utente)
+- Errore: lo stage runtime falliva (`Held packages were changed`): `nvidia/cuda:*-runtime` ha già `libcublas-12-8`
+  (held) e il Dockerfile lo reinstallava. Corretto: si installa solo `curl`. Il resto della build (chef/builder) non è
+  ancora stato visto completare.
+
 ### 2026-12-11 — M14 (5/5): suggerimenti online
 - Fatto: `rustico-server/src/advice.rs` (7 regole sullo snapshot di monitoraggio, soglie minime di evidenza: 60 s e 10
   richieste), campo `advice` in `/api/stats`, `GET /api/advice`, scheda «Suggestions» nella dashboard; 6 test unitari + 1

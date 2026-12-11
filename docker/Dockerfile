@@ -36,7 +36,8 @@ RUN cargo build --release -p rustico-cli && strip target/release/rustico
 
 # ---- runtime ----
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-${UBUNTU} AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends curl libcublas-12-8 \
+# L'immagine runtime di NVIDIA contiene già cuBLAS (pacchetto "held": reinstallarlo fa fallire apt).
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 # Utente non root; /models (GGUF, sola lettura) e /cache (KV su disco, statistiche, n-gram).
 RUN useradd --system --uid 10001 --home-dir /cache --shell /usr/sbin/nologin rustico \
