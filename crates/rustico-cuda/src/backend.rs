@@ -1837,6 +1837,37 @@ impl Backend for CudaBackend {
         Ok(())
     }
 
+    fn hc_concat(
+        &self,
+        d: &HcDims,
+        e: &DeviceBuf,
+        h: &DeviceBuf,
+        out: &mut DeviceBuf,
+        n: usize,
+    ) -> Result<()> {
+        let total = n * d.count * 2 * d.n_embd;
+        e.check_len::<f32>(n * d.n_embd)?;
+        h.check_len::<f32>(n * d.width())?;
+        out.check_len::<f32>(total)?;
+        if total == 0 {
+            return Ok(());
+        }
+        let f = self.f("hc_concat")?;
+        let (ne, c, tot) = (u32_of(d.n_embd)?, u32_of(d.count)?, total as u64);
+        let mut b = self.stream.inner.launch_builder(&f);
+        b.arg(out.raw_mut())
+            .arg(e.raw())
+            .arg(h.raw())
+            .arg(&ne)
+            .arg(&c)
+            .arg(&tot);
+        // SAFETY: matches `hc_concat(float*, const float*, const float*, uint, uint, u64)`;
+        // `out` holds `n × count × 2·n_embd` f32, `e` `n × n_embd`, `h` `n × count × n_embd`
+        // (checked).
+        unsafe { b.launch(self.k.grid_1d(total)) }?;
+        Ok(())
+    }
+
     fn hc_mix(
         &self,
         d: &HcDims,

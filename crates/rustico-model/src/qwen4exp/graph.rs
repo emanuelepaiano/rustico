@@ -9,11 +9,11 @@
 //! A forward pass takes a batch of consecutive tokens of one sequence: every token goes through
 //! layer 0, then layer 1, and so on.
 
-use rustico_backend::blocks::{EngramParams, QsaDims};
+use rustico_backend::blocks::{EngramParams, MtpViews, QsaDims};
 use rustico_backend::{AttentionMark, Backend, EngramMark, ViewError};
 use rustico_gguf::GgufModel;
 
-use super::{Dims, MixerViews, ModelViews};
+use super::{Dims, MixerViews, ModelViews, load_mtp};
 use crate::ModelConfig;
 
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +58,46 @@ pub struct Model<'m, B: Backend + 'm> {
     engram: Option<(usize, EngramParams, B::Engram<'m>)>,
     head_mix: B::HcMix<'m>,
     output: B::Matrix<'m>,
+    mtp: Option<Mtp<'m, B>>,
+}
+
+/// The MTP block (`blk.{n_layer}`): a draft head taking a token and the main model's residual.
+struct Mtp<'m, B: Backend + 'm> {
+    dims: QsaDims,
+    enorm: B::Vector<'m>,
+    hnorm: B::Vector<'m>,
+    eh_proj: B::Matrix<'m>,
+    attn_mix: B::HcMix<'m>,
+    attn: B::Attention<'m>,
+    ffn_mix: B::HcMix<'m>,
+    ffn: B::Moe<'m>,
+    head_mix: B::HcMix<'m>,
+}
+
+/// Most tokens the MTP block takes in one pass; a longer forward feeds it only its last ones.
+pub const MTP_BATCH: usize = 16;
+
+/// Per-sequence state of the MTP block: its own attention cache and the main model's residual
+/// at the last position it has seen.
+pub struct MtpState<B: Backend> {
+    attn: B::AttentionState,
+    zero: AttentionMark,
+    /// `count × n_embd`: the residual `h` that goes with the next token (zeros at the start).
+    h_prev: B::Buffer,
+}
+
+/// Buffers of the MTP block (at most [`MTP_BATCH`] tokens).
+struct MtpWs<B: Backend> {
+    e: B::Buffer,
+    en: B::Buffer,
+    hin: B::Buffer,
+    hn: B::Buffer,
+    cat: B::Buffer,
+    r: B::Buffer,
+    inject: B::Buffer,
+    x: B::Buffer,
+    y: B::Buffer,
+    host: Vec<f32>,
 }
 
 enum LayerState<B: Backend> {
@@ -73,6 +113,8 @@ pub struct State<B: Backend> {
     pub pos: usize,
     /// Speculation: the state before a verification pass (see [`Model::spec_begin`]).
     spec: Option<Spec<B>>,
+    /// The MTP block's state, with [`Model::load_mtp`].
+    mtp: Option<MtpState<B>>,
 }
 
 /// What [`Model::spec_begin`] keeps to go back: copies of the DeltaNet states made in the
@@ -244,6 +286,7 @@ pub struct Workspace<B: Backend> {
     logits: B::Buffer,
     /// One sequence's rows of x / y / res for [`Model::forward_multi`], made at its first use.
     seq: Option<[B::Buffer; 3]>,
+    mtp: Option<MtpWs<B>>,
 }
 
 impl<B: Backend> Workspace<B> {
@@ -293,6 +336,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             engram,
             head_mix: b.prepare_hc_mix(&d.hc, &v.head_mix).map_err(be)?,
             output: b.prepare_matrix(&v.output).map_err(be)?,
+            mtp: None,
             dims: d.clone(),
             backend,
         })
@@ -340,11 +384,28 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             Some((_, p, _)) => Some(b.new_engram_state(p).map_err(GraphError::Backend)?),
             None => None,
         };
+        let mtp = match &self.mtp {
+            Some(m) => {
+                let attn = b
+                    .new_attention_state(&m.dims)
+                    .map_err(GraphError::Backend)?;
+                let zero = b
+                    .mark_attention(&m.dims, &attn)
+                    .map_err(GraphError::Backend)?;
+                Some(MtpState {
+                    attn,
+                    zero,
+                    h_prev: b.alloc(d.hc.width()).map_err(GraphError::Backend)?,
+                })
+            }
+            None => None,
+        };
         Ok(State {
             layers,
             engram,
             pos: 0,
             spec: None,
+            mtp,
         })
     }
 
@@ -405,6 +466,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             _ => return Err(GraphError::Usage("checkpoint of another model".into())),
         }
         st.pos = cp.pos;
+        self.mtp_reset(st)?;
         Ok(())
     }
 
@@ -595,6 +657,192 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             _ => return Err(GraphError::Usage("checkpoint of another model".into())),
         }
         st.pos = cp.pos;
+        self.mtp_reset(st)?;
+        Ok(())
+    }
+
+    // ---- MTP draft head ------------------------------------------------------------------------
+
+    /// Loads the MTP block (`blk.{n_layer}`) of `m`: states made after this have its cache.
+    pub fn load_mtp(&mut self, m: &'m GgufModel) -> Result<(), GraphError<B::Error>> {
+        if self.dims.layers.len() != self.layers.len() {
+            return Err(GraphError::Usage("inconsistent layers".into()));
+        }
+        let v = load_mtp(m, self.layers.len(), &self.dims.mtp())?;
+        self.enable_mtp(&v)
+    }
+
+    /// Prepares the MTP block from its views.
+    pub fn enable_mtp(&mut self, v: &MtpViews<'m>) -> Result<(), GraphError<B::Error>> {
+        let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
+        self.mtp = Some(Mtp {
+            dims: d.attn,
+            enorm: b.prepare_vector(&v.enorm).map_err(be)?,
+            hnorm: b.prepare_vector(&v.hnorm).map_err(be)?,
+            eh_proj: b.prepare_matrix(&v.eh_proj).map_err(be)?,
+            attn_mix: b.prepare_hc_mix(&d.hc, &v.attn_mix).map_err(be)?,
+            attn: b.prepare_attention(&d.attn, &v.attn).map_err(be)?,
+            ffn_mix: b.prepare_hc_mix(&d.hc, &v.ffn_mix).map_err(be)?,
+            ffn: b.prepare_moe(&d.moe, &v.ffn).map_err(be)?,
+            head_mix: b.prepare_hc_mix(&d.hc, &v.head_mix).map_err(be)?,
+        });
+        Ok(())
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Forgets what the MTP block has seen of `st` (after the sequence jumped somewhere else).
+    fn mtp_reset(&self, st: &mut State<B>) -> Result<(), GraphError<B::Error>> {
+        let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
+            return Ok(());
+        };
+        let b = &self.backend;
+        b.rewind_attention(&m.dims, &mut ms.attn, &ms.zero)
+            .map_err(GraphError::Backend)?;
+        let zeros = vec![0.0; self.dims.hc.width()];
+        b.upload(&zeros, &mut ms.h_prev)
+            .map_err(GraphError::Backend)
+    }
+
+    fn mtp_ws(&self, max_batch: usize) -> Result<MtpWs<B>, GraphError<B::Error>> {
+        let (b, d) = (&self.backend, &self.dims);
+        let m = MTP_BATCH.min(max_batch);
+        let alloc = |len| b.alloc(len).map_err(GraphError::Backend);
+        Ok(MtpWs {
+            e: alloc(m * d.n_embd)?,
+            en: alloc(m * d.n_embd)?,
+            hin: alloc(m * d.hc.width())?,
+            hn: alloc(m * d.hc.width())?,
+            cat: alloc(m * d.hc.count * 2 * d.n_embd)?,
+            r: alloc(m * d.hc.width())?,
+            inject: alloc(m * d.hc.count)?,
+            x: alloc(m * d.n_embd)?,
+            y: alloc(m * d.n_embd)?,
+            host: vec![0.0; d.n_vocab],
+        })
+    }
+
+    /// The block on `tokens` with the residuals `w.hin` (one per token: the main model's `h` of
+    /// the position before): leaves its residual in `w.r`.
+    fn mtp_block(
+        &self,
+        m: &Mtp<'m, B>,
+        attn: &mut B::AttentionState,
+        w: &mut MtpWs<B>,
+        tokens: &[u32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
+        let (hc, n) = (&d.hc, tokens.len());
+        b.embed(&self.tok_embd, tokens, &mut w.e).map_err(be)?;
+        b.rms_norm(&m.enorm, hc.eps, &w.e, &mut w.en, n)
+            .map_err(be)?;
+        b.rms_norm(&m.hnorm, hc.eps, &w.hin, &mut w.hn, n)
+            .map_err(be)?;
+        b.hc_concat(hc, &w.en, &w.hn, &mut w.cat, n).map_err(be)?;
+        b.matmul(&m.eh_proj, &w.cat, &mut w.r, n * hc.count)
+            .map_err(be)?;
+        b.hc_mix(hc, &m.attn_mix, &w.r, &mut w.x, Some(&mut w.inject), n)
+            .map_err(be)?;
+        b.sparse_attention(&m.dims, &m.attn, &w.x, attn, &mut w.y, n)
+            .map_err(be)?;
+        b.hc_combine(hc, &mut w.r, &w.y, &w.inject, n).map_err(be)?;
+        b.hc_mix(hc, &m.ffn_mix, &w.r, &mut w.x, Some(&mut w.inject), n)
+            .map_err(be)?;
+        b.moe_ffn(&d.moe, &m.ffn, &w.x, &mut w.y, n).map_err(be)?;
+        b.hc_combine(hc, &mut w.r, &w.y, &w.inject, n).map_err(be)?;
+        Ok(())
+    }
+
+    /// Feeds the MTP block the tokens of the forward pass that has just run on `st` (their
+    /// residuals are still in `ws`), so that its cache follows the sequence. Call after every
+    /// [`Self::forward`] on a state with MTP, and after a verification pass that is kept whole.
+    /// Only the last [`MTP_BATCH`] tokens of a long pass are fed.
+    pub fn mtp_advance(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        tokens: &[u32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
+            return Ok(());
+        };
+        let (b, be, wd) = (&self.backend, GraphError::Backend, self.dims.hc.width());
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let k = n.min(MTP_BATCH).min(ws.max_batch);
+        let off = n - k;
+        if ws.mtp.is_none() {
+            ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
+        }
+        let w = ws.mtp.as_mut().expect("made above");
+        // Row j goes with the residual of the position before it.
+        if off == 0 {
+            b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
+                .map_err(be)?;
+            if k > 1 {
+                b.copy_rows(&ws.res, 0, &mut w.hin, 1, k - 1, wd)
+                    .map_err(be)?;
+            }
+        } else {
+            b.copy_rows(&ws.res, off - 1, &mut w.hin, 0, k, wd)
+                .map_err(be)?;
+        }
+        self.mtp_block(m, &mut ms.attn, w, &tokens[off..])?;
+        b.copy_rows(&ws.res, n - 1, &mut ms.h_prev, 0, 1, wd)
+            .map_err(be)?;
+        Ok(())
+    }
+
+    /// Up to `k` draft tokens after `last`, the token that `st` has not run yet: the block is
+    /// applied step by step, each step on its own previous residual and greedy token. The
+    /// block's cache is left as it was.
+    pub fn mtp_draft(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        last: u32,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), GraphError<B::Error>> {
+        out.clear();
+        let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
+            return Ok(());
+        };
+        let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
+        let wd = d.hc.width();
+        if ws.mtp.is_none() {
+            ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
+        }
+        let Workspace { logits, mtp, .. } = ws;
+        let w = mtp.as_mut().expect("made above");
+        let mark = b.mark_attention(&m.dims, &ms.attn).map_err(be)?;
+        b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
+            .map_err(be)?;
+        let mut tok = last;
+        for _ in 0..k {
+            self.mtp_block(m, &mut ms.attn, w, &[tok])?;
+            b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
+                .map_err(be)?;
+            b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
+            b.download(logits, &mut w.host).map_err(be)?;
+            tok = w
+                .host
+                .iter()
+                .enumerate()
+                .fold(
+                    (0, f32::NEG_INFINITY),
+                    |a, (i, &v)| if v > a.1 { (i, v) } else { a },
+                )
+                .0 as u32;
+            out.push(tok);
+            b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+        }
+        b.rewind_attention(&m.dims, &mut ms.attn, &mark)
+            .map_err(be)?;
         Ok(())
     }
 
@@ -615,6 +863,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             last: alloc(d.hc.width())?,
             logits: alloc(max_batch.min(LOGIT_ROWS) * d.n_vocab)?,
             seq: None,
+            mtp: None,
         })
     }
 

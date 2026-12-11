@@ -56,3 +56,34 @@ rende `(1+p)` token in `48 + 3 + (1−p)·32` ms contro `26·(1+p)` del decode: 
 `p ≈ 0.98`, a `p = 1` il guadagno è +0%. Nemmeno con stati intermedi del kernel (rollback
 gratis) si scende sotto `p ≈ 0.96`. MTP **non può dare speedup** con questa ripartizione degli
 esperti, qualunque sia la qualità del drafter: non implementato (D-040).
+
+## MTP implementato (`serve --spec mtp`)
+
+Il blocco MTP (`blk.40`) è caricato da `Model::load_mtp`, ha una cache di attenzione propria per
+sequenza e segue ogni forward (`mtp_advance`: per ogni token coppia (token, `h` della posizione
+prima), `h` = residuo del tronco prima del mixer finale; i forward lunghi alimentano solo gli
+ultimi 16 token). Il drafter applica il blocco passo per passo (greedy, ogni passo sul proprio
+residuo precedente) e poi riporta indietro la sua cache. Nuova op backend `hc_concat` (CPU+CUDA,
+test di confronto). Parte solo se il n-gram non ha bozze; le bozze passano dallo stesso
+verifica/rollback del n-gram (output greedy identico: codice e lista sui testi reali).
+
+A/B alternato sulla stessa macchina (laptop caldo prima: i numeri assoluti oscillano molto con la
+temperatura, vedi sotto), tok/s codice / lista / prosa:
+
+| Configurazione | round 1 | round 2 |
+|----------------|---------|---------|
+| senza speculazione | 31.0 / 37.7 / 25.7 | 25.9 / 38.5 / 29.0 |
+| `--spec mtp --spec-force --draft-max 1` | 13.3 / 16.9 / 15.5 | 22.6 / 42.6 / 19.3 |
+| `--spec mtp` (modello di costo) | 28.8 / 35.2 / 26.7 | 26.1 / 36.7 / 24.6 |
+
+Accettazione del drafter MTP a k=1: **71–74%** (n-gram a k=1: 67–68%): il grafo MTP è corretto.
+Un blocco MTP costa ~1.6 ms (mediana), quindi la bozza è quasi gratis; il costo è la verifica da
+2 token (55 ms nel round "buono", 110 ms nel round caldo) più il rollback (36–43 ms). Come
+previsto dal conto in D-040: nessuno speedup aggregato (lista +10%, codice −13%, prosa −33%
+forzato); col modello di costo (default con `--spec mtp`) resta sul decode normale, senza
+regressione misurabile (il costo di `mtp_advance` rientra nel rumore). Con k=2 la verifica
+da 3 token è 2–3× più lenta di quella da 2 (115–170 ms) e MTP peggiora ancora (7.2 / 14.1 /
+6.2 tok/s nel round caldo).
+
+Nota: tra i round la stessa configurazione di base va da 17.6 a 31.0 tok/s per la temperatura
+del laptop (zone termiche a 85–92 °C): confrontare solo misure alternate (A/B) e ripetute.

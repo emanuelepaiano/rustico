@@ -88,6 +88,27 @@ pub trait Forward {
         unreachable!("spec_supported is false")
     }
 
+    /// Whether [`Self::mtp_draft`] works (the model has an MTP block and states made now have
+    /// its cache).
+    fn mtp_supported(&self) -> bool {
+        false
+    }
+    /// Up to `k` tokens that may follow `last` (not run yet), from the model's own draft head.
+    fn mtp_draft(
+        &mut self,
+        _st: &mut Self::State,
+        _last: u32,
+        _k: usize,
+        _out: &mut Vec<u32>,
+    ) -> Result<(), Self::Error> {
+        unreachable!("mtp_supported is false")
+    }
+    /// Tells the draft head that the last [`Self::verify`] pass over `tokens` was kept whole
+    /// (a [`Self::forward`] keeps it up to date by itself).
+    fn spec_advance(&mut self, _st: &mut Self::State, _tokens: &[u32]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     // ---- prefix cache (optional) ---------------------------------------------------------------
 
     /// Whether [`Self::export_kv`], [`Self::import_kv`] and [`Self::restore_recurrent`] work.
@@ -257,6 +278,8 @@ pub struct SpecConfig {
     /// when the measured cost of a verification pass and the observed acceptance predict
     /// more tokens per second than plain decoding.
     pub force: bool,
+    /// Also draft with the model's MTP block when the n-gram caches have nothing.
+    pub mtp: bool,
 }
 
 impl Default for SpecConfig {
@@ -267,6 +290,7 @@ impl Default for SpecConfig {
             min_count_shared: 2,
             ngram_n: 4,
             force: false,
+            mtp: false,
         }
     }
 }
@@ -283,6 +307,8 @@ pub struct SpecCosts {
     pub decode_ms: Option<f64>,
     /// A verification pass, per token it evaluates.
     pub verify_ms_per_token: Option<f64>,
+    /// A step of the MTP draft head.
+    pub draft_ms: Option<f64>,
     /// A rollback (restore and re-run of the kept tokens).
     pub rollback_ms: Option<f64>,
     /// Share of the drafted tokens that were accepted.
@@ -298,7 +324,7 @@ impl SpecCosts {
 
     /// The draft length (≤ `k`) with the best expected speed-up over plain decoding, if any
     /// beats it by 5%. Unknown costs: a probe every so often to learn them.
-    fn best_draft(&mut self, k: usize) -> Option<usize> {
+    fn best_draft(&mut self, k: usize, draft_ms: f64) -> Option<usize> {
         let (Some(t1), Some(cv)) = (self.decode_ms, self.verify_ms_per_token) else {
             // Nothing measured yet: decode normally until `t1` is known, then try a short draft.
             return self.decode_ms.map(|_| k.min(2));
@@ -308,7 +334,7 @@ impl SpecCosts {
         let (mut best, mut best_gain) = (None, 1.05);
         for kk in 1..=k {
             let tokens: f64 = (0..=kk).map(|j| p.powi(j as i32)).sum();
-            let ms = cv * (kk + 1) as f64 + (1.0 - p.powi(kk as i32)) * roll;
+            let ms = cv * (kk + 1) as f64 + draft_ms * kk as f64 + (1.0 - p.powi(kk as i32)) * roll;
             let gain = tokens / ms * t1;
             if gain > best_gain {
                 (best, best_gain) = (Some(kk), gain);
@@ -816,6 +842,9 @@ impl<F: Forward> Scheduler<F> {
     pub fn enable_speculative(&mut self, cfg: SpecConfig) -> Result<(), ConfigError> {
         if !self.model.spec_supported() {
             return Err(ConfigError("this model has no speculation support".into()));
+        }
+        if cfg.mtp && !self.model.mtp_supported() {
+            return Err(ConfigError("the model has no MTP block loaded".into()));
         }
         if cfg.max_draft == 0 || cfg.max_draft + 1 > self.model.max_batch() {
             return Err(ConfigError(format!(
@@ -1622,14 +1651,6 @@ impl<F: Forward> Scheduler<F> {
         if k == 0 {
             return false;
         }
-        let k = if cfg.force {
-            k
-        } else {
-            match self.spec_costs.best_draft(k) {
-                Some(kk) => kk.min(k),
-                None => return false,
-            }
-        };
         let mut ctx = Vec::with_capacity(slot.tokens.len() + 1);
         ctx.extend_from_slice(&slot.tokens);
         ctx.push(last);
@@ -1644,6 +1665,41 @@ impl<F: Forward> Scheduler<F> {
         ) {
             let (d2, _) = set.draft_in(&NgramCache::new(1), &ctx, k, cfg.min_count_shared);
             draft = d2;
+        }
+        if !draft.is_empty() {
+            let kk = if cfg.force {
+                draft.len()
+            } else {
+                match self.spec_costs.best_draft(draft.len(), 0.0) {
+                    Some(kk) => kk.min(draft.len()),
+                    None => return false,
+                }
+            };
+            draft.truncate(kk);
+        } else if cfg.mtp && self.model.mtp_supported() {
+            let kk = if cfg.force {
+                k
+            } else {
+                match self
+                    .spec_costs
+                    .best_draft(k, self.spec_costs.draft_ms.unwrap_or(5.0))
+                {
+                    Some(kk) => kk.min(k),
+                    None => return false,
+                }
+            };
+            let st = slot.state.as_mut().expect("busy slot has a state");
+            let t_draft = Instant::now();
+            if let Err(e) = self.model.mtp_draft(st, last, kk, &mut draft) {
+                self.fail(i, format!("mtp draft: {e}"));
+                return true;
+            }
+            if !draft.is_empty() {
+                SpecCosts::ema(
+                    &mut self.spec_costs.draft_ms,
+                    t_draft.elapsed().as_secs_f64() * 1e3 / draft.len() as f64,
+                );
+            }
         }
         if draft.is_empty() {
             return false;
@@ -1713,6 +1769,13 @@ impl<F: Forward> Scheduler<F> {
         } else {
             let st = slot.state.as_mut().expect("busy slot has a state");
             self.model.spec_commit(st);
+            if let Err(e) = self.model.spec_advance(st, &tokens) {
+                slot.reset();
+                if slot.active.is_some() {
+                    self.fail(i, format!("mtp advance: {e}"));
+                }
+                return true;
+            }
         }
         if let Some(a) = self.slots[i].active.as_mut() {
             if m == k {

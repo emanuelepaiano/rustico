@@ -21,6 +21,10 @@ struct Fake {
     /// A model whose next token depends on the last one (and, now and then, on the length):
     /// repetitive enough for n-gram drafts, with some wrong ones.
     cyclic: bool,
+    /// Offers a draft head (right except when the position is a multiple of 3), and the tokens
+    /// `spec_advance` was told about.
+    mtp: bool,
+    advanced: usize,
     /// Passes of `verify` and of `spec_rollback`.
     verifies: usize,
     spec_rollbacks: usize,
@@ -115,6 +119,33 @@ impl Forward for Fake {
     }
     fn spec_supported(&self) -> bool {
         true
+    }
+    fn mtp_supported(&self) -> bool {
+        self.mtp
+    }
+    fn mtp_draft(
+        &mut self,
+        st: &mut FakeState,
+        last: u32,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), FakeError> {
+        out.clear();
+        let mut hist = st.hist.clone();
+        hist.push(last);
+        for _ in 0..k {
+            let mut t = next_cyclic(&hist);
+            if hist.len() % 3 == 0 {
+                t = (t + 1) % 48;
+            }
+            out.push(t);
+            hist.push(t);
+        }
+        Ok(())
+    }
+    fn spec_advance(&mut self, _st: &mut FakeState, tokens: &[u32]) -> Result<(), FakeError> {
+        self.advanced += tokens.len();
+        Ok(())
     }
     fn spec_begin(&mut self, st: &mut FakeState) -> Result<(), FakeError> {
         st.saved = Some(st.hist.clone());
@@ -935,24 +966,78 @@ fn spec_costs_decide_whether_to_draft() {
         ..SpecCosts::default()
     };
     // Nothing known: decode first; once a decode is timed, a short probe.
-    assert_eq!(costs(None, None, None, 0.5).best_draft(8), None);
-    assert_eq!(costs(Some(26.0), None, None, 0.5).best_draft(8), Some(2));
+    assert_eq!(costs(None, None, None, 0.5).best_draft(8, 0.0), None);
+    assert_eq!(
+        costs(Some(26.0), None, None, 0.5).best_draft(8, 0.0),
+        Some(2)
+    );
     // The reference machine: a verified token costs more than a decoded one, never worth it
     // (checked over 128 skipped steps: one probe of length 1 comes round).
     let mut c = costs(Some(26.0), Some(37.0), Some(55.0), 0.9);
-    let picks: Vec<_> = (0..128).map(|_| c.best_draft(8)).collect();
+    let picks: Vec<_> = (0..128).map(|_| c.best_draft(8, 0.0)).collect();
     assert_eq!(picks.iter().filter(|p| p.is_some()).count(), 1);
     assert_eq!(picks[127], Some(1));
     // Cheap verification (experts on the GPU) and a good acceptance: draft. With a cost
     // proportional to the tokens a short draft wins (the measured MoE case); a pass with a
     // fixed part (here modelled by a low per-token cost for the same pass) favours longer ones.
     let short = costs(Some(26.0), Some(8.0), Some(20.0), 0.9)
-        .best_draft(8)
+        .best_draft(8, 0.0)
         .unwrap();
     assert!((1..=8).contains(&short));
     // Cheap passes but hopeless drafts: no.
     assert_eq!(
-        costs(Some(26.0), Some(8.0), Some(20.0), 0.05).best_draft(8),
+        costs(Some(26.0), Some(8.0), Some(20.0), 0.05).best_draft(8, 0.0),
         None
     );
+}
+
+/// With a draft head and nothing in the n-gram caches, drafts come from the head; the greedy
+/// output is still the sequential one.
+#[test]
+fn mtp_drafts_keep_greedy_output_identical() {
+    let fake = Fake {
+        max_batch: 12,
+        cyclic: true,
+        mtp: true,
+        ..Fake::default()
+    };
+    let mut s = Scheduler::new(
+        fake,
+        SchedulerConfig {
+            n_slots: 1,
+            n_ctx: 512,
+            prefill_chunk: 16,
+            prompt_checkpoints: false,
+            max_queue: 0,
+        },
+    )
+    .unwrap();
+    s.enable_speculative(SpecConfig {
+        force: true,
+        mtp: true,
+        // no n-gram match ever: contexts of one cycle step
+        min_count_context: u32::MAX,
+        min_count_shared: u32::MAX,
+        ..SpecConfig::default()
+    })
+    .unwrap();
+    let prompt: Vec<u32> = (0..9).collect();
+    let want = reference_cyclic(&prompt, 60);
+    let h = s.client().submit(req(prompt, 60)).unwrap();
+    drain(&mut s);
+    assert_eq!(collect(&h).unwrap().0, want);
+    let st = s.stats();
+    assert!(st.spec_verifies > 0 && st.spec_accepted > 0, "{st:?}");
+    assert!(st.spec_rollbacks > 0, "{st:?}");
+    assert!(s.model().advanced > 0, "kept passes reach the head");
+}
+
+#[test]
+fn mtp_needs_a_model_with_a_head() {
+    let mut s = spec_sched(false);
+    let r = s.enable_speculative(SpecConfig {
+        mtp: true,
+        ..SpecConfig::default()
+    });
+    assert!(r.is_err());
 }

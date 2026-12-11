@@ -164,6 +164,22 @@ fn hyper_connections_match() {
     c.hc_init(&d, &xc, &mut rc, n).unwrap();
     g.hc_init(&d, &xg, &mut rg, n).unwrap();
     assert_eq!(down(&g, &rg, n * w), rc, "hc_init");
+    // hc_concat: [e[t] | h[t][s]] rows, checked against the definition and across backends
+    let (ec, eg) = both(&g, &vals(n * d.n_embd, 7, 1.0));
+    let (hc_, hg) = both(&g, &vals(n * w, 8, 1.0));
+    let mut oc = c.alloc(n * d.count * 2 * d.n_embd).unwrap();
+    let mut og = g.alloc(n * d.count * 2 * d.n_embd).unwrap();
+    c.hc_concat(&d, &ec, &hc_, &mut oc, n).unwrap();
+    g.hc_concat(&d, &eg, &hg, &mut og, n).unwrap();
+    for t in 0..n {
+        for s in 0..d.count {
+            let o = (t * d.count + s) * 2 * d.n_embd;
+            assert_eq!(oc[o..o + d.n_embd], ec[t * d.n_embd..(t + 1) * d.n_embd]);
+            let h = t * w + s * d.n_embd;
+            assert_eq!(oc[o + d.n_embd..o + 2 * d.n_embd], hc_[h..h + d.n_embd]);
+        }
+    }
+    assert_eq!(down(&g, &og, n * d.count * 2 * d.n_embd), oc, "hc_concat");
     // distinct streams
     let (rc, rg) = both(&g, &vals(n * w, 6, 2.0));
 

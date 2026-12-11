@@ -38,6 +38,19 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M7: drafter MTP (`--spec mtp`)
+- Fatto: `Backend::hc_concat` (CPU + kernel CUDA, test di confronto), `Model::load_mtp/enable_mtp/
+  mtp_advance/mtp_draft` (cache propria per sequenza, reset a rewind/restore), `Forward::
+  mtp_supported/mtp_draft/spec_advance`, `SpecConfig::mtp`, costo del drafter nel modello di costo,
+  `serve --spec mtp`. I forward lunghi alimentano il blocco solo con gli ultimi 16 token; con più
+  sequenze nello stesso batch il blocco resta indietro (bozze peggiori, mai output sbagliato).
+- Test/bench: 2 test nuovi (modello finto con testa di bozza), `cargo test --workspace`, clippy
+  verdi. Reale: accettazione 71–74% a k=1; forzato 22.6/42.6/19.3 tok/s contro 25.9/38.5/29.0
+  senza; col modello di costo nessuna regressione (`docs/bench/2026-12-11-speculative-ngram.md`).
+- Problemi: laptop in throttling termico (stessa config da 17.6 a 31 tok/s): usare solo A/B
+  alternati. La cache MTP riparte vuota dopo un hit della prefix cache.
+- Prossimo passo: decidere M8 o rendere economico il batch di verifica (D-040 b).
+
 ### 2026-12-11 — M7: speculative decoding n-gram (verifica, rollback, modello di costo)
 - Fatto: `Backend::copy_delta_net` (CPU/CUDA, copia in VRAM), `Model::spec_begin/spec_rollback/
   spec_commit` (stati DeltaNet copiati nel backend, marche leggere per attenzione ed Engram),
@@ -1339,10 +1352,11 @@
   del draft in cache VRAM / prefetch dell'unione) prima di insistere sul n-gram; (c) rinviare
   O9 e passare a M8. Il target O9 (40 tok/s @64k) resta raggiunto solo dal decode (37.5 tok/s a
   64k, 39.97 senza throttling).
-  **Esito (2026-12-11, dopo scelta MTP):** misurato il costo di verifica per k=1,2 (tabella in
+  **Esito (2026-12-11):** misurato il costo di verifica per k=1,2 (tabella in
   `docs/bench/2026-12-11-speculative-ngram.md`): 2 token = 48 ms (2× un decode), 3 token = 115 ms.
-  Per MTP k=1 il pareggio richiede accettazione ≈ 98% (≈ 96% con rollback gratuito): MTP non
-  implementato, perché il suo massimo teorico è +0% su questa macchina. Resta aperta solo la
+  Per MTP k=1 il pareggio richiede accettazione ≈ 98% (≈ 96% con rollback gratuito): MTP è stato
+  comunque implementato dietro `--spec mtp` su richiesta dell'utente (limite teorico +0%); misurato:
+  accettazione 71–74%, nessuno speedup, spento dal modello di costo di default. Resta aperta solo la
   leva (b) (batch di verifica economico), o il rinvio di O9.
 
 ## Problemi noti / domande aperte

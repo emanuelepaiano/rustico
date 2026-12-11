@@ -27,6 +27,18 @@ extern "C" __global__ void hc_repeat(float *res, const float *x, unsigned int n_
     }
 }
 
+// out[t][s] = [e[t] | h[t][s]] (rows of 2 * n_embd): the MTP block's eh_proj input
+extern "C" __global__ void hc_concat(float *out, const float *e, const float *h,
+                                     unsigned int n_embd, unsigned int count,
+                                     unsigned long long total) {
+    RUSTICO_FOR_EACH(i, total) {
+        const unsigned long long row = i / (2ULL * n_embd);
+        const unsigned int c = i % (2ULL * n_embd);
+        const unsigned long long t = row / count;
+        out[i] = c < n_embd ? e[t * n_embd + c] : h[row * n_embd + (c - n_embd)];
+    }
+}
+
 // After the down projection (`lo`: n × rows): scaled by 1/count; the first `low_rank` values go
 // through SiLU into `act` (n × low_rank), the rest (inject rows) into `inject` (n × count).
 extern "C" __global__ void hc_post_down(float *act, float *inject, const float *lo,

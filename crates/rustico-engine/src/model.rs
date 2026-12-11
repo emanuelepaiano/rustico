@@ -58,7 +58,8 @@ where
             None => self
                 .model
                 .forward(st, &mut self.ws, tokens, Logits::None, &mut []),
-        }
+        }?;
+        self.model.mtp_advance(st, &mut self.ws, tokens)
     }
 
     fn forward_batch(
@@ -66,7 +67,31 @@ where
         items: &mut [(&mut State<B>, &[u32])],
         logits: &mut [f32],
     ) -> Result<(), Self::Error> {
-        self.model.forward_multi(items, &mut self.ws, logits)
+        self.model.forward_multi(items, &mut self.ws, logits)?;
+        // A single sequence leaves its residuals in the workspace: the draft head follows it.
+        // With several, the head falls behind (its drafts get worse, never wrong).
+        if let [(st, tokens)] = items {
+            self.model.mtp_advance(st, &mut self.ws, tokens)?;
+        }
+        Ok(())
+    }
+
+    fn mtp_supported(&self) -> bool {
+        self.model.has_mtp()
+    }
+
+    fn mtp_draft(
+        &mut self,
+        st: &mut State<B>,
+        last: u32,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Self::Error> {
+        self.model.mtp_draft(st, &mut self.ws, last, k, out)
+    }
+
+    fn spec_advance(&mut self, st: &mut State<B>, tokens: &[u32]) -> Result<(), Self::Error> {
+        self.model.mtp_advance(st, &mut self.ws, tokens)
     }
 
     fn checkpoint(&mut self, st: &State<B>) -> Result<Checkpoint, Self::Error> {

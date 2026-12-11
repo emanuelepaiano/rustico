@@ -172,7 +172,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [~] Accept/reject greedy e speculative sampling per temperature > 0 — greedy fatto (solo richieste a temperatura 0); **sampling con temperatura non fatto**
 - [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **gli stati intermedi dal kernel verify non sono fatti**
 - [x] Drafter n-gram (usa cache M6) — cache per richiesta + dinamica + statica (`Scheduler::enable_speculative`, `serve --spec ngram`)
-- [~] Drafter MTP: **non implementato di proposito** — verifica di 2 token = 48 ms contro 26 ms di un decode, il pareggio richiede accettazione ≈ 98% (D-040, `docs/bench/2026-12-11-speculative-ngram.md`); il blocco MTP è già caricabile (`load_mtp`) e ha il riferimento CPU golden
+- [x] Drafter MTP: blocco `blk.40` con cache propria, bozze multi-step, esperti nello schema di offload comune — `serve --spec mtp` (accettazione 71–74% a k=1); **nessuno speedup** (verifica da 2 token ≈ 2× un decode, D-040), il modello di costo lo tiene spento di default
 - [x] Draft adattivo (lunghezza in base all'acceptance rate e al costo MoE del batch) — `SpecCosts`: misura online; spegne la speculazione quando non conviene
 - [~] Test: output greedy identico con e senza speculative — identico col modello finto (deterministico); sul modello reale 2 prompt su 3 identici, la prosa diverge per il non-determinismo del percorso base
 - [x] Bench su codice/chat: speedup e acceptance rate — `docs/bench/2026-12-11-speculative-ngram.md`: **nessuno speedup** (verifica 149 ms contro 26 ms di decode)

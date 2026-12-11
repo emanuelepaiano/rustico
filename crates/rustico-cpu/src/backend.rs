@@ -379,6 +379,29 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn hc_concat(
+        &self,
+        d: &HcDims,
+        e: &Vec<f32>,
+        h: &Vec<f32>,
+        out: &mut Vec<f32>,
+        n: usize,
+    ) -> Result<(), WeightError> {
+        let ne = d.n_embd;
+        fits("hc_concat e", e, n, ne)?;
+        fits("hc_concat h", h, n, d.width())?;
+        fits("hc_concat out", out, n * d.count, 2 * ne)?;
+        for t in 0..n {
+            for s in 0..d.count {
+                let o = (t * d.count + s) * 2 * ne;
+                out[o..o + ne].copy_from_slice(&e[t * ne..(t + 1) * ne]);
+                let hs = t * d.width() + s * ne;
+                out[o + ne..o + 2 * ne].copy_from_slice(&h[hs..hs + ne]);
+            }
+        }
+        Ok(())
+    }
+
     fn hc_mix(
         &self,
         d: &HcDims,

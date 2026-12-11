@@ -92,7 +92,7 @@ pub struct Args {
     ngram_save_every: u32,
     /// Speculative decoding for greedy requests (temperature 0): `ngram` drafts continuations
     /// from the request's own text and the n-gram caches (`--ngram-cache`, `--ngram-static`);
-    /// `mtp` is not implemented yet. Empty: off.
+    /// `mtp` also drafts with the model's MTP block (blk.{n_layer}), which it loads. Empty: off.
     #[arg(long, value_delimiter = ',')]
     spec: Vec<String>,
     /// Most tokens drafted per verification pass.
@@ -125,12 +125,18 @@ pub fn run(a: &Args) -> Result<()> {
     let t_load = Instant::now();
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     if a.cpu {
-        let model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        let mut model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        if a.spec.iter().any(|s| s == "mtp") {
+            model.load_mtp(&m)?;
+        }
         return serve(a, &m, &model, t_load);
     }
     #[cfg(feature = "cuda")]
     {
-        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let (mut model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        if a.spec.iter().any(|s| s == "mtp") {
+            model.load_mtp(&m)?;
+        }
         let r = serve(a, &m, &model, t_load);
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r
@@ -204,7 +210,7 @@ where
         for m in &a.spec {
             match m.as_str() {
                 "ngram" => {}
-                "mtp" => bail!("--spec mtp is not implemented yet"),
+                "mtp" => {}
                 other => bail!("unknown --spec method {other:?} (ngram)"),
             }
         }
@@ -212,6 +218,7 @@ where
             max_draft: a.draft_max,
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
+            mtp: a.spec.iter().any(|m| m == "mtp"),
             ..Default::default()
         })?;
     }

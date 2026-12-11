@@ -167,6 +167,18 @@ pub trait Backend {
         n: usize,
     ) -> Result<(), Self::Error>;
 
+    /// Input of the MTP block's `eh_proj`: for token `t`, stream `s`, the row
+    /// `[e[t] | h[t][s]]` (`n × count` rows of `2 · n_embd`) from `e` (`n × n_embd`) and `h`
+    /// (`n × count × n_embd`).
+    fn hc_concat(
+        &self,
+        d: &HcDims,
+        e: &Self::Buffer,
+        h: &Self::Buffer,
+        out: &mut Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error>;
+
     /// Mixes the residual `res` (`n × count × n_embd`) into the block input `y` (`n × n_embd`);
     /// with `inject`, also writes the scatter logits (`n × count`) of a layer mixer.
     fn hc_mix(
