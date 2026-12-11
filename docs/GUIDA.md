@@ -58,6 +58,32 @@ M=$RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ./target/release/rustico inspect --model $M --config     # carica tutti gli split e controlla le forme
 ```
 
+### Secondo file con un nome non standard
+
+Il secondo file si trova dal nome solo se segue `…-00002-of-00002.gguf` nella stessa cartella. Se il tuo è altrove o si
+chiama diversamente (esempio reale: `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`), hai tre modi equivalenti:
+
+```bash
+R=/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b        # cartella reale dei file
+
+# 1. flag
+./target/release/rustico serve --model $R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --split $R/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --profile coding
+
+# 2. variabile d'ambiente (più file separati da virgole)
+RUSTICO_SPLIT=$R/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  ./target/release/rustico serve --model $R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --profile coding
+
+# 3. una cartella di link simbolici con i nomi attesi (è la soluzione di ~/Modelli sulla macchina di sviluppo)
+mkdir -p ~/Modelli/Qwen4-35b-a3b && cd ~/Modelli/Qwen4-35b-a3b
+ln -s $R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf .
+ln -s $R/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+./target/release/rustico serve --model ~/Modelli/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --profile coding
+```
+
+I link funzionano sull'host ma **non in Docker** (vedi §6). Non lanciare il server con `sudo`: non serve, e le cache dei
+profili finirebbero in `/root/.cache/rustico` invece che in `~/.cache/rustico`.
+
 Prima di avviare, guarda dove finirà la memoria con il tuo budget di VRAM:
 
 ```bash
@@ -278,6 +304,17 @@ docker run --rm --gpus all -p 8080:8080 \
   --host 0.0.0.0 --profile coding
 ```
 
+Con i percorsi della macchina di sviluppo:
+
+```bash
+R=/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b
+docker run --rm --gpus all -p 8080:8080 -v $R:/models:ro -v rustico-cache:/cache \
+  rustico serve --model /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --split /models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --host 0.0.0.0 --profile coding
+```
+
+Poi, da un'altra scheda: `curl -s localhost:8080/health`; dopo circa 3 minuti `docker ps` mostra `(healthy)`.
+
 Il `HOME` dell'utente del container è `/cache`: cache dei profili ed esperti restano nel volume `rustico-cache`.
 
 Con compose:
@@ -364,6 +401,9 @@ uno funzionante. Piano: Vulkan (M12), SYCL per Intel Arc/Xe2 (M13), ROCm dopo
 | OOM in VRAM | `--vram-budget` troppo alto o desktop che usa la GPU | abbassa il budget di 0.3–0.5G, riduci `--ctx` |
 | Lentissimo e disco sempre acceso | RAM insufficiente: esperti in swap | chiudi altri processi, evita `--prefix-cache-ram` grandi |
 | Throughput che oscilla molto | throttling termico | vedi §7.4 |
+| `opening …-00001-of-00002.gguf` con `Caused by: … -00002-of-00002.gguf: No such file or directory` | il secondo file non ha il nome atteso o è in un'altra cartella | `--split` o `RUSTICO_SPLIT` (vedi §3) |
+| In Docker `No such file` su un file che sull'host esiste | i `.gguf` sono link simbolici fuori dalla cartella montata | monta la cartella reale e usa `--split` (vedi §6) |
+| `a value is required for '--split'` | variabile `RUSTICO_SPLIT` impostata ma vuota | non impostarla, o dale un percorso |
 | `permission denied … docker.sock` | utente fuori dal gruppo `docker` | `sudo usermod -aG docker $USER`, poi nuovo login |
 | 429 dal server | coda piena (`--max-queue`, default 64) | alza `--max-queue` o `--parallel` |
 | Output diverso tra due run identici | l'esecuzione non è deterministica bit a bit (esperti su GPU o CPU a seconda della cache) | normale con greedy su quasi-pareggi; vedi bench del prefix cache |
