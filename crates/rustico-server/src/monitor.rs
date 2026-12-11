@@ -56,6 +56,47 @@ fn record_json(r: &RequestRecord) -> Value {
     })
 }
 
+/// Host memory in bytes: the machine's total and available RAM and this process's resident
+/// memory split into anonymous (heap: caches, buffers) and file-backed (the mapped model).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HostMemory {
+    pub total: u64,
+    pub available: u64,
+    pub rss: u64,
+    pub rss_anon: u64,
+    pub rss_file: u64,
+}
+
+/// Reads the `Key:   123 kB` lines of a `/proc` file.
+fn proc_kb(text: &str, key: &str) -> Option<u64> {
+    let rest = text.lines().find_map(|l| l.strip_prefix(key))?;
+    let n: u64 = rest
+        .strip_prefix(':')?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(n * 1024)
+}
+
+pub(crate) fn parse_host_memory(meminfo: &str, status: &str) -> HostMemory {
+    let g = |t: &str, k: &str| proc_kb(t, k).unwrap_or(0);
+    HostMemory {
+        total: g(meminfo, "MemTotal"),
+        available: g(meminfo, "MemAvailable"),
+        rss: g(status, "VmRSS"),
+        rss_anon: g(status, "RssAnon"),
+        rss_file: g(status, "RssFile"),
+    }
+}
+
+/// `None` where `/proc` is not there.
+pub(crate) fn host_memory() -> Option<HostMemory> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    Some(parse_host_memory(&meminfo, &status))
+}
+
 /// The snapshot shown by the dashboard.
 pub(crate) fn snapshot(st: &AppState) -> Value {
     let t: Telemetry = st.client.telemetry();
@@ -101,6 +142,10 @@ pub(crate) fn snapshot(st: &AppState) -> Value {
         "cache": cache_json(&st.client.cache_metrics()),
         "spec": spec,
         "device": {"gauges": gauges, "heatmap": heatmap},
+        "host": host_memory().map(|h| json!({
+            "total": h.total, "available": h.available, "rss": h.rss,
+            "rss_anon": h.rss_anon, "rss_file": h.rss_file,
+        })),
         "recent": t.recent.iter().rev().map(record_json).collect::<Vec<_>>(),
     })
 }
@@ -274,6 +319,20 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> Response {
             ],
         );
     }
+    if let Some(h) = host_memory() {
+        m(
+            "host_memory_bytes",
+            "gauge",
+            "Host RAM: machine total and available; this process resident, heap and mapped file.",
+            &[
+                ("{kind=\"total\"}", h.total as f64),
+                ("{kind=\"available\"}", h.available as f64),
+                ("{kind=\"process_rss\"}", h.rss as f64),
+                ("{kind=\"process_anon\"}", h.rss_anon as f64),
+                ("{kind=\"process_file\"}", h.rss_file as f64),
+            ],
+        );
+    }
     for (name, v) in &t.device.gauges {
         let kind = if name.ends_with("_bytes") && !name.contains("upload")
             || !name.contains("expert_cache")
@@ -290,4 +349,26 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> Response {
         );
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], o).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_memory_is_read_from_proc_text() {
+        let meminfo =
+            "MemTotal:       40761344 kB\nMemFree:  100 kB\nMemAvailable:   28123800 kB\n";
+        let status =
+            "Name:\trustico\nVmRSS:\t  450808 kB\nRssAnon:\t  165812 kB\nRssFile:\t  284996 kB\n";
+        let h = parse_host_memory(meminfo, status);
+        assert_eq!(h.total, 40761344 * 1024);
+        assert_eq!(h.available, 28123800 * 1024);
+        assert_eq!(
+            (h.rss, h.rss_anon, h.rss_file),
+            (450808 << 10, 165812 << 10, 284996 << 10)
+        );
+        // A missing key reads as zero rather than failing.
+        assert_eq!(parse_host_memory("", "").total, 0);
+    }
 }

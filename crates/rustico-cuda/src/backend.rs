@@ -1342,6 +1342,9 @@ impl Backend for CudaBackend {
             ("vram_pool_peak_bytes".to_string(), mib(p.peak_in_use)),
             ("vram_pool_cached_bytes".to_string(), mib(p.cached)),
         ];
+        let (pin, pin_peak) = crate::device::pinned_bytes();
+        g.push(("host_pinned_bytes".into(), pin as f64));
+        g.push(("host_pinned_peak_bytes".into(), pin_peak as f64));
         let mut heatmap = None;
         if let Some(c) = &self.cache {
             let c = lock(c);

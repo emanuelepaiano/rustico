@@ -2,10 +2,29 @@
 //! type in their API.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, PinnedHostSlice, sys};
 
 use crate::{CudaError, Result};
+
+/// Page-locked host bytes allocated now and at most (all devices, [`PinnedBuf`] and
+/// [`MappedHost`]): the host memory the driver cannot swap out.
+static PINNED_NOW: AtomicUsize = AtomicUsize::new(0);
+static PINNED_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn pinned_add(bytes: usize) {
+    let now = PINNED_NOW.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PINNED_PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+/// `(now, peak)` bytes of page-locked host memory held by this process.
+pub fn pinned_bytes() -> (usize, usize) {
+    (
+        PINNED_NOW.load(Ordering::Relaxed),
+        PINNED_PEAK.load(Ordering::Relaxed),
+    )
+}
 
 mod sealed {
     /// The `cudarc` bounds, kept out of the public API.
@@ -138,6 +157,7 @@ impl Device {
         let p = inner.as_mut_ptr()?;
         // SAFETY: `p` points to `len` elements just allocated and owned by `inner`.
         unsafe { std::ptr::write_bytes(p, 0, len) };
+        pinned_add(len * std::mem::size_of::<T>());
         Ok(PinnedBuf { inner })
     }
 
@@ -160,6 +180,7 @@ impl Device {
         // SAFETY: `host` is a mapped page-locked allocation of this context (DEVICEMAP); the
         // call writes its device address to `dptr`.
         unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dptr, host.cast(), 0) }.result()?;
+        pinned_add(len);
         Ok(MappedHost {
             inner,
             host: host as usize,
@@ -231,6 +252,12 @@ pub struct MappedHost {
     host: usize,
     dptr: u64,
     len: usize,
+}
+
+impl Drop for MappedHost {
+    fn drop(&mut self) {
+        PINNED_NOW.fetch_sub(self.len, Ordering::Relaxed);
+    }
 }
 
 impl MappedHost {
@@ -321,6 +348,15 @@ impl MappedHost {
 /// Page-locked host memory for DMA transfers. Access waits for the transfers using it.
 pub struct PinnedBuf<T> {
     pub(crate) inner: PinnedHostSlice<T>,
+}
+
+impl<T> Drop for PinnedBuf<T> {
+    fn drop(&mut self) {
+        PINNED_NOW.fetch_sub(
+            self.inner.len() * std::mem::size_of::<T>(),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 impl<T: Scalar> PinnedBuf<T> {

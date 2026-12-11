@@ -182,7 +182,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 ## M8 — Dashboard web e playground
 - [x] Endpoint `/metrics` (Prometheus), `/api/stats` (JSON) e `/api/stats/stream` (SSE, 2 Hz) — protetti dalla API key
 - [x] Dashboard embedded (`include_str!` di una pagina sola, nessuna dipendenza nuova né build Node): grafici live decode/prefill tok/s, TTFT, ITL — `GET /` e `/ui`
-- [~] Pannello memoria e heatmap esperti (residenza + frequenza): fatti pool VRAM, K/V paginato, upload esperti, heatmap layer×esperto; **mancano RAM host e memoria pinned** (il backend non le riporta ancora)
+- [x] Pannello memoria e heatmap esperti (residenza + frequenza): pool VRAM, K/V paginato, upload esperti, RAM host (macchina, heap del processo, modello mappato), memoria pinned (contatore globale in `rustico-cuda`), cache prefix in RAM, heatmap layer×esperto
 - [x] Pannello cache (prefix tier hit, n-gram) e speculative (acceptance, costi misurati)
 - [x] Playground: chat + completion, parametri sampling, streaming, tok/s per richiesta, top-n prob (`logprobs`/`top_logprobs`, solo in streaming; tooltip per token)
 - [x] Storico richieste recenti con tempi (ultime 100: coda, TTFT, prefill/decode tok/s)

@@ -51,9 +51,10 @@
 - Test: 5 test nuovi (server: metrics/stats, chiave, dashboard autosufficiente, logprobs;
   motore: logprobs), workspace/clippy verdi. Verificato nel browser sul modello reale: grafici,
   heatmap (40 layer × 256 esperti), tabella richieste, chat con tooltip delle probabilità.
-- Problemi: mancano RAM host e memoria pinned nel pannello memoria; logprobs non in modalità non
+- Completato poi: RAM host (da `/proc`: totale/disponibile, heap e file mappato del processo) e memoria pinned (contatori in `PinnedBuf`/`MappedHost`, gauge `host_pinned_*`), anche in `/metrics`; test del parser `/proc`.
+- Problemi: logprobs non in modalità non
   streaming; durante la speculazione le probabilità sono quelle del modello alla posizione.
-- Prossimo passo: M9 (router) o completare il pannello memoria.
+- Prossimo passo: M9 (router).
 
 ### 2026-12-11 — M7: drafter MTP (`--spec mtp`)
 - Fatto: `Backend::hc_concat` (CPU + kernel CUDA, test di confronto), `Model::load_mtp/enable_mtp/

@@ -19,7 +19,7 @@ pub use backend::{
     AttentionState, AttentionWeights, CudaBackend, DeltaNetState, DeltaNetWeights, EngramState,
     EngramWeights, HcMixWeights, MoeProfile, MoeWeights, SharedExpertWeights,
 };
-pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream};
+pub use device::{Device, DeviceInfo, Event, PinnedBuf, Scalar, Stream, pinned_bytes};
 pub use experts::{CudaOptions, ExpertPlacement};
 pub use kernels::{KernelBuild, Kernels, kernel_build};
 pub use paged::PagedStats;
