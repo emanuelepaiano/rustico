@@ -838,6 +838,13 @@ name = "rustico-spec"
 version = "0.1.0"
 
 [[package]]
+name = "rustico-sycl"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "rustico-tokenizer"
 version = "0.1.0"
 dependencies = [

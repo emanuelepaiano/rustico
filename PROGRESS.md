@@ -39,6 +39,11 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M13 avviata: crate `rustico-sycl`
+- Nuovo crate `crates/rustico-sycl`: `cpp/rsycl.h` (interfaccia C piatta), `cpp/rsycl.cpp` (implementazione SYCL con `reqd_sub_group_size(32)` e `reduce_over_group`, più uno stub host con la stessa interfaccia), `build.rs` (usa `icpx` da `ICPX`/`PATH`/`/opt/intel/oneapi`, altrimenti `c++ -DRSYCL_STUB`; `RUSTICO_SYCL_TARGETS` per l'AOT), FFI in `src/lib.rs`, test del matvec Q8_0.
+- **Verificato solo lo stub** (errore relativo 1.3e-7 contro il riferimento f64): il codice SYCL non è mai stato compilato, perché oneAPI non è installato. Non va considerato funzionante finché non gira su B60. Passi in `docs/sycl-setup.md`.
+- Prossimo passo: installare oneAPI, far passare lo stesso test sulla B60, poi portare i matvec per tipo e implementare `Backend` sul modello di `VulkanBackend`.
+
 ### 2026-12-11 — M12 (seguito): GEMM a tile, bench Vulkan, budget VRAM
 - Shader `dequant_*` (14 tipi, esatti contro `rustico_quant`) e `gemm_*` generati da `build.rs` a partire da essi (dequantizzazione fusa nel tile 64×64×32, f32); usati da `matmul_raw` con n ≥ 16 e ≥ 64 tile. Test `dequant_shaders_match_the_reference` e `gemm_shaders_match_the_reference` (errore ≤ 1.6e-6); golden 4 layer ≤ 7.5e-6.
 - `rustico bench --vulkan <i>` e `serve --vulkan <i>`; `run` usa chunk di 128 token su Vulkan. B60: pp512 188 tok/s (batch 512), tg 29 tok/s; iGPU 2.5 tok/s contro 0.6 della CPU di riferimento (`docs/bench/2026-12-11-vulkan-model-b60.md`).

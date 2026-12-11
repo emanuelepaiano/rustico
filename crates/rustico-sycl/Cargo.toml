@@ -1,0 +1,13 @@
+[package]
+name = "rustico-sycl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[features]
+# Reserved: the `rustico-cli` wiring comes with the Backend implementation (M13).
+default = []
