@@ -48,3 +48,56 @@ pub fn random_q8_0(rows: usize, cols: usize, rng: &mut Rng) -> Vec<u8> {
     }
     out
 }
+
+/// A valid f16 near 2^-12 .. 2^-8 (never NaN/inf).
+fn small_f16(rng: &mut Rng) -> [u8; 2] {
+    let bits: u16 =
+        0x0C00 | 0x0400 | (rng.next_u64() & 0x03FF) as u16 | (((rng.next_u64() & 3) as u16) << 10);
+    bits.to_le_bytes()
+}
+
+/// `rows × cols` random weights of GGUF type `name` (`q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_xs`, `bf16`,
+/// `f32`) as file bytes, with valid f16 scales; also returns the block size in bytes and values.
+pub fn random_weights(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    rng: &mut Rng,
+) -> (Vec<u8>, usize, usize) {
+    // (bytes per block, values per block, offsets of the f16 scales)
+    let (bytes, vals, scales): (usize, usize, &[usize]) = match name {
+        "q8_0" => (34, 32, &[0]),
+        "q4_k" => (144, 256, &[0, 2]),
+        "q5_k" => (176, 256, &[0, 2]),
+        "q6_k" => (210, 256, &[208]),
+        "iq4_xs" => (136, 256, &[0]),
+        "bf16" => (2, 1, &[]),
+        "f32" => (4, 1, &[]),
+        _ => panic!("unknown type {name}"),
+    };
+    let nb = rows * cols / vals;
+    let mut out = Vec::with_capacity(nb * bytes);
+    for _ in 0..nb {
+        let start = out.len();
+        match name {
+            "bf16" => out.extend_from_slice(
+                &((rng.f32() * 2.0).to_bits() >> 16).to_le_bytes()[..2]
+                    .iter()
+                    .map(|b| *b)
+                    .collect::<Vec<_>>(),
+            ),
+            "f32" => out.extend_from_slice(&(rng.f32() * 2.0).to_le_bytes()),
+            _ => {
+                for _ in 0..bytes {
+                    out.push((rng.next_u64() >> 33) as u8);
+                }
+                for &o in scales {
+                    let f = small_f16(rng);
+                    out[start + o] = f[0];
+                    out[start + o + 1] = f[1];
+                }
+            }
+        }
+    }
+    (out, bytes, vals)
+}

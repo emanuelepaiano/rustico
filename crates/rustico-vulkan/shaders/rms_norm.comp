@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w[r % w_rows]; w_rows = 0: no scale.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Wt { float w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint w_rows; uint ncols; float eps; } p;
+void main() {
+    const uint row = gl_WorkGroupID.x, base = row * p.ncols;
+    float s = 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < p.ncols; c += 256u) s += x[base + c] * x[base + c];
+    s = block_sum(s);
+    const float scale = 1.0 / sqrt(s / float(p.ncols) + p.eps);
+    const uint wb = p.w_rows == 0u ? 0u : (row % p.w_rows) * p.ncols;
+    for (uint c = gl_LocalInvocationID.x; c < p.ncols; c += 256u)
+        y[base + c] = x[base + c] * scale * (p.w_rows == 0u ? 1.0 : w[wb + c]);
+}

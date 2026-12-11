@@ -1,0 +1,38 @@
+#version 450
+#include "mv_head.glsl"
+#define BLOCK_BYTES 176u
+#define BLOCK_VALS 256u
+void sm(uint o, uint j, out float s, out float m) {
+    uint sc, mn;
+    if (j < 4u) {
+        sc = u8(o + 4u + j) & 63u;
+        mn = u8(o + 4u + j + 4u) & 63u;
+    } else {
+        sc = (u8(o + 4u + j + 4u) & 15u) | ((u8(o + 4u + j - 4u) >> 6) << 4);
+        mn = (u8(o + 4u + j + 4u) >> 4) | ((u8(o + 4u + j) >> 6) << 4);
+    }
+    s = float(sc);
+    m = float(mn);
+}
+// d, dmin, scales[12], qh[32] (byte 16), qs[128] (byte 48). Value 64c+l: low nibble of qs[32c+l]
+// + 16 * bit 2c of qh[l]; value 64c+32+l: high nibble + 16 * bit 2c+1.
+float partial(uint base, uint lane, uint nb) {
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        const uint o = base + b * BLOCK_BYTES;
+        const float d = f16(o), dmin = f16(o + 2u);
+        const uint qh = u8(o + 16u + lane);
+        for (uint c = 0u; c < 4u; c++) {
+            float s0, m0, s1, m1;
+            sm(o, 2u * c, s0, m0);
+            sm(o, 2u * c + 1u, s1, m1);
+            const uint q = u8(o + 48u + 32u * c + lane);
+            const float v0 = float((q & 15u) + (((qh >> (2u * c)) & 1u) << 4));
+            const float v1 = float((q >> 4) + (((qh >> (2u * c + 1u)) & 1u) << 4));
+            const uint xi = b * 256u + 64u * c + lane;
+            acc += (d * s0 * v0 - dmin * m0) * x[xi] + (d * s1 * v1 - dmin * m1) * x[xi + 32u];
+        }
+    }
+    return acc;
+}
+#include "mv_main.glsl"

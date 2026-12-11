@@ -1,0 +1,20 @@
+// Shared by the quantized matvec shaders: y[r] = sum_c W[r][c] * x[c], W in GGUF blocks (original
+// layout, row-major). One workgroup = one subgroup of 32 lanes = one row; each shader defines
+// BLOCK_BYTES, BLOCK_VALS and `float partial(uint base, uint lane, uint nb)` (this lane's share of
+// the row), then includes mv_main.glsl.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint cols; } p;
+
+uint u8(uint o) { return uint(w[o]); }
+int i8(uint o) { return int(int8_t(w[o])); }
+uint u16(uint o) { return uint(w[o]) | (uint(w[o + 1u]) << 8); }
+float f16(uint o) { return unpackHalf2x16(u16(o)).x; }

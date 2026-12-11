@@ -1,0 +1,25 @@
+#version 450
+#include "mv_head.glsl"
+#define BLOCK_BYTES 136u
+#define BLOCK_VALS 256u
+const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+// d, scales_h (u16), scales_l[4] (byte 4), qs[128] (byte 8). Sub-block ib = l/4 of 32 values,
+// lane takes 4 of its 16 bytes: values j and j+16 for j in 4*(l%4) .. +4.
+float partial(uint base, uint lane, uint nb) {
+    float acc = 0.0;
+    const uint ib = lane >> 2, j0 = 4u * (lane & 3u);
+    for (uint b = 0u; b < nb; b++) {
+        const uint o = base + b * BLOCK_BYTES;
+        const float d = f16(o);
+        const uint sh = u16(o + 2u);
+        const uint ls = ((u8(o + 4u + (ib >> 1)) >> (4u * (ib & 1u))) & 15u) | (((sh >> (2u * ib)) & 3u) << 4);
+        const float dl = d * float(int(ls) - 32);
+        const uint xi = b * 256u + 32u * ib + j0;
+        for (uint j = 0u; j < 4u; j++) {
+            const uint q = u8(o + 8u + 16u * ib + j0 + j);
+            acc += dl * (float(KV[q & 15u]) * x[xi + j] + float(KV[q >> 4]) * x[xi + 16u + j]);
+        }
+    }
+    return acc;
+}
+#include "mv_main.glsl"

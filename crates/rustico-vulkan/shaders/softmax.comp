@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// y[r] = softmax(x[r]) per row of ncols.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint ncols; } p;
+void main() {
+    const uint base = gl_WorkGroupID.x * p.ncols;
+    float m = -1.0 / 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < p.ncols; c += 256u) m = max(m, x[base + c]);
+    m = block_max(m);
+    float s = 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < p.ncols; c += 256u) {
+        const float e = exp(x[base + c] - m);
+        y[base + c] = e;
+        s += e;
+    }
+    s = block_sum(s);
+    const float inv = 1.0 / s;
+    barrier();
+    for (uint c = gl_LocalInvocationID.x; c < p.ncols; c += 256u) y[base + c] *= inv;
+}

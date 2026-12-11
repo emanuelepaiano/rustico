@@ -38,6 +38,11 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M12: matvec per tipo e kernel base sulla B60
+- Shader `matvec_{q4_k,q5_k,q6_k,iq4_xs,bf16,f32}.comp` (header comune `mv_head.glsl`/`mv_main.glsl`) e `rms_norm`, `softmax`, `swiglu`, `add_assign`, `rope` (+ `red.glsl` per le riduzioni a workgroup). Tutti corretti al primo giro contro `rustico_quant::dequantize`/riferimenti f64; unico bug trovato e corretto: la riduzione di blocco dava il totale solo al primo subgroup (ora ogni lane legge i parziali: serve subgroup ≥ 16).
+- Misure (`docs/bench/2026-12-11-vulkan-b60-matvec-types.md`): tetto f32 430 GB/s; quantizzati 165–356 GB/s, limitati dalle istruzioni (letture a byte). Prossimo: letture a 32 bit, poi IQ3_*/IQ2_*/IQ1_M.
+- Aperto: gather degli embedding, allocatore/arena e upload dei pesi del modello, i ~40 metodi del trait `Backend`, `plan.rs`, `--backend vulkan`.
+
 ### 2026-12-11 — M12 avvio: crate `rustico-vulkan` e primo kernel sulla Arc Pro B60
 - Hardware: B60 (BMG G21, 24 GB) visibile con driver kernel `xe`, Mesa 26.1.6 ANV, Vulkan 1.3; esposti fp16, int8, storage 8/16 bit, `shaderIntegerDotProduct`, push descriptor, subgroup 16..32 e 6 forme di cooperative matrix (fp16→fp16/fp32, sint8→sint32). Nessun `vulkaninfo`/`glslc`/oneAPI/Level Zero installati e niente sudo: GLSL compilato con la crate `shaderc` (build.rs, ~2 min la prima volta, richiede cmake).
 - `crates/rustico-vulkan`: `enumerate()`/`VkDevice::open` (feature supportate abilitate in blocco), buffer device-local/host con staging, `Pipeline` (push descriptor + push constants, subgroup fissabile, `time()` con timestamp GPU), shader `fill` e `matvec_q8_0` (layout GGUF originale). `rustico hw` elenca i dispositivi Vulkan con `--features vulkan` (feature spenta di default).

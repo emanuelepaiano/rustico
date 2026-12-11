@@ -1,0 +1,27 @@
+#version 450
+#include "mv_head.glsl"
+#define BLOCK_BYTES 210u
+#define BLOCK_VALS 256u
+// ql[128], qh[64] (byte 128), scales int8[16] (byte 192), d (byte 208). Two halves of 128 values;
+// lane l takes values l, l+32, l+64, l+96 of each half.
+float partial(uint base, uint lane, uint nb) {
+    float acc = 0.0;
+    const uint is = lane >> 4;
+    for (uint b = 0u; b < nb; b++) {
+        const uint o = base + b * BLOCK_BYTES;
+        const float d = f16(o + 208u);
+        for (uint h = 0u; h < 2u; h++) {
+            const uint qlo = o + 64u * h, qho = o + 128u + 32u * h, sco = o + 192u + 8u * h;
+            const uint ql0 = u8(qlo + lane), ql1 = u8(qlo + lane + 32u), qh = u8(qho + lane);
+            const float q1 = float(int((ql0 & 15u) | (((qh >> 0) & 3u) << 4)) - 32);
+            const float q2 = float(int((ql1 & 15u) | (((qh >> 2) & 3u) << 4)) - 32);
+            const float q3 = float(int((ql0 >> 4) | (((qh >> 4) & 3u) << 4)) - 32);
+            const float q4 = float(int((ql1 >> 4) | (((qh >> 6) & 3u) << 4)) - 32);
+            const uint xi = b * 256u + 128u * h + lane;
+            acc += d * (float(i8(sco + is)) * q1 * x[xi] + float(i8(sco + is + 2u)) * q2 * x[xi + 32u]
+                      + float(i8(sco + is + 4u)) * q3 * x[xi + 64u] + float(i8(sco + is + 6u)) * q4 * x[xi + 96u]);
+        }
+    }
+    return acc;
+}
+#include "mv_main.glsl"
