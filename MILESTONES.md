@@ -270,6 +270,24 @@ Trovato provando il Docker con `UD-Q4_K_M`: i kernel CPU degli esperti coprono s
 
 ---
 
+## M15 — Vision (Qwen4 `mmproj`, proiettore `qwen3vl_merger`)
+Trovato: `mmproj-BF16.gguf` (0.9 GB) in `/mnt/data/ai/models/llm/strata/Strata-data/models/qwen4-35b-a3b/`. ViT da 27 layer, hidden 1152,
+16 teste, FFN 4304, patch 16, merge spaziale 2×2, proiezione a 2048; **nessun layer deepstack** (`is_deepstack_layers` tutti falsi).
+Riferimento: `llama.cpp/tools/mtmd` (`models/qwen3vl.cpp`, `mtmd-image.cpp`, `mtmd-graph.cpp`) e il binario `llama-mtmd-debug` per il golden.
+Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embedding (due conv 16×16, somma, + bias) → riordino a blocchi 2×2
+→ + position embedding 48×48 interpolato bilineare (align-corners) → 27 blocchi (LN, QKV+bias, RoPE 2D visione, attenzione piena, FFN GELU)
+→ `post_ln` → merge 4 patch (4608) → `mm.0` GELU `mm.2` → N token da 2048, tra `<|vision_start|>` e `<|vision_end|>`.
+- [ ] Caricamento mmproj (config + tensori) e preprocessing immagine (decodifica PNG/JPEG, smart-resize bicubico, normalizzazione)
+- [ ] Encoder di riferimento CPU f32, con golden contro `llama-mtmd-debug` (immagine grigia e arcobaleno)
+- [ ] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento
+- [ ] Lato LLM: embedding delle immagini al posto dei token, posizioni mRoPE (t fisso, h/w dalla griglia dopo il merge), prefill con embedding esterni
+- [ ] Server: `content` con parti `image_url` (data URL e file) nelle API chat, token `<|vision_start|>`/`<|vision_end|>`, prefix cache che tiene conto dell'immagine
+- [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti (caricarlo a richiesta o girare sulla CPU)
+
+**Uscita:** una foto nella richiesta chat produce una descrizione corretta e il numero di token d'immagine coincide con llama.cpp.
+
+---
+
 ## Backlog (non pianificato)
 - [ ] Grammar / JSON schema constrained decoding
 - [ ] Embeddings / reranking endpoint
@@ -278,5 +296,5 @@ Trovato provando il Docker con `UD-Q4_K_M`: i kernel CPU degli esperti coprono s
 - [ ] Quantizzazione on-the-fly degli esperti (es. ricompressione per la cache VRAM)
 - [ ] Placement "channel-aware": misurare la banda di ogni hugepage da 2 MB e mettere gli esperti più usati nelle pagine in zona dual channel (utile solo con DIMM asimmetriche)
 - [ ] LoRA a runtime
-- [ ] Multimodale: vision encoder di Qwen4 da `mmproj-*.gguf` (27 layer, posizioni mRoPE 3D)
+- [~] Multimodale: vedi M15
 - [ ] Livelli di reasoning effort (xhigh/high/low/off) via chat template
