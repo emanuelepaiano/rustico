@@ -45,7 +45,11 @@ pub struct ExpertLayer<'m> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExpertError {
-    #[error("{0:?} has no CPU dot product")]
+    #[error(
+        "the CPU expert kernels have no {0:?} dot product (supported expert types: IQ1_M, IQ2_XXS, \
+         IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K); use a quant whose experts are of those types, such as \
+         GSQ-RCO-IQ3_XXS"
+    )]
     Unsupported(GgmlType),
     #[error("expert shapes: {0}")]
     Shape(String),

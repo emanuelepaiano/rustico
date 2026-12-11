@@ -212,11 +212,16 @@ mod imp {
                     data: m.tensor_data(&name).context("tensor data")?,
                 })
             };
-            layers.push(ExpertLayer {
+            let layer = ExpertLayer {
                 gate: t("gate")?,
                 up: t("up")?,
                 down: t("down")?,
-            });
+            };
+            // Without this the first run of the kernels panics on a type they lack.
+            layer
+                .check()
+                .with_context(|| format!("expert tensors of layer {l}"))?;
+            layers.push(layer);
         }
         // Fault the pages in first: decode reads experts from RAM, the timings must too.
         let mut sum = 0u8;

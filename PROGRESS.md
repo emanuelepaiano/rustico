@@ -38,6 +38,15 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — Panic con UD-Q4_K_M (segnalato dall'utente in Docker)
+- Sintomo: `serve --model …UD-Q4_K_M…` → `panicked at experts.rs:198: checked`. Non è Docker: l'host dà lo stesso.
+- Causa: i kernel CPU degli esperti implementano IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, Q4_K; `UD-Q4_K_M` ha esperti IQ4_XS
+  (gate/up), Q5_K e Q6_K (down). La calibrazione (`sample_layers`) usava i kernel senza `ExpertLayer::check()`.
+- Corretto: `check()` in `sample_layers` e messaggio che elenca i tipi supportati e suggerisce GSQ-RCO-IQ3_XXS.
+  Provato sul file reale: ora «the CPU expert kernels have no IQ4_XS dot product …».
+- Aperto: M14b (kernel CPU IQ4_XS, Q5_K, Q6_K). Nota: APP.md presentava UD-Q4_K_M come quant «di qualità» senza dire che
+  mancavano i kernel CPU.
+
 ### 2026-12-11 — M10: primo `docker build` (utente)
 - Errore: lo stage runtime falliva (`Held packages were changed`): `nvidia/cuda:*-runtime` ha già `libcublas-12-8`
   (held) e il Dockerfile lo reinstallava. Corretto: si installa solo `curl`. Il resto della build (chef/builder) non è

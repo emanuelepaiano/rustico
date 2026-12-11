@@ -17,7 +17,7 @@ Documentazione tecnica (architettura, flussi, API): [tecnica.html](tecnica.html)
 | RAM | 32 GB consigliati | gli esperti del modello (~11.8 GiB) stanno in RAM; la tabella Engram (20.3 GiB) resta su disco |
 | Disco | ~35 GB per il modello, SSD NVMe | Engram viene letta a richiesta: un disco lento rallenta i primi token |
 | Toolchain | Rust stabile (edition 2024), `nvcc` (CUDA Toolkit) | senza `nvcc` i kernel si compilano a runtime con NVRTC |
-| Modello | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 file) | il motore legge gli iperparametri dai metadata |
+| Modello | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 file) | il motore legge gli iperparametri dai metadata. **Quant supportati oggi: solo quelli i cui esperti sono IQ1_M, IQ2_*, IQ3_* o Q4_K** (kernel CPU); `UD-Q4_K_M` (esperti IQ4_XS/Q5_K/Q6_K) **non** parte ancora |
 
 Il solo percorso CPU (riferimento, lento) non richiede GPU né CUDA.
 
@@ -485,6 +485,7 @@ uno funzionante. Piano: Vulkan (M12), SYCL per Intel Arc/Xe2 (M13), ROCm dopo
 | Throughput che oscilla molto | throttling termico | vedi §7.4 |
 | `opening …-00001-of-00002.gguf` con `Caused by: … -00002-of-00002.gguf: No such file or directory` | il secondo file non ha il nome atteso o è in un'altra cartella | `--split` o `RUSTICO_SPLIT` (vedi §3) |
 | In Docker `No such file` su un file che sull'host esiste | i `.gguf` sono link simbolici fuori dalla cartella montata | monta la cartella reale e usa `--split` (vedi §6) |
+| `the CPU expert kernels have no IQ4_XS dot product …` (o Q5_K, Q6_K) | quant con tipi di esperti senza kernel CPU, come `UD-Q4_K_M` | usa `GSQ-RCO-IQ3_XXS`; il supporto degli altri tipi è in M14b (MILESTONES) |
 | `a value is required for '--split'` | variabile `RUSTICO_SPLIT` impostata ma vuota | non impostarla, o dale un percorso |
 | `permission denied … docker.sock` | utente fuori dal gruppo `docker` | `sudo usermod -aG docker $USER`, poi nuovo login |
 | 429 dal server | coda piena (`--max-queue`, default 64) | alza `--max-queue` o `--parallel` |
