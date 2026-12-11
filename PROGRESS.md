@@ -38,6 +38,12 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M12: modello completo su Vulkan (B60)
+- `VulkanBackend` (`crates/rustico-vulkan/src/backend.rs`) implementa tutto il trait: matmul su tutti i tipi del modello (anche IQ1–IQ3 con tabelle a runtime), MoE (router + matvec per esperto-indice + combine), DeltaNet (stato in registri), attenzione sparsa (KV, chiavi pooled, selezione top-k e attend su GPU), Engram, HC. Submission raggruppate (`flush` quando serve un risultato), upload piccoli via staging.
+- Golden contro `CpuBackend` (4 layer, anche con `top_k` ridotto): ≤ 1.9e-6. `rustico run/serve --vulkan <i>` genera risposte corrette sul modello intero.
+- Misure (`docs/bench/2026-12-11-vulkan-model-b60.md`): B60 decode 17–26 tok/s, prefill 98 tok/s; iGPU 2.4 tok/s. **Errore di metodo trovato**: le prime misure (0.8–2.6 tok/s) erano sull'iGPU (indice 0), non sulla B60 (indice 2).
+- Aperto: matmul a tile/XMX per il prefill, meno dispatch per token (fusione), `plan.rs`/`bench` per Vulkan, scelta automatica del dispositivo, confronto con llama.cpp SYCL, iGPU contro la CPU, ottimizzare Q4_K/Q5_K/IQ4_XS.
+
 ### 2026-12-11 — M12: matvec per tipo e kernel base sulla B60
 - Ottimizzazione letture a 32 bit (`mv32_head.glsl`): Q8_0 412 GB/s (+16%), Q6_K +11%, IQ4_XS +6%, Q4_K/Q5_K peggioravano (225/221 GB/s) e sono stati riportati alla versione a byte (274/253 GB/s). Prodotto intero su Q8_0 provato: +1%, scartato. Dettagli in `docs/bench/2026-12-11-vulkan-b60-matvec-types.md`.
 - Shader `matvec_{q4_k,q5_k,q6_k,iq4_xs,bf16,f32}.comp` (header comune `mv_head.glsl`/`mv_main.glsl`) e `rms_norm`, `softmax`, `swiglu`, `add_assign`, `rope` (+ `red.glsl` per le riduzioni a workgroup). Tutti corretti al primo giro contro `rustico_quant::dequantize`/riferimenti f64; unico bug trovato e corretto: la riduzione di blocco dava il totale solo al primo subgroup (ora ogni lane legge i parziali: serve subgroup ≥ 16).

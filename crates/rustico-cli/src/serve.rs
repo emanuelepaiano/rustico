@@ -134,6 +134,9 @@ pub struct Args {
     /// Run on the CPU reference backend (slow) instead of the GPU.
     #[arg(long)]
     cpu: bool,
+    /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
+    #[arg(long, value_name = "INDEX")]
+    vulkan: Option<usize>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -185,6 +188,18 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
             model.load_mtp(&m)?;
         }
         return serve(a, &m, &model, t_load);
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let mut model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
+            if a.spec.iter().any(|s| s == "mtp") {
+                model.load_mtp(&m)?;
+            }
+            return serve(a, &m, &model, t_load);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
