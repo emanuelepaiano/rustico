@@ -12,7 +12,14 @@ layout(local_size_x = 32) in;
 layout(std430, binding = 0) readonly buffer W { uint8_t w[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+#ifdef IDS
+// Expert-indexed variant: workgroup (row, slot) multiplies row `row` of expert ids[slot] of the stacked
+// weights by x[slot / xdiv] and writes y[slot][row].
+layout(std430, binding = 3) readonly buffer I { uint ids[]; };
+layout(push_constant) uniform P { uint rows; uint cols; uint xdiv; } p;
+#else
 layout(push_constant) uniform P { uint rows; uint cols; } p;
+#endif
 // token of this workgroup (gl_WorkGroupID.y): x and y are n x cols and n x rows
 uint XB = 0u, XB4 = 0u;
 

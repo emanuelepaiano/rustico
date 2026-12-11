@@ -15,11 +15,22 @@ fn main() {
         .collect();
     names.sort();
     let mut code = String::from("pub static SHADERS: &[(&str, &[u8])] = &[\n");
+    // (file, shader name, with the expert-indexed variant)
+    let mut jobs = Vec::new();
     for p in names {
         println!("cargo:rerun-if-changed={}", p.display());
         let name = p.file_stem().unwrap().to_str().unwrap().to_owned();
+        if name.starts_with("matvec_") {
+            jobs.push((p.clone(), format!("{name}_ids"), true));
+        }
+        jobs.push((p, name, false));
+    }
+    for (p, name, ids) in jobs {
         let src = fs::read_to_string(&p).unwrap();
         let mut o = shaderc::CompileOptions::new().unwrap();
+        if ids {
+            o.add_macro_definition("IDS", Some("1"));
+        }
         o.set_target_env(
             shaderc::TargetEnv::Vulkan,
             shaderc::EnvVersion::Vulkan1_3 as u32,

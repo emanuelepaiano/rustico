@@ -63,6 +63,59 @@ pub enum VkMatrix<'m> {
     Host(Matrix<'m>),
 }
 
+/// Stacked expert matrices on the device (`n` matrices of `rows × cols`, one tensor).
+pub struct VkExperts {
+    buf: Buffer,
+    shader: &'static str,
+    tabbed: bool,
+    rows: usize,
+    cols: usize,
+}
+
+struct VkShared<'m> {
+    up: VkMatrix<'m>,
+    gate: VkMatrix<'m>,
+    down: VkMatrix<'m>,
+    gate_inp: VkMatrix<'m>,
+}
+
+struct GpuMoe<'m> {
+    router: VkMatrix<'m>,
+    up: VkExperts,
+    gate: VkExperts,
+    down: VkExperts,
+    shared: Option<VkShared<'m>>,
+}
+
+/// The MoE of a layer: on the device when every weight has a shader, always with the host weights
+/// as the fallback.
+pub struct VkMoe<'m> {
+    gpu: Option<GpuMoe<'m>>,
+    host: MoeWeights<'m>,
+}
+
+/// The expert-indexed variant of a matvec shader.
+fn ids_variant(shader: &str) -> &'static str {
+    match shader {
+        "matvec_f32" => "matvec_f32_ids",
+        "matvec_f16" => "matvec_f16_ids",
+        "matvec_bf16" => "matvec_bf16_ids",
+        "matvec_q8_0" => "matvec_q8_0_ids",
+        "matvec_q4_k" => "matvec_q4_k_ids",
+        "matvec_q5_k" => "matvec_q5_k_ids",
+        "matvec_q6_k" => "matvec_q6_k_ids",
+        "matvec_iq4_xs" => "matvec_iq4_xs_ids",
+        "matvec_iq2_xxs" => "matvec_iq2_xxs_ids",
+        "matvec_iq2_xs" => "matvec_iq2_xs_ids",
+        "matvec_iq2_s" => "matvec_iq2_s_ids",
+        "matvec_iq3_xxs" => "matvec_iq3_xxs_ids",
+        "matvec_iq3_s" => "matvec_iq3_s_ids",
+        "matvec_iq1_s" => "matvec_iq1_s_ids",
+        "matvec_iq1_m" => "matvec_iq1_m_ids",
+        other => unreachable!("no expert variant of {other}"),
+    }
+}
+
 /// `(shader, needs the IQ lookup tables)` of a weight type.
 fn shader_of(ty: GgmlType) -> Option<(&'static str, bool)> {
     use GgmlType as T;
@@ -94,6 +147,8 @@ pub struct VulkanBackend {
     cpu: CpuBackend,
     tables: Buffer,
     pipes: Mutex<PipeCache>,
+    /// Scratch buffers by slot, grown on demand (dispatches are synchronous: no hazards).
+    scratch: Mutex<Vec<Option<Arc<Buffer>>>>,
 }
 
 impl VulkanBackend {
@@ -106,6 +161,7 @@ impl VulkanBackend {
             cpu: CpuBackend::new(),
             tables,
             pipes: Mutex::new(HashMap::new()),
+            scratch: Mutex::new(Vec::new()),
         })
     }
 
@@ -123,6 +179,102 @@ impl VulkanBackend {
         let p = Arc::new(self.dev.pipeline(name, buffers, push, sg)?);
         m.insert((name, buffers, push), p.clone());
         Ok(p)
+    }
+
+    /// Scratch buffer `slot` of at least `bytes`.
+    fn scratch(&self, slot: usize, bytes: usize) -> Result<Arc<Buffer>> {
+        let mut v = self.scratch.lock().expect("scratch");
+        if v.len() <= slot {
+            v.resize(slot + 1, None);
+        }
+        let bytes = bytes.max(16) as u64;
+        match &v[slot] {
+            Some(b) if b.size() >= bytes => Ok(b.clone()),
+            _ => {
+                let b = Arc::new(self.dev.alloc_device(bytes)?);
+                v[slot] = Some(b.clone());
+                Ok(b)
+            }
+        }
+    }
+
+    fn experts(&self, t: &QTensor<'_>) -> Result<Option<VkExperts>> {
+        Ok(match shader_of(t.ty) {
+            Some((shader, tabbed)) if t.cols % 32 == 0 && t.data().len() < (1usize << 32) => {
+                let buf = self.dev.alloc_device(t.data().len() as u64)?;
+                self.dev.write(&buf, 0, t.data())?;
+                Some(VkExperts {
+                    buf,
+                    shader,
+                    tabbed,
+                    rows: t.rows,
+                    cols: t.cols,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// `slots` rows of the experts `ids[slot]` times x[slot / xdiv] into y[slot].
+    fn matvec_ids(
+        &self,
+        w: &VkExperts,
+        x: &Buffer,
+        y: &Buffer,
+        ids: &Buffer,
+        slots: usize,
+        xdiv: usize,
+    ) -> Result<()> {
+        let name = ids_variant(w.shader);
+        let mut push = (w.rows as u32).to_le_bytes().to_vec();
+        push.extend_from_slice(&(w.cols as u32).to_le_bytes());
+        push.extend_from_slice(&(xdiv as u32).to_le_bytes());
+        let groups = [w.rows as u32, slots as u32, 1];
+        if w.tabbed {
+            self.pipe(name, 5, 12)?
+                .dispatch(&[&w.buf, x, y, &self.tables, ids], &push, groups)?;
+        } else {
+            self.pipe(name, 4, 12)?
+                .dispatch(&[&w.buf, x, y, ids], &push, groups)?;
+        }
+        Ok(())
+    }
+
+    /// `y = W x` for `n` tokens on raw buffers.
+    fn matmul_raw(&self, w: &VkMatrix<'_>, x: &Buffer, y: &Buffer, n: usize) -> Result<()> {
+        match w {
+            VkMatrix::Gpu {
+                buf,
+                shader,
+                tabbed,
+                rows,
+                cols,
+            } => {
+                let mut push = (*rows as u32).to_le_bytes().to_vec();
+                push.extend_from_slice(&(*cols as u32).to_le_bytes());
+                let groups = [*rows as u32, n as u32, 1];
+                if *tabbed {
+                    self.pipe(shader, 4, 8)?
+                        .dispatch(&[buf, x, y, &self.tables], &push, groups)?;
+                } else {
+                    self.pipe(shader, 3, 8)?
+                        .dispatch(&[buf, x, y], &push, groups)?;
+                }
+                Ok(())
+            }
+            VkMatrix::Host(_) => Err(VkBackendError::Other(
+                "host matrix on the device path".into(),
+            )),
+        }
+    }
+
+    fn swiglu(&self, g: &Buffer, u: &Buffer, o: &Buffer, n: usize) -> Result<()> {
+        self.pipe("swiglu", 3, 4)?.dispatch(
+            &[g, u, o],
+            &(n as u32).to_le_bytes(),
+            [(n as u32).div_ceil(256), 1, 1],
+        )?;
+        Ok(())
     }
 
     /// The first `n` f32 of `b` on the host.
@@ -186,7 +338,7 @@ impl Backend for VulkanBackend {
     type HcMix<'m> = HcMixWeights<'m>;
     type DeltaNet<'m> = DeltaNetWeights<'m>;
     type Attention<'m> = QsaWeights<'m>;
-    type Moe<'m> = MoeWeights<'m>;
+    type Moe<'m> = VkMoe<'m>;
     type Engram<'m> = EngramWeights<'m>;
     type DeltaNetState = DeltaNetState;
     type AttentionState = QsaCache;
@@ -287,8 +439,41 @@ impl Backend for VulkanBackend {
         Ok(self.cpu.prepare_attention(d, v)?)
     }
 
-    fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<MoeWeights<'m>> {
-        Ok(self.cpu.prepare_moe(d, v)?)
+    fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<VkMoe<'m>> {
+        let host = self.cpu.prepare_moe(d, v)?;
+        let gpu = match (
+            self.experts(&v.up)?,
+            self.experts(&v.gate)?,
+            self.experts(&v.down)?,
+        ) {
+            (Some(up), Some(gate), Some(down)) => {
+                let router = self.prepare_matrix(&v.router)?;
+                let shared = match &v.shared {
+                    Some(s) => Some(VkShared {
+                        up: self.prepare_matrix(&s.up)?,
+                        gate: self.prepare_matrix(&s.gate)?,
+                        down: self.prepare_matrix(&s.down)?,
+                        gate_inp: self.prepare_matrix(&s.gate_inp)?,
+                    }),
+                    None => None,
+                };
+                let on_gpu = |m: &VkMatrix<'_>| matches!(m, VkMatrix::Gpu { .. });
+                let ok = on_gpu(&router)
+                    && d.n_expert <= 1024
+                    && shared.as_ref().is_none_or(|s| {
+                        on_gpu(&s.up) && on_gpu(&s.gate) && on_gpu(&s.down) && on_gpu(&s.gate_inp)
+                    });
+                ok.then_some(GpuMoe {
+                    router,
+                    up,
+                    gate,
+                    down,
+                    shared,
+                })
+            }
+            _ => None,
+        };
+        Ok(VkMoe { gpu, host })
     }
 
     fn prepare_engram<'m>(
@@ -468,15 +653,63 @@ impl Backend for VulkanBackend {
     fn moe_ffn(
         &self,
         d: &MoeDims,
-        w: &MoeWeights<'_>,
+        w: &VkMoe<'_>,
         x: &VkBuf,
         y: &mut VkBuf,
         n: usize,
     ) -> Result<()> {
-        let ne = w.router.cols;
-        self.on_host(&[(x, n * ne)], &mut [(y, n * ne)], |i, o| {
-            self.cpu.moe_ffn(d, w, &i[0], &mut o[0], n)
-        })
+        let Some(g) = &w.gpu else {
+            let ne = w.host.router.cols;
+            return self.on_host(&[(x, n * ne)], &mut [(y, n * ne)], |i, o| {
+                self.cpu.moe_ffn(d, &w.host, &i[0], &mut o[0], n)
+            });
+        };
+        let (VkMatrix::Gpu { cols: ne, .. }, nu) = (&g.router, d.n_used) else {
+            unreachable!("checked in prepare_moe")
+        };
+        let (ne, ne_x) = (*ne, d.n_expert);
+        let (ffn, slots) = (g.up.rows, n * nu);
+        let b = |slot: usize, floats: usize| self.scratch(slot, 4 * floats);
+        let (logits, ids, wts) = (b(0, n * ne_x)?, b(1, slots)?, b(2, slots)?);
+        let (gt, up, h, out) = (
+            b(3, slots * ffn)?,
+            b(4, slots * ffn)?,
+            b(5, slots * ffn)?,
+            b(6, slots * ne)?,
+        );
+        self.matmul_raw(&g.router, &x.buf, &logits, n)?;
+        let mut push = (ne_x as u32).to_le_bytes().to_vec();
+        push.extend_from_slice(&(nu as u32).to_le_bytes());
+        self.pipe("moe_route", 3, 8)?
+            .dispatch(&[&logits, &ids, &wts], &push, [n as u32, 1, 1])?;
+        self.matvec_ids(&g.gate, &x.buf, &gt, &ids, slots, nu)?;
+        self.matvec_ids(&g.up, &x.buf, &up, &ids, slots, nu)?;
+        self.swiglu(&gt, &up, &h, slots * ffn)?;
+        self.matvec_ids(&g.down, &h, &out, &ids, slots, 1)?;
+        let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
+        if let Some(s) = &g.shared {
+            let sffn = match &s.up {
+                VkMatrix::Gpu { rows, .. } => *rows,
+                VkMatrix::Host(_) => unreachable!(),
+            };
+            let (sg, su, shh) = (b(9, n * sffn)?, b(10, n * sffn)?, b(11, n * sffn)?);
+            self.matmul_raw(&s.gate, &x.buf, &sg, n)?;
+            self.matmul_raw(&s.up, &x.buf, &su, n)?;
+            self.swiglu(&sg, &su, &shh, n * sffn)?;
+            self.matmul_raw(&s.down, &shh, &sh, n)?;
+            self.matmul_raw(&s.gate_inp, &x.buf, &gl, n)?;
+        }
+        let mut push = (ne as u32).to_le_bytes().to_vec();
+        for v in [nu as u32, u32::from(g.shared.is_some()), n as u32] {
+            push.extend_from_slice(&v.to_le_bytes());
+        }
+        let total = (n * ne) as u32;
+        self.pipe("moe_combine", 5, 16)?.dispatch(
+            &[&out, &wts, &sh, &gl, &y.buf],
+            &push,
+            [total.div_ceil(256), 1, 1],
+        )?;
+        Ok(())
     }
 
     fn engram(

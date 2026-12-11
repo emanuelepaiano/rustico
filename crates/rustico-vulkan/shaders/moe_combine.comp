@@ -1,0 +1,21 @@
+#version 450
+// y[t] = sum_k wts[t][k] * o[t*n_used + k] (+ sigmoid(gl[t]) * shared[t] when has_shared).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer O { float o[]; };
+layout(std430, binding = 1) readonly buffer W { float wts[]; };
+layout(std430, binding = 2) readonly buffer S { float sh[]; };
+layout(std430, binding = 3) readonly buffer G { float gl[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n_embd; uint n_used; uint has_shared; uint n; } p;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n * p.n_embd) return;
+    const uint t = i / p.n_embd, c = i % p.n_embd;
+    float acc = 0.0;
+    for (uint k = 0u; k < p.n_used; k++) {
+        const float v = o[(t * p.n_used + k) * p.n_embd + c] * wts[t * p.n_used + k];
+        acc = k == 0u ? v : acc + v;
+    }
+    if (p.has_shared != 0u) acc += sh[i] * (1.0 / (1.0 + exp(-gl[t])));
+    y[i] = acc;
+}
