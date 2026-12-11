@@ -86,11 +86,14 @@ fn shader_of(ty: GgmlType) -> Option<(&'static str, bool)> {
     })
 }
 
+/// Pipelines by (shader, buffers, push-constant size).
+type PipeCache = HashMap<(&'static str, usize, u32), Arc<Pipeline>>;
+
 pub struct VulkanBackend {
     dev: VkDevice,
     cpu: CpuBackend,
     tables: Buffer,
-    pipes: Mutex<HashMap<(&'static str, usize, u32), Arc<Pipeline>>>,
+    pipes: Mutex<PipeCache>,
 }
 
 impl VulkanBackend {
@@ -248,7 +251,7 @@ impl Backend for VulkanBackend {
 
     fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<VkMatrix<'m>> {
         match shader_of(t.ty) {
-            Some((shader, tabbed)) if t.n == 1 && t.cols.is_multiple_of(32) => {
+            Some((shader, tabbed)) if t.n == 1 && t.cols % 32 == 0 => {
                 let data = t.data();
                 let buf = self.dev.alloc_device(data.len() as u64)?;
                 self.dev.write(&buf, 0, data)?;
