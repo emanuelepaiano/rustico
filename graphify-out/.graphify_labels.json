@@ -35,7 +35,6 @@
   "80": "Progress KV in RAM",
   "82": "CUDA Pool Bench Doc",
   "83": "Golden Logits Bench Doc",
-  "84": "Memory Plan Bench Doc",
   "85": "Hybrid MoE Bench Doc",
   "86": "Progress Hybrid MoE",
   "87": "Prefill GPU Threshold",

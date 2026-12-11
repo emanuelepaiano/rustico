@@ -3,7 +3,7 @@ use rustico_quant::{QK_K, dequantize};
 
 use super::*;
 
-const TYPES: [GgmlType; 7] = [
+const TYPES: [GgmlType; 10] = [
     GgmlType::IQ2_XXS,
     GgmlType::IQ2_XS,
     GgmlType::IQ2_S,
@@ -11,6 +11,9 @@ const TYPES: [GgmlType; 7] = [
     GgmlType::IQ3_S,
     GgmlType::IQ1_M,
     GgmlType::Q4_K,
+    GgmlType::Q5_K,
+    GgmlType::Q6_K,
+    GgmlType::IQ4_XS,
 ];
 
 /// Deterministic pseudo-random bytes.
@@ -49,10 +52,11 @@ fn rand_row(ty: GgmlType, nb: usize, seed: u64) -> Vec<u8> {
                     b[48 + 2 * i..50 + 2 * i].copy_from_slice(&w.to_le_bytes());
                 }
             }
-            GgmlType::Q4_K => {
+            GgmlType::Q4_K | GgmlType::Q5_K => {
                 b[0..2].copy_from_slice(&h.to_le_bytes());
                 b[2..4].copy_from_slice(&(h ^ 0x0155).to_le_bytes());
             }
+            GgmlType::Q6_K => b[208..210].copy_from_slice(&h.to_le_bytes()),
             _ => b[0..2].copy_from_slice(&h.to_le_bytes()),
         }
     }
@@ -152,9 +156,15 @@ fn avx512_is_bit_identical_to_scalar() {
         return;
     }
     for ty in TYPES {
-        // Q4_K stays on AVX2 (faster).
+        // The K-quants and IQ4_XS stay on AVX2 (memory-bound, as fast or faster).
         let Some(f) = avx512::dot_fn(ty) else {
-            assert_eq!((ty, implementation(ty)), (GgmlType::Q4_K, "avx2"));
+            assert!(
+                matches!(
+                    ty,
+                    GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS
+                ) && implementation(ty) == "avx2",
+                "{ty:?}"
+            );
             continue;
         };
         assert_eq!(implementation(ty), "avx512");

@@ -261,9 +261,9 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 
 ## M14b — Kernel CPU per gli esperti di UD-Q4_K_M
 Trovato provando il Docker con `UD-Q4_K_M`: i kernel CPU degli esperti coprono solo IQ1_M, IQ2_*, IQ3_*, Q4_K; il quant ha esperti IQ4_XS, Q5_K e Q6_K e finora il server andava in panic (ora dà un errore chiaro).
-- [ ] Prodotto scalare CPU di riferimento per IQ4_XS, Q5_K, Q6_K (porting di ggml, attribuzione in `THIRD_PARTY.md`), con test contro la dequantizzazione di riferimento
-- [ ] Versioni AVX2 e AVX-512 con test di bit-identità con lo scalare
-- [ ] Micro-benchmark per tipo (`rustico bench-experts`) e corsa del modello con `UD-Q4_K_M`
+- [x] Prodotto scalare CPU di riferimento per IQ4_XS, Q5_K, Q6_K (porting di ggml), con test contro la dequantizzazione di riferimento
+- [x] Versioni AVX2 con test di bit-identità con lo scalare (AVX-512 non fatta: memory-bound, come Q4_K)
+- [x] Micro-benchmark e corsa del modello con `UD-Q4_K_M`: 27–29 tok/s decode (`docs/bench/2026-12-11-cpu-experts-q4km.md`)
 - [ ] Golden: top-1/KL di `UD-Q4_K_M` contro llama.cpp
 
 **Uscita:** `rustico serve` con `UD-Q4_K_M` genera lo stesso testo greedy del riferimento CPU e il bench è salvato.

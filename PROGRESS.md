@@ -38,6 +38,11 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M14b: kernel CPU IQ4_XS, Q5_K, Q6_K
+- `kernels/scalar.rs` (riferimento, porting di ggml), `kernels/avx2.rs` (bit-identici); test estesi a 10 tipi.
+- `UD-Q4_K_M` ora parte: decode 27.2–29.4 tok/s (cache calda), 72% della banda RAM nei kernel. Dettagli in `docs/bench/2026-12-11-cpu-experts-q4km.md`.
+- Prefetch software provato e scartato (rumore). Aperti: golden top-1/KL vs llama.cpp per questo quant; Q6_K non coperto da `bench-experts`.
+
 ### 2026-12-11 — Panic con UD-Q4_K_M (segnalato dall'utente in Docker)
 - Sintomo: `serve --model …UD-Q4_K_M…` → `panicked at experts.rs:198: checked`. Non è Docker: l'host dà lo stesso.
 - Causa: i kernel CPU degli esperti implementano IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, Q4_K; `UD-Q4_K_M` ha esperti IQ4_XS

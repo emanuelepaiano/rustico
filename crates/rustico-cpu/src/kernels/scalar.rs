@@ -11,6 +11,7 @@ use rustico_gguf::GgmlType;
 use rustico_quant::f16_to_f32;
 use rustico_quant::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+    KVALUES_IQ4NL,
 };
 
 use super::{BlockQ8K, DotFn};
@@ -23,6 +24,9 @@ pub(crate) const B_IQ3_XXS: usize = 98;
 pub(crate) const B_IQ3_S: usize = 110;
 pub(crate) const B_IQ1_M: usize = 56;
 pub(crate) const B_Q4_K: usize = 144;
+pub(crate) const B_Q5_K: usize = 176;
+pub(crate) const B_Q6_K: usize = 210;
+pub(crate) const B_IQ4_XS: usize = 136;
 
 pub fn dot_fn(ty: GgmlType) -> Option<DotFn> {
     Some(match ty {
@@ -33,6 +37,9 @@ pub fn dot_fn(ty: GgmlType) -> Option<DotFn> {
         GgmlType::IQ3_S => iq3_s,
         GgmlType::IQ1_M => iq1_m,
         GgmlType::Q4_K => q4_k,
+        GgmlType::Q5_K => q5_k,
+        GgmlType::Q6_K => q6_k,
+        GgmlType::IQ4_XS => iq4_xs,
         _ => return None,
     })
 }
@@ -255,6 +262,81 @@ pub(crate) fn q4_k(row: &[u8], y: &[BlockQ8K]) -> f32 {
         let d = f16(x, 0) * y.d;
         let dmin = f16(x, 2) * y.d;
         sumf += d * sumi as f32 - dmin * mins as f32;
+    }
+    sumf
+}
+
+pub(crate) fn q5_k(row: &[u8], y: &[BlockQ8K]) -> f32 {
+    let mut sumf = 0f32;
+    for (x, y) in row.chunks_exact(B_Q5_K).zip(y) {
+        let (sc, mn) = q4k_scales(&x[4..16]);
+        let (qh, ql) = (&x[16..48], &x[48..176]);
+        let mut sumi = 0i32;
+        for j in 0..4 {
+            let (mut lo, mut hi) = (0i32, 0i32);
+            for l in 0..32 {
+                let b = ql[32 * j + l];
+                let h = qh[l] >> (2 * j);
+                let v0 = (b & 0xf) as i32 + (((h & 1) as i32) << 4);
+                let v1 = (b >> 4) as i32 + ((((h >> 1) & 1) as i32) << 4);
+                lo += v0 * y.qs[64 * j + l] as i32;
+                hi += v1 * y.qs[64 * j + 32 + l] as i32;
+            }
+            sumi += sc[2 * j] as i32 * lo + sc[2 * j + 1] as i32 * hi;
+        }
+        let mins: i32 = (0..16).map(|k| y.bsums[k] as i32 * mn[k / 2] as i32).sum();
+        let d = f16(x, 0) * y.d;
+        let dmin = f16(x, 2) * y.d;
+        sumf += d * sumi as f32 - dmin * mins as f32;
+    }
+    sumf
+}
+
+pub(crate) fn q6_k(row: &[u8], y: &[BlockQ8K]) -> f32 {
+    let mut sumf = 0f32;
+    for (x, y) in row.chunks_exact(B_Q6_K).zip(y) {
+        let (ql, qh, sc) = (&x[0..128], &x[128..192], &x[192..208]);
+        let mut sumi = 0i32;
+        for half in 0..2 {
+            let (ql, qh, sc) = (&ql[64 * half..], &qh[32 * half..], &sc[8 * half..]);
+            let q8 = &y.qs[128 * half..];
+            for l in 0..32 {
+                let is = l / 16;
+                let h = qh[l];
+                let q1 = ((ql[l] & 0xf) | ((h & 3) << 4)) as i32 - 32;
+                let q2 = ((ql[l + 32] & 0xf) | (((h >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[l] >> 4) | (((h >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[l + 32] >> 4) | (((h >> 6) & 3) << 4)) as i32 - 32;
+                sumi += sc[is] as i8 as i32 * q1 * q8[l] as i32;
+                sumi += sc[is + 2] as i8 as i32 * q2 * q8[l + 32] as i32;
+                sumi += sc[is + 4] as i8 as i32 * q3 * q8[l + 64] as i32;
+                sumi += sc[is + 6] as i8 as i32 * q4 * q8[l + 96] as i32;
+            }
+        }
+        sumf += f16(x, 208) * y.d * sumi as f32;
+    }
+    sumf
+}
+
+pub(crate) fn iq4_xs(row: &[u8], y: &[BlockQ8K]) -> f32 {
+    let mut sumf = 0f32;
+    for (x, y) in row.chunks_exact(B_IQ4_XS).zip(y) {
+        let sh = u16_at(x, 2) as i32;
+        let (sl, qs) = (&x[4..8], &x[8..136]);
+        let mut sumi = 0i32;
+        for ib in 0..8 {
+            let ls = (((sl[ib / 2] >> (4 * (ib % 2))) & 0xf) as i32
+                | (((sh >> (2 * ib)) & 3) << 4))
+                - 32;
+            let (mut lo, mut hi) = (0i32, 0i32);
+            for j in 0..16 {
+                let b = qs[16 * ib + j];
+                lo += KVALUES_IQ4NL[(b & 0xf) as usize] as i32 * y.qs[32 * ib + j] as i32;
+                hi += KVALUES_IQ4NL[(b >> 4) as usize] as i32 * y.qs[32 * ib + 16 + j] as i32;
+            }
+            sumi += ls * (lo + hi);
+        }
+        sumf += f16(x, 0) * y.d * sumi as f32;
     }
     sumf
 }
