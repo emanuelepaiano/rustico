@@ -1,0 +1,8 @@
+rustico
+Copyright 2026 Emanuele Paiano
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes code ported from third-party projects under their own licenses
+(for example ggml / llama.cpp, MIT); see THIRD_PARTY.md for the list and the
+provenance of each piece.

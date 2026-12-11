@@ -39,6 +39,13 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-12 — Sito del progetto (`site/`)
+- Fatto: sito statico in italiano, HTML + Tailwind da CDN (nessuna build Node, coerente con AGENTS.md §10): home, installazione, documentazione, esempi per RTX 3060 da 6 e 12 GB. Header/footer/tab/copia-codice in `site/assets/site.js`. Licenza Apache-2.0 e autore Emanuele Paiano nel footer.
+- File: `site/{index,install,docs,examples}.html`, `site/assets/{site.js,site.css,logo.svg}`, `site/README.md`. `logo.svg` è **provvisorio**: va sostituito col logo definitivo.
+- Numeri: i piani di memoria (6 e 12 GB, ctx 16k–128k, KV q8_0/q4_0, 1–2 sequenze) sono l'output di `rustico inspect --vram-budget … --ctx … --seqs …` sul GGUF reale; le velocità sono quelle di `docs/bench/2026-12-10-long-context.md`.
+- Problemi: **nessun benchmark su 12 GB**: la scheda «12 GB» dà solo il piano di memoria e lo dichiara. Nel repository manca il file `LICENSE` (il testo Apache 2.0): `Cargo.toml` dichiara già `Apache-2.0`, e il sito linka il testo su apache.org.
+- Prossimo passo: aggiungere `LICENSE`, il logo definitivo e, quando esiste una 3060 da 12 GB, un benchmark datato da citare nel sito.
+
 ### 2026-12-11 — M13 avviata: crate `rustico-sycl`
 - Nuovo crate `crates/rustico-sycl`: `cpp/rsycl.h` (interfaccia C piatta), `cpp/rsycl.cpp` (implementazione SYCL con `reqd_sub_group_size(32)` e `reduce_over_group`, più uno stub host con la stessa interfaccia), `build.rs` (usa `icpx` da `ICPX`/`PATH`/`/opt/intel/oneapi`, altrimenti `c++ -DRSYCL_STUB`; `RUSTICO_SYCL_TARGETS` per l'AOT), FFI in `src/lib.rs`, test del matvec Q8_0.
 - **Verificato solo lo stub** (errore relativo 1.3e-7 contro il riferimento f64): il codice SYCL non è mai stato compilato, perché oneAPI non è installato. Non va considerato funzionante finché non gira su B60. Passi in `docs/sycl-setup.md`.
