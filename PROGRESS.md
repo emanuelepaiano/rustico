@@ -38,6 +38,12 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — Piano stack Intel: B60 e SYCL
+- L'utente ha una Intel Arc Pro B60 (non montata in questo computer: `lspci` mostra solo UHD + RTX 3060)
+  e vuole usare anche SYCL, con Intel prima di ROCm. ADR-005 rivisto (Vulkan poi SYCL, FFI via
+  libreria C++ `icpx`, confronto misurato sulla B60), aggiunta la milestone M13. Interpretazione
+  di "BattleImage/XE SYCL" = Battlemage/Xe con SYCL, da correggere se sbagliata.
+
 ### 2026-12-11 — Piano stack Intel
 - Fatto: `docs/adr/ADR-005-intel-stack.md` (proposta) e milestone M12 in MILESTONES.md: Intel passa dal
   backend Vulkan; SYCL/Level Zero solo dopo un confronto misurato su una Arc. Nessun codice, nessuna misura.
