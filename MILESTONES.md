@@ -201,11 +201,11 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 **Uscita:** un client OpenAI può usare indifferentemente il modello locale o un upstream.
 
 ## M10 — Docker, packaging e release
-- [ ] `docker/Dockerfile` multi-stage (devel → runtime), `cargo-chef`, `CUDA_ARCHS` build-arg
-- [ ] Utente non root, volumi `/models` e `/cache`, `HEALTHCHECK`
-- [ ] `docker/compose.yaml` d'esempio (+ upstream llama.cpp per il router)
-- [ ] README con quickstart, tabella flag, esempi
-- [ ] Versioning semver, changelog, `THIRD_PARTY.md` (attribuzioni ggml/llama.cpp)
+- [~] `docker/Dockerfile` multi-stage (devel → runtime), `cargo-chef`, `CUDA_ARCHS` build-arg — chef/planner/builder/runtime su `nvidia/cuda` 12.8.1; **non costruito qui** (daemon non accessibile)
+- [x] Utente non root, volumi `/models` e `/cache`, `HEALTHCHECK` — uid 10001, `VOLUME`, `HEALTHCHECK` via curl su `/health`
+- [x] `docker/compose.yaml` d'esempio (+ upstream llama.cpp per il router) — GPU via `deploy.resources`, profilo `router` con `llama.cpp:server`; `docker compose config` valido
+- [x] README con quickstart, tabella flag, esempi — quickstart, Docker, tabella flag, endpoint, router
+- [x] Versioning semver, changelog, `THIRD_PARTY.md` (attribuzioni ggml/llama.cpp) — 0.1.0, `CHANGELOG.md`; `LICENSE` (Apache-2.0 dichiarata) non ancora nel repo
 
 **Uscita:** `docker compose up` avvia server + dashboard con GPU.
 

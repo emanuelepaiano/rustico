@@ -38,6 +38,20 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M10: Docker, packaging, documentazione
+- Fatto: `docker/Dockerfile` (cargo-chef, `CUDA_ARCHS` build-arg, runtime con utente non root,
+  volumi `/models` `/cache`, `HEALTHCHECK`), `.dockerignore`, `docker/compose.yaml` (+ profilo
+  `router` con llama.cpp e `docker/router.compose.toml`), `README.md`, `CHANGELOG.md` (0.1.0),
+  sezione Docker in `THIRD_PARTY.md`.
+- Verificato: `docker compose config` (con e senza `MODEL_FILE`), parsing dei due `router*.toml`
+  (test), TOML valido.
+- **Non verificato**: `docker build` e l'avvio con GPU — l'utente della sessione non accede al
+  socket Docker (permission denied). Da provare: `docker build -f docker/Dockerfile -t rustico .`
+  e `docker compose up`. Rischi noti: nome del pacchetto `libcublas-12-8` nell'immagine runtime,
+  versione CUDA 12.8 (feature `cuda-12080` di cudarc) diversa dal nvcc 13.2 locale.
+- Problemi: manca il file `LICENSE` (Apache-2.0 dichiarata in Cargo.toml).
+- Prossimo passo: provare la build Docker, poi M11.
+
 ### 2026-12-11 — M9: router verso altri motori
 - Fatto: `rustico-server::router` (config `router.toml`, piano di instradamento, proxy hyper con
   corpo in streaming, fallback/retry, health probe, circuit breaker, metriche), integrato in

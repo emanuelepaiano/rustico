@@ -1,0 +1,15 @@
+# Router di compose: il modello locale più, con `--profile router`, il llama.cpp del compose.
+# Senza il profilo l'upstream è semplicemente "giù" (health check) e non riceve richieste.
+[settings]
+health_interval_s = 10
+
+[[upstream]]
+name     = "llamacpp"
+url      = "http://llamacpp:8080"
+priority = 1                 # dopo il modello locale
+models   = ["fallback"]
+
+# `model: "any"` → modello locale, poi llama.cpp se il locale è occupato o in errore.
+[[alias]]
+name    = "any"
+targets = ["local", "llamacpp"]

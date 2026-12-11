@@ -1,0 +1,56 @@
+# docker compose -f docker/compose.yaml up
+#
+#   MODEL_FILE   nome del primo .gguf dentro $MODELS_DIR (obbligatorio)
+#   MODELS_DIR   cartella dei modelli sull'host (default ./models)
+#   RUSTICO_API_KEY  chiave richiesta dai client (default: nessuna)
+#
+# Dashboard e playground: http://localhost:8080/   API: http://localhost:8080/v1
+# Richiede NVIDIA Container Toolkit. Profilo "router": aggiunge un llama.cpp come upstream.
+
+services:
+  rustico:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        CUDA_ARCHS: ${CUDA_ARCHS:-86}
+    image: rustico:latest
+    command:
+      - serve
+      - --model=/models/${MODEL_FILE:?imposta MODEL_FILE col nome del file .gguf}
+      - --host=0.0.0.0
+      - --ctx=${CTX:-8192}
+      - --prefix-cache-ram=2G
+      - --kv-disk-cache=/cache/kv
+      - --router=/etc/rustico/router.toml
+    environment:
+      RUSTICO_API_KEY: ${RUSTICO_API_KEY:-}
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - ${MODELS_DIR:-../models}:/models:ro
+      - rustico-cache:/cache
+      - ./router.compose.toml:/etc/rustico/router.toml:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ipc: host
+    ulimits:
+      memlock: -1
+    restart: unless-stopped
+
+  # Upstream di esempio per il router (modello piccolo di riserva, su CPU o sulla stessa GPU).
+  llamacpp:
+    profiles: ["router"]
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["-m", "/models/${FALLBACK_MODEL:-fallback.gguf}", "--host", "0.0.0.0", "--port", "8080"]
+    volumes:
+      - ${MODELS_DIR:-../models}:/models:ro
+    restart: unless-stopped
+
+volumes:
+  rustico-cache:

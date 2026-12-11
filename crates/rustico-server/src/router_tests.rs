@@ -471,4 +471,5 @@ fn bad_configs_are_refused_with_a_reason() {
     assert!(e("[settings]\nretries = \"x\"").contains("router config"));
     // The documented example parses.
     RouterConfig::parse(include_str!("../../../docs/router.example.toml")).unwrap();
+    RouterConfig::parse(include_str!("../../../docker/router.compose.toml")).unwrap();
 }

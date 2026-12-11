@@ -48,7 +48,14 @@ Il testo della licenza MIT di llama.cpp si trova nel file `LICENSE` del reposito
 modifiche dal file GGUF del modello, usato solo come fixture di test. Appartiene agli autori del modello
 e segue la licenza del modello.
 
+## Immagine Docker
+
+`docker/Dockerfile` parte dalle immagini `nvidia/cuda` (licenze NVIDIA CUDA EULA: le librerie CUDA
+runtime e cuBLAS restano di NVIDIA e vengono ridistribuite solo dentro l'immagine). `docker/compose.yaml`
+usa a richiesta l'immagine `ghcr.io/ggml-org/llama.cpp:server` (MIT) come upstream di esempio del router;
+non è inclusa in rustico.
+
 ## Dipendenze Rust
 
 Le crate da crates.io (`minijinja`, `minijinja-contrib`, `serde_json`, `memmap2`, `clap`, `thiserror`,
-`anyhow`) hanno licenza MIT o Apache-2.0; l'elenco completo è in `Cargo.lock`.
+`anyhow`, `hyper`, `hyper-util`, `http-body-util`, `toml`) hanno licenza MIT o Apache-2.0; l'elenco completo è in `Cargo.lock`.

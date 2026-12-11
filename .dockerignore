@@ -1,0 +1,10 @@
+target
+.git
+graphify-out
+models
+cache
+*.gguf
+tests/golden
+docs/bench
+tools
+web
