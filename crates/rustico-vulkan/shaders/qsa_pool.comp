@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// Pooled indexer key of the blocks first..first+nb-1: mean of the kpool raw keys of the block (added
+// in order, then scaled), then rms_norm with `w`. The RoPE of the block's first position follows.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer R { float raw[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint first; uint kpool; uint ihd; float eps; } p;
+void main() {
+    const uint b = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
+    const uint row0 = (p.first + b) * p.kpool;
+    float v = 0.0;
+    if (d < p.ihd) {
+        v = raw[row0 * p.ihd + d];
+        for (uint m = 1u; m < p.kpool; m++) v += raw[(row0 + m) * p.ihd + d];
+        v *= 1.0 / float(p.kpool);
+    }
+    const float s = block_sum(v * v);
+    const float scale = 1.0 / sqrt(s / float(p.ihd) + p.eps);
+    if (d < p.ihd) o[b * p.ihd + d] = v * scale * w[d];
+}

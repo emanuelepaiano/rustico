@@ -1,0 +1,43 @@
+#version 450
+// Positions each token attends: the top_k/kpool best visible blocks (decreasing score, lower block
+// first on ties), then the tail p, p-1, ... of its incomplete block (host::select_positions).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer S { float scores[]; };
+layout(std430, binding = 1) writeonly buffer C { uint cells[]; };
+layout(std430, binding = 2) writeonly buffer N { uint count[]; };
+layout(push_constant) uniform P { uint pos0; uint kpool; uint top_k; uint nbmax; uint stride; } p;
+shared float sv[256];
+shared uint si[256];
+void main() {
+    const uint t = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    const uint pos = p.pos0 + t;
+    const uint nvis = (pos + 1u) / p.kpool;
+    const uint ntop = min(p.top_k / p.kpool, nvis);
+    for (uint r = 0u; r < ntop; r++) {
+        float bv = -2.0;
+        uint bi = 0xFFFFFFFFu;
+        for (uint i = lane; i < nvis; i += 256u) {
+            const float v = scores[t * p.nbmax + i];
+            if (v > bv) { bv = v; bi = i; }
+        }
+        sv[lane] = bv;
+        si[lane] = bi;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (lane < s) {
+                const float ov = sv[lane + s];
+                const uint oi = si[lane + s];
+                if (ov > sv[lane] || (ov == sv[lane] && oi < si[lane])) { sv[lane] = ov; si[lane] = oi; }
+            }
+            barrier();
+        }
+        const uint best = si[0];
+        barrier();
+        if (lane < p.kpool) cells[t * p.stride + r * p.kpool + lane] = best * p.kpool + lane;
+        if (lane == 0u) scores[t * p.nbmax + best] = -1.0;
+        barrier();
+    }
+    const uint ntail = (pos + 1u) % p.kpool;
+    if (lane < ntail) cells[t * p.stride + ntop * p.kpool + lane] = pos - lane;
+    if (lane == 0u) count[t] = ntop * p.kpool + ntail;
+}

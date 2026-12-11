@@ -68,6 +68,17 @@ fn run<B: Backend>(
 #[test]
 #[ignore = "needs the model in $RUSTICO_MODELS and a Vulkan GPU"]
 fn truncated_model_on_vulkan_matches_cpu() {
+    check(false);
+}
+
+/// The same with `top_k` cut to two blocks, so the 48 prompt tokens really are sparse.
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a Vulkan GPU"]
+fn sparse_selection_on_vulkan_matches_cpu() {
+    check(true);
+}
+
+fn check(sparse: bool) {
     if rustico_vulkan::enumerate()
         .map(|d| d.is_empty())
         .unwrap_or(true)
@@ -82,7 +93,15 @@ fn truncated_model_on_vulkan_matches_cpu() {
     rustico_cpu::reference::set_threads(std::thread::available_parallelism().unwrap().get());
     let m = model();
     let cfg = ModelConfig::from_header(m.header()).unwrap();
-    let v = truncated(&m, &cfg);
+    let mut v = truncated(&m, &cfg);
+    if sparse {
+        for l in &mut v.layers {
+            if let rustico_model::qwen4exp::MixerViews::Sparse(d, _) = &mut l.mixer {
+                d.top_k = 2 * d.kpool;
+                eprintln!("kpool {} top_k {}", d.kpool, d.top_k);
+            }
+        }
+    }
 
     let t = Instant::now();
     let idx = std::env::var("RUSTICO_VK_DEVICE")

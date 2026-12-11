@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// [q | gate] per head of n tokens -> q = rms_norm(q, q_norm), gate copied. Workgroup = (head, token).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QG { float qg[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) writeonly buffer Q { float q[]; };
+layout(std430, binding = 3) writeonly buffer G { float gate[]; };
+layout(push_constant) uniform P { uint n_head; uint hd; float eps; } p;
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint src = (t * p.n_head + h) * 2u * p.hd, dst = (t * p.n_head + h) * p.hd;
+    float s = 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < p.hd; c += 256u) s += qg[src + c] * qg[src + c];
+    s = block_sum(s);
+    const float scale = 1.0 / sqrt(s / float(p.hd) + p.eps);
+    for (uint c = gl_LocalInvocationID.x; c < p.hd; c += 256u) {
+        q[dst + c] = qg[src + c] * scale * w[c];
+        gate[dst + c] = qg[src + p.hd + c];
+    }
+}

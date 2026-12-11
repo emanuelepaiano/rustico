@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// GQA softmax attention of each (token, head) over its selected cells, output times sigmoid(gate).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float kc[]; };
+layout(std430, binding = 2) readonly buffer V { float vc[]; };
+layout(std430, binding = 3) readonly buffer C { uint cells[]; };
+layout(std430, binding = 4) readonly buffer N { uint count[]; };
+layout(std430, binding = 5) readonly buffer G { float gate[]; };
+layout(std430, binding = 6) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n_head; uint n_kv; uint hd; uint stride; } p;
+shared float lg[4096];
+shared float qh[256];
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x;
+    const uint kvh = h / (p.n_head / p.n_kv), kvd = p.n_kv * p.hd;
+    const uint nc = count[t];
+    const float scale = 1.0 / sqrt(float(p.hd));
+    if (lane < p.hd) qh[lane] = q[(t * p.n_head + h) * p.hd + lane];
+    barrier();
+    float m = -1.0 / 0.0;
+    for (uint c = lane; c < nc; c += 256u) {
+        const uint row = cells[t * p.stride + c];
+        float d = 0.0;
+        for (uint i = 0u; i < p.hd; i++) d += qh[i] * kc[row * kvd + kvh * p.hd + i];
+        d *= scale;
+        lg[c] = d;
+        m = max(m, d);
+    }
+    m = block_max(m);
+    float s = 0.0;
+    for (uint c = lane; c < nc; c += 256u) {
+        const float e = exp(lg[c] - m);
+        lg[c] = e;
+        s += e;
+    }
+    s = block_sum(s);
+    barrier();
+    if (lane < p.hd) {
+        float acc = 0.0;
+        for (uint c = 0u; c < nc; c++) acc += lg[c] * vc[cells[t * p.stride + c] * kvd + kvh * p.hd + lane];
+        const uint oi = (t * p.n_head + h) * p.hd + lane;
+        o[oi] = acc * (1.0 / s) * (1.0 / (1.0 + exp(-gate[oi])));
+    }
+}

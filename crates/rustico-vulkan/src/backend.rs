@@ -17,7 +17,6 @@ use rustico_backend::{AttentionMark, Backend, DeviceReport, EngramMark, QTensor}
 use rustico_cpu::CpuBackend;
 use rustico_cpu::reference::engram::{EngramState, EngramWeights};
 use rustico_cpu::reference::moe::MoeWeights;
-use rustico_cpu::reference::qsa::{QsaCache, QsaWeights};
 use rustico_cpu::reference::{Matrix, WeightError};
 use rustico_gguf::GgmlType;
 
@@ -59,6 +58,36 @@ pub enum VkMatrix<'m> {
         cols: usize,
     },
     Host(Matrix<'m>),
+}
+
+/// Weights of a sparse-attention layer on the device.
+pub struct VkAttention<'m> {
+    q: VkMatrix<'m>,
+    k: VkMatrix<'m>,
+    v: VkMatrix<'m>,
+    o: VkMatrix<'m>,
+    idx_q: VkMatrix<'m>,
+    idx_k: VkMatrix<'m>,
+    q_norm: Buffer,
+    k_norm: Buffer,
+    idx_q_norm: Buffer,
+    idx_k_norm: Buffer,
+}
+
+/// KV cache and indexer keys of one sparse-attention layer of one sequence, on the device
+/// (rows appended; capacity grows by doubling).
+pub struct VkAttnState {
+    k: Buffer,
+    v: Buffer,
+    raw: Buffer,
+    pooled: Buffer,
+    len: usize,
+    cap: usize,
+    kv_dim: usize,
+    ihd: usize,
+    kpool: usize,
+    /// RoPE positions for the next call (see `set_rope_positions`).
+    pos: Option<Vec<i32>>,
 }
 
 /// One hyper-connection mixer on the device.
@@ -295,6 +324,79 @@ impl VulkanBackend {
         }
     }
 
+    /// Makes room for `rows` positions in the cache.
+    fn grow(&self, st: &mut VkAttnState, rows: usize) -> Result<()> {
+        if rows <= st.cap {
+            return Ok(());
+        }
+        let cap = rows.max(st.cap * 2).div_ceil(st.kpool) * st.kpool;
+        let nb = cap / st.kpool;
+        let mk = |old: &Buffer,
+                  rows_used: usize,
+                  row_floats: usize,
+                  new_rows: usize|
+         -> Result<Buffer> {
+            let b = self
+                .dev
+                .alloc_device(4 * (new_rows * row_floats).max(4) as u64)?;
+            if rows_used > 0 {
+                self.dev
+                    .copy(old, 0, &b, 0, 4 * (rows_used * row_floats) as u64)?;
+            }
+            Ok(b)
+        };
+        let nbl = st.len / st.kpool;
+        st.k = mk(&st.k, st.len, st.kv_dim, cap)?;
+        st.v = mk(&st.v, st.len, st.kv_dim, cap)?;
+        st.raw = mk(&st.raw, st.len, st.ihd, cap)?;
+        st.pooled = mk(&st.pooled, nbl, st.ihd, nb)?;
+        st.cap = cap;
+        Ok(())
+    }
+
+    fn rope(
+        &self,
+        r: &rustico_backend::blocks::Rope,
+        x: &Buffer,
+        pos: &Buffer,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let theta_scale = r.freq_base.powf(-2.0 / r.n_dims as f32);
+        let mut push: Vec<u8> = [
+            tokens as u32,
+            heads as u32,
+            head_dim as u32,
+            r.n_dims as u32,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        push.extend_from_slice(&theta_scale.to_le_bytes());
+        for v in r.sections {
+            push.extend_from_slice(&v.to_le_bytes());
+        }
+        push.extend_from_slice(&u32::from(r.interleaved).to_le_bytes());
+        let total = (tokens * heads * (r.n_dims / 2)) as u32;
+        self.pipe("rope", 2, 40)?
+            .dispatch(&[x, pos], &push, [total.div_ceil(256), 1, 1])?;
+        Ok(())
+    }
+
+    /// Rows `from..to` (`width` f32 each) of a device buffer.
+    fn rows(&self, b: &Buffer, from: usize, to: usize, width: usize) -> Result<Vec<f32>> {
+        if to <= from {
+            return Ok(Vec::new());
+        }
+        let mut bytes = vec![0u8; 4 * (to - from) * width];
+        self.dev.read(b, 4 * (from * width) as u64, &mut bytes)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
     fn read_f32(&self, b: &Buffer, n: usize) -> Result<Vec<f32>> {
         let mut bytes = vec![0u8; 4 * n];
         self.dev.read(b, 0, &mut bytes)?;
@@ -423,11 +525,11 @@ impl Backend for VulkanBackend {
     type Embedding<'m> = Matrix<'m>;
     type HcMix<'m> = VkHcMix<'m>;
     type DeltaNet<'m> = VkDeltaNet<'m>;
-    type Attention<'m> = QsaWeights<'m>;
+    type Attention<'m> = VkAttention<'m>;
     type Moe<'m> = VkMoe<'m>;
     type Engram<'m> = EngramWeights<'m>;
     type DeltaNetState = VkDeltaState;
-    type AttentionState = QsaCache;
+    type AttentionState = VkAttnState;
     type EngramState = EngramState;
 
     fn name(&self) -> &str {
@@ -536,8 +638,20 @@ impl Backend for VulkanBackend {
         })
     }
 
-    fn prepare_attention<'m>(&self, d: &QsaDims, v: &QsaViews<'m>) -> Result<QsaWeights<'m>> {
-        Ok(self.cpu.prepare_attention(d, v)?)
+    fn prepare_attention<'m>(&self, d: &QsaDims, v: &QsaViews<'m>) -> Result<VkAttention<'m>> {
+        let h = self.cpu.prepare_attention(d, v)?;
+        Ok(VkAttention {
+            q: self.prepare_matrix(&v.q)?,
+            k: self.prepare_matrix(&v.k)?,
+            v: self.prepare_matrix(&v.v)?,
+            o: self.prepare_matrix(&v.o)?,
+            idx_q: self.prepare_matrix(&v.idx_q)?,
+            idx_k: self.prepare_matrix(&v.idx_k)?,
+            q_norm: self.vec_buf(&h.q_norm)?,
+            k_norm: self.vec_buf(&h.k_norm)?,
+            idx_q_norm: self.vec_buf(&h.idx_q_norm)?,
+            idx_k_norm: self.vec_buf(&h.idx_k_norm)?,
+        })
     }
 
     fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<VkMoe<'m>> {
@@ -597,16 +711,30 @@ impl Backend for VulkanBackend {
         Ok(st)
     }
 
-    fn new_attention_state(&self, d: &QsaDims) -> Result<QsaCache> {
-        Ok(self.cpu.new_attention_state(d)?)
+    fn new_attention_state(&self, d: &QsaDims) -> Result<VkAttnState> {
+        let mut st = VkAttnState {
+            k: self.dev.alloc_device(16)?,
+            v: self.dev.alloc_device(16)?,
+            raw: self.dev.alloc_device(16)?,
+            pooled: self.dev.alloc_device(16)?,
+            len: 0,
+            cap: 0,
+            kv_dim: d.kv_dim(),
+            ihd: d.idx_head_dim,
+            kpool: d.kpool,
+            pos: None,
+        };
+        self.grow(&mut st, 256)?;
+        Ok(st)
     }
 
     fn new_engram_state(&self, p: &EngramParams) -> Result<EngramState> {
         Ok(self.cpu.new_engram_state(p)?)
     }
 
-    fn set_rope_positions(&self, st: &mut QsaCache, pos: Option<Vec<i32>>) -> Result<()> {
-        Ok(self.cpu.set_rope_positions(st, pos)?)
+    fn set_rope_positions(&self, st: &mut VkAttnState, pos: Option<Vec<i32>>) -> Result<()> {
+        st.pos = pos;
+        Ok(())
     }
 
     fn embed(&self, w: &Matrix<'_>, tokens: &[u32], out: &mut VkBuf) -> Result<()> {
@@ -816,16 +944,173 @@ impl Backend for VulkanBackend {
     fn sparse_attention(
         &self,
         d: &QsaDims,
-        w: &QsaWeights<'_>,
+        w: &VkAttention<'_>,
         x: &VkBuf,
-        state: &mut QsaCache,
+        st: &mut VkAttnState,
         y: &mut VkBuf,
         n: usize,
     ) -> Result<()> {
-        let ne = w.q.cols;
-        self.on_host(&[(x, n * ne)], &mut [(y, n * ne)], |i, o| {
-            self.cpu.sparse_attention(d, w, &i[0], state, &mut o[0], n)
-        })
+        let (hd, ihd, kvd, qd) = (d.head_dim, d.idx_head_dim, d.kv_dim(), d.q_dim());
+        let pos0 = st.len;
+        if d.top_k + d.kpool > 4096 || hd > 256 || ihd > 256 || d.kpool > 256 {
+            return Err(VkBackendError::Other(
+                "sparse attention dims unsupported".into(),
+            ));
+        }
+        self.grow(st, pos0 + n)?;
+        let b = |slot: usize, floats: usize| self.scratch(60 + slot, 4 * floats);
+        let u = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (qg, q, gate, kr, vr) = (
+            b(0, n * d.n_head * 2 * hd)?,
+            b(1, n * qd)?,
+            b(2, n * qd)?,
+            b(3, n * kvd)?,
+            b(4, n * kvd)?,
+        );
+        let (iraw, iq, pos_buf, o) = (
+            b(5, n * ihd)?,
+            b(6, n * d.idx_n_head * ihd)?,
+            b(7, 4 * n)?,
+            b(8, n * qd)?,
+        );
+        // RoPE positions of the tokens: [p, p, p, 0] unless the caller gave them.
+        let pos: Vec<i32> = match st.pos.take() {
+            Some(p) if p.len() == 4 * n => p,
+            Some(p) => {
+                return Err(VkBackendError::Other(format!(
+                    "{} rope positions for {n} tokens",
+                    p.len()
+                )));
+            }
+            None => (0..n)
+                .flat_map(|t| {
+                    let p = (pos0 + t) as i32;
+                    [p, p, p, 0]
+                })
+                .collect(),
+        };
+        self.dev.write(
+            &pos_buf,
+            0,
+            &pos.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )?;
+        // projections
+        self.matmul_raw(&w.q, &x.buf, &qg, n)?;
+        let mut push = (d.n_head as u32).to_le_bytes().to_vec();
+        push.extend_from_slice(&(hd as u32).to_le_bytes());
+        push.extend_from_slice(&d.eps.to_le_bytes());
+        self.pipe("qsa_split", 4, 12)?.dispatch(
+            &[&qg, &w.q_norm, &q, &gate],
+            &push,
+            [d.n_head as u32, n as u32, 1],
+        )?;
+        self.rope(&d.rope, &q, &pos_buf, n, d.n_head, hd)?;
+        self.matmul_raw(&w.k, &x.buf, &kr, n)?;
+        let norm_push = |ncols: usize| {
+            let mut p = 1u32.to_le_bytes().to_vec();
+            p.extend_from_slice(&(ncols as u32).to_le_bytes());
+            p.extend_from_slice(&d.eps.to_le_bytes());
+            p
+        };
+        self.pipe("rms_norm", 3, 12)?.dispatch(
+            &[&kr, &w.k_norm, &kr],
+            &norm_push(hd),
+            [(n * d.n_head_kv) as u32, 1, 1],
+        )?;
+        self.rope(&d.rope, &kr, &pos_buf, n, d.n_head_kv, hd)?;
+        self.matmul_raw(&w.v, &x.buf, &vr, n)?;
+        self.matmul_raw(&w.idx_k, &x.buf, &iraw, n)?;
+        let row = |r: usize, f: usize| 4 * (r * f) as u64;
+        self.dev.copy(&kr, 0, &st.k, row(pos0, kvd), row(n, kvd))?;
+        self.dev.copy(&vr, 0, &st.v, row(pos0, kvd), row(n, kvd))?;
+        self.dev
+            .copy(&iraw, 0, &st.raw, row(pos0, ihd), row(n, ihd))?;
+        st.len += n;
+        // pooled keys of the blocks completed by these tokens
+        let (nb_old, nb_new) = (pos0 / d.kpool, st.len / d.kpool);
+        if nb_new > nb_old {
+            let m = nb_new - nb_old;
+            let pooled = b(9, m * ihd)?;
+            let mut push = u(&[nb_old as u32, d.kpool as u32, ihd as u32]);
+            push.extend_from_slice(&d.eps.to_le_bytes());
+            self.pipe("qsa_pool", 3, 16)?.dispatch(
+                &[&st.raw, &w.idx_k_norm, &pooled],
+                &push,
+                [m as u32, 1, 1],
+            )?;
+            let bpos = b(10, 4 * m)?;
+            let p: Vec<u8> = (nb_old..nb_new)
+                .flat_map(|bk| [(bk * d.kpool) as i32; 4])
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            self.dev.write(&bpos, 0, &p)?;
+            self.rope(&d.rope, &pooled, &bpos, m, 1, ihd)?;
+            self.dev
+                .copy(&pooled, 0, &st.pooled, row(nb_old, ihd), row(m, ihd))?;
+        }
+        // indexer query and block scores
+        self.matmul_raw(&w.idx_q, &x.buf, &iq, n)?;
+        self.pipe("rms_norm", 3, 12)?.dispatch(
+            &[&iq, &w.idx_q_norm, &iq],
+            &norm_push(ihd),
+            [(n * d.idx_n_head) as u32, 1, 1],
+        )?;
+        self.rope(&d.rope, &iq, &pos_buf, n, d.idx_n_head, ihd)?;
+        let nbmax = (pos0 + n) / d.kpool;
+        let stride = d.top_k + d.kpool;
+        let (cells, count) = (b(11, n * stride)?, b(12, n)?);
+        if nbmax > 0 {
+            let scores = b(13, n * nbmax)?;
+            self.pipe("qsa_scores", 3, 20)?.dispatch(
+                &[&iq, &st.pooled, &scores],
+                &u(&[
+                    pos0 as u32,
+                    d.idx_n_head as u32,
+                    ihd as u32,
+                    d.kpool as u32,
+                    nbmax as u32,
+                ]),
+                [nbmax as u32, n as u32, 1],
+            )?;
+            self.pipe("qsa_select", 3, 20)?.dispatch(
+                &[&scores, &cells, &count],
+                &u(&[
+                    pos0 as u32,
+                    d.kpool as u32,
+                    d.top_k as u32,
+                    nbmax as u32,
+                    stride as u32,
+                ]),
+                [n as u32, 1, 1],
+            )?;
+        } else {
+            // no complete block yet: every token attends its own incomplete block (the tail)
+            let scores = b(13, n)?;
+            self.pipe("qsa_select", 3, 20)?.dispatch(
+                &[&scores, &cells, &count],
+                &u(&[
+                    pos0 as u32,
+                    d.kpool as u32,
+                    d.top_k as u32,
+                    1,
+                    stride as u32,
+                ]),
+                [n as u32, 1, 1],
+            )?;
+        }
+        self.pipe("qsa_attend", 7, 16)?.dispatch(
+            &[&q, &st.k, &st.v, &cells, &count, &gate, &o],
+            &u(&[
+                d.n_head as u32,
+                d.n_head_kv as u32,
+                hd as u32,
+                stride as u32,
+            ]),
+            [d.n_head as u32, n as u32, 1],
+        )?;
+        self.matmul_raw(&w.o, &o, &y.buf, n)
     }
 
     fn moe_ffn(
@@ -934,32 +1219,110 @@ impl Backend for VulkanBackend {
         Ok(())
     }
 
-    fn mark_attention(&self, d: &QsaDims, s: &QsaCache) -> Result<AttentionMark> {
-        Ok(self.cpu.mark_attention(d, s)?)
+    fn mark_attention(&self, d: &QsaDims, s: &VkAttnState) -> Result<AttentionMark> {
+        let ihd = d.idx_head_dim;
+        let start = s.len - s.len % d.kpool;
+        Ok(AttentionMark {
+            len: s.len,
+            raw: self.rows(&s.raw, start, s.len, ihd)?,
+        })
     }
 
-    fn rewind_attention(&self, d: &QsaDims, s: &mut QsaCache, m: &AttentionMark) -> Result<()> {
-        Ok(self.cpu.rewind_attention(d, s, m)?)
+    fn rewind_attention(&self, d: &QsaDims, s: &mut VkAttnState, m: &AttentionMark) -> Result<()> {
+        let ihd = d.idx_head_dim;
+        let start = m.len - m.len % d.kpool;
+        if m.len > s.len || m.raw.len() != (m.len - start) * ihd {
+            return Err(VkBackendError::Other(format!(
+                "rewind to {} ({} raw f32) in a cache of {}",
+                m.len,
+                m.raw.len(),
+                s.len
+            )));
+        }
+        if !m.raw.is_empty() {
+            let bytes: Vec<u8> = m.raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.dev.write(&s.raw, 4 * (start * ihd) as u64, &bytes)?;
+        }
+        s.len = m.len;
+        Ok(())
     }
 
     fn export_attention(
         &self,
         d: &QsaDims,
-        s: &QsaCache,
+        s: &VkAttnState,
         from: usize,
         to: usize,
     ) -> Result<Vec<u8>> {
-        Ok(self.cpu.export_attention(d, s, from, to)?)
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        let aligned = to % kp == 0;
+        if from > to || from % kp != 0 || to > s.len || !(aligned || to == s.len) {
+            return Err(VkBackendError::Other(format!(
+                "export rows {from}..{to} (kpool {kp}) of a cache of {}",
+                s.len
+            )));
+        }
+        let tail = to % kp;
+        let parts = [
+            self.rows(&s.k, from, to, kvd)?,
+            self.rows(&s.v, from, to, kvd)?,
+            self.rows(&s.pooled, from / kp, to / kp, ihd)?,
+            self.rows(&s.raw, to - tail, to, ihd)?,
+        ];
+        let mut out = Vec::new();
+        for p in parts {
+            out.extend(p.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        out.extend((tail as u32).to_le_bytes());
+        Ok(out)
     }
 
     fn import_attention(
         &self,
         d: &QsaDims,
-        s: &mut QsaCache,
+        s: &mut VkAttnState,
         from: usize,
         data: &[u8],
     ) -> Result<()> {
-        Ok(self.cpu.import_attention(d, s, from, data)?)
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        let bad = || {
+            VkBackendError::Other(format!(
+                "import of {} bytes at {from} into a cache of {}",
+                data.len(),
+                s.len
+            ))
+        };
+        let (body, t) = data.split_last_chunk::<4>().ok_or_else(bad)?;
+        let tail = u32::from_le_bytes(*t) as usize;
+        let block_bytes = 4 * (2 * kp * kvd + ihd);
+        let tail_bytes = 4 * (2 * tail * kvd + ihd * tail);
+        if from != s.len
+            || from % kp != 0
+            || tail >= kp
+            || body.len() < tail_bytes
+            || (body.len() - tail_bytes) % block_bytes != 0
+        {
+            return Err(bad());
+        }
+        let blocks = (body.len() - tail_bytes) / block_bytes;
+        let rows = blocks * kp + tail;
+        self.grow(s, from + rows)?;
+        let (kb, rest) = body.split_at(4 * rows * kvd);
+        let (vb, rest) = rest.split_at(4 * rows * kvd);
+        let (pb, rb) = rest.split_at(4 * blocks * ihd);
+        self.dev.write(&s.k, 4 * (from * kvd) as u64, kb)?;
+        self.dev.write(&s.v, 4 * (from * kvd) as u64, vb)?;
+        if !pb.is_empty() {
+            self.dev
+                .write(&s.pooled, 4 * (from / kp * ihd) as u64, pb)?;
+        }
+        // raw keys of the complete blocks are never read again; the tail's are real
+        if !rb.is_empty() {
+            self.dev
+                .write(&s.raw, 4 * ((from + blocks * kp) * ihd) as u64, rb)?;
+        }
+        s.len = from + rows;
+        Ok(())
     }
 
     fn save_engram(&self, s: &EngramState) -> Result<EngramMark> {
