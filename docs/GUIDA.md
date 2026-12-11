@@ -62,6 +62,70 @@ Verifica:
 ./target/release/rustico hw          # banda RAM, PCIe, VRAM della tua macchina
 ```
 
+## 2b. Installare e provare su un'altra macchina
+
+### Script del repository
+
+| Script / comando | A cosa serve |
+|------------------|--------------|
+| `make help` | elenco dei comandi del [Makefile](../Makefile) |
+| `make check` · `scripts/build.sh --check` | controlla cargo, compilatore C, `nvcc`, GPU, architettura, RAM; non compila |
+| `make build` · `scripts/build.sh` | compila scegliendo CUDA / NVRTC / solo CPU in base alla macchina |
+| `make test` · `make test-cpu` | test del workspace con e senza CUDA (non servono modelli: usano modelli finti) |
+| `make lint` · `scripts/check.sh [--cpu]` | formattazione, clippy e test come la CI locale |
+| `make docker` · `make run-docker …` | immagine e container ([§6](#6-docker)) |
+| `rustico hw` | misura banda RAM, PCIe e VRAM della macchina |
+| `scripts/openai_client.py` | prova di compatibilità con il client Python ufficiale OpenAI contro un server acceso |
+| `scripts/prefix_cache_check.py` | controlla che la prefix cache dia gli stessi testi e un TTFT più basso |
+| `scripts/needle.py` | ago nel pagliaio a 16k/32k/64k (richiede il corpus WikiText) |
+| `scripts/spec_check.py` | confronto del decoding speculativo (greedy) con e senza |
+| `scripts/bench-llamacpp.sh`, `scripts/quant-quality.sh` | riferimenti con llama.cpp (servono la sua build e i modelli) |
+| `scripts/gen-*.py` | rigenerano tabelle del codice da llama.cpp: solo per chi sviluppa |
+
+### Sequenza per una macchina nuova
+
+```bash
+# 1. Prerequisiti (Ubuntu/Debian; per CUDA serve il driver NVIDIA e il CUDA Toolkit di NVIDIA)
+sudo apt install build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh        # poi riapri la shell
+
+# 2. Codice (git clone, oppure rsync -a --exclude target/ da un'altra macchina)
+git clone <url-del-repository> rustico && cd rustico
+
+# 3. Controlla, compila, prova (senza modello)
+make check
+make build
+make test              # senza GPU: make test-cpu
+./target/release/rustico hw
+```
+
+`make check` dice esplicitamente cosa manca (per esempio «GPU trovata ma nvcc no: uso NVRTC»). Se passa senza errori e
+`make test` è verde, la macchina è pronta: resta solo il modello.
+
+### Prova con il modello (smoke test)
+
+```bash
+R=/cartella/dei/gguf                       # vedi §3 se il secondo file ha un nome non standard
+M=$R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 8192      # il piano di memoria entra?
+./target/release/rustico bench --model $M --pp 512 --tg 64 --ctx 8192          # velocità base
+./target/release/rustico serve --model $M --profile coding --port 8181 &       # server
+pip install openai && python3 scripts/openai_client.py --url http://127.0.0.1:8181/v1
+python3 scripts/prefix_cache_check.py --url http://127.0.0.1:8181
+./target/release/rustico tune --model $M --profile coding --quick              # dopo aver fermato il server
+```
+
+Il test del client OpenAI e della prefix cache devono finire senza errori; `tune` ti dice se il profilo va bene o se un
+candidato è migliore **su quella macchina**. Salva l'output di `rustico hw` e di `bench` per confrontare macchine diverse
+([bench/hw.md](bench/hw.md) è il formato di riferimento).
+
+### Copiare solo il binario
+
+Il binario `target/release/rustico` dipende solo da `libc`: CUDA e il driver si caricano a runtime e i kernel sono
+incorporati. Puoi quindi copiarlo su un'altra macchina Linux x86-64 con una **glibc uguale o più recente** della tua,
+purché ci sia il driver NVIDIA e l'architettura della GPU sia tra quelle compilate (`CUDA_ARCHS`; l'ultima include anche PTX
+per GPU più nuove). Se non sei sicuro, compila lì: `make check` richiede un minuto.
+
 ## 3. Il modello
 
 Il modello è composto da **due file**: indica sempre il primo, il secondo viene trovato dal nome
