@@ -80,12 +80,9 @@ pub fn random_weights(
     for _ in 0..nb {
         let start = out.len();
         match name {
-            "bf16" => out.extend_from_slice(
-                &((rng.f32() * 2.0).to_bits() >> 16).to_le_bytes()[..2]
-                    .iter()
-                    .map(|b| *b)
-                    .collect::<Vec<_>>(),
-            ),
+            "bf16" => {
+                out.extend_from_slice(&(((rng.f32() * 2.0).to_bits() >> 16) as u16).to_le_bytes())
+            }
             "f32" => out.extend_from_slice(&(rng.f32() * 2.0).to_le_bytes()),
             _ => {
                 for _ in 0..bytes {
