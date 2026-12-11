@@ -312,6 +312,34 @@ fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()>
     }
     drop((small, huge));
 
+    #[cfg(feature = "vulkan")]
+    if !no_gpu {
+        println!("\n## Vulkan devices\n");
+        for d in rustico_vulkan::enumerate()? {
+            println!(
+                "- [{}] {} ({}), {:.1} GiB, subgroup {}{}, fp16 {} int8 {} dot {}, coop matrix: {}",
+                d.index,
+                d.name,
+                if d.discrete {
+                    "discrete"
+                } else {
+                    "integrated/other"
+                },
+                d.vram_bytes as f64 / (1u64 << 30) as f64,
+                d.subgroup_size,
+                d.subgroup_size_range
+                    .map_or(String::new(), |(a, b)| format!(" ({a}..{b})")),
+                d.fp16,
+                d.int8,
+                d.int_dot,
+                if d.coop_matrix.is_empty() {
+                    "none".to_owned()
+                } else {
+                    format!("{} shapes", d.coop_matrix.len())
+                }
+            );
+        }
+    }
     #[cfg(feature = "cuda")]
     if !no_gpu {
         use rustico_cuda::hwbench::{device_summary, transfer_bandwidth};

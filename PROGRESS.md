@@ -38,6 +38,14 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M12 avvio: crate `rustico-vulkan` e primo kernel sulla Arc Pro B60
+- Hardware: B60 (BMG G21, 24 GB) visibile con driver kernel `xe`, Mesa 26.1.6 ANV, Vulkan 1.3; esposti fp16, int8, storage 8/16 bit, `shaderIntegerDotProduct`, push descriptor, subgroup 16..32 e 6 forme di cooperative matrix (fp16→fp16/fp32, sint8→sint32). Nessun `vulkaninfo`/`glslc`/oneAPI/Level Zero installati e niente sudo: GLSL compilato con la crate `shaderc` (build.rs, ~2 min la prima volta, richiede cmake).
+- `crates/rustico-vulkan`: `enumerate()`/`VkDevice::open` (feature supportate abilitate in blocco), buffer device-local/host con staging, `Pipeline` (push descriptor + push constants, subgroup fissabile, `time()` con timestamp GPU), shader `fill` e `matvec_q8_0` (layout GGUF originale). `rustico hw` elenca i dispositivi Vulkan con `--features vulkan` (feature spenta di default).
+- Test `#[ignore]` su GPU: matvec Q8_0 vs `rustico_quant::dequantize`, errore relativo ≤ 2.2e-7; banda 335–371 GB/s (bench in `docs/bench/2026-12-11-vulkan-b60-matvec-q8_0.md`).
+- Dipendenza nuova: `ash` 0.38 (MIT/Apache) e `shaderc` 0.8 (build-dep, compila glslang/shaderc da sorgente) — scelte per controllo di memoria/code (ADR-004) e per avere GLSL con subgroup, dot product e cooperative matrix senza `glslc` nel sistema.
+- Aperto (ordine proposto): altri tipi quantizzati (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_XXS…), kernel base (norm, rope, softmax, attivazioni), allocatore/arena + upload dei pesi, poi i ~40 metodi del trait `Backend` (DeltaNet, attenzione sparsa, MoE, Engram, HC) con golden test contro la CPU; `plan.rs` parametrizzato; `--backend vulkan` nella CLI. Il lavoro vero è l'ultimo punto: una milestone intera.
+- Nota CI: `cargo build --workspace` ora compila anche `rustico-vulkan` (shaderc, cmake): il job CPU-only va aggiornato se non c'è cmake.
+
 ### 2026-12-11 — Chat template e reasoning (server e CLI)
 - `rustico-server/src/reasoning.rs`: `Splitter` (`<think>`/`</think>` anche spezzati tra chunk), `ThinkWatch`, `ChatDefaults`, alias degli sforzi OpenAI; `read_events` a stadi: a budget esaurito scrive `\n<messaggio>\n</think>\n\n`, annulla e riparte dal testo già generato (lo slot lo riusa). `<think>`/`</think>` ora sono resi nel testo (erano nascosti dal detokenizzatore).
 - Richiesta: `reasoning_format`, `reasoning_budget` (alias `thinking_budget_tokens`), `enable_thinking`, `reasoning_effort`, `chat_template_kwargs`; risposta/stream con `reasoning_content`. CLI: `crates/rustico-cli/src/chatopts.rs` (`ChatArgs`, flatten in `serve`, `run`, `tokenize`).

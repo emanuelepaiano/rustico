@@ -223,9 +223,9 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 ## M12 — Backend Vulkan e stack Intel (pianificata, ADR-004/ADR-005)
 Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/Xe2, 24 GB), non nel computer di sviluppo attuale: le voci Arc richiedono di montarla o di lavorare sulla macchina che la ospita. Ordine voluto: Intel prima di ROCm.
 - [ ] Parametrizzare `plan.rs` per backend (allocatore, riserva di contesto, memoria unificata) e portare `RUSTICO_WARP` a costante per backend
-- [ ] Crate `rustico-vulkan`: istanza/dispositivo/code, allocatore, upload dei pesi GGUF, selezione dell'adattatore per capacità
+- [~] Crate `rustico-vulkan`: istanza/dispositivo/code, allocatore, upload dei pesi GGUF, selezione dell'adattatore per capacità — fatti (ash 0.38, shaderc a build time, push descriptor, timestamp, `rustico hw` con feature `vulkan`); manca l'allocatore a blocchi/arena e l'upload dei pesi del modello
 - [ ] Kernel base (norm, rope, softmax, attivazioni) con riferimento CPU e tolleranza documentata
-- [ ] Matvec quantizzati per i tipi GGUF del modello (Q8_0, IQ3_XXS, …) leggendo il layout originale; micro-benchmark per tipo
+- [~] Matvec quantizzati per i tipi GGUF del modello (Q8_0, IQ3_XXS, …) leggendo il layout originale; micro-benchmark per tipo — Q8_0 fatto e verificato sulla B60 (371 GB/s, `docs/bench/2026-12-11-vulkan-b60-matvec-q8_0.md`); mancano gli altri tipi
 - [ ] Blocchi del trait: DeltaNet, attenzione sparsa, MoE (esperti CPU/GPU), Engram, HC; golden test contro il riferimento CPU
 - [ ] Variante `dp4a` (`VK_KHR_shader_integer_dot_product`) e variante matrici cooperative (XMX) scelte a runtime
 - [ ] iGPU Intel: memoria unificata senza cache VRAM; **misura contro la sola CPU** prima di ottimizzare (D: la banda è condivisa)

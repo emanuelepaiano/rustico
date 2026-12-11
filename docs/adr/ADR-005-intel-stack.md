@@ -19,6 +19,13 @@ l'hardware per misurare c'è, quindi la soglia della decisione 4 non è più un 
 confronto da fare; SYCL entra nel piano come secondo percorso Intel, accanto a Vulkan. L'ordine
 voluto dall'utente: backend Intel **prima** di ROCm.
 
+## Aggiornamento 2026-12-11: B60 collegata, prime misure
+
+La B60 è ora nella macchina di sviluppo (driver `xe`, Mesa 26.1.6 ANV, Vulkan 1.3): 24 GB, subgroup 16..32, fp16/int8/dot product, 6 forme di cooperative matrix
+(fp16 e sint8). Un matvec Q8_0 scritto a mano in GLSL, nel layout GGUF originale e senza ottimizzazioni, raggiunge 335–371 GB/s di pesi
+(`docs/bench/2026-12-11-vulkan-b60-matvec-q8_0.md`): Vulkan è un percorso credibile sulla B60, quindi si procede con M12. SYCL (M13) resta da decidere col confronto
+della decisione 3. Strumenti non presenti: oneAPI, Level Zero, `glslc`; GLSL si compila con `shaderc` (crate Rust).
+
 ## Fasce hardware
 
 | Fascia | Memoria | Matrici | Note per rustico |
