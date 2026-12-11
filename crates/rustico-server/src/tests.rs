@@ -572,3 +572,32 @@ fn advice_endpoint_and_snapshot_agree_and_start_empty() {
         assert!(st["advice"].is_array());
     });
 }
+
+#[test]
+fn images_are_refused_without_a_vision_model_and_for_remote_urls() {
+    with_server(None, async |app| {
+        // The toy server has no chat template: the images are looked at first.
+        let img = json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]});
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            json!({"messages": [img]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("--mmproj"), "{body}");
+        let url = json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]});
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            json!({"messages": [url]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("data:"), "{body}");
+    });
+}

@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustico_kv::disk::{BlockFile, DiskCache, DiskStats};
 use rustico_kv::prefix::{PrefixCache, PrefixStats, chain_keys};
+pub use rustico_model::qwen4exp::Media;
 use rustico_spec::ngram::{NgramCache, NgramSet, NgramStats};
 
 use crate::sampler::{Sampler, SamplerParams};
@@ -164,6 +165,15 @@ pub trait Forward {
         0
     }
 
+    /// Whether requests may carry images ([`Request::media`]).
+    fn media_supported(&self) -> bool {
+        false
+    }
+    /// Registers the images of a request on its fresh state, before the prompt runs.
+    fn attach_media(&mut self, _st: &mut Self::State, _media: &[Media]) -> Result<(), Self::Error> {
+        unreachable!("media_supported is false")
+    }
+
     /// Runs several sequences in one pass (at most [`Self::max_batch`] tokens in all): for each
     /// `(state, tokens)`, the logits of its last token into `logits[i·n_vocab ..]`. Each gets
     /// what [`Self::forward`] would give it alone. Default: one pass per sequence. On an error
@@ -198,6 +208,9 @@ pub struct Request {
     /// Report the log-probability of each generated token and of this many most likely ones
     /// ([`Event::Logprobs`]); 0: off.
     pub top_logprobs: usize,
+    /// Images: their embeddings replace the prompt tokens at `start ..` (see [`Media`]). A request
+    /// with images starts from an empty state and neither uses nor feeds the prefix caches.
+    pub media: Vec<Media>,
 }
 
 impl Request {
@@ -210,6 +223,7 @@ impl Request {
             logit_bias: Vec::new(),
             priority: 0,
             top_logprobs: 0,
+            media: Vec::new(),
         }
     }
 }
@@ -1555,6 +1569,27 @@ impl<F: Forward> Scheduler<F> {
         }
     }
 
+    /// Whether the images of `req` fit its prompt and the model takes them.
+    fn check_media(&self, req: &Request) -> Result<(), String> {
+        if !self.model.media_supported() {
+            return Err("this model does not take images".into());
+        }
+        let mut end = 0;
+        for m in &req.media {
+            if m.gh == 0 || m.gw == 0 || m.start < end || m.end() > req.prompt.len() {
+                return Err(format!(
+                    "image of {}×{} tokens at {} does not fit the prompt of {} tokens",
+                    m.gh,
+                    m.gw,
+                    m.start,
+                    req.prompt.len()
+                ));
+            }
+            end = m.end();
+        }
+        Ok(())
+    }
+
     fn admit(&mut self) {
         while let Some(job) = self.queue.front() {
             let free = (0..self.slots.len()).filter(|&i| self.slots[i].active.is_none());
@@ -1570,12 +1605,24 @@ impl<F: Forward> Scheduler<F> {
             let Some(i) = best else { break };
             let job = self.queue.pop_front().expect("front exists");
             self.client.pending.fetch_sub(1, Ordering::SeqCst);
-            let reuse = Self::reusable(&self.slots[i], &job.req.prompt);
-            self.warm_from_disk(&job.req.prompt);
+            let has_media = !job.req.media.is_empty();
+            if has_media && let Err(e) = self.check_media(&job.req) {
+                self.stats.requests_failed += 1;
+                let _ = job.events.send(Event::Error(e));
+                continue;
+            }
+            let reuse = if has_media {
+                Reuse::Fresh
+            } else {
+                Self::reusable(&self.slots[i], &job.req.prompt)
+            };
+            if !has_media {
+                self.warm_from_disk(&job.req.prompt);
+            }
             // The cache is worth it when it covers more than the slot does. The last prompt
             // token is never taken from it: its logits are needed.
             let hit = match self.prefix.as_mut() {
-                Some(p) if job.req.prompt.len() > 1 => p
+                Some(p) if job.req.prompt.len() > 1 && !has_media => p
                     .cache
                     .lookup(&job.req.prompt[..job.req.prompt.len() - 1], true)
                     .filter(|m| m.tokens > reuse.tokens()),
@@ -1583,8 +1630,8 @@ impl<F: Forward> Scheduler<F> {
             };
             let cached = hit.as_ref().map_or(reuse.tokens(), |m| m.tokens);
             let chain = match &self.prefix {
-                Some(p) => chain_keys(&job.req.prompt, p.block),
-                None => Vec::new(),
+                Some(p) if !has_media => chain_keys(&job.req.prompt, p.block),
+                _ => Vec::new(),
             };
             let slot = &mut self.slots[i];
             if let Some(m) = hit {
@@ -1626,6 +1673,15 @@ impl<F: Forward> Scheduler<F> {
                             Err(e) => {
                                 self.stats.requests_failed += 1;
                                 let _ = job.events.send(Event::Error(format!("new state: {e}")));
+                                continue;
+                            }
+                        }
+                        if has_media {
+                            let st = slot.state.as_mut().expect("just made");
+                            if let Err(e) = self.model.attach_media(st, &job.req.media) {
+                                slot.reset();
+                                self.stats.requests_failed += 1;
+                                let _ = job.events.send(Event::Error(format!("images: {e}")));
                                 continue;
                             }
                         }
@@ -1882,6 +1938,7 @@ impl<F: Forward> Scheduler<F> {
 
     fn finish(&mut self, i: usize, reason: FinishReason) {
         let a = self.slots[i].active.take().expect("busy slot");
+        let had_media = !a.job.req.media.is_empty();
         self.order.retain(|&j| j != i);
         let now = Instant::now();
         let first = a.first_token.unwrap_or(now);
@@ -1918,6 +1975,7 @@ impl<F: Forward> Scheduler<F> {
         });
         self.publish_metrics();
         if reason != FinishReason::Cancelled
+            && !had_media
             && let Some(n) = self.ngram.as_mut()
         {
             n.set.finish_request(&self.slots[i].tokens);
@@ -1925,6 +1983,10 @@ impl<F: Forward> Scheduler<F> {
             if n.since >= n.every {
                 self.save_ngram();
             }
+        }
+        if had_media {
+            // The state holds the images: no other prompt may continue from it.
+            self.slots[i].reset();
         }
     }
 

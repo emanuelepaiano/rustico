@@ -13,6 +13,7 @@ mod advice;
 pub mod api;
 mod monitor;
 pub mod router;
+pub mod vision;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -66,6 +67,8 @@ pub struct AppState {
     next_id: AtomicU64,
     /// Routes requests to other engines too (see [`router`]).
     pub router: Option<Arc<router::Router>>,
+    /// Turns the images of chat requests into embeddings (`--mmproj`); `None`: no vision.
+    pub vision: Option<Arc<dyn vision::ImageEncoder>>,
 }
 
 impl AppState {
@@ -87,7 +90,14 @@ impl AppState {
             created: unix_now(),
             next_id: AtomicU64::new(0),
             router: None,
+            vision: None,
         }
+    }
+
+    /// Accepts images in chat requests, encoded by `v`.
+    pub fn with_vision(mut self, v: Arc<dyn vision::ImageEncoder>) -> Self {
+        self.vision = Some(v);
+        self
     }
 
     /// Serves requests for other models from the upstreams of `r` (built with this server's
@@ -449,6 +459,7 @@ enum Piece {
 fn start(
     st: &Arc<AppState>,
     prompt: Vec<u32>,
+    media: Vec<rustico_engine::scheduler::Media>,
     p: &GenParams,
 ) -> Result<UnboundedReceiver<Piece>, ApiError> {
     let n_vocab = st.tokenizer.n_vocab();
@@ -471,6 +482,7 @@ fn start(
         logit_bias: p.logit_bias.clone(),
         priority: p.priority,
         top_logprobs: if p.stream { p.top_logprobs } else { 0 },
+        media,
         ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
     };
     let h = st.client.submit(req).map_err(|e| match e {
@@ -800,7 +812,7 @@ async fn completions(
         Prompt::Texts(v) if v.len() == 1 => st.tokenizer.encode(&v[0], true, true),
         Prompt::Texts(_) => return Err(ApiError::bad("only one prompt per request")),
     };
-    respond(st, Kind::Completion, prompt, p).await
+    respond(st, Kind::Completion, prompt, Vec::new(), p).await
 }
 
 async fn chat_completions(
@@ -811,10 +823,31 @@ async fn chat_completions(
         .fields
         .params(st.tokenizer.n_vocab())
         .map_err(ApiError::bad)?;
+    let mut messages = r.messages;
+    let images = vision::extract_images(&mut messages).map_err(ApiError::bad)?;
+    let encoded = if images.is_empty() {
+        Vec::new()
+    } else {
+        let Some(enc) = st.vision.clone() else {
+            return Err(ApiError::bad(
+                "this server has no vision model (start it with --mmproj)",
+            ));
+        };
+        // One at a time: the encoder uses every core.
+        tokio::task::spawn_blocking(move || {
+            images
+                .iter()
+                .map(|b| enc.encode(b))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::bad(format!("image: {e}")))?
+    };
     let Some(ct) = &st.chat else {
         return Err(ApiError::bad("the model has no chat template"));
     };
-    let mut vars = json!({"messages": r.messages, "add_generation_prompt": true});
+    let mut vars = json!({"messages": messages, "add_generation_prompt": true});
     if let Some(t) = r.tools {
         vars["tools"] = t;
     }
@@ -827,17 +860,38 @@ async fn chat_completions(
     let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-    let prompt = st.tokenizer.encode(&text, true, true);
-    respond(st, Kind::Chat, prompt, p).await
+    let mut prompt = st.tokenizer.encode(&text, true, true);
+    let mut media = Vec::new();
+    if !encoded.is_empty() {
+        let pad = st
+            .tokenizer
+            .token_id("<|image_pad|>")
+            .ok_or_else(|| ApiError::bad("the model has no <|image_pad|> token"))?;
+        let counts: Vec<usize> = encoded.iter().map(|e| e.gh * e.gw).collect();
+        let (tokens, starts) = vision::expand_pads(&prompt, pad, &counts).map_err(ApiError::bad)?;
+        prompt = tokens;
+        media = encoded
+            .into_iter()
+            .zip(starts)
+            .map(|(e, start)| rustico_engine::scheduler::Media {
+                start,
+                gh: e.gh,
+                gw: e.gw,
+                embeds: Arc::new(e.embeds),
+            })
+            .collect();
+    }
+    respond(st, Kind::Chat, prompt, media, p).await
 }
 
 async fn respond(
     st: Arc<AppState>,
     kind: Kind,
     prompt: Vec<u32>,
+    media: Vec<rustico_engine::scheduler::Media>,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, &p)?;
+    let mut rx = start(&st, prompt, media, &p)?;
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
     if !p.stream {

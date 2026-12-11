@@ -10,6 +10,7 @@ mod profile;
 mod run;
 mod serve;
 mod tune;
+mod vision;
 
 use std::path::PathBuf;
 

@@ -76,6 +76,21 @@ where
         Ok(())
     }
 
+    fn media_supported(&self) -> bool {
+        true
+    }
+
+    fn attach_media(
+        &mut self,
+        st: &mut State<B>,
+        media: &[rustico_model::qwen4exp::Media],
+    ) -> Result<(), Self::Error> {
+        for m in media {
+            st.push_media(m.clone()).map_err(GraphError::Usage)?;
+        }
+        Ok(())
+    }
+
     fn mtp_supported(&self) -> bool {
         self.model.has_mtp()
     }

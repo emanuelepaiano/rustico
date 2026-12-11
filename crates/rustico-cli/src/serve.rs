@@ -33,6 +33,10 @@ pub struct Args {
         value_delimiter = ','
     )]
     splits: Vec<PathBuf>,
+    /// Multimodal projector (`mmproj-*.gguf`): accept `image_url` parts in chat requests (also
+    /// `RUSTICO_MMPROJ`). The vision tower runs on the CPU and takes ~2 GB of RAM.
+    #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
+    mmproj: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -304,6 +308,19 @@ where
             slot_save_path: a.slot_save_path.clone(),
         },
     );
+    let state = match &a.mmproj {
+        Some(p) => {
+            let t = std::time::Instant::now();
+            let enc = crate::vision::CpuImageEncoder::load(p)?;
+            eprintln!(
+                "vision: {} loaded in {:.1} s",
+                p.display(),
+                t.elapsed().as_secs_f64()
+            );
+            state.with_vision(std::sync::Arc::new(enc))
+        }
+        None => state,
+    };
     let state = match &a.router {
         Some(p) => {
             let text =

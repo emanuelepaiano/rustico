@@ -261,6 +261,30 @@ Riferimento sulla macchina di sviluppo: decode ~34–38 tok/s a contesti da 4k a
 ~150–180 tok/s ([bench/2026-12-10-long-context.md](bench/2026-12-10-long-context.md)). Con CPU calda i
 numeri oscillano molto: confronta sempre A/B alternati, non run lontani nel tempo.
 
+### 4.5 Immagini (vision, sperimentale)
+
+Serve il file del proiettore multimodale, `mmproj-*.gguf` (0,9 GB, a parte dal modello). L'encoder visivo gira sulla **CPU**
+(circa 2 GB di RAM e ~12-14 s per una foto da ~200 token: la GPU è prevista) e il modello di linguaggio sulla GPU come sempre.
+
+```bash
+# Una sola immagine da riga di comando
+./target/release/rustico describe --model $M --mmproj /percorso/mmproj-BF16.gguf \
+    --image foto.png -p "Che cosa c'è nella foto?"
+
+# Server: accetta parti image_url nelle chat (solo URL data: in base64; il server non scarica nulla)
+./target/release/rustico serve --model $M --mmproj /percorso/mmproj-BF16.gguf --profile coding
+B64=$(base64 -w0 foto.png)
+cat > req.json <<JSON
+{"messages":[{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,$B64"}},
+  {"type":"text","text":"Descrivi l'immagine."}]}],"max_tokens":300}
+JSON
+curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -d @req.json
+```
+
+Formati: PNG e JPEG; i lati vengono portati a multipli di 32 (da 8 a 2116 token per immagine). Limiti attuali: le richieste con immagini
+non usano né alimentano le cache del prefisso e del disco (il prompt, immagine compresa, si rielabora a ogni turno) e lo slot torna vuoto a fine richiesta.
+
 ## 4b. Profili d'uso (`--profile`)
 
 Un profilo imposta i flag che dipendono da **come** usi il server. I flag che scrivi tu vincono sempre.
