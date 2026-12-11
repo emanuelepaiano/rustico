@@ -16,7 +16,6 @@ use rustico_backend::blocks::{
 use rustico_backend::{AttentionMark, Backend, DeviceReport, EngramMark, QTensor};
 use rustico_cpu::CpuBackend;
 use rustico_cpu::reference::engram::{EngramState, EngramWeights};
-use rustico_cpu::reference::hc::HcMixWeights;
 use rustico_cpu::reference::moe::MoeWeights;
 use rustico_cpu::reference::qsa::{QsaCache, QsaWeights};
 use rustico_cpu::reference::{Matrix, WeightError};
@@ -60,6 +59,14 @@ pub enum VkMatrix<'m> {
         cols: usize,
     },
     Host(Matrix<'m>),
+}
+
+/// One hyper-connection mixer on the device.
+pub struct VkHcMix<'m> {
+    norm: Buffer,
+    down: VkMatrix<'m>,
+    up: VkMatrix<'m>,
+    down_rows: usize,
 }
 
 /// Weights of a DeltaNet layer on the device.
@@ -309,6 +316,44 @@ impl VulkanBackend {
         Ok(b)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn hc_op(
+        &self,
+        mode: u32,
+        d: &HcDims,
+        n: usize,
+        low_rank: usize,
+        down_rows: usize,
+        x: &Buffer,
+        y: &Buffer,
+        o: &Buffer,
+        o2: &Buffer,
+    ) -> Result<()> {
+        let push: Vec<u8> = [
+            mode,
+            n as u32,
+            d.n_embd as u32,
+            d.count as u32,
+            low_rank as u32,
+            down_rows as u32,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        let items = match mode {
+            0 | 4 => n * d.width(),
+            1 => n * d.count * 2 * d.n_embd,
+            2 => n * down_rows,
+            _ => n * d.n_embd,
+        };
+        self.pipe("hc", 4, 24)?.dispatch(
+            &[x, y, o, o2],
+            &push,
+            [(items as u32).div_ceil(256), 1, 1],
+        )?;
+        Ok(())
+    }
+
     fn swiglu(&self, g: &Buffer, u: &Buffer, o: &Buffer, n: usize) -> Result<()> {
         self.pipe("swiglu", 3, 4)?.dispatch(
             &[g, u, o],
@@ -376,7 +421,7 @@ impl Backend for VulkanBackend {
     type Vector<'m> = VkVector;
     type Matrix<'m> = VkMatrix<'m>;
     type Embedding<'m> = Matrix<'m>;
-    type HcMix<'m> = HcMixWeights<'m>;
+    type HcMix<'m> = VkHcMix<'m>;
     type DeltaNet<'m> = VkDeltaNet<'m>;
     type Attention<'m> = QsaWeights<'m>;
     type Moe<'m> = VkMoe<'m>;
@@ -464,8 +509,14 @@ impl Backend for VulkanBackend {
         Ok(self.cpu.prepare_embedding(t)?)
     }
 
-    fn prepare_hc_mix<'m>(&self, d: &HcDims, v: &HcMixViews<'m>) -> Result<HcMixWeights<'m>> {
-        Ok(self.cpu.prepare_hc_mix(d, v)?)
+    fn prepare_hc_mix<'m>(&self, d: &HcDims, v: &HcMixViews<'m>) -> Result<VkHcMix<'m>> {
+        let h = self.cpu.prepare_hc_mix(d, v)?;
+        Ok(VkHcMix {
+            norm: self.vec_buf(&h.norm)?,
+            down: self.prepare_matrix(&v.down)?,
+            up: self.prepare_matrix(&v.up)?,
+            down_rows: v.down.rows,
+        })
     }
 
     fn prepare_delta_net<'m>(
@@ -627,38 +678,48 @@ impl Backend for VulkanBackend {
     }
 
     fn hc_init(&self, d: &HcDims, x: &VkBuf, res: &mut VkBuf, n: usize) -> Result<()> {
-        self.on_host(&[(x, n * d.n_embd)], &mut [(res, n * d.width())], |i, o| {
-            self.cpu.hc_init(d, &i[0], &mut o[0], n)
-        })
+        self.hc_op(0, d, n, d.low_rank, 0, &x.buf, &x.buf, &res.buf, &res.buf)
     }
 
     fn hc_concat(&self, d: &HcDims, e: &VkBuf, h: &VkBuf, out: &mut VkBuf, n: usize) -> Result<()> {
-        self.on_host(
-            &[(e, n * d.n_embd), (h, n * d.width())],
-            &mut [(out, n * d.count * 2 * d.n_embd)],
-            |i, o| self.cpu.hc_concat(d, &i[0], &i[1], &mut o[0], n),
-        )
+        self.hc_op(1, d, n, d.low_rank, 0, &e.buf, &h.buf, &out.buf, &out.buf)
     }
 
     fn hc_mix(
         &self,
         d: &HcDims,
-        w: &HcMixWeights<'_>,
+        w: &VkHcMix<'_>,
         res: &VkBuf,
         y: &mut VkBuf,
         inject: Option<&mut VkBuf>,
         n: usize,
     ) -> Result<()> {
-        let hres = self.host(res, n * d.width())?;
-        let mut hy = self.host(y, n * d.n_embd)?;
-        let mut hinj = match &inject {
-            Some(b) => Some(self.host(b, n * d.count)?),
-            None => None,
-        };
-        self.cpu.hc_mix(d, w, &hres, &mut hy, hinj.as_mut(), n)?;
-        self.put(&hy, y)?;
-        if let (Some(b), Some(v)) = (inject, hinj) {
-            self.put(&v, b)?;
+        let b = |slot: usize, floats: usize| self.scratch(40 + slot, 4 * floats);
+        let (xn, lo, lo2, inj, gate) = (
+            b(0, n * d.width())?,
+            b(1, n * w.down_rows)?,
+            b(2, n * d.low_rank)?,
+            b(3, n * d.count)?,
+            b(4, n * d.width())?,
+        );
+        // rows of `ne` per stream; the weight is `count` rows: row % count = stream
+        let mut p = (d.count as u32).to_le_bytes().to_vec();
+        p.extend_from_slice(&(d.n_embd as u32).to_le_bytes());
+        p.extend_from_slice(&d.eps.to_le_bytes());
+        self.pipe("rms_norm", 3, 12)?.dispatch(
+            &[&res.buf, &w.norm, &xn],
+            &p,
+            [(n * d.count) as u32, 1, 1],
+        )?;
+        self.matmul_raw(&w.down, &xn, &lo, n)?;
+        self.hc_op(2, d, n, d.low_rank, w.down_rows, &lo, &lo, &lo2, &inj)?;
+        self.matmul_raw(&w.up, &lo2, &gate, n)?;
+        self.hc_op(3, d, n, d.low_rank, 0, &xn, &gate, &y.buf, &y.buf)?;
+        if let Some(inject) = inject {
+            if w.down_rows == d.low_rank + d.count {
+                self.dev
+                    .copy(&inj, 0, &inject.buf, 0, 4 * (n * d.count) as u64)?;
+            }
         }
         Ok(())
     }
@@ -671,10 +732,16 @@ impl Backend for VulkanBackend {
         inject: &VkBuf,
         n: usize,
     ) -> Result<()> {
-        self.on_host(
-            &[(out, n * d.n_embd), (inject, n * d.count)],
-            &mut [(res, n * d.width())],
-            |i, o| self.cpu.hc_combine(d, &mut o[0], &i[0], &i[1], n),
+        self.hc_op(
+            4,
+            d,
+            n,
+            d.low_rank,
+            0,
+            &out.buf,
+            &inject.buf,
+            &res.buf,
+            &res.buf,
         )
     }
 
