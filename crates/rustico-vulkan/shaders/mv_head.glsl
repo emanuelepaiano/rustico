@@ -9,7 +9,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 layout(local_size_x = 32) in;
-layout(std430, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 #ifdef IDS
@@ -23,7 +23,12 @@ layout(push_constant) uniform P { uint rows; uint cols; } p;
 // token of this workgroup (gl_WorkGroupID.y): x and y are n x cols and n x rows
 uint XB = 0u, XB4 = 0u;
 
-uint u8(uint o) { return uint(w[o]); }
-int i8(uint o) { return int(int8_t(w[o])); }
-uint u16(uint o) { return uint(w[o]) | (uint(w[o + 1u]) << 8); }
+// Byte-addressed reads through 32-bit loads (scattered 8-bit loads are slow on Intel).
+uint ldw(uint o) {
+    const uint a = w[o >> 2], s = (o & 3u) * 8u;
+    return s == 0u ? a : (a >> s) | (w[(o >> 2) + 1u] << (32u - s));
+}
+uint u8(uint o) { return (w[o >> 2] >> ((o & 3u) * 8u)) & 255u; }
+int i8(uint o) { return bitfieldExtract(int(w[o >> 2]), int((o & 3u) * 8u), 8); }
+uint u16(uint o) { return ldw(o) & 0xFFFFu; }
 float f16(uint o) { return unpackHalf2x16(u16(o)).x; }

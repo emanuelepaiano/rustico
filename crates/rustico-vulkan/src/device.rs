@@ -1,6 +1,7 @@
 //! Instance, physical device selection and logical device.
 
 use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::{Entry, Instance, khr, vk};
@@ -58,6 +59,15 @@ pub(crate) struct Inner {
     pub phys: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue: Mutex<vk::Queue>,
+    /// Command buffer being recorded (and its command count) while batching.
+    pub batch: Mutex<Option<(vk::CommandBuffer, usize)>>,
+    pub batching: AtomicBool,
+    /// Counters: submissions, recorded commands, nanoseconds waiting for the GPU.
+    pub stats: [std::sync::atomic::AtomicU64; 3],
+    /// `RUSTICO_VK_PROFILE`: wall time per shader, each dispatch submitted alone.
+    pub profile: Option<Mutex<std::collections::HashMap<String, (u64, f64)>>>,
+    /// `RUSTICO_VK_PROFILE=batch`: timestamps around every dispatch of a batch (pool, names).
+    pub qpool: Option<(vk::QueryPool, Mutex<Vec<String>>)>,
     pub qfam: u32,
     pub pool: vk::CommandPool,
     pub mem: vk::PhysicalDeviceMemoryProperties,
@@ -314,6 +324,21 @@ impl VkDevice {
         // SAFETY: as above.
         let mem = unsafe { inst.get_physical_device_memory_properties(pd) };
         let push = khr::push_descriptor::Device::new(&inst, &device);
+        let batch_profile = std::env::var("RUSTICO_VK_PROFILE").is_ok_and(|v| v == "batch");
+        let qpool = if batch_profile {
+            // SAFETY: valid device; destroyed with the device (leaked at exit, profiling only).
+            let qp = chk(unsafe {
+                device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(16384),
+                    None,
+                )
+            })?;
+            Some((qp, Mutex::new(Vec::new())))
+        } else {
+            None
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 entry,
@@ -321,6 +346,12 @@ impl VkDevice {
                 phys: pd,
                 device,
                 queue: Mutex::new(queue),
+                batch: Mutex::new(None),
+                batching: AtomicBool::new(false),
+                stats: Default::default(),
+                profile: std::env::var_os("RUSTICO_VK_PROFILE")
+                    .map(|_| Mutex::new(Default::default())),
+                qpool,
                 qfam,
                 pool,
                 mem,
@@ -334,8 +365,141 @@ impl VkDevice {
         &self.inner.info
     }
 
+    /// Batching mode: dispatches and copies are recorded into one command buffer that is submitted
+    /// when something needs their results ([`Self::flush`], reads, writes, dropped buffers) instead
+    /// of one submission and fence wait per dispatch.
+    pub fn set_batching(&self, on: bool) -> Result<()> {
+        if !on {
+            self.flush()?;
+        }
+        self.inner.batching.store(on, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Submits the recorded commands and waits for them.
+    pub fn flush(&self) -> Result<()> {
+        let pending = self
+            .inner
+            .batch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some((cb, cmds)) = pending else {
+            return Ok(());
+        };
+        let t0 = std::time::Instant::now();
+        let d = &self.inner.device;
+        let q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `cb` is a recording primary buffer of our pool; the fence is waited before it is freed.
+        unsafe {
+            chk(d.end_command_buffer(cb))?;
+            let fence = chk(d.create_fence(&vk::FenceCreateInfo::default(), None))?;
+            let cbs = [cb];
+            let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            let r = chk(d.queue_submit(*q, &si, fence))
+                .and_then(|_| chk(d.wait_for_fences(&[fence], true, u64::MAX)));
+            d.destroy_fence(fence, None);
+            d.free_command_buffers(self.inner.pool, &cbs);
+            if let (Some((qp, names)), Some(prof)) = (&self.inner.qpool, &self.inner.profile) {
+                let mut names = names.lock().unwrap_or_else(|e| e.into_inner());
+                let mut t = vec![0u64; 2 * names.len()];
+                if !t.is_empty()
+                    && d.get_query_pool_results(
+                        *qp,
+                        0,
+                        &mut t,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                    .is_ok()
+                {
+                    let mut m = prof.lock().unwrap_or_else(|e| e.into_inner());
+                    for (i, n) in names.iter().enumerate() {
+                        let e = m.entry(n.clone()).or_default();
+                        e.0 += 1;
+                        e.1 += t[2 * i + 1].saturating_sub(t[2 * i]) as f64
+                            * self.inner.info.timestamp_ns as f64
+                            * 1e-9;
+                    }
+                }
+                names.clear();
+            }
+            let st = &self.inner.stats;
+            st[0].fetch_add(1, Ordering::Relaxed);
+            st[1].fetch_add(cmds as u64, Ordering::Relaxed);
+            st[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            r
+        }
+    }
+
+    /// The per-shader profile (name, dispatches, seconds), slowest first; empty unless
+    /// `RUSTICO_VK_PROFILE` is set.
+    pub fn profile(&self) -> Vec<(String, u64, f64)> {
+        let Some(p) = &self.inner.profile else {
+            return Vec::new();
+        };
+        let mut v: Vec<_> = p
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, (n, t))| (k.clone(), *n, *t))
+            .collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2));
+        v
+    }
+
+    /// (batched submissions, recorded commands, seconds spent submitting and waiting).
+    pub fn stats(&self) -> (u64, u64, f64) {
+        let s = &self.inner.stats;
+        (
+            s[0].load(Ordering::Relaxed),
+            s[1].load(Ordering::Relaxed),
+            s[2].load(Ordering::Relaxed) as f64 * 1e-9,
+        )
+    }
+
+    /// Records `f` into the current batch (starting one), or runs it as a single submission
+    /// when not batching.
+    pub(crate) fn record_cmd(&self, f: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        if !self.inner.batching.load(Ordering::SeqCst) {
+            return self.submit_wait(f);
+        }
+        let full = {
+            let mut b = self.inner.batch.lock().unwrap_or_else(|e| e.into_inner());
+            if b.is_none() {
+                let d = &self.inner.device;
+                let ai = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.inner.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                let _q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: valid pool; the queue lock serializes pool use.
+                let cb = chk(unsafe { d.allocate_command_buffers(&ai) })?[0];
+                // SAFETY: `cb` is a fresh primary buffer.
+                chk(unsafe {
+                    d.begin_command_buffer(
+                        cb,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                })?;
+                if let Some((qp, names)) = &self.inner.qpool {
+                    names.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    // SAFETY: `cb` is recording and outside a render pass.
+                    unsafe { d.cmd_reset_query_pool(cb, *qp, 0, 16384) };
+                }
+                *b = Some((cb, 0));
+            }
+            let (cb, n) = b.as_mut().expect("batch");
+            f(*cb);
+            *n += 1;
+            *n >= 8192
+        };
+        if full { self.flush() } else { Ok(()) }
+    }
+
     /// Records `f` into a one-time command buffer, submits it and waits.
     pub(crate) fn submit_wait(&self, f: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        self.flush()?;
         let d = &self.inner.device;
         let ai = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.inner.pool)

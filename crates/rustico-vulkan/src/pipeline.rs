@@ -9,6 +9,7 @@ use crate::{Result, VkError, spirv, vk as chk};
 /// A compute shader with `n_buffers` storage buffers at bindings `0..n` and a push-constant block.
 pub struct Pipeline {
     dev: VkDevice,
+    name: String,
     module: vk::ShaderModule,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -19,6 +20,7 @@ pub struct Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        let _ = self.dev.flush();
         let d = &self.dev.inner.device;
         // SAFETY: submissions using the pipeline have completed (they wait on a fence).
         unsafe {
@@ -98,6 +100,7 @@ impl VkDevice {
             .map_err(|(_, e)| VkError::Vk(format!("{e:?}")))?[0];
         Ok(Pipeline {
             dev: self.clone(),
+            name: name.to_owned(),
             module,
             set_layout: sl,
             layout,
@@ -160,15 +163,18 @@ impl Pipeline {
             }
             let barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE,
+                )];
             for _ in 0..repeat {
                 d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
                 d.cmd_pipeline_barrier(
                     cb,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER
-                        | vk::PipelineStageFlags::TRANSFER
-                        | vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &barrier,
                     &[],
@@ -181,9 +187,62 @@ impl Pipeline {
 
     /// Runs the shader once and waits.
     pub fn dispatch(&self, buffers: &[&Buffer], push: &[u8], groups: [u32; 3]) -> Result<()> {
+        if let (Some((qp, names)), true) = (
+            &self.dev.inner.qpool,
+            self.dev
+                .inner
+                .batching
+                .load(std::sync::atomic::Ordering::SeqCst),
+        ) {
+            let d = &self.dev.inner.device;
+            let mut err = None;
+            self.dev.record_cmd(|cb| {
+                let mut n = names.lock().unwrap_or_else(|e| e.into_inner());
+                let i = 2 * n.len() as u32;
+                n.push(format!("{} {:?}", self.name, groups));
+                // SAFETY: `cb` is recording; indices are below the pool size (flush at 8192).
+                unsafe {
+                    d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, *qp, i);
+                }
+                err = self.record(cb, buffers, push, groups, 1).err();
+                // SAFETY: as above.
+                unsafe {
+                    d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, i + 1);
+                }
+                if self.name.starts_with("matvec_")
+                    && std::env::var_os("RUSTICO_VK_REPEAT").is_some()
+                {
+                    // the same dispatch again (inputs untouched): warm-cache time
+                    let j = 2 * n.len() as u32;
+                    n.push(format!("{} {:?} AGAIN", self.name, groups));
+                    unsafe {
+                        d.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, *qp, j);
+                    }
+                    let _ = self.record(cb, buffers, push, groups, 1);
+                    unsafe {
+                        d.cmd_write_timestamp(
+                            cb,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            *qp,
+                            j + 1,
+                        );
+                    }
+                }
+            })?;
+            return err.map_or(Ok(()), Err);
+        }
+        if let Some(p) = &self.dev.inner.profile {
+            // profiling: alone in a submission, GPU time from timestamps
+            let t = self.time_inner(buffers, push, groups, 1)?;
+            let mut m = p.lock().unwrap_or_else(|e| e.into_inner());
+            let e = m.entry(self.name.clone()).or_default();
+            e.0 += 1;
+            e.1 += t;
+            return Ok(());
+        }
         let mut err = None;
         self.dev
-            .submit_wait(|cb| err = self.record(cb, buffers, push, groups, 1).err())?;
+            .record_cmd(|cb| err = self.record(cb, buffers, push, groups, 1).err())?;
         err.map_or(Ok(()), Err)
     }
 
@@ -197,6 +256,17 @@ impl Pipeline {
         iters: usize,
     ) -> Result<f64> {
         self.dispatch(buffers, push, groups)?;
+        self.time_inner(buffers, push, groups, iters)
+    }
+
+    /// Like [`Self::time`] without the warm-up dispatch (the shader runs exactly `iters` times).
+    pub fn time_inner(
+        &self,
+        buffers: &[&Buffer],
+        push: &[u8],
+        groups: [u32; 3],
+        iters: usize,
+    ) -> Result<f64> {
         let d = &self.dev.inner.device;
         // SAFETY: valid device; the pool is destroyed below after the results are read.
         let qp = chk(unsafe {

@@ -22,6 +22,8 @@ unsafe impl Sync for Buffer {}
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // pending commands may still use the buffer
+        let _ = self.dev.flush();
         let d = &self.dev.inner.device;
         // SAFETY: every submission using the buffer has completed (they wait on a fence).
         unsafe {
@@ -125,11 +127,29 @@ impl VkDevice {
         )
     }
 
+    /// Copies `data` into a host-visible buffer without waiting for pending GPU work: the caller
+    /// guarantees the region is not in use by commands still recorded.
+    pub fn write_mapped(&self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<()> {
+        match dst.ptr {
+            Some(p) if offset + data.len() as u64 <= dst.size => {
+                // SAFETY: the mapping covers the buffer; bounds checked above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), p.add(offset as usize), data.len())
+                };
+                Ok(())
+            }
+            _ => Err(VkError::Other(
+                "write_mapped: not a mapped buffer or out of range".into(),
+            )),
+        }
+    }
+
     /// Copies `data` to `dst` at `offset`.
     pub fn write(&self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<()> {
         if offset + data.len() as u64 > dst.size {
             return Err(VkError::Other("write past the end of the buffer".into()));
         }
+        self.flush()?;
         if let Some(p) = dst.ptr {
             // SAFETY: the mapping covers the buffer; bounds checked above.
             unsafe {
@@ -152,6 +172,7 @@ impl VkDevice {
         if offset + out.len() as u64 > src.size {
             return Err(VkError::Other("read past the end of the buffer".into()));
         }
+        self.flush()?;
         if let Some(p) = src.ptr {
             // SAFETY: as in `write`. (Coherent memory; the caller's submissions have completed.)
             unsafe {
@@ -181,9 +202,28 @@ impl VkDevice {
             .dst_offset(dof)
             .size(n)];
         let d = &self.inner.device;
-        self.submit_wait(|cb| {
-            // SAFETY: `cb` is recording; both buffers outlive the submission (we wait).
-            unsafe { d.cmd_copy_buffer(cb, src.buf, dst.buf, &region) }
+        self.record_cmd(|cb| {
+            // SAFETY: `cb` is recording; the buffers flush the batch before they are destroyed.
+            unsafe {
+                d.cmd_copy_buffer(cb, src.buf, dst.buf, &region);
+                let barrier = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE
+                            | vk::AccessFlags::TRANSFER_READ
+                            | vk::AccessFlags::TRANSFER_WRITE,
+                    )];
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &barrier,
+                    &[],
+                    &[],
+                );
+            }
         })
     }
 }

@@ -221,19 +221,27 @@ pub struct VulkanBackend {
     pipes: Mutex<PipeCache>,
     /// Scratch buffers by slot, grown on demand (dispatches are synchronous: no hazards).
     scratch: Mutex<Vec<Option<Arc<Buffer>>>>,
+    /// Host-visible staging for the small uploads of a batch: (buffer, flush count at the last
+    /// use, bump cursor). The region is reused only after a flush has completed.
+    stage: (Buffer, Mutex<(u64, usize)>),
 }
+
+const STAGE_BYTES: usize = 8 << 20;
 
 impl VulkanBackend {
     pub fn new(device_index: usize) -> Result<Self> {
         let dev = VkDevice::open(device_index)?;
+        dev.set_batching(true)?;
         let tables = dev.alloc_device(4 * WORDS as u64)?;
         dev.write(&tables, 0, &iq_tables())?;
+        let dev2 = dev.clone();
         Ok(Self {
             dev,
             cpu: CpuBackend::new(),
             tables,
             pipes: Mutex::new(HashMap::new()),
             scratch: Mutex::new(Vec::new()),
+            stage: (dev2.alloc_host(STAGE_BYTES as u64)?, Mutex::new((0, 0))),
         })
     }
 
@@ -424,9 +432,33 @@ impl VulkanBackend {
             .collect())
     }
 
+    /// Uploads `data` to `dst` at `off` inside the current batch (no flush) when it is small.
+    fn write_bytes(&self, dst: &Buffer, off: u64, data: &[u8]) -> Result<()> {
+        if data.len() > STAGE_BYTES / 4 {
+            self.dev.write(dst, off, data)?;
+            return Ok(());
+        }
+        let mut st = self.stage.1.lock().expect("stage");
+        let gen_now = self.dev.stats().0;
+        if st.0 != gen_now {
+            *st = (gen_now, 0);
+        }
+        if st.1 + data.len() > STAGE_BYTES {
+            self.dev.flush()?;
+            *st = (self.dev.stats().0, 0);
+        }
+        let at = st.1;
+        // the staging buffer is host-visible: this write only copies bytes
+        self.dev.write_mapped(&self.stage.0, at as u64, data)?;
+        self.dev
+            .copy(&self.stage.0, at as u64, dst, off, data.len() as u64)?;
+        st.1 = (at + data.len()).div_ceil(16) * 16;
+        Ok(())
+    }
+
     fn write_f32(&self, v: &[f32], b: &Buffer) -> Result<()> {
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-        self.dev.write(b, 0, &bytes)?;
+        self.write_bytes(b, 0, &bytes)?;
         Ok(())
     }
 
@@ -505,7 +537,7 @@ impl VulkanBackend {
             )));
         }
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-        self.dev.write(&b.buf, 0, &bytes)?;
+        self.write_bytes(&b.buf, 0, &bytes)?;
         Ok(())
     }
 
@@ -535,6 +567,21 @@ impl VulkanBackend {
     }
 }
 
+impl Drop for VulkanBackend {
+    fn drop(&mut self) {
+        if std::env::var_os("RUSTICO_VK_STATS").is_some() {
+            let (s, c, w) = self.dev.stats();
+            eprintln!("vulkan: {s} submissions, {c} commands, {w:.2} s waiting");
+        }
+        for (name, n, t) in self.dev.profile().iter().take(14) {
+            eprintln!(
+                "  {name:<18} {n:>7} dispatches {t:>8.3} s {:>8.1} us each",
+                t / *n as f64 * 1e6
+            );
+        }
+    }
+}
+
 impl Backend for VulkanBackend {
     type Error = VkBackendError;
     type Buffer = VkBuf;
@@ -555,8 +602,13 @@ impl Backend for VulkanBackend {
     }
 
     fn report(&self) -> DeviceReport {
+        let (subs, cmds, wait) = self.dev.stats();
         DeviceReport {
-            gauges: vec![("device".into(), 0.0)],
+            gauges: vec![
+                ("submissions".into(), subs as f64),
+                ("commands".into(), cmds as f64),
+                ("gpu_wait_s".into(), wait),
+            ],
             heatmap: None,
         }
     }
@@ -674,6 +726,19 @@ impl Backend for VulkanBackend {
 
     fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<VkMoe<'m>> {
         let host = self.cpu.prepare_moe(d, v)?;
+        if std::env::var_os("RUSTICO_VK_STATS").is_some() {
+            eprintln!(
+                "moe: {d:?} up {}x{}x{} {:?} down {}x{}x{} {:?}",
+                v.up.cols,
+                v.up.rows,
+                v.up.n,
+                v.up.ty,
+                v.down.cols,
+                v.down.rows,
+                v.down.n,
+                v.down.ty
+            );
+        }
         let gpu = match (
             self.experts(&v.up)?,
             self.experts(&v.gate)?,
@@ -1017,7 +1082,7 @@ impl Backend for VulkanBackend {
                 })
                 .collect(),
         };
-        self.dev.write(
+        self.write_bytes(
             &pos_buf,
             0,
             &pos.iter()
@@ -1073,7 +1138,7 @@ impl Backend for VulkanBackend {
                 .flat_map(|bk| [(bk * d.kpool) as i32; 4])
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
-            self.dev.write(&bpos, 0, &p)?;
+            self.write_bytes(&bpos, 0, &p)?;
             self.rope(&d.rope, &pooled, &bpos, m, 1, ihd)?;
             self.dev
                 .copy(&pooled, 0, &st.pooled, row(nb_old, ihd), row(m, ihd))?;
