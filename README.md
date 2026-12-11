@@ -61,9 +61,12 @@ L'immagine ha utente non root, volumi `/models` (sola lettura) e `/cache` (KV su
 | `--router router.toml` | instrada altri modelli verso altri motori ([esempio](docs/router.example.toml)) |
 | `--profile chat\|coding\|agent\|batch` | valori di partenza per l'uso previsto (`rustico profiles`) |
 | `--alias` | nome del modello nell'API |
+| `--mmproj FILE` | abilita le immagini (`image_url` con URL `data:`); encoder su GPU con ripiego CPU |
+| `--chat-template[-file]`, `--chat-template-kwargs` | sostituisce il template di chat / ne imposta le variabili |
+| `--reasoning on\|off`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget N` | controllo del pensiero; gli stessi campi si possono dare per richiesta ([guida §4.6](docs/GUIDA.md)) |
 
 Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, `tokenize`,
-`perplexity`, `ngram-build`, `router`.
+`perplexity`, `ngram-build`, `router`, `describe` (immagine + prompt, sperimentale).
 
 ## Endpoint
 

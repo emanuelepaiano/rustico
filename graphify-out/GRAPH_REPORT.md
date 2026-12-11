@@ -1,7 +1,7 @@
 # Graph Report - rustico  (2026-12-11)
 
 ## Corpus Check
-- 233 files · ~373,601 words
+- 233 files · ~373,755 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 25 file(s) not represented in the graph (top: .bin 17, (none) 4, .toml 2)
 
@@ -11,7 +11,7 @@
 - Token cost: 614,234 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `6b65465b`
+- Built from commit: `9930fc23`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -221,23 +221,23 @@
 - 1-file cycle: `crates/rustico-cli/src/gpu.rs -> crates/rustico-cli/src/gpu.rs`
 - 1-file cycle: `crates/rustico-cpu/src/reference/mod.rs -> crates/rustico-cpu/src/reference/mod.rs`
 - 1-file cycle: `crates/rustico-cli/src/bench.rs -> crates/rustico-cli/src/bench.rs`
+- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/pool.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/vision.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/paged.rs -> crates/rustico-cuda/src/lib.rs`
+- 2-file cycle: `crates/rustico-cuda/src/backend.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/backend.rs`
 - 2-file cycle: `crates/rustico-model/src/qwen4exp/graph.rs -> crates/rustico-model/src/qwen4exp/mod.rs -> crates/rustico-model/src/qwen4exp/graph.rs`
 - 2-file cycle: `crates/rustico-server/src/api.rs -> crates/rustico-server/src/lib.rs -> crates/rustico-server/src/api.rs`
-- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/paged.rs -> crates/rustico-cuda/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/vision.rs -> crates/rustico-cuda/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/pool.rs -> crates/rustico-cuda/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/quant.rs -> crates/rustico-cuda/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/backend.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/backend.rs`
+- 2-file cycle: `crates/rustico-cuda/src/device.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/device.rs`
+- 2-file cycle: `crates/rustico-cuda/src/experts.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/experts.rs`
+- 2-file cycle: `crates/rustico-cuda/src/kernels.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/kernels.rs`
 - 2-file cycle: `crates/rustico-moe/src/lib.rs -> crates/rustico-moe/src/threshold.rs -> crates/rustico-moe/src/lib.rs`
 - 2-file cycle: `crates/rustico-engine/src/lib.rs -> crates/rustico-engine/src/stop.rs -> crates/rustico-engine/src/lib.rs`
 - 2-file cycle: `crates/rustico-engine/src/lib.rs -> crates/rustico-engine/src/sampler.rs -> crates/rustico-engine/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/experts.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/experts.rs`
-- 2-file cycle: `crates/rustico-vision/src/config.rs -> crates/rustico-vision/src/lib.rs -> crates/rustico-vision/src/config.rs`
+- 2-file cycle: `crates/rustico-gguf/src/lib.rs -> crates/rustico-gguf/src/split.rs -> crates/rustico-gguf/src/lib.rs`
 - 2-file cycle: `crates/rustico-vision/src/encoder.rs -> crates/rustico-vision/src/lib.rs -> crates/rustico-vision/src/encoder.rs`
 - 2-file cycle: `crates/rustico-vision/src/lib.rs -> crates/rustico-vision/src/preprocess.rs -> crates/rustico-vision/src/lib.rs`
-- 2-file cycle: `crates/rustico-gguf/src/lib.rs -> crates/rustico-gguf/src/split.rs -> crates/rustico-gguf/src/lib.rs`
-- 2-file cycle: `crates/rustico-cuda/src/device.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/device.rs`
-- 2-file cycle: `crates/rustico-cuda/src/kernels.rs -> crates/rustico-cuda/src/lib.rs -> crates/rustico-cuda/src/kernels.rs`
+- 2-file cycle: `crates/rustico-vision/src/config.rs -> crates/rustico-vision/src/lib.rs -> crates/rustico-vision/src/config.rs`
 
 ## Hyperedges (group relationships)
 - **APP.md section 3 vs real GGUF discoveries** — docs_model_qwen4_35b_a3b_app_md_section3, docs_model_qwen4_35b_a3b_engram_ple, docs_model_qwen4_35b_a3b_mtp_nextn_layer, docs_model_qwen4_35b_a3b_attention_layer_layout, docs_model_qwen4_35b_a3b_deltanet, docs_model_qwen4_35b_a3b_hyper_connections, docs_model_qwen4_35b_a3b_indexer, docs_model_qwen4_35b_a3b_rope_sections [EXTRACTED 1.00]
@@ -855,7 +855,7 @@ Cohesion: 0.50
 Nodes (3): Correttezza (GPU contro encoder CPU di riferimento), Encoder visivo su GPU (M15 voce 3) — 2026-12-11, Tempi
 
 ## Knowledge Gaps
-- **304 isolated node(s):** `Hw`, `Bench`, `BenchExperts`, `Tokenize`, `Run` (+299 more)
+- **304 isolated node(s):** `Entry<P, C>`, `Slot<S, C>`, `Backend`, `View`, `Busy429` (+299 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 990 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **34 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -863,16 +863,16 @@ Nodes (3): Correttezza (GPU contro encoder CPU di riferimento), Encoder visivo s
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `GgmlType` connect `GGML Types` to `CudaBackend`, `rustico-quant/src/lib.rs`, `quant.rs`, `rustico-gguf/src/lib.rs`, `rustico-cuda/src/backend.rs`, `CPU Backend`, `plan.rs`, `kernels/tests.rs`, `reference/mod.rs`, `encoder.rs`, `kernels/experts.rs`, `TensorInfo`, `GgufModel`, `reference/model.rs`, `rustico-model/src/tests.rs`, `golden_dequant.rs`, `q8_at`, `GGML Rounding Reference`, `MemPool`, `expert-sim/src/main.rs`, `quant_kernels.rs`, `plan`?**
-  _High betweenness centrality (0.114) - this node is a cross-community bridge._
+  _High betweenness centrality (0.112) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `DeviceBuf` (e.g. with `both()` and `down()`) actually correct?**
   _`DeviceBuf` has 2 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `Hw`, `Bench`, `BenchExperts` to the rest of the system?**
+- **What connects `Entry<P, C>`, `Slot<S, C>`, `Backend` to the rest of the system?**
   _304 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `CudaBackend` be split into smaller, more focused modules?**
   _Cohesion score 0.057764186204553175 - nodes in this community are weakly interconnected._
 - **Why does `CudaBackend` connect `CudaBackend` to `kernels/experts.rs`, `GpuArgs`, `basic_kernels.rs`, `Backend Trait`, `quant.rs`, `Device`, `rustico-cuda/src/backend.rs`, `MemPool`, `backend_ops.rs`, `rustico-cuda/src/vision.rs`, `paged.rs`?**
-  _High betweenness centrality (0.051) - this node is a cross-community bridge._
+  _High betweenness centrality (0.045) - this node is a cross-community bridge._
 - **Should `GraphError` be split into smaller, more focused modules?**
   _Cohesion score 0.14962121212121213 - nodes in this community are weakly interconnected._
-- **Why does `Backend` connect `Backend Trait` to `CudaBackend`, `basic_kernels.rs`, `GgufModel`, `rustico-cuda/src/backend.rs`, `CPU Backend`, `Model`?**
-  _High betweenness centrality (0.033) - this node is a cross-community bridge._
+- **Why does `GgufModel` connect `GgufModel` to `Checkpoint`, `VisionConfig`, `GraphError`, `basic_kernels.rs`, `rustico-gguf/src/lib.rs`, `CPU Backend`, `CPU Golden Block Tests`, `GgufHeader`, `GGUF Tests & Splits`, `golden_logits.rs`, `reference/mod.rs`, `Perplexity`, `kernels/experts.rs`, `golden_backend.rs`, `TensorInfo`, `ModelConfig`, `golden_dequant.rs`, `GpuArgs`, `bench_experts.rs`, `pathbuf`?**
+  _High betweenness centrality (0.030) - this node is a cross-community bridge._

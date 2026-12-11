@@ -96,9 +96,10 @@ mentre la GPU lavora in parallelo sugli esperti in cache.</p>
 <tr><td><code>rustico-kv</code></td><td>Prefix cache a due livelli (RAM, disco), statistiche Engram persistite</td></tr>
 <tr><td><code>rustico-model</code></td><td>Caricamento pesi per nome, controllo forme, grafo di produzione <code>qwen4exp</code></td></tr>
 <tr><td><code>rustico-spec</code></td><td>Cache n-gram (dinamica e statica) per le bozze speculative</td></tr>
+<tr><td><code>rustico-vision</code></td><td>Proiettore multimodale (M15): config <code>mmproj</code>, preprocessing Pillow-exact, encoder CPU di riferimento; l'encoder GPU sta in <code>rustico-cuda</code> (<code>vision.cu</code>)</td></tr>
 <tr><td><code>rustico-engine</code></td><td>Scheduler a slot, sampler, perplexity, telemetria</td></tr>
 <tr><td><code>rustico-server</code></td><td>API HTTP, dashboard incorporata, metriche, router verso altri motori</td></tr>
-<tr><td><code>rustico-cli</code></td><td>Binario <code>rustico</code>: <code>serve run bench inspect hw tokenize perplexity ngram-build router</code></td></tr>
+<tr><td><code>rustico-cli</code></td><td>Binario <code>rustico</code>: <code>serve run describe bench inspect hw tokenize perplexity ngram-build router</code></td></tr>
 </table>
 
 <h2 id="modello">3. Il modello</h2>
@@ -184,7 +185,7 @@ Resta come opzione corretta ma spenta di default.</div>
 <h2 id="api">10. API HTTP</h2>
 <table>
 <tr><th>Endpoint</th><th>Note</th></tr>
-<tr><td><code>POST /v1/chat/completions</code>, <code>/v1/completions</code></td><td>OpenAI-compatibili; <code>stream</code> (SSE), <code>logprobs</code>/<code>top_logprobs</code> in streaming, parametri di campionamento, <code>stop</code>, <code>max_tokens</code>, <code>enable_thinking</code> via template</td></tr>
+<tr><td><code>POST /v1/chat/completions</code>, <code>/v1/completions</code></td><td>OpenAI-compatibili; <code>stream</code> (SSE), <code>logprobs</code>/<code>top_logprobs</code> in streaming, parametri di campionamento, <code>stop</code>, <code>max_tokens</code>, parti <code>image_url</code> (solo URL <code>data:</code>, con <code>--mmproj</code>), reasoning: <code>reasoning_effort</code>, <code>reasoning_budget</code>, <code>reasoning_format</code>, <code>enable_thinking</code>, <code>chat_template_kwargs</code>; risposta con <code>reasoning_content</code></td></tr>
 <tr><td><code>GET /v1/models</code></td><td>modello locale (con <code>n_ctx</code>) e, con il router, alias e modelli degli upstream</td></tr>
 <tr><td><code>/health</code>, <code>/props</code></td><td>stato e proprietà (stile llama.cpp)</td></tr>
 <tr><td><code>/tokenize</code>, <code>/detokenize</code></td><td>tokenizer del modello</td></tr>
@@ -263,6 +264,7 @@ su lotti di <code>n</code> token, più salvataggio/ripristino/riavvolgimento deg
 <li>Logprobs solo in streaming. Cache di bozze MTP "fredda" dopo un hit della prefix cache.</li>
 <li>Router: solo upstream <code>http://</code>; i pesi non tengono conto del carico in corso.</li>
 <li>Immagine Docker non verificata end-to-end; manca il file <code>LICENSE</code> (Apache-2.0 dichiarata in <code>Cargo.toml</code>).</li>
+<li>Vision sperimentale: una o più immagini per richiesta ma senza cache del prefisso (il prompt si rielabora a ogni turno), nessun confronto dei logit con llama.cpp, encoder fino a 10 000 patch; il budget di pensiero vale solo nel server.</li>
 <li>CUDA graphs e riduzione degli overhead del decode (D-035) ancora aperti.</li>
 </ul>
 
