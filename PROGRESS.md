@@ -38,6 +38,14 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M15 voce 2: encoder CPU f32
+- `rustico-vision/src/encoder.rs`: patch embedding (due conv sommate), riordino a blocchi 2×2, position embedding 48×48 interpolato (bilineare, angoli allineati),
+  27 blocchi (LayerNorm, QKV, RoPE visione: metà dei 36 angoli dalla y, metà dalla x, base 10000; attenzione piena; FFN GELU tanh), post-LN, merge 4 token, mm.0 GELU mm.2.
+  Pesi BF16 convertiti in f32 (1.8 GB). `encode_traced` espone gli stadi.
+- Golden contro `llama-mtmd-debug -p encode` (llama.cpp, CPU, mmproj-BF16): grigio 128 (16 token) e arcobaleno 160 (25 token): `inp_pos_emb` e `layer_out-0/26` coincidono
+  alla 3ª-4ª cifra, uscita finale entro 4e-3 (somma uscita arcobaleno 12.55 contro 12.69: llama.cpp usa tabella f16 per la GELU). Test `#[ignore]` con `RUSTICO_MMPROJ`.
+- Non verificato: immagini grandi (1000+ patch) e rettangolari; velocità non ottimizzata (serve la GPU, voce 3).
+
 ### 2026-12-11 — M15 voce 1: crate `rustico-vision` (config + preprocessing)
 - Nuovo crate: `VisionConfig::from_header` (mmproj, rifiuta deepstack e proiettori diversi da `qwen3vl_merger`; limiti pixel 8192..2116·1024 come mtmd),
   `decode` (PNG/JPEG con la crate `image`, solo decoder; dipendenza nuova, permissiva MIT/Apache), `Preprocessor` (smart-resize half-even, resize bicubico

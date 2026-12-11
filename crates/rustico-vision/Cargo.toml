@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 rustico-gguf = { path = "../rustico-gguf" }
+rustico-quant = { path = "../rustico-quant" }
 thiserror.workspace = true
 # Decoding only (PNG, JPEG); resizing is our own port of Pillow's, to match llama.cpp bit for bit.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

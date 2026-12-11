@@ -278,7 +278,7 @@ Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embed
 → + position embedding 48×48 interpolato bilineare (align-corners) → 27 blocchi (LN, QKV+bias, RoPE 2D visione, attenzione piena, FFN GELU)
 → `post_ln` → merge 4 patch (4608) → `mm.0` GELU `mm.2` → N token da 2048, tra `<|vision_start|>` e `<|vision_end|>`.
 - [x] Caricamento config mmproj e preprocessing immagine (`rustico-vision`: decodifica PNG/JPEG, smart-resize, bicubico Pillow bit-identico, normalizzazione); il caricamento dei tensori arriva con l'encoder
-- [ ] Encoder di riferimento CPU f32, con golden contro `llama-mtmd-debug` (immagine grigia e arcobaleno)
+- [x] Encoder di riferimento CPU f32 (`VisionEncoder`), golden contro `llama-mtmd-debug` su grigio 128 e arcobaleno 160 (tolleranza 4e-3; 1.2 s per 100 patch su 16 core)
 - [ ] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento
 - [ ] Lato LLM: embedding delle immagini al posto dei token, posizioni mRoPE (t fisso, h/w dalla griglia dopo il merge), prefill con embedding esterni
 - [ ] Server: `content` con parti `image_url` (data URL e file) nelle API chat, token `<|vision_start|>`/`<|vision_end|>`, prefix cache che tiene conto dell'immagine

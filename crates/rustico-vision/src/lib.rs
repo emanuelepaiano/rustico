@@ -6,9 +6,13 @@
 //! bicubic resampling in 8-bit fixed point, then `(x / 255 − mean) / std`, planar `CHW`.
 
 mod config;
+mod encoder;
 mod preprocess;
+mod synthetic;
 
 pub use config::{ConfigError, VisionConfig};
+pub use encoder::{EncoderError, VisionEncoder};
 pub use preprocess::{
     PreprocessError, PreprocessedImage, Preprocessor, Rgb8, decode, resize_bicubic,
 };
+pub use synthetic::synthetic;
