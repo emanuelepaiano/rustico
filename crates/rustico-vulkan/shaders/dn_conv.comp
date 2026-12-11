@@ -1,0 +1,27 @@
+#version 450
+// DeltaNet causal depthwise convolution + SiLU over the q|k|v channels of n consecutive tokens;
+// one thread per channel walks the tokens in order and updates the state (last K-1 inputs).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { float qkvz[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) buffer S { float st[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint ch; uint stride; uint k; } p;
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.ch) return;
+    const uint k1 = p.k - 1u;
+    float s[8], wt[8];
+    for (uint i = 0u; i < k1; i++) s[i] = st[c * k1 + i];
+    for (uint i = 0u; i < p.k; i++) wt[i] = w[c * p.k + i];
+    for (uint t = 0u; t < p.n; t++) {
+        const float x = qkvz[t * p.stride + c];
+        float sum = 0.0;
+        for (uint i = 0u; i < k1; i++) sum += s[i] * wt[i];
+        sum += x * wt[k1];
+        o[t * p.ch + c] = sum / (1.0 + exp(-sum));
+        for (uint i = 0u; i + 1u < k1; i++) s[i] = s[i + 1u];
+        s[k1 - 1u] = x;
+    }
+    for (uint i = 0u; i < k1; i++) st[c * k1 + i] = s[i];
+}

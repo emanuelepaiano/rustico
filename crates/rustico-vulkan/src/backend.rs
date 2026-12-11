@@ -15,7 +15,6 @@ use rustico_backend::blocks::{
 };
 use rustico_backend::{AttentionMark, Backend, DeviceReport, EngramMark, QTensor};
 use rustico_cpu::CpuBackend;
-use rustico_cpu::reference::deltanet::{DeltaNetState, DeltaNetWeights};
 use rustico_cpu::reference::engram::{EngramState, EngramWeights};
 use rustico_cpu::reference::hc::HcMixWeights;
 use rustico_cpu::reference::moe::MoeWeights;
@@ -61,6 +60,25 @@ pub enum VkMatrix<'m> {
         cols: usize,
     },
     Host(Matrix<'m>),
+}
+
+/// Weights of a DeltaNet layer on the device.
+pub struct VkDeltaNet<'m> {
+    qkvz: VkMatrix<'m>,
+    beta_alpha: VkMatrix<'m>,
+    out: VkMatrix<'m>,
+    conv1d: Buffer,
+    dt_bias: Buffer,
+    a: Buffer,
+    norm: Buffer,
+}
+
+/// Recurrent state of a DeltaNet layer on the device (layout of `DeltaNetState`).
+pub struct VkDeltaState {
+    conv: Buffer,
+    ssm: Buffer,
+    conv_len: usize,
+    ssm_len: usize,
 }
 
 /// Stacked expert matrices on the device (`n` matrices of `rows × cols`, one tensor).
@@ -174,9 +192,8 @@ impl VulkanBackend {
         if let Some(p) = m.get(&(name, buffers, push)) {
             return Ok(p.clone());
         }
-        // Reductions assume 32 lanes per row / a subgroup of at least 16.
-        let sg = name.starts_with("matvec_").then_some(32);
-        let p = Arc::new(self.dev.pipeline(name, buffers, push, sg)?);
+        // The kernels assume subgroups of 32 lanes (rows of matvec, state rows of DeltaNet).
+        let p = Arc::new(self.dev.pipeline(name, buffers, push, Some(32))?);
         m.insert((name, buffers, push), p.clone());
         Ok(p)
     }
@@ -262,10 +279,34 @@ impl VulkanBackend {
                 }
                 Ok(())
             }
-            VkMatrix::Host(_) => Err(VkBackendError::Other(
-                "host matrix on the device path".into(),
-            )),
+            VkMatrix::Host(m) => {
+                let xh = self.read_f32(x, n * m.cols)?;
+                let mut yh = vec![0.0; n * m.rows];
+                self.cpu.matmul(m, &xh, &mut yh, n)?;
+                self.write_f32(&yh, y)
+            }
         }
+    }
+
+    fn read_f32(&self, b: &Buffer, n: usize) -> Result<Vec<f32>> {
+        let mut bytes = vec![0u8; 4 * n];
+        self.dev.read(b, 0, &mut bytes)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    fn write_f32(&self, v: &[f32], b: &Buffer) -> Result<()> {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.dev.write(b, 0, &bytes)?;
+        Ok(())
+    }
+
+    fn vec_buf(&self, v: &[f32]) -> Result<Buffer> {
+        let b = self.dev.alloc_device(4 * v.len().max(1) as u64)?;
+        self.write_f32(v, &b)?;
+        Ok(b)
     }
 
     fn swiglu(&self, g: &Buffer, u: &Buffer, o: &Buffer, n: usize) -> Result<()> {
@@ -336,11 +377,11 @@ impl Backend for VulkanBackend {
     type Matrix<'m> = VkMatrix<'m>;
     type Embedding<'m> = Matrix<'m>;
     type HcMix<'m> = HcMixWeights<'m>;
-    type DeltaNet<'m> = DeltaNetWeights<'m>;
+    type DeltaNet<'m> = VkDeltaNet<'m>;
     type Attention<'m> = QsaWeights<'m>;
     type Moe<'m> = VkMoe<'m>;
     type Engram<'m> = EngramWeights<'m>;
-    type DeltaNetState = DeltaNetState;
+    type DeltaNetState = VkDeltaState;
     type AttentionState = QsaCache;
     type EngramState = EngramState;
 
@@ -431,8 +472,17 @@ impl Backend for VulkanBackend {
         &self,
         d: &DeltaNetDims,
         v: &DeltaNetViews<'m>,
-    ) -> Result<DeltaNetWeights<'m>> {
-        Ok(self.cpu.prepare_delta_net(d, v)?)
+    ) -> Result<VkDeltaNet<'m>> {
+        let h = self.cpu.prepare_delta_net(d, v)?;
+        Ok(VkDeltaNet {
+            qkvz: self.prepare_matrix(&v.qkvz)?,
+            beta_alpha: self.prepare_matrix(&v.beta_alpha)?,
+            out: self.prepare_matrix(&v.out)?,
+            conv1d: self.vec_buf(&h.conv1d)?,
+            dt_bias: self.vec_buf(&h.dt_bias)?,
+            a: self.vec_buf(&h.a)?,
+            norm: self.vec_buf(&h.norm)?,
+        })
     }
 
     fn prepare_attention<'m>(&self, d: &QsaDims, v: &QsaViews<'m>) -> Result<QsaWeights<'m>> {
@@ -484,8 +534,16 @@ impl Backend for VulkanBackend {
         Ok(self.cpu.prepare_engram(p, v)?)
     }
 
-    fn new_delta_net_state(&self, d: &DeltaNetDims) -> Result<DeltaNetState> {
-        Ok(self.cpu.new_delta_net_state(d)?)
+    fn new_delta_net_state(&self, d: &DeltaNetDims) -> Result<VkDeltaState> {
+        let conv_len = d.conv_channels() * (d.conv_kernel - 1);
+        let ssm_len = d.n_v_heads * d.head_dim * d.head_dim;
+        let st = VkDeltaState {
+            conv: self.vec_buf(&vec![0.0; conv_len])?,
+            ssm: self.vec_buf(&vec![0.0; ssm_len])?,
+            conv_len,
+            ssm_len,
+        };
+        Ok(st)
     }
 
     fn new_attention_state(&self, d: &QsaDims) -> Result<QsaCache> {
@@ -623,16 +681,69 @@ impl Backend for VulkanBackend {
     fn delta_net(
         &self,
         d: &DeltaNetDims,
-        w: &DeltaNetWeights<'_>,
+        w: &VkDeltaNet<'_>,
         x: &VkBuf,
-        state: &mut DeltaNetState,
+        state: &mut VkDeltaState,
         y: &mut VkBuf,
         n: usize,
     ) -> Result<()> {
-        let ne = w.qkvz.cols;
-        self.on_host(&[(x, n * ne)], &mut [(y, n * ne)], |i, o| {
-            self.cpu.delta_net(d, w, &i[0], state, &mut o[0], n)
-        })
+        let (ch, vd, nv, hd) = (d.conv_channels(), d.v_dim(), d.n_v_heads, d.head_dim);
+        let stride = ch + vd;
+        if hd % 32 != 0 || hd > 256 || d.conv_kernel > 8 {
+            return Err(VkBackendError::Other(format!(
+                "DeltaNet head_dim {hd} / kernel {} unsupported",
+                d.conv_kernel
+            )));
+        }
+        let b = |slot: usize, floats: usize| self.scratch(20 + slot, 4 * floats);
+        let (qkvz, ba, conv, o, normed) = (
+            b(0, n * stride)?,
+            b(1, n * 2 * nv)?,
+            b(2, n * ch)?,
+            b(3, n * vd)?,
+            b(4, n * vd)?,
+        );
+        let u = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
+        self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
+        self.pipe("dn_conv", 4, 16)?.dispatch(
+            &[&qkvz, &w.conv1d, &state.conv, &conv],
+            &u(&[n as u32, ch as u32, stride as u32, d.conv_kernel as u32]),
+            [(ch as u32).div_ceil(64), 1, 1],
+        )?;
+        let mut push = u(&[(2 * d.n_k_heads) as u32, hd as u32, ch as u32]);
+        push.extend_from_slice(&d.eps.to_le_bytes());
+        self.pipe("dn_l2", 1, 16)?.dispatch(
+            &[&conv],
+            &push,
+            [(2 * d.n_k_heads) as u32, n as u32, 1],
+        )?;
+        self.pipe("dn_delta", 6, 24)?.dispatch(
+            &[&conv, &ba, &w.dt_bias, &w.a, &state.ssm, &o],
+            &u(&[
+                n as u32,
+                nv as u32,
+                d.n_k_heads as u32,
+                hd as u32,
+                ch as u32,
+                d.qk_dim() as u32,
+            ]),
+            [(nv * hd / 4) as u32, 1, 1],
+        )?;
+        let mut push = 1u32.to_le_bytes().to_vec();
+        push.extend_from_slice(&(hd as u32).to_le_bytes());
+        push.extend_from_slice(&d.eps.to_le_bytes());
+        self.pipe("rms_norm", 3, 12)?.dispatch(
+            &[&o, &w.norm, &normed],
+            &push,
+            [(n * nv) as u32, 1, 1],
+        )?;
+        self.pipe("dn_gate", 2, 16)?.dispatch(
+            &[&normed, &qkvz],
+            &u(&[n as u32, vd as u32, stride as u32, ch as u32]),
+            [((n * vd) as u32).div_ceil(256), 1, 1],
+        )?;
+        self.matmul_raw(&w.out, &normed, &y.buf, n)
     }
 
     fn sparse_attention(
@@ -727,16 +838,33 @@ impl Backend for VulkanBackend {
         self.put(&hres, res)
     }
 
-    fn save_delta_net(&self, s: &DeltaNetState) -> Result<Vec<f32>> {
-        Ok(self.cpu.save_delta_net(s)?)
+    fn save_delta_net(&self, s: &VkDeltaState) -> Result<Vec<f32>> {
+        let mut v = self.read_f32(&s.conv, s.conv_len)?;
+        v.extend(self.read_f32(&s.ssm, s.ssm_len)?);
+        Ok(v)
     }
 
-    fn load_delta_net(&self, s: &mut DeltaNetState, data: &[f32]) -> Result<()> {
-        Ok(self.cpu.load_delta_net(s, data)?)
+    fn load_delta_net(&self, s: &mut VkDeltaState, data: &[f32]) -> Result<()> {
+        if data.len() != s.conv_len + s.ssm_len {
+            return Err(VkBackendError::Other(format!(
+                "{} f32 for a DeltaNet state of {}",
+                data.len(),
+                s.conv_len + s.ssm_len
+            )));
+        }
+        self.write_f32(&data[..s.conv_len], &s.conv)?;
+        self.write_f32(&data[s.conv_len..], &s.ssm)
     }
 
-    fn copy_delta_net(&self, dst: &mut DeltaNetState, src: &DeltaNetState) -> Result<()> {
-        Ok(self.cpu.copy_delta_net(dst, src)?)
+    fn copy_delta_net(&self, dst: &mut VkDeltaState, src: &VkDeltaState) -> Result<()> {
+        if dst.conv_len != src.conv_len || dst.ssm_len != src.ssm_len {
+            return Err(VkBackendError::Other("states of other dims".into()));
+        }
+        self.dev
+            .copy(&src.conv, 0, &dst.conv, 0, 4 * src.conv_len as u64)?;
+        self.dev
+            .copy(&src.ssm, 0, &dst.ssm, 0, 4 * src.ssm_len as u64)?;
+        Ok(())
     }
 
     fn mark_attention(&self, d: &QsaDims, s: &QsaCache) -> Result<AttentionMark> {
