@@ -47,13 +47,14 @@ textarea,input,select{background:var(--bg);color:var(--fg);border:1px solid var(
   <div class="card"><h2>Expert cache hit rate (bytes)</h2><canvas id="c-hit"></canvas></div>
   <div class="card wide"><h2>Experts per layer</h2><canvas id="c-heat" style="height:260px"></canvas>
    <div class="legend"><span><i style="background:#1baa8c"></i>in VRAM</span><span><i style="background:#d97706"></i>in RAM</span><span>brightness: recent use</span></div></div>
+  <div class="card wide hide" id="router-card"><h2>Router (upstreams)</h2><div style="overflow:auto"><table id="router"></table></div></div>
   <div class="card wide"><h2>Recent requests</h2><div style="overflow:auto"><table id="reqs"></table></div></div>
  </div>
 </section>
 <section id="play" class="hide">
  <div class="grid">
   <div class="card wide">
-   <div class="row" style="margin:0 0 8px"><select id="mode" style="flex:0 0 160px"><option value="chat">Chat</option><option value="comp">Completion</option></select><input id="sys" placeholder="System prompt (chat)"></div>
+   <div class="row" style="margin:0 0 8px"><select id="mode" style="flex:0 0 140px"><option value="chat">Chat</option><option value="comp">Completion</option></select><select id="model" style="flex:0 0 220px" title="model / upstream (router)"><option value="">default model</option></select><input id="sys" placeholder="System prompt (chat)"></div>
    <div id="chat"></div>
    <textarea id="inp" rows="3" placeholder="Message… (Ctrl+Enter to send)"></textarea>
    <div class="row"><button class="p" id="send">Send</button><button class="s" id="stop">Stop</button><button class="s" id="clear">Clear</button><span id="stat" style="flex:1;color:var(--mut);align-self:center"></span></div>
@@ -113,6 +114,8 @@ function onSnap(s){last=s;const t=performance.now(),st=s.stats;
  kv('#cache',[['slot reuse (prompt tokens)',pc(c.slot_hit_rate)],['prefix cache restores',c.prefix_restores+' ('+fmt(c.prefix_restored_tokens,0)+' tokens)'],['prefix cache hit rate',pc(c.prefix_hit_rate)],...(pr?[['RAM tier',mb(pr.bytes_used)+' / '+mb(pr.bytes_budget)],['RAM blocks inserted / evicted',pr.inserted_blocks+' / '+pr.evicted_blocks]]:[]),...(dk?[['disk tier hit rate',pc(dk.hit_rate)],['disk written',mb(dk.written_bytes)]]:[]),...(ng?[['n-gram contexts',fmt(ng.contexts,0)],['n-gram hit rate',pc(ng.hit_rate)]]:[])]);
  const sp=s.spec;kv('#spec',sp?[['mode',(sp.mtp?'mtp + ':'')+'n-gram'+(sp.force?' (forced)':' (cost-gated)')],['acceptance (drafted tokens)',pc(st.spec_drafted?st.spec_accepted/st.spec_drafted:0)],['verification passes',fmt(st.spec_verifies,0)],['rollbacks',fmt(st.spec_rollbacks,0)],['decode step',fmt(sp.decode_ms)+' ms'],['verify per token',fmt(sp.verify_ms_per_token)+' ms'],['rollback',fmt(sp.rollback_ms)+' ms'],...(sp.draft_ms!=null?[['MTP draft step',fmt(sp.draft_ms)+' ms']]:[])]:[['speculation','off (--spec ngram|mtp)']]);
  heat(s);
+ $('#router-card').classList.toggle('hide',!s.router);
+ if(s.router)$('#router').innerHTML='<tr><th>upstream</th><th>state</th><th>priority</th><th>weight</th><th>in flight</th><th>requests</th><th>failures</th><th>as fallback</th><th>avg to first byte ms</th><th>models</th><th>last error</th></tr>'+s.router.map(u=>`<tr><td>${u.name}</td><td style="color:${u.state=='up'?'var(--a)':u.state=='unknown'?'var(--mut)':'var(--bad)'}">${u.state}</td><td>${u.priority}</td><td>${u.weight}</td><td>${u.in_flight}</td><td>${u.requests}</td><td>${u.failures}</td><td>${u.fallbacks_in}</td><td>${fmt(u.avg_ms,0)}</td><td style="text-align:left">${(u.models||[]).slice(0,4).join(', ')}</td><td style="text-align:left">${u.last_error||''}</td></tr>`).join('');
  $('#reqs').innerHTML='<tr><th>id</th><th>finish</th><th>prompt</th><th>cached</th><th>generated</th><th>queued ms</th><th>TTFT ms</th><th>prefill tok/s</th><th>decode tok/s</th></tr>'+s.recent.slice(0,25).map(r=>`<tr><td>${r.id}</td><td>${r.reason}</td><td>${r.prompt_tokens}</td><td>${r.cached_tokens}</td><td>${r.generated}</td><td>${fmt(r.queued_ms,0)}</td><td>${fmt(r.ttft_ms,0)}</td><td>${fmt(r.prefill_tok_s,0)}</td><td>${fmt(r.decode_tok_s)}</td></tr>`).join('')}
 let ctl=null;
 async function start(){ctl&&ctl.abort();ctl=new AbortController();
@@ -124,13 +127,15 @@ async function start(){ctl&&ctl.abort();ctl=new AbortController();
 start();
 
 // ---- playground ----
+async function loadModels(){try{const r=await fetch('/v1/models',{headers:H()});if(!r.ok)return;const j=await r.json(),sel=$('#model'),cur=sel.value;sel.innerHTML='<option value="">default model</option>'+j.data.map(m=>`<option value="${m.id}">${m.id}${m.owned_by&&m.owned_by!='rustico'?' ('+m.owned_by+')':''}</option>`).join('');sel.value=cur}catch(e){}}
+loadModels();setInterval(loadModels,15000);
 const msgs=[];let run=null;
 function add(role,text){const d=document.createElement('div');d.className='msg '+role;d.textContent=text;$('#chat').appendChild(d);$('#chat').scrollTop=1e9;return d}
-function params(){const p={temperature:+$('#p-temp').value,top_p:+$('#p-topp').value,top_k:+$('#p-topk').value,max_tokens:+$('#p-max').value,seed:+$('#p-seed').value,stream:true,stream_options:{include_usage:true}};const n=+$('#p-top').value;if(n>0){p.logprobs=true;p.top_logprobs=n}return p}
+function params(){const p={temperature:+$('#p-temp').value,top_p:+$('#p-topp').value,top_k:+$('#p-topk').value,max_tokens:+$('#p-max').value,seed:+$('#p-seed').value,stream:true,stream_options:{include_usage:true}};const mdl=$('#model').value;if(mdl)p.model=mdl;const n=+$('#p-top').value;if(n>0){p.logprobs=true;p.top_logprobs=n}return p}
 async function send(){if(run)return;const text=$('#inp').value.trim();if(!text)return;$('#inp').value='';const chat=$('#mode').value=='chat';
  let url,body;if(chat){msgs.push({role:'user',content:text});add('user',text);const m=$('#sys').value?[{role:'system',content:$('#sys').value},...msgs]:msgs;url='/v1/chat/completions';body={...params(),messages:m}}else{add('user',text);url='/v1/completions';body={...params(),prompt:text}}
  const out=add('assistant','');const bodyEl=document.createElement('span');out.appendChild(bodyEl);let pend='';let acc='',n=0,t0=performance.now(),tf=null,tm=null;const probs=document.createElement('div');probs.className='probs';run=new AbortController();
- try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...H()},body:JSON.stringify(body),signal:run.signal});
+ try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...H()},body:JSON.stringify(body),signal:run.signal});const via=r.headers.get('x-rustico-upstream');
   if(!r.ok){bodyEl.className='err';bodyEl.textContent=(await r.text());throw 0}
   const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
   for(;;){const{value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});let i;while((i=buf.indexOf('\n\n'))>=0){const ev=buf.slice(0,i).trim();buf=buf.slice(i+2);if(!ev.startsWith('data:')||ev.includes('[DONE]'))continue;const j=JSON.parse(ev.slice(5));if(j.error){bodyEl.className='err';bodyEl.textContent=j.error.message;continue}
@@ -138,7 +143,7 @@ async function send(){if(run)return;const text=$('#inp').value.trim();if(!text)r
    if(piece){if(tf==null)tf=performance.now();acc+=piece;n++;const sp=document.createElement('span');sp.textContent=piece;if(pend){sp.title=pend;sp.style.cursor='help'}bodyEl.appendChild(sp);pend='';$('#chat').scrollTop=1e9}
    const lp=ch.logprobs&&ch.logprobs.content;const lc=ch.logprobs&&ch.logprobs.top_logprobs&&!lp?Object.entries(ch.logprobs.top_logprobs[0]||{}).map(([k,v])=>({token:k,logprob:v})):(lp&&lp.length?lp[0].top_logprobs:null);if(lc)pend=lc.map(t=>JSON.stringify(t.token)+' '+fmt(100*Math.exp(t.logprob),1)+'%').join('\n')
    $('#stat').textContent=tf?`${fmt(n/Math.max((performance.now()-tf)/1000,.001))} chunks/s · first chunk ${fmt(tf-t0,0)} ms`:'waiting…'}}
-  const s=document.createElement('small');s.textContent=tm?`${fmt(tm.predicted_per_second)} tok/s decode · ${fmt(tm.prompt_per_second)} tok/s prompt (${tm.prompt_n} tokens, ${tm.cache_n} cached) · ${tm.predicted_n} generated`:'';out.appendChild(s);
+  const s=document.createElement('small');s.textContent=(via?'via '+via+' · ':'')+(tm?`${fmt(tm.predicted_per_second)} tok/s decode · ${fmt(tm.prompt_per_second)} tok/s prompt (${tm.prompt_n} tokens, ${tm.cache_n} cached) · ${tm.predicted_n} generated`:'');out.appendChild(s);
   if(chat)msgs.push({role:'assistant',content:acc})}
  catch(e){if(e&&e.name!='AbortError'&&e!==0){bodyEl.className='err';bodyEl.textContent=String(e)}if(chat)msgs.push({role:'assistant',content:acc})}
  run=null}

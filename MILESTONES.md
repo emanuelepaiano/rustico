@@ -190,13 +190,13 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 **Uscita:** dashboard usabile da browser servita dal binario, nessun build step Node obbligatorio.
 
 ## M9 — Router verso altri motori
-- [ ] Config `router.toml`: upstreams (llama.cpp, vLLM, Ollama, OpenAI-compatibile), alias, pesi
-- [ ] Instradamento per `model`, fallback ordinato, timeout, retry su errori idempotenti
-- [ ] Proxy SSE trasparente
-- [ ] Health check periodico + circuit breaker
-- [ ] `/v1/models` aggregato
-- [ ] Metriche per upstream + selezione upstream nel playground
-- [ ] Test d'integrazione con mock server HTTP
+- [x] Config `router.toml`: upstreams (llama.cpp, vLLM, Ollama, OpenAI-compatibile), alias, pesi — `docs/router.example.toml`; upstream con `priority`, `weight`, `api_key`, `models`; alias con target ordinati e rinomina del modello
+- [x] Instradamento per `model`, fallback ordinato, timeout, retry su errori idempotenti — alias → lista ordinata; altrimenti upstream (e modello locale) che servono il modello, per priorità e peso casuale; fallback su connessione/timeout/429/502/503/504 prima degli header
+- [x] Proxy SSE trasparente — il corpo dell'upstream passa chunk per chunk (test sul tempo del primo chunk); la chiave del client non arriva agli upstream
+- [x] Health check periodico + circuit breaker — `GET /v1/models` ogni `health_interval_s` (impara anche i modelli); breaker dopo N errori consecutivi, cooldown e una richiesta di prova
+- [x] `/v1/models` aggregato — modello locale, alias, modelli degli upstream non giù
+- [x] Metriche per upstream + selezione upstream nel playground — `rustico_router_*` in `/metrics`, tabella nella dashboard, selettore modello nel playground (mostra l'upstream usato)
+- [x] Test d'integrazione con mock server HTTP — 12 test con engine finti su porte libere
 
 **Uscita:** un client OpenAI può usare indifferentemente il modello locale o un upstream.
 

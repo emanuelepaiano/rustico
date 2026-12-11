@@ -1,0 +1,41 @@
+# router.toml — used by `rustico serve --router router.toml` (the local model takes part) or
+# `rustico router --config router.toml` (the router alone). Plain http:// upstreams only.
+
+[settings]
+connect_timeout_s  = 5      # TCP connect
+request_timeout_s  = 600    # wait for the response headers (a stream may then go on for longer)
+retries            = 2      # other candidates tried after the first fails
+health_interval_s  = 10     # GET /v1/models on every upstream: up/down and the models it serves
+health_timeout_s   = 3
+breaker_failures   = 3      # consecutive failures that take an upstream out…
+breaker_cooldown_s = 30     # …for this long, then one trial request decides
+max_body_mb        = 32
+
+# The local model of `rustico serve` (ignored by the standalone router).
+[local]
+priority = 0
+weight   = 1
+
+[[upstream]]
+name     = "llamacpp"
+url      = "http://127.0.0.1:8080"
+priority = 1                # lower first; equal priorities share the load by weight
+weight   = 3
+
+[[upstream]]
+name    = "vllm"
+url     = "http://10.0.0.5:8000"
+api_key = "sk-upstream"     # sent to this upstream only
+weight  = 1
+priority = 1
+models  = ["*"]             # serves any model name (besides what it reports itself)
+
+[[upstream]]
+name   = "ollama"
+url    = "http://127.0.0.1:11434"
+models = ["qwen3:8b"]
+
+# `model: "smart"` → try the local model, then ollama under its own name for the model, then vllm.
+[[alias]]
+name    = "smart"
+targets = ["local", { upstream = "ollama", model = "qwen3:8b" }, "vllm"]

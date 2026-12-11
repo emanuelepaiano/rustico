@@ -38,6 +38,24 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M9: router verso altri motori
+- Fatto: `rustico-server::router` (config `router.toml`, piano di instradamento, proxy hyper con
+  corpo in streaming, fallback/retry, health probe, circuit breaker, metriche), integrato in
+  `rustico serve --router` (il modello locale è un target, `local` negli alias) e come processo a
+  sé `rustico router --config` (nessun modello caricato); `/v1/models` aggregato, `x-rustico-
+  upstream` nelle risposte, pannello Router e selettore modello nel playground; esempio in
+  `docs/router.example.toml`.
+- Dipendenze nuove (D-041): `hyper` + `hyper-util` (client http1, già nel lockfile via axum),
+  `http-body-util` (già presente), `toml` 0.8 per la config. Niente `reqwest` (porterebbe TLS e
+  decine di crate): gli upstream sono solo `http://`, per HTTPS serve un proxy TLS locale.
+- Test: 13 nuovi (12 con engine finti su porte libere: routing, fallback su 503/429/connessione
+  rifiutata, limite dei retry, breaker aperto/mezzo aperto/chiuso, probe, pesi, alias con
+  rinomina, chiavi, SSE, locale occupato, config errate; 1 con il modello finto locale). Reale:
+  router → `rustico serve`, alias con primo target morto, chat in streaming.
+- Problemi: nessun TLS verso gli upstream; il peso non tiene conto del carico in corso
+  (`in_flight` è solo mostrato); `/v1/models` degli upstream non è filtrato per chiave.
+- Prossimo passo: M10 (Docker e release).
+
 ### 2026-12-11 — M8: monitoraggio, dashboard e playground
 - Fatto: `Telemetry` pubblicata dallo scheduler (statistiche, carico, ultime 100 richieste, costi
   della speculazione, `DeviceReport` del backend ogni secondo); `Backend::report` (CUDA: pool VRAM,

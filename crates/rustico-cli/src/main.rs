@@ -76,6 +76,19 @@ enum Cmd {
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
     /// and /health, /props, /tokenize, /detokenize.
     Serve(Box<serve::Args>),
+    /// Router alone: forwards OpenAI-style requests to the upstream engines of a router.toml
+    /// (no model is loaded).
+    Router {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Required as `Authorization: Bearer …` on every endpoint but /health.
+        #[arg(long)]
+        api_key: Option<String>,
+    },
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
     NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
@@ -167,6 +180,23 @@ fn main() -> Result<()> {
         ),
         Cmd::Run(a) => run::run(&a),
         Cmd::Serve(a) => serve::run(&a),
+        Cmd::Router {
+            config,
+            host,
+            port,
+            api_key,
+        } => {
+            let text = std::fs::read_to_string(&config)?;
+            let cfg = rustico_server::router::RouterConfig::parse(&text)?;
+            let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
+            eprintln!(
+                "router: {} upstream(s), {} alias(es); listening on http://{addr}",
+                cfg.upstreams.len(),
+                cfg.aliases.len()
+            );
+            rustico_server::router::serve_standalone(cfg, addr, api_key)?;
+            Ok(())
+        }
         Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {

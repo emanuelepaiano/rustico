@@ -141,6 +141,7 @@ pub(crate) fn snapshot(st: &AppState) -> Value {
         },
         "cache": cache_json(&st.client.cache_metrics()),
         "spec": spec,
+        "router": st.router.as_ref().map(|r| r.stats()),
         "device": {"gauges": gauges, "heatmap": heatmap},
         "host": host_memory().map(|h| json!({
             "total": h.total, "available": h.available, "rss": h.rss,
@@ -347,6 +348,9 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> Response {
             "Backend gauge.",
             &[("", *v)],
         );
+    }
+    if let Some(r) = &st.router {
+        o.push_str(&r.prometheus());
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], o).into_response()
 }

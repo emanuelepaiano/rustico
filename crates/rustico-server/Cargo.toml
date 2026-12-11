@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+toml = "0.8"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 rustico-engine = { path = "../rustico-engine" }
 rustico-tokenizer = { path = "../rustico-tokenizer" }
@@ -16,7 +20,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync",
 tokio-stream = "0.1"
 tracing = "0.1"
 
-[dev-dependencies]
-http-body-util = "0.1"
 rustico-gguf = { path = "../rustico-gguf" }
 tower = { version = "0.5", features = ["util"] }

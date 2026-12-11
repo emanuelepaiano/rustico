@@ -118,6 +118,14 @@ impl Forward for Fake {
 
 /// The router over a scheduler running on a thread; the closure gets the router.
 fn with_server<R>(api_key: Option<&str>, f: impl AsyncFnOnce(Router) -> R) -> R {
+    with_server_routed(api_key, None, f)
+}
+
+fn with_server_routed<R>(
+    api_key: Option<&str>,
+    routing: Option<&str>,
+    f: impl AsyncFnOnce(Router) -> R,
+) -> R {
     let sched = Scheduler::new(
         Fake,
         SchedulerConfig {
@@ -132,7 +140,7 @@ fn with_server<R>(api_key: Option<&str>, f: impl AsyncFnOnce(Router) -> R) -> R 
     let client = sched.client();
     std::thread::scope(|sc| {
         sc.spawn(move || sched.run());
-        let state = Arc::new(AppState::new(
+        let mut state = AppState::new(
             client,
             toy_tokenizer(),
             None,
@@ -143,7 +151,15 @@ fn with_server<R>(api_key: Option<&str>, f: impl AsyncFnOnce(Router) -> R) -> R 
                 api_key: api_key.map(Into::into),
                 slot_save_path: None,
             },
-        ));
+        );
+        if let Some(t) = routing {
+            let cfg = crate::router::RouterConfig::parse(t).unwrap();
+            state = state.with_router(Arc::new(crate::router::Router::new(
+                cfg,
+                Some("toy".into()),
+            )));
+        }
+        let state = Arc::new(state);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -485,5 +501,56 @@ fn streaming_reports_top_logprobs_for_both_endpoints() {
         )
         .await;
         assert!(!body.contains("token_logprobs"));
+    });
+}
+
+#[test]
+fn a_router_in_front_of_the_local_model_keeps_serving_it() {
+    let cfg = "[[upstream]]\nname = \"gone\"\nurl = \"http://127.0.0.1:1\"\nmodels = [\"other\"]\n\
+               [[alias]]\nname = \"smart\"\ntargets = [\"gone\", \"local\"]\n";
+    with_server_routed(None, Some(cfg), async |app| {
+        let ask = |model: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/completions",
+                json!({"model": model, "prompt": [1, 2, 3], "max_tokens": 5, "temperature": 0}),
+            )
+        };
+        // The local model, by name, by an unclaimed name, and through an alias whose first
+        // target is unreachable.
+        for m in ["toy", "gpt-4", "smart"] {
+            let (s, body) = ask(m).await;
+            assert_eq!(s, StatusCode::OK, "{m}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["choices"][0]["text"], expected(3, 5), "{m}");
+        }
+        // A model only an unreachable upstream serves: a gateway error, not a hang.
+        let (s, _) = ask("other").await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        // The listing has the local model with its metadata, the alias and the declared model.
+        let (_, body) = call(&app, "GET", "/v1/models", json!(null)).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<&str> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&"toy") && ids.contains(&"smart") && ids.contains(&"other"),
+            "{ids:?}"
+        );
+        assert_eq!(v["data"][0]["meta"]["n_ctx"], 64);
+        // The router shows up in the monitoring endpoints.
+        let (_, body) = call(&app, "GET", "/api/stats", json!(null)).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["router"][0]["name"], "local");
+        assert!(v["router"][0]["requests"].as_u64().unwrap() >= 3);
+        let (_, text) = call(&app, "GET", "/metrics", json!(null)).await;
+        assert!(
+            text.contains("rustico_router_requests_total{upstream=\"local\"}"),
+            "{text}"
+        );
     });
 }

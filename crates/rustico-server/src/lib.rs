@@ -11,6 +11,7 @@
 
 pub mod api;
 mod monitor;
+pub mod router;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -62,6 +63,8 @@ pub struct AppState {
     eog: Vec<u32>,
     created: u64,
     next_id: AtomicU64,
+    /// Routes requests to other engines too (see [`router`]).
+    pub router: Option<Arc<router::Router>>,
 }
 
 impl AppState {
@@ -82,7 +85,15 @@ impl AppState {
             eog,
             created: unix_now(),
             next_id: AtomicU64::new(0),
+            router: None,
         }
+    }
+
+    /// Serves requests for other models from the upstreams of `r` (built with this server's
+    /// model name as its local model).
+    pub fn with_router(mut self, r: Arc<router::Router>) -> Self {
+        self.router = Some(r);
+        self
     }
 }
 
@@ -148,9 +159,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(monitor::metrics))
         .route("/api/stats", get(monitor::stats))
         .route("/api/stats/stream", get(monitor::stream))
-        .route("/v1/completions", post(completions))
-        .route("/v1/chat/completions", post(chat_completions))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
+    let api = if state.router.is_some() {
+        api.route("/v1/completions", post(routed_completions))
+            .route("/v1/chat/completions", post(routed_chat))
+            .route("/v1/{*rest}", post(routed_other))
+    } else {
+        api.route("/v1/completions", post(completions))
+            .route("/v1/chat/completions", post(chat_completions))
+    }
+    .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/health", get(health))
         .route("/", get(dashboard))
@@ -168,6 +186,9 @@ pub fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
     let r = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         tracing::info!("listening on {}", listener.local_addr()?);
+        if let Some(r) = &state.router {
+            r.spawn_health();
+        }
         axum::serve(listener, router(state.clone()))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
@@ -210,6 +231,16 @@ async fn health() -> Json<Value> {
 }
 
 async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
+    if let Some(r) = &st.router {
+        let mut data = r.models(st.created);
+        if let Some(m) = data
+            .iter_mut()
+            .find(|m| m["id"] == st.cfg.model_name.as_str())
+        {
+            m["meta"] = json!({"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()});
+        }
+        return Json(json!({"object": "list", "data": data}));
+    }
     Json(json!({
         "object": "list",
         "data": [{
@@ -672,6 +703,85 @@ impl Kind {
             "choices": [choice], "usage": u, "timings": t,
         })
     }
+}
+
+/// Which endpoint of the local model a routed request may run on.
+#[derive(Clone, Copy)]
+enum LocalKind {
+    Completion,
+    Chat,
+    None,
+}
+
+async fn routed(
+    st: Arc<AppState>,
+    kind: LocalKind,
+    path: String,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let r = st.router.clone().expect("routed handlers need a router");
+    let local = |b: axum::body::Bytes| {
+        let st = st.clone();
+        async move {
+            let res = match kind {
+                LocalKind::Completion => match serde_json::from_slice(&b) {
+                    Ok(req) => completions(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::Chat => match serde_json::from_slice(&b) {
+                    Ok(req) => chat_completions(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::None => {
+                    Err(ApiError(StatusCode::NOT_FOUND, "not served locally".into()))
+                }
+            };
+            res.unwrap_or_else(IntoResponse::into_response)
+        }
+    };
+    r.handle(&axum::http::Method::POST, &path, &headers, body, local)
+        .await
+}
+
+async fn routed_completions(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    routed(
+        st,
+        LocalKind::Completion,
+        "/v1/completions".into(),
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn routed_chat(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    routed(
+        st,
+        LocalKind::Chat,
+        "/v1/chat/completions".into(),
+        headers,
+        body,
+    )
+    .await
+}
+
+/// Any other `/v1/*` POST (embeddings, …) goes to an upstream.
+async fn routed_other(State(st): State<Arc<AppState>>, req: HttpRequest) -> Response {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path().to_string();
+    let Ok(body) = axum::body::to_bytes(body, 32 << 20).await else {
+        return ApiError::bad("body too large").into_response();
+    };
+    routed(st, LocalKind::None, path, parts.headers, body).await
 }
 
 async fn completions(

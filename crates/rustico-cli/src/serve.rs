@@ -90,6 +90,11 @@ pub struct Args {
     /// Save the dynamic n-gram cache every this many finished requests.
     #[arg(long, default_value_t = 50)]
     ngram_save_every: u32,
+    /// `router.toml` (see docs/router.example.toml): requests for other models go to the
+    /// upstream engines it lists (llama.cpp, vLLM, Ollama, …) with ordered fallback, health
+    /// checks and circuit breakers; this model is one of the targets.
+    #[arg(long)]
+    router: Option<PathBuf>,
     /// Speculative decoding for greedy requests (temperature 0): `ngram` drafts continuations
     /// from the request's own text and the n-gram caches (`--ngram-cache`, `--ngram-static`);
     /// `mtp` also drafts with the model's MTP block (blk.{n_layer}), which it loads. Empty: off.
@@ -255,6 +260,24 @@ where
             slot_save_path: a.slot_save_path.clone(),
         },
     );
+    let state = match &a.router {
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            let rc = rustico_server::router::RouterConfig::parse(&text)?;
+            eprintln!(
+                "router: {} upstream(s), {} alias(es)",
+                rc.upstreams.len(),
+                rc.aliases.len()
+            );
+            let name = state.cfg.model_name.clone();
+            state.with_router(std::sync::Arc::new(rustico_server::router::Router::new(
+                rc,
+                Some(name),
+            )))
+        }
+        None => state,
+    };
     eprintln!(
         "loaded in {:.1} s on {}; {} slot(s) of {} positions; listening on http://{addr} \
          (Ctrl-C to stop)",
