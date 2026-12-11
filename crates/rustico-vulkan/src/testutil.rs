@@ -71,6 +71,13 @@ pub fn random_weights(
         "q5_k" => (176, 256, &[0, 2]),
         "q6_k" => (210, 256, &[208]),
         "iq4_xs" => (136, 256, &[0]),
+        "iq2_xxs" => (66, 256, &[0]),
+        "iq2_xs" => (74, 256, &[0]),
+        "iq2_s" => (82, 256, &[0]),
+        "iq3_xxs" => (98, 256, &[0]),
+        "iq3_s" => (110, 256, &[0]),
+        "iq1_s" => (50, 256, &[0]),
+        "iq1_m" => (56, 256, &[]),
         "bf16" => (2, 1, &[]),
         "f32" => (4, 1, &[]),
         _ => panic!("unknown type {name}"),
@@ -87,6 +94,15 @@ pub fn random_weights(
             _ => {
                 for _ in 0..bytes {
                     out.push((rng.next_u64() >> 33) as u8);
+                }
+                if name == "iq1_m" {
+                    // the f16 scale is spread over the top nibbles of the four u16 at 48..56
+                    let f = small_f16(rng);
+                    let h = u16::from_le_bytes(f);
+                    for k in 0..4 {
+                        let hi = ((h >> (4 * k)) & 15) as u8;
+                        out[start + 49 + 2 * k] = (out[start + 49 + 2 * k] & 0x0f) | (hi << 4);
+                    }
                 }
                 for &o in scales {
                     let f = small_f16(rng);

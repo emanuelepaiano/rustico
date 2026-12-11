@@ -4,6 +4,7 @@
 mod device;
 mod memory;
 mod pipeline;
+pub mod tables;
 
 pub use device::{CoopMatrixShape, DeviceInfo, VkDevice, enumerate};
 pub use memory::Buffer;

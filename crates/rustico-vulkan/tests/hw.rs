@@ -43,6 +43,13 @@ fn ggml_type(name: &str) -> rustico_gguf::GgmlType {
         "q5_k" => T::Q5_K,
         "q6_k" => T::Q6_K,
         "iq4_xs" => T::IQ4_XS,
+        "iq2_xxs" => T::IQ2_XXS,
+        "iq2_xs" => T::IQ2_XS,
+        "iq2_s" => T::IQ2_S,
+        "iq3_xxs" => T::IQ3_XXS,
+        "iq3_s" => T::IQ3_S,
+        "iq1_s" => T::IQ1_S,
+        "iq1_m" => T::IQ1_M,
         "bf16" => T::BF16,
         "f32" => T::F32,
         _ => panic!("{name}"),
@@ -72,7 +79,16 @@ fn matvec_shaders_match_the_reference() {
     let dev = pick().expect("no GPU");
     println!("on {}", dev.info().name);
     let mut rng = Rng(0x1234_5678_9abc_def1);
-    for name in ["q8_0", "q4_k", "q5_k", "q6_k", "iq4_xs", "bf16", "f32"] {
+    let tabs = dev
+        .alloc_device(4 * rustico_vulkan::tables::WORDS as u64)
+        .unwrap();
+    dev.write(&tabs, 0, &rustico_vulkan::tables::iq_tables())
+        .unwrap();
+    for name in [
+        "q8_0", "q4_k", "q5_k", "q6_k", "iq4_xs", "bf16", "f32", "iq2_xxs", "iq2_xs", "iq2_s",
+        "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
+    ] {
+        let tabbed = name.starts_with("iq") && name != "iq4_xs";
         let unit = if name == "q8_0" || name == "bf16" || name == "f32" {
             32
         } else {
@@ -96,12 +112,22 @@ fn matvec_shaders_match_the_reference() {
             dev.write(&bw, 0, &w).unwrap();
             dev.write(&bx, 0, &bytes(&x)).unwrap();
             let p = dev
-                .pipeline(&format!("matvec_{name}"), 3, 8, Some(32))
+                .pipeline(
+                    &format!("matvec_{name}"),
+                    3 + usize::from(tabbed),
+                    8,
+                    Some(32),
+                )
                 .unwrap();
             let mut push = (rows as u32).to_le_bytes().to_vec();
             push.extend_from_slice(&(cols as u32).to_le_bytes());
-            p.dispatch(&[&bw, &bx, &by], &push, [rows as u32, 1, 1])
-                .unwrap();
+            if tabbed {
+                p.dispatch(&[&bw, &bx, &by, &tabs], &push, [rows as u32, 1, 1])
+                    .unwrap();
+            } else {
+                p.dispatch(&[&bw, &bx, &by], &push, [rows as u32, 1, 1])
+                    .unwrap();
+            }
             let mut out = vec![0u8; 4 * rows];
             dev.read(&by, 0, &mut out).unwrap();
             let got = f32s(&out);
