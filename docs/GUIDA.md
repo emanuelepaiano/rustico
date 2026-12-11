@@ -23,15 +23,33 @@ Il solo percorso CPU (riferimento, lento) non richiede GPU né CUDA.
 
 ## 2. Installazione
 
+Il modo più semplice, con i controlli dei prerequisiti e il rilevamento della GPU:
+
 ```bash
 git clone <url-del-repository> rustico && cd rustico
-cargo build --release                 # con nvcc: kernel per sm_86 (default)
+make check        # cargo, compilatore C, nvcc, GPU, RAM: dice cosa manca senza compilare
+make build        # compila in release; scrive target/release/rustico
+make install      # (opzionale) copia il binario in ~/.local/bin
+make help         # tutti i comandi: cpu, nvrtc, test, test-cpu, lint, fmt, docker, run-docker
 ```
 
-Altre GPU (lista di architetture separata da virgole; l'ultima include anche PTX per GPU più nuove):
+`make build` chiama [scripts/build.sh](../scripts/build.sh), che sceglie da solo:
+
+| Situazione trovata | Cosa fa |
+|--------------------|---------|
+| GPU NVIDIA e `nvcc` | build CUDA, con l'architettura letta da `nvidia-smi` (es. `sm_86`) |
+| GPU ma niente `nvcc` | build con NVRTC: i kernel si compilano all'avvio (più lento a partire) |
+| nessuna GPU | build solo CPU (riferimento lento, utile per i test) |
+
+Opzioni dello script (senza Make: `scripts/build.sh --help`): `--cpu`, `--nvrtc`, `--archs 86,89`, `--check`, `--install`.
+Prerequisiti: Rust stabile (<https://rustup.rs>), un compilatore C (`sudo apt install build-essential`) e, per i kernel
+ottimizzati, il CUDA Toolkit. Il primo build impiega alcuni minuti (compila anche i kernel); i successivi sono incrementali.
+
+A mano, se preferisci cargo:
 
 ```bash
-CUDA_ARCHS=86,89 cargo build --release       # 30xx + 40xx
+cargo build --release                        # kernel per sm_86 (default)
+CUDA_ARCHS=86,89 cargo build --release       # 30xx + 40xx (l'ultima architettura include anche PTX per GPU più nuove)
 NVCC=/percorso/nvcc cargo build --release    # nvcc in un percorso non standard
 RUSTICO_NVRTC=1 cargo build --release        # nessun nvcc: kernel compilati all'avvio con NVRTC
 cargo build --release --no-default-features  # solo CPU, nessun CUDA
@@ -397,7 +415,7 @@ uno funzionante. Piano: Vulkan (M12), SYCL per Intel Arc/Xe2 (M13), ROCm dopo
 
 | Sintomo | Causa probabile | Cosa fare |
 |---------|-----------------|-----------|
-| `nvcc not found` all'avvio della build | CUDA Toolkit assente o fuori dal `PATH` | `NVCC=…` oppure `RUSTICO_NVRTC=1` |
+| `nvcc not found` all'avvio della build | CUDA Toolkit assente o fuori dal `PATH` | `make check` lo mostra; `NVCC=…` oppure `make nvrtc` |
 | OOM in VRAM | `--vram-budget` troppo alto o desktop che usa la GPU | abbassa il budget di 0.3–0.5G, riduci `--ctx` |
 | Lentissimo e disco sempre acceso | RAM insufficiente: esperti in swap | chiudi altri processi, evita `--prefix-cache-ram` grandi |
 | Throughput che oscilla molto | throttling termico | vedi §7.4 |

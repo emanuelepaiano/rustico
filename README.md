@@ -15,7 +15,8 @@ Specifiche: [APP.md](APP.md) · piano: [MILESTONES.md](MILESTONES.md) · stato: 
 Guida completa con tuning per altro hardware: [docs/GUIDA.md](docs/GUIDA.md).
 
 ```bash
-cargo build --release                       # richiede nvcc (altrimenti NVRTC a runtime)
+make check && make build                    # controlla i prerequisiti e compila (rileva GPU e architettura)
+# oppure: cargo build --release              # richiede nvcc (altrimenti NVRTC a runtime)
 export RUSTICO_MODELS=~/models
 ./target/release/rustico serve --model $RUSTICO_MODELS/Qwen4-35B-A3B-…-00001-of-00002.gguf \
     --ctx 8192 --prefix-cache-ram 2G
