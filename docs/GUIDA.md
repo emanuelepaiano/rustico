@@ -1,0 +1,265 @@
+# Guida pratica a rustico
+
+Installazione, setup, avvio del server, esempi d'uso e tuning su hardware diverso.
+Documentazione tecnica (architettura, flussi, API): [tecnica.html](tecnica.html).
+
+> **Cosa è misurato e cosa no.** Le prestazioni citate sono quelle della macchina di riferimento
+> (RTX 3060 Laptop 6 GB, i7-11800H, 38 GB DDR4-2933), salvate in [bench/](bench/). Le indicazioni per
+> altro hardware nella §7 sono **regole di dimensionamento ragionate, non misure**: verificale con
+> `rustico hw` e `rustico bench` prima di fidarti.
+
+## 1. Requisiti
+
+| Cosa | Minimo | Note |
+|------|--------|------|
+| OS | Linux x86-64 | provato su Pop!_OS 24.04 |
+| GPU | NVIDIA con ≥ 6 GB, driver con CUDA 12.x | provato RTX 3060 Laptop (sm_86); altre architetture con `CUDA_ARCHS` |
+| RAM | 32 GB consigliati | gli esperti del modello (~11.8 GiB) stanno in RAM; la tabella Engram (20.3 GiB) resta su disco |
+| Disco | ~35 GB per il modello, SSD NVMe | Engram viene letta a richiesta: un disco lento rallenta i primi token |
+| Toolchain | Rust stabile (edition 2024), `nvcc` (CUDA Toolkit) | senza `nvcc` i kernel si compilano a runtime con NVRTC |
+| Modello | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 file) | il motore legge gli iperparametri dai metadata |
+
+Il solo percorso CPU (riferimento, lento) non richiede GPU né CUDA.
+
+## 2. Installazione
+
+```bash
+git clone <url-del-repository> rustico && cd rustico
+cargo build --release                 # con nvcc: kernel per sm_86 (default)
+```
+
+Altre GPU (lista di architetture separata da virgole; l'ultima include anche PTX per GPU più nuove):
+
+```bash
+CUDA_ARCHS=86,89 cargo build --release       # 30xx + 40xx
+NVCC=/percorso/nvcc cargo build --release    # nvcc in un percorso non standard
+RUSTICO_NVRTC=1 cargo build --release        # nessun nvcc: kernel compilati all'avvio con NVRTC
+cargo build --release --no-default-features  # solo CPU, nessun CUDA
+```
+
+Verifica:
+
+```bash
+./target/release/rustico --version
+./target/release/rustico hw          # banda RAM, PCIe, VRAM della tua macchina
+```
+
+## 3. Il modello
+
+Il modello è composto da **due file**: indica sempre il primo, il secondo viene trovato dal nome
+(`…-00001-of-00002.gguf` → `…-00002-of-00002.gguf`). Se i nomi non seguono la convenzione, aggiungi
+`--split <file>`.
+
+```bash
+export RUSTICO_MODELS=$HOME/Modelli/Qwen4-35b-a3b        # cartella con i .gguf (mai dentro il repo)
+M=$RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+
+./target/release/rustico inspect --model $M              # metadata e budget di memoria
+./target/release/rustico inspect --model $M --config     # carica tutti gli split e controlla le forme
+```
+
+Prima di avviare, guarda dove finirà la memoria con il tuo budget di VRAM:
+
+```bash
+./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 8192
+```
+
+Stampa il piano: pesi residenti, KV, workspace e quanta VRAM resta per la **cache degli esperti**.
+
+## 4. Primo avvio
+
+### 4.1 Una generazione da riga di comando
+
+```bash
+./target/release/rustico run --model $M --chat \
+    -p "Spiega in tre frasi cos'è un modello MoE." -n 200 --temp 0.7 --ctx 4096
+```
+
+`--chat` applica il chat template del modello. Senza `--chat` il prompt è testo grezzo.
+Il primo avvio è lento (lettura del modello, calibrazione dei thread); i successivi sfruttano la
+page cache del sistema.
+
+### 4.2 Il server (consigliato per lo sviluppo)
+
+```bash
+./target/release/rustico serve --model $M \
+    --host 127.0.0.1 --port 8080 \
+    --ctx 16384 --vram-budget 5.8G \
+    --prefix-cache-ram 2G --kv-disk-cache ~/.cache/rustico \
+    --expert-stats ~/.cache/rustico/experts.bin
+```
+
+Cosa fa ogni opzione qui:
+
+| Opzione | Effetto |
+|---------|---------|
+| `--ctx 16384` | contesto totale per cui il piano riserva la KV (con `--parallel N` si divide tra le sequenze) |
+| `--vram-budget 5.8G` | VRAM che il piano può usare; il resto va al driver e al desktop |
+| `--prefix-cache-ram 2G` | riusa i prefissi di prompt già calcolati (system prompt, documenti ripetuti) |
+| `--kv-disk-cache DIR` | stessi blocchi su disco: sopravvivono ai riavvii |
+| `--expert-stats FILE` | salva a fine run quali esperti sono "caldi" e li precarica al prossimo avvio |
+
+Quando compare `listening on http://127.0.0.1:8080` apri **<http://127.0.0.1:8080/>**: dashboard
+(grafici, mappa degli esperti in cache, memoria, richieste) e playground (chat con probabilità dei token).
+
+Per usarlo da altre macchine: `--host 0.0.0.0` **e** `--api-key <chiave>` (o `RUSTICO_API_KEY`).
+Non esporre il server senza chiave.
+
+### 4.3 Chiamare l'API
+
+```bash
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Dimmi tre colori."}],
+  "max_tokens": 64, "temperature": 0
+}'
+```
+
+Streaming (SSE) e probabilità dei token:
+
+```bash
+curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Ciao!"}],
+  "max_tokens": 32, "stream": true, "logprobs": true, "top_logprobs": 3
+}'
+```
+
+Con il client Python OpenAI:
+
+```python
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="qualsiasi")  # la chiave conta solo con --api-key
+r = c.chat.completions.create(
+    model="qualsiasi",
+    messages=[{"role": "user", "content": "Scrivi un haiku sul Rust."}],
+    max_tokens=80, stream=True,
+)
+for ch in r:
+    print(ch.choices[0].delta.content or "", end="", flush=True)
+```
+
+Altri endpoint utili: `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`, `/detokenize`,
+`/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`.
+
+### 4.4 Prove rapide di sviluppo
+
+```bash
+./target/release/rustico bench --model $M --pp 512 --tg 128 --ctx 8192              # velocità base
+./target/release/rustico bench --model $M --depth 0,4096,16384 --pp 512 --tg 64 --ctx 20000
+curl -s localhost:8080/api/stats | python3 -m json.tool | head -40                   # stato del server
+curl -s localhost:8080/metrics | grep -E 'tokens_total|seconds_total'
+```
+
+Riferimento sulla macchina di sviluppo: decode ~34–38 tok/s a contesti da 4k a 64k, prefill
+~150–180 tok/s ([bench/2026-12-10-long-context.md](bench/2026-12-10-long-context.md)). Con CPU calda i
+numeri oscillano molto: confronta sempre A/B alternati, non run lontani nel tempo.
+
+## 5. Router verso altri motori
+
+Per mandare altri modelli a llama.cpp, vLLM, Ollama o a un'API OpenAI-compatibile in HTTP:
+
+```bash
+cp docs/router.example.toml router.toml        # modifica upstream e alias
+./target/release/rustico serve --model $M --router router.toml          # il modello locale è un target
+./target/release/rustico router --config router.toml --port 8081        # router da solo, senza modello
+```
+
+Dettagli (priorità, pesi, fallback, health check, circuit breaker) nei commenti di
+[router.example.toml](router.example.toml). Gli upstream devono essere `http://`.
+
+## 6. Docker
+
+```bash
+MODELS_DIR=$HOME/Modelli/Qwen4-35b-a3b \
+MODEL_FILE=Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  docker compose -f docker/compose.yaml up --build
+```
+
+Serve l'NVIDIA Container Toolkit e l'utente nel gruppo `docker`. Variabili: `PORT`, `CTX`,
+`CUDA_ARCHS`, `RUSTICO_API_KEY`, `FALLBACK_MODEL` (con `--profile router`). L'immagine non è ancora
+stata verificata end-to-end (vedi PROGRESS.md, M10).
+
+## 7. Setup e tuning su hardware diverso
+
+### 7.1 Metodo (vale ovunque)
+
+1. **Misura la macchina**: `rustico hw` (banda RAM per numero di thread, PCIe H2D/D2H, VRAM).
+   `rustico hw --scan-gib 24` rivela zone di RAM con banda diversa (DIMM asimmetriche).
+2. **Guarda il piano**: `rustico inspect --model $M --vram-budget <X> --ctx <N>`.
+3. **Misura la baseline**: `rustico bench` con il contesto che userai davvero.
+4. **Cambia una cosa alla volta** e ripeti il bench alternando A/B.
+5. **Guarda la dashboard**: hit rate della cache esperti, esperti su CPU, memoria, throttling.
+
+### 7.2 Leve e cosa fanno
+
+| Leva | Quando alzarla / abbassarla | Costo |
+|------|------------------------------|-------|
+| `--vram-budget` | alza finché `nvidia-smi` mostra margine (~0.3–0.5 GB per driver/desktop); abbassa se vedi OOM o se il desktop usa la GPU | più budget = più cache esperti = più hit rate |
+| `--ctx` | solo quanto serve: la KV cresce con il contesto e toglie spazio alla cache esperti | contesto lungo = meno VRAM per gli esperti |
+| `--cache-type-k/-v` | `q8_0` (default) è il compromesso; `q4_0` dimezza la KV; `f16` solo se hai VRAM da buttare | qualità vs VRAM |
+| `--kv-offload ram` | contesti oltre la VRAM (decode legge la KV via PCIe) | decode più lento, contesto limitato dalla RAM |
+| `--expert-cache` | limita la cache esperti (default: tutto ciò che il piano lascia) | usalo per riservare VRAM ad altro |
+| `--cpu-threads` | default calibrato all'avvio; provane 6–8 se la banda RAM satura con pochi thread | troppi thread = throttling termico senza guadagno |
+| `--expert-stats FILE` | sempre, su una macchina che si riavvia: parte con la cache già "calda" | un file piccolo |
+| `--hugepages` | RAM abbondante e kernel con THP: meno TLB miss sugli esperti | memoria anonima in più (copia dal GGUF) |
+| `--mlock` | impedisce lo swap degli esperti | richiede `ulimit -l` alto e RAM libera |
+| `--prefix-cache-ram`, `--kv-disk-cache` | prompt con prefissi ripetuti | RAM/disco; ~63 MB di stato ricorrente per blocco |
+| `--parallel N` | più utenti contemporanei | ogni sequenza ha ctx/N e uno stato DeltaNet (~65 MB) |
+| `--engram-cache` | RAM per le righe Engram lette dal disco (default 256M) | alzala se hai RAM e disco lento |
+| `--batch`, `--prefill-gpu-min-tokens` | prefill: dimensione dei chunk e soglia da cui gli esperti vanno in GPU | default calibrati; tocca solo con un bench in mano |
+| `--spec ngram\|mtp` | solo output greedy e solo per provare | **su questo hardware non accelera** (D-040): lascia spento |
+
+### 7.3 Profili di partenza (stime, da verificare)
+
+| Hardware | Punto di partenza | Cosa aspettarti |
+|----------|-------------------|-----------------|
+| **6 GB VRAM, 32–38 GB RAM** (riferimento, misurato) | `--vram-budget 5.8G --ctx 16384 --cache-type-k q8_0 --expert-stats …` | decode 34–38 tok/s |
+| **8–12 GB VRAM** | `--vram-budget` = VRAM − 0.4G, stesso resto | cache esperti più grande → più hit rate, meno lavoro in CPU; il guadagno cresce finché la cache non copre gli esperti caldi |
+| **24 GB VRAM** | budget ~23G; valuta `--cache-type-k f16` e `--ctx` ampio | gran parte degli esperti in VRAM; il collo di bottiglia si sposta dalla CPU alla GPU |
+| **RAM < 24 GB** | `--engram-cache` piccolo, niente `--hugepages`/`--mlock`, `--prefix-cache-ram` basso | gli esperti (~11.8 GiB) devono restare in page cache: se la RAM non basta il sistema andrà in swap e rallenterà molto |
+| **Disco lento (HDD/SATA)** | `--engram-cache` il più alto possibile, pre-riscalda con una prima richiesta | i primi token di ogni contesto nuovo costano letture Engram |
+| **PCIe lento (x4, eGPU)** | non toccare la soglia di prefill (si ricalibra da sola) | il prefill con upload degli esperti costa di più |
+| **CPU senza AVX-512** | niente da fare: c'è il percorso AVX2, scelto a runtime | un po' più lento sugli esperti su CPU |
+| **Solo CPU** | build `--no-default-features`, `--cpu` | riferimento corretto ma molto lento: serve per test, non per uso |
+
+Banda RAM: il decode legge gli esperti mancanti dalla RAM, quindi dipende dalla banda. Una macchina a
+canale singolo satura già con 1–2 thread (~20 GB/s sul riferimento): più thread non aiutano. Una
+macchina a doppio canale (o con più canali) scala meglio. `rustico hw` te lo mostra.
+
+### 7.4 Calore e alimentazione (pesa quanto i flag)
+
+Sul portatile di riferimento la stessa configurazione passa da 17 a 31 tok/s a seconda del
+throttling. Per misure ripetibili: profilo energetico *Performance*, governor CPU `performance`,
+ventole al massimo. Per l'uso normale lascia pure l'automatico, ma sappi che i numeri oscillano.
+
+```bash
+cpupower frequency-set -g performance      # o il profilo "Performance" dell'ambiente desktop
+```
+
+### 7.5 Altre GPU in futuro
+
+Il codice è pronto per altri backend (nessun tipo CUDA fuori da `rustico-cuda`), ma non ce n'è ancora
+uno funzionante. Piano: Vulkan (M12), SYCL per Intel Arc/Xe2 (M13), ROCm dopo
+([ADR-004](adr/ADR-004-second-backend.md), [ADR-005](adr/ADR-005-intel-stack.md)).
+
+## 8. Problemi comuni
+
+| Sintomo | Causa probabile | Cosa fare |
+|---------|-----------------|-----------|
+| `nvcc not found` all'avvio della build | CUDA Toolkit assente o fuori dal `PATH` | `NVCC=…` oppure `RUSTICO_NVRTC=1` |
+| OOM in VRAM | `--vram-budget` troppo alto o desktop che usa la GPU | abbassa il budget di 0.3–0.5G, riduci `--ctx` |
+| Lentissimo e disco sempre acceso | RAM insufficiente: esperti in swap | chiudi altri processi, evita `--prefix-cache-ram` grandi |
+| Throughput che oscilla molto | throttling termico | vedi §7.4 |
+| `permission denied … docker.sock` | utente fuori dal gruppo `docker` | `sudo usermod -aG docker $USER`, poi nuovo login |
+| 429 dal server | coda piena (`--max-queue`, default 64) | alza `--max-queue` o `--parallel` |
+| Output diverso tra due run identici | l'esecuzione non è deterministica bit a bit (esperti su GPU o CPU a seconda della cache) | normale con greedy su quasi-pareggi; vedi bench del prefix cache |
+| Risposta 404 `no upstream serves the model` | router attivo e modello non dichiarato | aggiungi `models = […]` all'upstream o un alias |
+
+## 9. Checklist per un test di sviluppo
+
+- [ ] `cargo build --release` e `cargo test --workspace` verdi
+- [ ] `rustico hw` salvato (confrontabile con [bench/hw.md](bench/hw.md))
+- [ ] `rustico inspect --model $M --vram-budget … --ctx …` letto
+- [ ] `rustico bench` base annotato (e CPU raffreddata/alimentazione fissata)
+- [ ] `rustico serve` + una richiesta curl + dashboard aperta
+- [ ] Una richiesta con prefisso ripetuto: il secondo TTFT deve scendere (prefix cache)
+- [ ] `/metrics` e `/api/stats` coerenti con quello che vedi nella dashboard

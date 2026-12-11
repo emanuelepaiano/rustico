@@ -4,9 +4,15 @@ Motore di inferenza in Rust per **Qwen4-35B-A3B** (MoE) su una GPU piccola: gli 
 RAM, quelli caldi in una cache VRAM, il resto gira sulla CPU. Pensato per una RTX 3060 da 6 GB.
 Espone un'API compatibile OpenAI, una dashboard e un router verso altri motori.
 
+**Documentazione**
+- [docs/GUIDA.md](docs/GUIDA.md) — installazione, setup, avvio del server, esempi, tuning su hardware diverso, problemi comuni
+- [docs/tecnica.html](docs/tecnica.html) — documentazione tecnica (architettura, memoria, flussi, API, estendere)
+
 Specifiche: [APP.md](APP.md) · piano: [MILESTONES.md](MILESTONES.md) · stato: [PROGRESS.md](PROGRESS.md).
 
 ## Quickstart
+
+Guida completa con tuning per altro hardware: [docs/GUIDA.md](docs/GUIDA.md).
 
 ```bash
 cargo build --release                       # richiede nvcc (altrimenti NVRTC a runtime)
