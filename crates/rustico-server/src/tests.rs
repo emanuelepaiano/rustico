@@ -126,6 +126,16 @@ fn with_server_routed<R>(
     routing: Option<&str>,
     f: impl AsyncFnOnce(Router) -> R,
 ) -> R {
+    with_server_chat(api_key, routing, None, Default::default(), f)
+}
+
+fn with_server_chat<R>(
+    api_key: Option<&str>,
+    routing: Option<&str>,
+    chat: Option<rustico_tokenizer::ChatTemplate>,
+    defaults: crate::reasoning::ChatDefaults,
+    f: impl AsyncFnOnce(Router) -> R,
+) -> R {
     let sched = Scheduler::new(
         Fake,
         SchedulerConfig {
@@ -143,7 +153,7 @@ fn with_server_routed<R>(
         let mut state = AppState::new(
             client,
             toy_tokenizer(),
-            None,
+            chat,
             ServerConfig {
                 model_name: "toy".into(),
                 n_ctx: 64,
@@ -151,7 +161,8 @@ fn with_server_routed<R>(
                 api_key: api_key.map(Into::into),
                 slot_save_path: None,
             },
-        );
+        )
+        .with_chat_defaults(defaults);
         if let Some(t) = routing {
             let cfg = crate::router::RouterConfig::parse(t).unwrap();
             state = state.with_router(Arc::new(crate::router::Router::new(
@@ -600,4 +611,146 @@ fn images_are_refused_without_a_vision_model_and_for_remote_urls() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("data:"), "{body}");
     });
+}
+
+/// A template that opens the thinking block when the generation prompt starts (like Qwen's).
+fn think_template() -> rustico_tokenizer::ChatTemplate {
+    rustico_tokenizer::ChatTemplate::new(
+        "{% for m in messages %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}\
+         {% if enable_thinking is defined and enable_thinking == false %}<think></think>\
+         {% else %}<think>{% endif %}{% endif %}",
+        "",
+        "",
+    )
+    .unwrap()
+}
+
+fn chat_body(extra: Value) -> Value {
+    let mut b = json!({"messages": [{"role": "user", "content": "q"}], "max_tokens": 24,
+                       "temperature": 0});
+    for (k, v) in extra.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    b
+}
+
+#[test]
+fn the_thinking_budget_closes_the_block_and_the_answer_goes_on() {
+    let defaults = crate::reasoning::ChatDefaults {
+        budget_message: "ENOUGH".into(),
+        ..Default::default()
+    };
+    with_server_chat(None, None, Some(think_template()), defaults, async |app| {
+        // The toy model never closes the block itself: 5 thinking tokens, then the server does.
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            chat_body(json!({"reasoning_budget": 5})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let m = &v["choices"][0]["message"];
+        let r = m["reasoning_content"].as_str().unwrap();
+        assert!(r.ends_with("ENOUGH"), "{r:?}");
+        assert!(r.len() > "ENOUGH".len() + 4, "{r:?}");
+        assert!(!m["content"].as_str().unwrap().is_empty(), "{m}");
+        assert!(!m["content"].as_str().unwrap().contains("think"), "{m}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        // The same with the thinking left in the content.
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            chat_body(json!({"reasoning_budget": 5, "reasoning_format": "none"})),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let m = &v["choices"][0]["message"];
+        assert!(m.get("reasoning_content").is_none(), "{m}");
+        assert!(m["content"].as_str().unwrap().contains("</think>"), "{m}");
+    });
+}
+
+#[test]
+fn budget_zero_and_enable_thinking_close_the_block_in_the_prompt() {
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        Default::default(),
+        async |app| {
+            for extra in [
+                json!({"reasoning_budget": 0}),
+                json!({"enable_thinking": false}),
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            ] {
+                let (_, body) = call(
+                    &app,
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(extra.clone()),
+                )
+                .await;
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let m = &v["choices"][0]["message"];
+                // Prompt "q<think></think>" (16 bytes): the toy model answers from there, as plain
+                // content.
+                assert!(m.get("reasoning_content").is_none(), "{extra}: {m}");
+                assert_eq!(
+                    v["usage"]["prompt_tokens"],
+                    1 + "<think></think>".len(),
+                    "{extra}"
+                );
+            }
+            // Thinking on: the prompt ends with the open tag, the answer is all thinking.
+            let (_, body) = call(&app, "POST", "/v1/chat/completions", chat_body(json!({}))).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let m = &v["choices"][0]["message"];
+            assert_eq!(m["content"], "", "{m}");
+            assert!(!m["reasoning_content"].as_str().unwrap().is_empty(), "{m}");
+        },
+    );
+}
+
+#[test]
+fn streaming_sends_reasoning_deltas() {
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        crate::reasoning::ChatDefaults {
+            budget_message: "Considering".into(),
+            ..Default::default()
+        },
+        async |app| {
+            let (_, body) = call(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                chat_body(json!({"stream": true, "reasoning_budget": 4, "max_tokens": 30})),
+            )
+            .await;
+            let deltas: Vec<Value> = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                .map(|c| c["choices"][0]["delta"].clone())
+                .collect();
+            let reasoning: String = deltas
+                .iter()
+                .filter_map(|d| d["reasoning_content"].as_str())
+                .collect();
+            let content: String = deltas
+                .iter()
+                .filter_map(|d| d["content"].as_str())
+                .collect();
+            assert!(reasoning.contains("Considering"), "{reasoning:?}");
+            assert!(
+                !content.is_empty() && !content.contains("think>"),
+                "{content:?}"
+            );
+        },
+    );
 }

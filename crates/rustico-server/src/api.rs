@@ -77,6 +77,13 @@ pub struct ChatRequest {
     pub reasoning_effort: Option<String>,
     /// Extra template variables (`enable_thinking`, …), as llama.cpp's server accepts.
     pub chat_template_kwargs: Option<serde_json::Map<String, Value>>,
+    /// `none` keeps the thinking in `content`; `deepseek`/`auto` moves it to `reasoning_content`.
+    pub reasoning_format: Option<String>,
+    /// Most thinking tokens (negative: unlimited, 0: no thinking); overrides `--reasoning-budget`.
+    #[serde(alias = "thinking_budget_tokens", alias = "reasoning_budget_tokens")]
+    pub reasoning_budget: Option<i64>,
+    /// Shorthand for `chat_template_kwargs.enable_thinking`.
+    pub enable_thinking: Option<bool>,
     #[serde(flatten)]
     pub fields: GenFields,
 }

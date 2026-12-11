@@ -12,6 +12,7 @@
 mod advice;
 pub mod api;
 mod monitor;
+pub mod reasoning;
 pub mod router;
 pub mod vision;
 
@@ -69,6 +70,8 @@ pub struct AppState {
     pub router: Option<Arc<router::Router>>,
     /// Turns the images of chat requests into embeddings (`--mmproj`); `None`: no vision.
     pub vision: Option<Arc<dyn vision::ImageEncoder>>,
+    /// Template variables and reasoning settings of chat requests that do not give their own.
+    pub chat_defaults: reasoning::ChatDefaults,
 }
 
 impl AppState {
@@ -91,7 +94,14 @@ impl AppState {
             next_id: AtomicU64::new(0),
             router: None,
             vision: None,
+            chat_defaults: reasoning::ChatDefaults::default(),
         }
+    }
+
+    /// Sets the chat defaults (`--chat-template-kwargs`, `--reasoning-*`).
+    pub fn with_chat_defaults(mut self, d: reasoning::ChatDefaults) -> Self {
+        self.chat_defaults = d;
+        self
     }
 
     /// Accepts images in chat requests, encoded by `v`.
@@ -455,11 +465,35 @@ enum Piece {
     Error(String),
 }
 
+/// How a chat request treats the thinking of the answer.
+#[derive(Clone, Debug)]
+pub(crate) struct Think {
+    /// The prompt ended inside a `<think>` block.
+    open: bool,
+    /// Move the thinking to `reasoning_content`.
+    split: bool,
+    /// Most thinking tokens before the server closes the block.
+    budget: Option<usize>,
+    message: String,
+}
+
+impl Think {
+    fn off() -> Self {
+        Self {
+            open: false,
+            split: false,
+            budget: None,
+            message: String::new(),
+        }
+    }
+}
+
 /// Submits the request and starts the reader that turns its events into [`Piece`]s.
 fn start(
     st: &Arc<AppState>,
     prompt: Vec<u32>,
     media: Vec<rustico_engine::scheduler::Media>,
+    think: &Think,
     p: &GenParams,
 ) -> Result<UnboundedReceiver<Piece>, ApiError> {
     let n_vocab = st.tokenizer.n_vocab();
@@ -485,14 +519,15 @@ fn start(
         media,
         ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
     };
-    let h = st.client.submit(req).map_err(|e| match e {
+    let h = st.client.submit(req.clone()).map_err(|e| match e {
         SubmitError::QueueFull(_) => ApiError(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
         SubmitError::Stopped => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     })?;
     let (tx, rx) = unbounded_channel();
     let st = st.clone();
     let stops = p.stop.clone();
-    tokio::task::spawn_blocking(move || read_events(&st, h, n_prompt, stops, tx));
+    let watch = think.budget.map(|b| (b, think.message.clone()));
+    tokio::task::spawn_blocking(move || read_events(&st, h, req, n_prompt, stops, watch, tx));
     Ok(rx)
 }
 
@@ -501,105 +536,198 @@ fn start(
 fn read_events(
     st: &AppState,
     h: rustico_engine::RequestHandle,
+    tmpl: Request,
     n_prompt: usize,
     stops: Vec<String>,
+    budget: Option<(usize, String)>,
     tx: UnboundedSender<Piece>,
 ) {
     let tok = &st.tokenizer;
     let mut stop = StopMatcher::new(stops);
     let mut pending: Vec<u8> = Vec::new();
     let mut generated = 0usize;
+    // Tokens the server wrote itself when the thinking budget ran out.
+    let mut forced_n = 0usize;
     let mut cached = 0usize;
     let started = std::time::Instant::now();
     let mut first: Option<std::time::Instant> = None;
-    for ev in h.events.iter() {
-        match ev {
-            Event::Started { cached: c, .. } => cached = c,
-            Event::Logprobs { id, token, top } => {
-                let text =
-                    |t: u32| String::from_utf8_lossy(&tok.token_bytes(t, false)).into_owned();
-                let piece = Piece::Probs {
-                    token: text(id),
-                    logprob: token,
-                    top: top.iter().map(|&(t, l)| (text(t), l)).collect(),
-                };
-                if tx.send(piece).is_err() {
-                    return;
+    let mut staged = false;
+    // The thinking budget: tokens so far, whether the block is still open, the ids to continue from.
+    let mut watch = reasoning::ThinkWatch::new(budget.is_some());
+    let mut think_tokens = 0usize;
+    let mut ids: Vec<u32> = Vec::new();
+    let mut h = h;
+    // `<think>` and `</think>` are tokens the detokenizer would hide: the split needs their text.
+    let think_ids: Vec<u32> = ["<think>", "</think>"]
+        .iter()
+        .filter_map(|t| tok.token_id(t))
+        .collect();
+    'stage: loop {
+        let mut force: Option<String> = None;
+        for ev in h.events.iter() {
+            match ev {
+                Event::Started { cached: c, .. } => {
+                    if !staged {
+                        cached = c;
+                    }
                 }
-            }
-            Event::Token(t) => {
-                generated += 1;
-                first.get_or_insert_with(std::time::Instant::now);
-                if st.eog.binary_search(&t).is_ok() {
-                    continue;
+                Event::Logprobs { id, token, top } => {
+                    let text =
+                        |t: u32| String::from_utf8_lossy(&tok.token_bytes(t, false)).into_owned();
+                    let piece = Piece::Probs {
+                        token: text(id),
+                        logprob: token,
+                        top: top.iter().map(|&(t, l)| (text(t), l)).collect(),
+                    };
+                    if tx.send(piece).is_err() {
+                        return;
+                    }
                 }
-                pending.extend(tok.token_bytes(t, false));
-                let valid = utf8_prefix(&pending);
-                if valid == 0 {
-                    continue;
+                Event::Token(t) => {
+                    generated += 1;
+                    ids.push(t);
+                    first.get_or_insert_with(std::time::Instant::now);
+                    if st.eog.binary_search(&t).is_ok() {
+                        continue;
+                    }
+                    if watch.open {
+                        think_tokens += 1;
+                    }
+                    pending.extend(tok.token_bytes(t, think_ids.contains(&t)));
+                    let valid = utf8_prefix(&pending);
+                    if valid > 0 {
+                        let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
+                        pending.drain(..valid);
+                        let r = stop.push(&text);
+                        watch.push(&r.text);
+                        if !r.text.is_empty() && tx.send(Piece::Text(r.text)).is_err() {
+                            return;
+                        }
+                        if r.stop.is_some() {
+                            // The stop string ended the request: report it ourselves;
+                            // dropping `h` cancels it in the scheduler.
+                            let now = std::time::Instant::now();
+                            let f = first.unwrap_or(now);
+                            let timings =
+                                timings(cached, n_prompt, f - started, now - f, generated);
+                            let _ = tx.send(Piece::Done {
+                                reason: "stop",
+                                usage: Usage {
+                                    prompt_tokens: n_prompt,
+                                    completion_tokens: generated + forced_n,
+                                    total_tokens: n_prompt + generated + forced_n,
+                                },
+                                timings,
+                            });
+                            return;
+                        }
+                    }
+                    if let Some((b, msg)) = &budget
+                        && watch.open
+                        && pending.is_empty()
+                        && think_tokens >= *b
+                    {
+                        force = Some(format!("\n{msg}\n</think>\n\n"));
+                        break;
+                    }
                 }
-                let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
-                pending.drain(..valid);
-                let r = stop.push(&text);
-                if !r.text.is_empty() && tx.send(Piece::Text(r.text)).is_err() {
-                    return;
-                }
-                if r.stop.is_some() {
-                    // The stop string ended the request: report it ourselves; dropping `h`
-                    // cancels it in the scheduler.
-                    let now = std::time::Instant::now();
-                    let f = first.unwrap_or(now);
-                    let timings = timings(cached, n_prompt, f - started, now - f, generated);
+                Event::Done(f) => {
+                    let mut rest = String::from_utf8_lossy(&pending).into_owned();
+                    let r = stop.push(&rest);
+                    rest = r.text;
+                    if r.stop.is_none() {
+                        rest.push_str(&stop.finish());
+                    }
+                    if !rest.is_empty() && tx.send(Piece::Text(rest)).is_err() {
+                        return;
+                    }
+                    let reason = match (r.stop, f.reason) {
+                        (Some(_), _) | (None, FinishReason::Stop) => "stop",
+                        (None, _) => "length",
+                    };
+                    let (usage, timings) = if staged {
+                        let now = std::time::Instant::now();
+                        let fi = first.unwrap_or(now);
+                        (
+                            Usage {
+                                prompt_tokens: n_prompt,
+                                completion_tokens: generated + forced_n,
+                                total_tokens: n_prompt + generated + forced_n,
+                            },
+                            timings(cached, n_prompt, fi - started, now - fi, generated),
+                        )
+                    } else {
+                        (
+                            Usage {
+                                prompt_tokens: f.prompt_tokens,
+                                completion_tokens: f.generated,
+                                total_tokens: f.prompt_tokens + f.generated,
+                            },
+                            timings(
+                                f.cached_tokens,
+                                f.prompt_tokens,
+                                f.prefill,
+                                f.decode,
+                                f.generated,
+                            ),
+                        )
+                    };
                     let _ = tx.send(Piece::Done {
-                        reason: "stop",
-                        usage: Usage {
-                            prompt_tokens: n_prompt,
-                            completion_tokens: generated,
-                            total_tokens: n_prompt + generated,
-                        },
+                        reason,
+                        usage,
                         timings,
                     });
                     return;
                 }
-            }
-            Event::Done(f) => {
-                let mut rest = String::from_utf8_lossy(&pending).into_owned();
-                let r = stop.push(&rest);
-                rest = r.text;
-                if r.stop.is_none() {
-                    rest.push_str(&stop.finish());
-                }
-                if !rest.is_empty() && tx.send(Piece::Text(rest)).is_err() {
+                Event::Error(e) => {
+                    let _ = tx.send(Piece::Error(e));
                     return;
                 }
-                let reason = match (r.stop, f.reason) {
-                    (Some(_), _) | (None, FinishReason::Stop) => "stop",
-                    (None, _) => "length",
-                };
-                let usage = Usage {
-                    prompt_tokens: f.prompt_tokens,
-                    completion_tokens: f.generated,
-                    total_tokens: f.prompt_tokens + f.generated,
-                };
-                let timings = timings(
-                    f.cached_tokens,
-                    f.prompt_tokens,
-                    f.prefill,
-                    f.decode,
-                    f.generated,
-                );
-                let _ = tx.send(Piece::Done {
-                    reason,
-                    usage,
-                    timings,
-                });
-                return;
             }
-            Event::Error(e) => {
-                let _ = tx.send(Piece::Error(e));
+        }
+        // The loop ended: either the budget ran out (continue from the text so far with the
+        // block closed) or the scheduler stopped.
+        let Some(forced) = force else { break };
+        if tx.send(Piece::Text(forced.clone())).is_err() {
+            return;
+        }
+        watch.open = false;
+        let forced_ids = tok.encode(&forced, false, true);
+        forced_n += forced_ids.len();
+        let mut prompt = tmpl.prompt.clone();
+        prompt.extend_from_slice(&ids);
+        prompt.extend_from_slice(&forced_ids);
+        let used = generated + forced_n;
+        let req = Request {
+            prompt,
+            max_tokens: tmpl.max_tokens.saturating_sub(used),
+            ..tmpl.clone()
+        };
+        if tmpl.max_tokens <= used {
+            let now = std::time::Instant::now();
+            let f = first.unwrap_or(now);
+            let _ = tx.send(Piece::Done {
+                reason: "length",
+                usage: Usage {
+                    prompt_tokens: n_prompt,
+                    completion_tokens: used,
+                    total_tokens: n_prompt + used,
+                },
+                timings: timings(cached, n_prompt, f - started, now - f, generated),
+            });
+            return;
+        }
+        // Dropping the old handle cancels it; the new request extends its slot's tokens.
+        match st.client.submit(req) {
+            Ok(nh) => h = nh,
+            Err(e) => {
+                let _ = tx.send(Piece::Error(e.to_string()));
                 return;
             }
         }
+        pending.clear();
+        staged = true;
+        continue 'stage;
     }
     let _ = tx.send(Piece::Error("the scheduler has stopped".into()));
 }
@@ -812,7 +940,7 @@ async fn completions(
         Prompt::Texts(v) if v.len() == 1 => st.tokenizer.encode(&v[0], true, true),
         Prompt::Texts(_) => return Err(ApiError::bad("only one prompt per request")),
     };
-    respond(st, Kind::Completion, prompt, Vec::new(), p).await
+    respond(st, Kind::Completion, prompt, Vec::new(), Think::off(), p).await
 }
 
 async fn chat_completions(
@@ -847,12 +975,30 @@ async fn chat_completions(
     let Some(ct) = &st.chat else {
         return Err(ApiError::bad("the model has no chat template"));
     };
+    let d = &st.chat_defaults;
+    let format = match r.reasoning_format.as_deref() {
+        Some(f) => f.parse().map_err(ApiError::bad)?,
+        None => d.format,
+    };
+    let budget = match r.reasoning_budget {
+        Some(b) => reasoning::budget_from(b),
+        None => d.budget,
+    };
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
     if let Some(t) = r.tools {
         vars["tools"] = t;
     }
+    for (k, v) in &d.kwargs {
+        vars[k] = v.clone();
+    }
+    if budget == Some(0) {
+        vars["enable_thinking"] = false.into();
+    }
     if let Some(e) = r.reasoning_effort {
-        vars["reasoning_effort"] = e.into();
+        vars["reasoning_effort"] = reasoning::effort_alias(&e).into();
+    }
+    if let Some(b) = r.enable_thinking {
+        vars["enable_thinking"] = b.into();
     }
     for (k, v) in r.chat_template_kwargs.into_iter().flatten() {
         vars[k] = v;
@@ -860,6 +1006,14 @@ async fn chat_completions(
     let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
+    let open = reasoning::prompt_opens_thinking(&text);
+    let think = Think {
+        open,
+        split: format == reasoning::ReasoningFormat::Deepseek,
+        // A budget only bounds a block that is open; with 0 the template closed it.
+        budget: budget.filter(|&b| b > 0 && open),
+        message: d.budget_message.clone(),
+    };
     let mut prompt = st.tokenizer.encode(&text, true, true);
     let mut media = Vec::new();
     if !encoded.is_empty() {
@@ -881,7 +1035,7 @@ async fn chat_completions(
             })
             .collect();
     }
-    respond(st, Kind::Chat, prompt, media, p).await
+    respond(st, Kind::Chat, prompt, media, think, p).await
 }
 
 async fn respond(
@@ -889,25 +1043,37 @@ async fn respond(
     kind: Kind,
     prompt: Vec<u32>,
     media: Vec<rustico_engine::scheduler::Media>,
+    think: Think,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, media, &p)?;
+    let mut rx = start(&st, prompt, media, &think, &p)?;
+    let mut splitter =
+        (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
     if !p.stream {
         let mut text = String::new();
+        let mut thinking = String::new();
         while let Some(piece) = rx.recv().await {
             match piece {
-                Piece::Text(t) => text.push_str(&t),
+                Piece::Text(t) => match &mut splitter {
+                    Some(sp) => collect(sp.push(&t), &mut thinking, &mut text),
+                    None => text.push_str(&t),
+                },
                 Piece::Probs { .. } => {}
                 Piece::Done {
                     reason,
                     usage,
                     timings,
                 } => {
-                    return Ok(
-                        Json(kind.full(&id, &model, text, reason, usage, timings)).into_response()
-                    );
+                    if let Some(sp) = &mut splitter {
+                        collect(sp.finish(), &mut thinking, &mut text);
+                    }
+                    let mut v = kind.full(&id, &model, text, reason, usage, timings);
+                    if splitter.is_some() && !thinking.is_empty() {
+                        v["choices"][0]["message"]["reasoning_content"] = thinking.trim().into();
+                    }
+                    return Ok(Json(v).into_response());
                 }
                 Piece::Error(e) => {
                     return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e));
@@ -935,8 +1101,18 @@ async fn respond(
         while let Some(piece) = rx.recv().await {
             match piece {
                 Piece::Text(t) => {
-                    if !send(kind.chunk(&id, &model, Some(&t), None)) {
-                        return;
+                    let parts = match &mut splitter {
+                        Some(sp) => sp.push(&t),
+                        None => vec![(reasoning::Part::Content, t)],
+                    };
+                    for (part, t) in parts {
+                        let mut c = kind.chunk(&id, &model, Some(&t), None);
+                        if part == reasoning::Part::Reasoning {
+                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
+                        }
+                        if !send(c) {
+                            return;
+                        }
                     }
                 }
                 Piece::Probs {
@@ -958,6 +1134,15 @@ async fn respond(
                     usage,
                     timings,
                 } => {
+                    for (part, t) in splitter.as_mut().map(|s| s.finish()).unwrap_or_default() {
+                        let mut c = kind.chunk(&id, &model, Some(&t), None);
+                        if part == reasoning::Part::Reasoning {
+                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
+                        }
+                        if !send(c) {
+                            return;
+                        }
+                    }
                     let mut last = kind.chunk(&id, &model, None, Some(reason));
                     last["timings"] = json!(timings);
                     if !send(last) {
@@ -984,6 +1169,15 @@ async fn respond(
     Ok(Sse::new(UnboundedReceiverStream::new(events))
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+fn collect(parts: Vec<(reasoning::Part, String)>, thinking: &mut String, text: &mut String) {
+    for (p, t) in parts {
+        match p {
+            reasoning::Part::Reasoning => thinking.push_str(&t),
+            reasoning::Part::Content => text.push_str(&t),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -286,6 +286,33 @@ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -
 Formati: PNG e JPEG; i lati vengono portati a multipli di 32 (da 8 a 2116 token per immagine). Limiti attuali: le richieste con immagini
 non usano né alimentano le cache del prefisso e del disco (il prompt, immagine compresa, si rielabora a ogni turno) e lo slot torna vuoto a fine richiesta.
 
+### 4.6 Template di chat e reasoning
+
+Come llama.cpp: il template del modello si può sostituire, gli si passano variabili e si controlla quanto il modello "pensa". Le opzioni valgono per `serve` (default del server), `run --chat` e `tokenize --chat` (che stampa il prompt reso: il modo più rapido per vedere l'effetto).
+
+| Flag | Effetto |
+|---|---|
+| `--chat-template TESTO` / `--chat-template-file FILE` | usa questo template Jinja al posto di quello del GGUF (`chatml` è incluso) |
+| `--chat-template-kwargs '{"enable_thinking":false}'` | variabili aggiuntive del template (JSON); quelle della richiesta le sovrascrivono |
+| `--reasoning on\|off\|auto` | imposta `enable_thinking` (auto: decide il template) |
+| `--reasoning-effort low\|high\|xhigh\|off` | sforzo per i template che lo prevedono (anche `none`, `minimal`, `medium` di OpenAI, mappati su `off`, `low`, `high`) |
+| `--reasoning-format auto\|deepseek\|none` | `none` lascia il pensiero nel `content`; gli altri lo spostano in `reasoning_content` (default) |
+| `--reasoning-budget N` | massimo di token di pensiero: `-1` senza limite (default), `0` niente pensiero, `N` il server chiude il blocco `</think>` quando li ha usati e il modello prosegue con la risposta (solo `serve`) |
+| `--reasoning-budget-message TESTO` | frase scritta prima di `</think>` quando il budget finisce |
+
+Dall'harness (client) gli stessi controlli stanno nel corpo di `/v1/chat/completions`, e hanno la precedenza sui default del server:
+
+```json
+{"messages": [...],
+ "reasoning_effort": "low",              // anche "off", "high", "xhigh"
+ "reasoning_budget": 256,                 // alias: thinking_budget_tokens; -1 illimitato, 0 spento
+ "reasoning_format": "deepseek",          // oppure "none"
+ "enable_thinking": false,                // scorciatoia di chat_template_kwargs.enable_thinking
+ "chat_template_kwargs": {"preserve_thinking": false}}
+```
+
+La risposta porta `message.reasoning_content` (e, in streaming, `delta.reasoning_content`) separato da `content`. Rimandando la cronologia, il campo `reasoning_content` dei messaggi del modello è letto dal template. Il budget conta i token di pensiero generati; il pensiero forzato a chiudere conta come completamento nell'`usage`.
+
 ## 4b. Profili d'uso (`--profile`)
 
 Un profilo imposta i flag che dipendono da **come** usi il server. I flag che scrivi tu vincono sempre.

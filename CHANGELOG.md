@@ -7,6 +7,7 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 ## [Non rilasciato]
 
 ### Aggiunto
+- Chat template e reasoning come llama.cpp: `--chat-template[-file]`, `--chat-template-kwargs`, `--reasoning`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget[-message]` (anche per richiesta), `reasoning_content` nelle risposte e budget di pensiero con chiusura forzata di `</think>`.
 - Vision (sperimentale; encoder su GPU con ripiego CPU, `--cpu` per forzarlo): crate `rustico-vision` (config mmproj, preprocessing Pillow-exact, encoder CPU f32 verificato contro llama.cpp), `rustico describe`, `rustico serve --mmproj` con parti `image_url` (URL `data:`) nelle chat.
 - `rustico serve --profile chat|coding|agent|batch` e `rustico profiles`.
 - Suggerimenti online (`/api/advice`, scheda nella dashboard) dalle richieste reali.

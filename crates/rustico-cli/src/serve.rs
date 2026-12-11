@@ -15,7 +15,7 @@ use rustico_engine::ModelRunner;
 use rustico_engine::scheduler::{Scheduler, SchedulerConfig};
 use rustico_model::qwen4exp::Model;
 use rustico_server::{AppState, ServerConfig};
-use rustico_tokenizer::{ChatTemplate, Tokenizer};
+use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
 use crate::profile::{self, Profile};
@@ -33,6 +33,8 @@ pub struct Args {
         value_delimiter = ','
     )]
     splits: Vec<PathBuf>,
+    #[command(flatten)]
+    chat_opts: crate::chatopts::ChatArgs,
     /// Multimodal projector (`mmproj-*.gguf`): accept `image_url` parts in chat requests (also
     /// `RUSTICO_MMPROJ`). The vision tower runs on the GPU (streaming its weights; falls back to the CPU, ~12 s per image and 2 GB of RAM, with `--cpu` or when VRAM is short).
     #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
@@ -214,7 +216,8 @@ where
         bail!("--batch must be at least 1");
     }
     let tok = Tokenizer::from_gguf(m.header())?;
-    let chat = ChatTemplate::from_gguf(m.header(), &tok)?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
     let cfg = SchedulerConfig {
         n_slots: a.gpu.parallel.max(1),
         n_ctx: a.gpu.slot_ctx(),
@@ -308,6 +311,7 @@ where
             slot_save_path: a.slot_save_path.clone(),
         },
     );
+    let state = state.with_chat_defaults(chat_defaults);
     let state = match &a.mmproj {
         Some(p) => {
             let t = std::time::Instant::now();

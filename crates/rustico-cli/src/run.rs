@@ -12,7 +12,7 @@ use rustico_cpu::CpuBackend;
 use rustico_engine::scheduler::{Event, Finish, Request, Scheduler, SchedulerConfig};
 use rustico_engine::{ModelRunner, Sampler, SamplerParams, sampler::SEED_RANDOM};
 use rustico_model::qwen4exp::Model;
-use rustico_tokenizer::{ChatTemplate, Tokenizer};
+use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
 
@@ -33,9 +33,8 @@ pub struct Args {
     /// Wrap the prompt as a user message with the model's chat template.
     #[arg(long)]
     chat: bool,
-    /// Reasoning effort passed to the chat template (with --chat).
-    #[arg(long)]
-    reasoning_effort: Option<String>,
+    #[command(flatten)]
+    chat_opts: crate::chatopts::ChatArgs,
     /// Temperature; 0 = greedy.
     #[arg(long, default_value_t = 0.8)]
     temp: f32,
@@ -102,7 +101,11 @@ where
 {
     let tok = Tokenizer::from_gguf(m.header())?;
     let ct = if a.chat {
-        Some(ChatTemplate::from_gguf(m.header(), &tok)?.context("model has no chat template")?)
+        Some(
+            a.chat_opts
+                .template(m.header(), &tok)?
+                .context("model has no chat template")?,
+        )
     } else {
         None
     };
@@ -111,13 +114,9 @@ where
     for p in &a.prompt {
         let text = match &ct {
             Some(ct) => {
-                let mut vars = serde_json::json!({
-                    "messages": [{"role": "user", "content": p}],
-                    "add_generation_prompt": true,
-                });
-                if let Some(e) = &a.reasoning_effort {
-                    vars["reasoning_effort"] = e.as_str().into();
-                }
+                let vars = a
+                    .chat_opts
+                    .render_vars(serde_json::json!([{"role": "user", "content": p}]))?;
                 ct.render(&vars)?
             }
             None => p.clone(),

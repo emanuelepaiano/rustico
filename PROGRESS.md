@@ -38,6 +38,12 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — Chat template e reasoning (server e CLI)
+- `rustico-server/src/reasoning.rs`: `Splitter` (`<think>`/`</think>` anche spezzati tra chunk), `ThinkWatch`, `ChatDefaults`, alias degli sforzi OpenAI; `read_events` a stadi: a budget esaurito scrive `\n<messaggio>\n</think>\n\n`, annulla e riparte dal testo già generato (lo slot lo riusa). `<think>`/`</think>` ora sono resi nel testo (erano nascosti dal detokenizzatore).
+- Richiesta: `reasoning_format`, `reasoning_budget` (alias `thinking_budget_tokens`), `enable_thinking`, `reasoning_effort`, `chat_template_kwargs`; risposta/stream con `reasoning_content`. CLI: `crates/rustico-cli/src/chatopts.rs` (`ChatArgs`, flatten in `serve`, `run`, `tokenize`).
+- Provato sul modello vero (UD-Q4_K_M): budget 60 di default, budget 8 forzato (risposta corretta dopo la chiusura), `--reasoning off`/budget 0/effort off → 4 token di risposta, stream con `delta.reasoning_content`. 4 test unitari del modulo + 3 nel server (budget, spento, stream).
+- Aperto: il budget non vale in `run` (solo `serve`); con immagini il continuo dopo il budget rifà il prefill; nessun nome di template built-in oltre a `chatml`; `reasoning_format deepseek-legacy` non c'è; contare il pensiero in `usage` come campo a parte.
+
 ### 2026-12-11 — M15 voce 3: encoder visivo su GPU
 - `rustico-cuda`: `VitGpu` (stream, cuBLAS e pool propri, tetto 1 GiB) + `kernels/vision.cu` (convert BF16/F16/F32, bias, GELU, LayerNorm, RoPE visivo, attenzione piena con punteggi in shared memory, ≤ 10 000 patch). SGEMM f32 pieno; i pesi vanno su un tensore alla volta e si rilasciano a fine blocco.
 - `rustico-vision`: `InputPrep`/`TowerInput` (patch, posizioni, tabella RoPE in ordine di token) con helper condivisi con l'encoder CPU; `rustico-cli/src/vision.rs`: `ImageTower` (GPU con ripiego CPU per immagine) usato da `describe` e `serve --mmproj`; con `--cpu` solo CPU.

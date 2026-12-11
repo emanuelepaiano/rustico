@@ -61,6 +61,17 @@ impl ChatTemplate {
         Self::new(src, &text(tok.bos), &text(tok.eos)).map(Some)
     }
 
+    /// A template given as text (`--chat-template`, `--chat-template-file`), with the BOS/EOS
+    /// texts of `tok`.
+    pub fn from_source(src: &str, tok: &crate::Tokenizer) -> Result<Self, ChatTemplateError> {
+        let text = |id: Option<crate::TokenId>| {
+            id.and_then(|i| tok.token_text(i))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self::new(src, &text(tok.bos), &text(tok.eos))
+    }
+
     /// Renders with the given variables: `messages`, `tools`, `add_generation_prompt` and any
     /// template-specific option (`enable_thinking`, `reasoning_effort`, …).
     pub fn render(&self, vars: &serde_json::Value) -> Result<String, ChatTemplateError> {
