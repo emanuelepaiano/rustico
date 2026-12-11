@@ -1,0 +1,56 @@
+#version 450
+#define BLOCK_BYTES 98u
+#define BLOCK_VALS 256u
+// Dequantization of a GGUF matrix to f32, for the GEMM path of the prefill: one thread per pair of
+// values (always in the same block). The shader defines BLOCK_BYTES, BLOCK_VALS and
+// `float val(uint o, uint k)` (value k of the block at byte offset o).
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) writeonly buffer O { float outv[]; };
+layout(std430, binding = 2) readonly buffer T { uint tab[]; };
+layout(push_constant) uniform P { uint n_pairs; uint first_pair; } p;
+const uint T_KSIGNS = 0u, T_IQ2XXS = 32u, T_IQ2XS = 544u, T_IQ2S = 1568u, T_IQ3XXS = 3616u, T_IQ3S = 3872u, T_IQ1S = 4384u;
+uint ldw(uint o) {
+    const uint a = w[o >> 2], s = (o & 3u) * 8u;
+    return s == 0u ? a : (a >> s) | (w[(o >> 2) + 1u] << (32u - s));
+}
+uint u8(uint o) { return (w[o >> 2] >> ((o & 3u) * 8u)) & 255u; }
+int i8(uint o) { return bitfieldExtract(int(w[o >> 2]), int((o & 3u) * 8u), 8); }
+uint u16(uint o) { return ldw(o) & 0xFFFFu; }
+uint u32(uint o) { return ldw(o); }
+float f16(uint o) { return unpackHalf2x16(u16(o)).x; }
+uint ksigns(uint i) { return (tab[T_KSIGNS + (i >> 2)] >> ((i & 3u) * 8u)) & 255u; }
+uint byteof(uint word, uint j) { return (word >> (8u * j)) & 255u; }
+// byte j (0..7) of the 8-byte grid idx of the table at `base`; byte j (0..3) of a 4-byte grid
+uint grid8(uint base, uint idx, uint j) { return byteof(tab[base + 2u * idx + (j >> 2)], j & 3u); }
+uint grid4(uint base, uint idx, uint j) { return byteof(tab[base + idx], j); }
+float sgn(uint bits, uint j) { return ((bits >> j) & 1u) != 0u ? -1.0 : 1.0; }
+void sm(uint o, uint j, out float s, out float m) {
+    uint sc, mn;
+    if (j < 4u) {
+        sc = u8(o + j) & 63u;
+        mn = u8(o + j + 4u) & 63u;
+    } else {
+        sc = (u8(o + j + 4u) & 15u) | ((u8(o + j - 4u) >> 6) << 4);
+        mn = (u8(o + j + 4u) >> 4) | ((u8(o + j) >> 6) << 4);
+    }
+    s = float(sc);
+    m = float(mn);
+}
+float val(uint o, uint k) {
+    const uint ib = k >> 5, l = (k & 31u) >> 3, j = k & 7u;
+    const uint aux = u32(o + 66u + 4u * ib);
+    const float db = f16(o) * (0.5 + float(aux >> 28)) * 0.5;
+    const uint qi = u8(o + 2u + 8u * ib + 2u * l + (j >> 2));
+    return db * float(grid4(T_IQ3XXS, qi, j & 3u)) * sgn(ksigns((aux >> (7u * l)) & 127u), j);
+}
+void main() {
+    const uint pr = gl_GlobalInvocationID.x;
+    if (pr >= p.n_pairs) return;
+    const uint i = 2u * (p.first_pair + pr);
+    const uint blk = i / BLOCK_VALS, k = i % BLOCK_VALS;
+    const uint o = blk * BLOCK_BYTES;
+    outv[2u * pr] = val(o, k);
+    outv[2u * pr + 1u] = val(o, k + 1u);
+}

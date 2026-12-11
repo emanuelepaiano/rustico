@@ -7,6 +7,7 @@
 //! without a shader also stay on the host.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustico_backend::blocks::{
@@ -224,6 +225,36 @@ pub struct VulkanBackend {
     /// Host-visible staging for the small uploads of a batch: (buffer, flush count at the last
     /// use, bump cursor). The region is reused only after a flush has completed.
     stage: (Buffer, Mutex<(u64, usize)>),
+    /// Weight bytes placed on the device and the most that may be: what does not fit stays on
+    /// the host (dense matrices through the CPU backend, whole MoE layers on the CPU).
+    weights: (AtomicU64, u64),
+}
+
+/// Batches of at least this many tokens use the tiled GEMM instead of one matvec per token.
+const GEMM_MIN_TOKENS: usize = 16;
+/// ... and only when they fill at least this many workgroups.
+const GEMM_MIN_TILES: usize = 64;
+
+/// The GEMM shader of a matvec shader, for the types that have one.
+fn gemm_of(shader: &str) -> Option<&'static str> {
+    Some(match shader {
+        "matvec_f32" => "gemm_f32",
+        "matvec_f16" => "gemm_f16",
+        "matvec_bf16" => "gemm_bf16",
+        "matvec_q8_0" => "gemm_q8_0",
+        "matvec_q4_k" => "gemm_q4_k",
+        "matvec_q5_k" => "gemm_q5_k",
+        "matvec_q6_k" => "gemm_q6_k",
+        "matvec_iq4_xs" => "gemm_iq4_xs",
+        "matvec_iq2_xxs" => "gemm_iq2_xxs",
+        "matvec_iq2_xs" => "gemm_iq2_xs",
+        "matvec_iq2_s" => "gemm_iq2_s",
+        "matvec_iq3_xxs" => "gemm_iq3_xxs",
+        "matvec_iq3_s" => "gemm_iq3_s",
+        "matvec_iq1_s" => "gemm_iq1_s",
+        "matvec_iq1_m" => "gemm_iq1_m",
+        _ => return None,
+    })
 }
 
 const STAGE_BYTES: usize = 8 << 20;
@@ -235,6 +266,13 @@ impl VulkanBackend {
         let tables = dev.alloc_device(4 * WORDS as u64)?;
         dev.write(&tables, 0, &iq_tables())?;
         let dev2 = dev.clone();
+        // VRAM left for weights: the heap minus room for the KV cache, activations and scratch
+        // (`RUSTICO_VK_BUDGET_MB` overrides; the planner of CUDA has no Vulkan equivalent yet).
+        let budget = std::env::var("RUSTICO_VK_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|mb| mb << 20)
+            .unwrap_or_else(|| dev.info().vram_bytes.saturating_sub(3 << 29));
         Ok(Self {
             dev,
             cpu: CpuBackend::new(),
@@ -242,6 +280,7 @@ impl VulkanBackend {
             pipes: Mutex::new(HashMap::new()),
             scratch: Mutex::new(Vec::new()),
             stage: (dev2.alloc_host(STAGE_BYTES as u64)?, Mutex::new((0, 0))),
+            weights: (AtomicU64::new(0), budget),
         })
     }
 
@@ -273,6 +312,25 @@ impl VulkanBackend {
                 let b = Arc::new(self.dev.alloc_device(bytes)?);
                 v[slot] = Some(b.clone());
                 Ok(b)
+            }
+        }
+    }
+
+    /// Reserves `bytes` of the weight budget; false when they do not fit.
+    fn reserve(&self, bytes: u64) -> bool {
+        let mut used = self.weights.0.load(Ordering::Relaxed);
+        loop {
+            if used + bytes > self.weights.1 {
+                return false;
+            }
+            match self.weights.0.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(u) => used = u,
             }
         }
     }
@@ -331,6 +389,17 @@ impl VulkanBackend {
             } => {
                 let mut push = (*rows as u32).to_le_bytes().to_vec();
                 push.extend_from_slice(&(*cols as u32).to_le_bytes());
+                // few tiles would leave the device idle: the matvec spreads rows x tokens instead
+                let tiles = rows.div_ceil(64) * n.div_ceil(64);
+                if n >= GEMM_MIN_TOKENS && tiles >= GEMM_MIN_TILES {
+                    if let Some(g) = gemm_of(shader) {
+                        push.extend_from_slice(&(n as u32).to_le_bytes());
+                        let groups = [(*rows as u32).div_ceil(64), (n as u32).div_ceil(64), 1];
+                        self.pipe(g, 4, 12)?
+                            .dispatch(&[buf, x, y, &self.tables], &push, groups)?;
+                        return Ok(());
+                    }
+                }
                 let groups = [*rows as u32, n as u32, 1];
                 if *tabbed {
                     self.pipe(shader, 4, 8)?
@@ -433,6 +502,12 @@ impl VulkanBackend {
     }
 
     /// Uploads `data` to `dst` at `off` inside the current batch (no flush) when it is small.
+    /// Submits what is recorded and waits for the device.
+    pub fn synchronize(&self) -> Result<()> {
+        self.dev.flush()?;
+        Ok(())
+    }
+
     fn write_bytes(&self, dst: &Buffer, off: u64, data: &[u8]) -> Result<()> {
         if data.len() > STAGE_BYTES / 4 {
             self.dev.write(dst, off, data)?;
@@ -661,7 +736,9 @@ impl Backend for VulkanBackend {
 
     fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<VkMatrix<'m>> {
         match shader_of(t.ty) {
-            Some((shader, tabbed)) if t.n == 1 && t.cols % 32 == 0 => {
+            Some((shader, tabbed))
+                if t.n == 1 && t.cols % 32 == 0 && self.reserve(t.data().len() as u64) =>
+            {
                 let data = t.data();
                 let buf = self.dev.alloc_device(data.len() as u64)?;
                 self.dev.write(&buf, 0, data)?;
@@ -739,11 +816,17 @@ impl Backend for VulkanBackend {
                 v.down.ty
             );
         }
-        let gpu = match (
-            self.experts(&v.up)?,
-            self.experts(&v.gate)?,
-            self.experts(&v.down)?,
-        ) {
+        let fits =
+            self.reserve((v.up.data().len() + v.gate.data().len() + v.down.data().len()) as u64);
+        let gpu = match if fits {
+            (
+                self.experts(&v.up)?,
+                self.experts(&v.gate)?,
+                self.experts(&v.down)?,
+            )
+        } else {
+            (None, None, None)
+        } {
             (Some(up), Some(gate), Some(down)) => {
                 let router = self.prepare_matrix(&v.router)?;
                 let shared = match &v.shared {
@@ -1246,7 +1329,7 @@ impl Backend for VulkanBackend {
         if let Some(s) = &g.shared {
             let sffn = match &s.up {
                 VkMatrix::Gpu { rows, .. } => *rows,
-                VkMatrix::Host(_) => unreachable!(),
+                VkMatrix::Host(m) => m.rows,
             };
             let (sg, su, shh) = (b(9, n * sffn)?, b(10, n * sffn)?, b(11, n * sffn)?);
             self.matmul_raw(&s.gate, &x.buf, &sg, n)?;

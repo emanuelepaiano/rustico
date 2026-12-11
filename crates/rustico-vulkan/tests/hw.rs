@@ -367,3 +367,120 @@ fn rope_matches_the_reference_for_neox_and_mrope() {
         );
     }
 }
+
+/// The dequantization shaders of the GEMM path against `rustico_quant::dequantize`: exact.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn dequant_shaders_match_the_reference() {
+    let dev = pick().expect("no GPU");
+    let mut rng = Rng(77);
+    let tabs = dev
+        .alloc_device(4 * rustico_vulkan::tables::WORDS as u64)
+        .unwrap();
+    dev.write(&tabs, 0, &rustico_vulkan::tables::iq_tables())
+        .unwrap();
+    for name in [
+        "f32", "bf16", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_xs", "iq2_xxs", "iq2_xs", "iq2_s",
+        "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
+    ] {
+        let unit = if name == "q8_0" || name == "bf16" || name == "f32" {
+            32
+        } else {
+            256
+        };
+        let (rows, cols) = (37usize, unit * 3);
+        let (w, _, _) = random_weights(name, rows, cols, &mut rng);
+        let mut want = vec![0f32; rows * cols];
+        rustico_quant::dequantize(ggml_type(name), &w, &mut want).unwrap();
+        let (bw, bo) = (
+            dev.alloc_device(w.len() as u64 + 8).unwrap(),
+            dev.alloc_device(4 * (rows * cols) as u64).unwrap(),
+        );
+        dev.write(&bw, 0, &w).unwrap();
+        let pairs = (rows * cols / 2) as u32;
+        let mut push = pairs.to_le_bytes().to_vec();
+        push.extend_from_slice(&0u32.to_le_bytes());
+        dev.pipeline(&format!("dequant_{name}"), 3, 8, Some(32))
+            .unwrap()
+            .dispatch(&[&bw, &bo, &tabs], &push, [pairs.div_ceil(256), 1, 1])
+            .unwrap();
+        let mut out = vec![0u8; 4 * rows * cols];
+        dev.read(&bo, 0, &mut out).unwrap();
+        let got = f32s(&out);
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let err = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+            / scale;
+        println!("dequant {name}: max error {err:.2e}");
+        assert!(err < 1e-6, "{name}: {err}");
+    }
+}
+
+/// The tiled GEMM against the matvec reference applied per token (partial tiles in both
+/// dimensions: 70 tokens, rows not a multiple of 64).
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn gemm_shaders_match_the_reference() {
+    let dev = pick().expect("no GPU");
+    let mut rng = Rng(99);
+    let tabs = dev
+        .alloc_device(4 * rustico_vulkan::tables::WORDS as u64)
+        .unwrap();
+    dev.write(&tabs, 0, &rustico_vulkan::tables::iq_tables())
+        .unwrap();
+    let n = 70usize;
+    for name in [
+        "f32", "bf16", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_xs", "iq2_xxs", "iq2_xs", "iq2_s",
+        "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
+    ] {
+        let unit = if matches!(name, "q8_0" | "bf16" | "f32") {
+            32
+        } else {
+            256
+        };
+        let (rows, cols) = (100usize, unit * 4);
+        let (w, _, _) = random_weights(name, rows, cols, &mut rng);
+        let x: Vec<f32> = (0..n * cols).map(|_| rng.f32()).collect();
+        let mut want = Vec::new();
+        for t in 0..n {
+            want.extend(reference(
+                name,
+                &w,
+                &x[t * cols..(t + 1) * cols],
+                rows,
+                cols,
+            ));
+        }
+        let (bw, bx, by) = (
+            dev.alloc_device(w.len() as u64 + 8).unwrap(),
+            dev.alloc_device(4 * (n * cols) as u64).unwrap(),
+            dev.alloc_device(4 * (n * rows) as u64).unwrap(),
+        );
+        dev.write(&bw, 0, &w).unwrap();
+        dev.write(&bx, 0, &bytes(&x)).unwrap();
+        let mut push = (rows as u32).to_le_bytes().to_vec();
+        push.extend_from_slice(&(cols as u32).to_le_bytes());
+        push.extend_from_slice(&(n as u32).to_le_bytes());
+        dev.pipeline(&format!("gemm_{name}"), 4, 12, Some(32))
+            .unwrap()
+            .dispatch(
+                &[&bw, &bx, &by, &tabs],
+                &push,
+                [(rows as u32).div_ceil(64), (n as u32).div_ceil(64), 1],
+            )
+            .unwrap();
+        let mut out = vec![0u8; 4 * n * rows];
+        dev.read(&by, 0, &mut out).unwrap();
+        let got = f32s(&out);
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let err = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+            / scale;
+        println!("gemm {name}: max error {err:.2e}");
+        assert!(err < 1e-4, "{name}: {err}");
+    }
+}

@@ -38,6 +38,12 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M12 (seguito): GEMM a tile, bench Vulkan, budget VRAM
+- Shader `dequant_*` (14 tipi, esatti contro `rustico_quant`) e `gemm_*` generati da `build.rs` a partire da essi (dequantizzazione fusa nel tile 64×64×32, f32); usati da `matmul_raw` con n ≥ 16 e ≥ 64 tile. Test `dequant_shaders_match_the_reference` e `gemm_shaders_match_the_reference` (errore ≤ 1.6e-6); golden 4 layer ≤ 7.5e-6.
+- `rustico bench --vulkan <i>` e `serve --vulkan <i>`; `run` usa chunk di 128 token su Vulkan. B60: pp512 188 tok/s (batch 512), tg 29 tok/s; iGPU 2.5 tok/s contro 0.6 della CPU di riferimento (`docs/bench/2026-12-11-vulkan-model-b60.md`).
+- Budget VRAM per i pesi con ricaduta su CPU (`RUSTICO_VK_BUDGET_MB`).
+- **Non fatto**: confronto con llama.cpp SYCL (manca oneAPI) e Vulkan (manca `glslc`); matrici cooperative XMX; esperti MoE in batch nel prefill; `plan.rs` condiviso; scelta automatica del dispositivo (resta l'indice); gather dell'embedding su GPU (resta sull'host). CI: la build di `--workspace` con la feature `vulkan` richiede cmake (shaderc).
+
 ### 2026-12-11 — M12: modello completo su Vulkan (B60)
 - `VulkanBackend` (`crates/rustico-vulkan/src/backend.rs`) implementa tutto il trait: matmul su tutti i tipi del modello (anche IQ1–IQ3 con tabelle a runtime), MoE (router + matvec per esperto-indice + combine), DeltaNet (stato in registri), attenzione sparsa (KV, chiavi pooled, selezione top-k e attend su GPU), Engram, HC. Submission raggruppate (`flush` quando serve un risultato), upload piccoli via staging.
 - Golden contro `CpuBackend` (4 layer, anche con `top_k` ridotto): ≤ 1.9e-6. `rustico run/serve --vulkan <i>` genera risposte corrette sul modello intero.

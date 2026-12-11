@@ -8,6 +8,23 @@ Tutti i blocchi (HC, DeltaNet, attenzione sparsa con KV su GPU, MoE, Engram) gir
 | B60 (`--vulkan 2`) | 98 tok/s (batch da 32) | **17–26 tok/s** | submission raggruppate (≈ 30 per token), ~1500 comandi per token |
 | iGPU UHD (`--vulkan 0`) | — | 2.4 tok/s | memoria condivisa; non ottimizzata |
 
+## Prefill con GEMM a tile e `rustico bench --vulkan` (stessa giornata, dopo il primo numero)
+
+I matmul densi con ≥ 16 token (e ≥ 64 workgroup) usano `gemm_<tipo>`: tile 64×64, K=32, f32, con la dequantizzazione del blocco fusa nel caricamento del tile (stessa funzione `val` dei shader `dequant_*`, verificata esatta). I matvec MoE per esperto restano per token.
+
+`rustico bench --model … --vulkan <i> --pp 512 --tg 64 --ctx 2048`, token casuali, profondità 0:
+
+| dispositivo | batch | pp512 tok/s | tg64 tok/s |
+|---|--:|--:|--:|
+| B60 | 128 | 123.6 | 22.4 |
+| B60 | 512 | **188.0** | **29.2** |
+| iGPU UHD | 128 | 3.4 (pp128) | 2.46 |
+
+`run --vulkan` con prompt di 601 token: 98 → 116 tok/s (batch 32) → 166 tok/s (batch 128, ora il default di `run` su Vulkan).
+Riferimento CPU (`run --cpu`, backend di riferimento scalare, non il percorso ottimizzato): 0.65 tok/s prompt / 0.60 tok/s decode contro 3.05 / 2.49 della iGPU sullo stesso prompt (61 token).
+
+Non misurato: llama.cpp SYCL sulla B60 (nessun oneAPI installato) e llama.cpp Vulkan (manca `glslc`).
+
 ## Correttezza
 
 `cargo test --release -p rustico-vulkan --features golden --test golden_vk -- --ignored` (con `RUSTICO_MODELS` e `RUSTICO_VK_DEVICE=<i>`): modello troncato a 4 layer (Engram, 3 DeltaNet, 1 attenzione), 52 righe di logit contro `CpuBackend`:

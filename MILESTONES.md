@@ -222,14 +222,14 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 
 ## M12 — Backend Vulkan e stack Intel (pianificata, ADR-004/ADR-005)
 Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/Xe2, 24 GB), non nel computer di sviluppo attuale: le voci Arc richiedono di montarla o di lavorare sulla macchina che la ospita. Ordine voluto: Intel prima di ROCm.
-- [ ] Parametrizzare `plan.rs` per backend (allocatore, riserva di contesto, memoria unificata) e portare `RUSTICO_WARP` a costante per backend
+- [~] Parametrizzare `plan.rs` per backend — per Vulkan fatto un budget di VRAM per i pesi (heap − 1.5 GiB, `RUSTICO_VK_BUDGET_MB`): le matrici che non entrano vanno sul backend CPU, i layer MoE interi su CPU (verificato con 8 GB: output identico); `plan.rs` stesso non è stato toccato
 - [x] Crate `rustico-vulkan`: istanza/dispositivo/code, upload dei pesi GGUF, `VulkanBackend` (trait `Backend` completo), submission raggruppate, profilo GPU (ash 0.38, shaderc, push descriptor, `rustico hw`); l'allocatore è per-tensore (niente arena) e la scelta del dispositivo è per indice (`--vulkan <i>`)
 - [x] Kernel base (norm, rope, softmax, attivazioni) con riferimento CPU e tolleranza documentata — rms_norm, softmax, swiglu, add_assign, rope (NeoX + M-RoPE) verificati sulla B60 contro riferimenti f64 (`docs/bench/2026-12-11-vulkan-b60-matvec-types.md`); l'embedding resta sull'host (una riga per token)
 - [~] Matvec quantizzati per i tipi GGUF del modello (Q8_0, IQ3_XXS, …) leggendo il layout originale; micro-benchmark per tipo — Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, BF16, F32 fatti e verificati sulla B60 (165–430 GB/s, `docs/bench/2026-12-11-vulkan-b60-matvec-types.md`); IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M fatti con tabelle a runtime (`tables.rs`) e varianti per esperto-indice; letture a 32 bit solo su alcuni tipi
 - [x] Blocchi del trait: DeltaNet, attenzione sparsa, MoE, Engram, HC su shader; golden test contro il riferimento CPU (4 layer, ≤ 1.9e-6, anche selezione sparsa) — `docs/bench/2026-12-11-vulkan-model-b60.md`
-- [ ] Matmul a tile per il prefill (oggi un matvec per token: 98 tok/s). Variante `dp4a` (`VK_KHR_shader_integer_dot_product`) e variante matrici cooperative (XMX) scelte a runtime
-- [~] iGPU Intel: 2.4 tok/s in decode (misurato), **da confrontare con la sola CPU** prima di ottimizzare
-- [ ] Arc Pro B60: Vulkan contro il backend SYCL di llama.cpp sullo stesso modello e la stessa scheda, salvato in `docs/bench/`
+- [~] Matmul a tile per il prefill: fatto in f32 con dequantizzazione fusa (pp512 188 tok/s a batch 512); mancano le matrici cooperative (XMX), il batching degli esperti MoE e la variante `dp4a`. Variante `dp4a` (`VK_KHR_shader_integer_dot_product`) e variante matrici cooperative (XMX) scelte a runtime
+- [x] iGPU Intel: 2.5 tok/s in decode contro 0.6 del backend CPU di riferimento (misurato; il confronto con la CPU ottimizzata non è stato fatto)
+- [ ] Arc Pro B60: **non fatto, manca oneAPI/`glslc` sulla macchina** — Vulkan contro il backend SYCL di llama.cpp sullo stesso modello e la stessa scheda, salvato in `docs/bench/`
 - [ ] Planner per la B60 (24 GB): quanti esperti e che KV tenere in VRAM; la strategia di offload cambia, non solo i numeri
 
 **Uscita:** `rustico serve --backend vulkan` genera lo stesso output greedy del riferimento CPU su una GPU Intel; numeri di confronto con llama.cpp salvati.

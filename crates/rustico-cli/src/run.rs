@@ -68,6 +68,8 @@ pub struct Args {
 
 /// Prompt tokens per forward pass.
 const PROMPT_BATCH: usize = 32;
+/// Prompt chunk on Vulkan: the tiled GEMM needs wide batches to pay off.
+const PROMPT_BATCH_VULKAN: usize = 128;
 
 pub fn run(a: &Args) -> Result<()> {
     let threads = match a.threads {
@@ -153,14 +155,19 @@ where
         ..SamplerParams::default()
     };
     let n_slots = a.gpu.parallel.max(1);
+    let chunk = if a.vulkan.is_some() {
+        PROMPT_BATCH_VULKAN
+    } else {
+        PROMPT_BATCH
+    };
     let cfg = SchedulerConfig {
         n_slots,
         n_ctx: a.gpu.slot_ctx(),
-        prefill_chunk: PROMPT_BATCH,
+        prefill_chunk: chunk,
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(ModelRunner::new(model, PROMPT_BATCH)?, cfg)?;
+    let mut sched = Scheduler::new(ModelRunner::new(model, chunk)?, cfg)?;
     let stop_tokens: Vec<u32> = (0..model.dims.n_vocab as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();

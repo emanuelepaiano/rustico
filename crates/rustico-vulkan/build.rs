@@ -25,8 +25,18 @@ fn main() {
         }
         jobs.push((p, name, false));
     }
+    let mut gemms = Vec::new();
+    for (p, name, _) in &jobs {
+        if let Some(ty) = name.strip_prefix("dequant_") {
+            gemms.push((p.clone(), format!("gemm_{ty}"), false));
+        }
+    }
+    jobs.extend(gemms);
     for (p, name, ids) in jobs {
-        let src = fs::read_to_string(&p).unwrap();
+        let mut src = fs::read_to_string(&p).unwrap();
+        if name.starts_with("gemm_") {
+            src = gemm_source(&src);
+        }
         let mut o = shaderc::CompileOptions::new().unwrap();
         if ids {
             o.add_macro_definition("IDS", Some("1"));
@@ -66,3 +76,66 @@ fn main() {
     code.push_str("];\n");
     fs::write(out.join("shaders.rs"), code).unwrap();
 }
+
+/// Builds the tiled GEMM of a type from its dequantization shader: same header and `val`, other
+/// buffers (x at 1, y at 2, tables at 3), push constants (rows, cols, n) and main.
+fn gemm_source(deq: &str) -> String {
+    let body = &deq[..deq.find("void main()").expect("main")];
+    let body = body
+        .replace(
+            "layout(std430, binding = 1) writeonly buffer O { float outv[]; };",
+            "layout(std430, binding = 1) readonly buffer X { float xs[]; };",
+        )
+        .replace(
+            "layout(std430, binding = 2) readonly buffer T { uint tab[]; };",
+            "layout(std430, binding = 2) writeonly buffer Y { float ys[]; };\nlayout(std430, binding = 3) readonly buffer T { uint tab[]; };",
+        )
+        .replace(
+            "layout(push_constant) uniform P { uint n_pairs; uint first_pair; } p;",
+            "layout(push_constant) uniform P { uint rows; uint cols; uint n; } p;",
+        )
+        ;
+    body + GEMM_MAIN
+}
+
+const GEMM_MAIN: &str = r#"
+// y[t][r] = sum_c W[r][c] * x[t][c]; tile 64 rows x 64 tokens, K step 32, 4x4 per thread.
+shared float sw[64][33];
+shared float sx[64][33];
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r0 = gl_WorkGroupID.x * 64u, t0 = gl_WorkGroupID.y * 64u;
+    const uint tx = tid & 15u, ty = tid >> 4;
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; i++) for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        for (uint i = 0u; i < 8u; i++) {
+            const uint e = tid + i * 256u, r = e >> 5, k = e & 31u;
+            const uint row = r0 + r;
+            float v = 0.0;
+            if (row < p.rows) {
+                const uint idx = row * p.cols + k0 + k;
+                v = val((idx / BLOCK_VALS) * BLOCK_BYTES, idx % BLOCK_VALS);
+            }
+            sw[r][k] = v;
+            const uint t = t0 + r;
+            sx[r][k] = t < p.n ? xs[t * p.cols + k0 + k] : 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < 32u; k++) {
+            float a[4], b[4];
+            for (uint i = 0u; i < 4u; i++) { a[i] = sw[ty * 4u + i][k]; b[i] = sx[tx * 4u + i][k]; }
+            for (uint i = 0u; i < 4u; i++) for (uint j = 0u; j < 4u; j++) acc[i][j] += a[i] * b[j];
+        }
+        barrier();
+    }
+    for (uint j = 0u; j < 4u; j++) {
+        const uint t = t0 + tx * 4u + j;
+        if (t >= p.n) continue;
+        for (uint i = 0u; i < 4u; i++) {
+            const uint row = r0 + ty * 4u + i;
+            if (row < p.rows) ys[t * p.rows + row] = acc[i][j];
+        }
+    }
+}
+"#;

@@ -39,6 +39,9 @@ pub struct Args {
     /// Print one JSON object per depth instead of the markdown table.
     #[arg(long)]
     json: bool,
+    /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
+    #[arg(long, value_name = "INDEX")]
+    vulkan: Option<usize>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -59,15 +62,56 @@ impl Tokens {
     }
 }
 
-#[cfg(not(feature = "cuda"))]
-pub fn run(_a: &Args) -> Result<()> {
-    bail!("rustico bench needs the CUDA build")
+pub fn run(a: &Args) -> Result<()> {
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            check(a)?;
+            let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+            let model = rustico_model::qwen4exp::Model::load(
+                rustico_vulkan::VulkanBackend::new(idx)?,
+                &m,
+                &cfg,
+            )?;
+            return measure(
+                a,
+                &model,
+                |_| None,
+                Hooks {
+                    sync: |b| Ok(b.synchronize()?),
+                    profiler: |_, _| Ok(()),
+                },
+            );
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("rustico bench needs the CUDA or Vulkan build");
+    #[cfg(feature = "cuda")]
+    {
+        check(a)?;
+        let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        measure(
+            a,
+            &model,
+            |model| {
+                let pool = model.backend().pool_stats();
+                let (free, total) = model.backend().device().mem_info().ok()?;
+                Some((pool.peak_in_use, pool.reserved, (total - free) as u64))
+            },
+            Hooks {
+                sync: |b| Ok(b.synchronize()?),
+                profiler: |b, on| Ok(b.profiler(on)?),
+            },
+        )?;
+        crate::gpu::finish(&a.gpu, &model, &m)?;
+        Ok(())
+    }
 }
 
-#[cfg(feature = "cuda")]
-pub fn run(a: &Args) -> Result<()> {
-    use rustico_model::qwen4exp::Logits;
-
+fn check(a: &Args) -> Result<()> {
     let deepest = a.depth.iter().max().copied().unwrap_or(0) + a.tg + a.pp;
     if a.gpu.ctx < deepest {
         bail!(
@@ -78,8 +122,29 @@ pub fn run(a: &Args) -> Result<()> {
     if a.batch == 0 {
         bail!("--batch must be at least 1");
     }
-    let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
-    let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+    Ok(())
+}
+
+/// Memory figures of a backend, when it has them: (pool peak, pool reserved, device used) bytes.
+type MemInfo = Option<(usize, usize, u64)>;
+
+/// Backend-specific hooks of the bench: wait for the device, toggle the profiler.
+struct Hooks<B> {
+    sync: fn(&B) -> Result<()>,
+    profiler: fn(&B, bool) -> Result<()>,
+}
+
+fn measure<B: rustico_backend::Backend>(
+    a: &Args,
+    model: &rustico_model::qwen4exp::Model<'_, B>,
+    mem: impl Fn(&rustico_model::qwen4exp::Model<'_, B>) -> MemInfo,
+    hooks: Hooks<B>,
+) -> Result<()>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    use rustico_model::qwen4exp::Logits;
+
     let n_vocab = model.dims.n_vocab as u32;
     let mut ws = model.workspace(a.batch)?;
     let mut logits = vec![0.0f32; model.dims.n_vocab];
@@ -100,7 +165,7 @@ pub fn run(a: &Args) -> Result<()> {
                 model.forward(st, ws, &b, Logits::None, &mut [])?;
                 left -= b.len();
             }
-            model.backend().synchronize()?;
+            (hooks.sync)(model.backend())?;
             Ok(t.elapsed().as_secs_f64())
         };
         let fill = prefill(&mut st, &mut ws, d, &mut toks)?;
@@ -108,7 +173,7 @@ pub fn run(a: &Args) -> Result<()> {
         // `RUSTICO_PROFILE_TG=1`: capture only the generation (nsys --capture-range=cudaProfilerApi).
         let profile = std::env::var("RUSTICO_PROFILE_TG").is_ok_and(|v| v == "1");
         if profile {
-            model.backend().profiler(true)?;
+            (hooks.profiler)(model.backend(), true)?;
         }
         if a.tg > 0 {
             let t = Instant::now();
@@ -119,24 +184,23 @@ pub fn run(a: &Args) -> Result<()> {
             tg = a.tg as f64 / t.elapsed().as_secs_f64();
         }
         if profile {
-            model.backend().profiler(false)?;
+            (hooks.profiler)(model.backend(), false)?;
         }
         let pp = if a.pp > 0 {
             a.pp as f64 / prefill(&mut st, &mut ws, a.pp, &mut toks)?
         } else {
             f64::NAN
         };
-        let pool = model.backend().pool_stats();
-        let (free, total) = model.backend().device().mem_info()?;
-        let used = (total - free) as f64 / 1e9;
-        let peak = pool.peak_in_use as f64 / 1e9;
+        let (peak_b, reserved_b, used_b) = mem(model).unwrap_or_default();
+        let used = used_b as f64 / 1e9;
+        let peak = peak_b as f64 / 1e9;
         if a.json {
             println!(
                 "{}",
                 json!({
                     "depth": d, "pp": a.pp, "pp_tok_s": pp, "tg": a.tg, "tg_tok_s": tg,
-                    "depth_fill_s": fill, "pool_peak_bytes": pool.peak_in_use,
-                    "pool_reserved_bytes": pool.reserved, "device_used_bytes": total - free,
+                    "depth_fill_s": fill, "pool_peak_bytes": peak_b,
+                    "pool_reserved_bytes": reserved_b, "device_used_bytes": used_b,
                 })
             );
         } else {
@@ -147,7 +211,6 @@ pub fn run(a: &Args) -> Result<()> {
         }
         drop(st);
     }
-    crate::gpu::finish(&a.gpu, &model, &m)?;
     Ok(())
 }
 
