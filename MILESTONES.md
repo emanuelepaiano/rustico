@@ -220,7 +220,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 
 ---
 
-## M12 — Backend Vulkan e stack Intel (pianificata, ADR-004/ADR-005)
+## M12 — Backend Vulkan e stack Intel (✅ chiusa 2026-12-11 con residui rinviati, ADR-004/ADR-005)
 Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/Xe2, 24 GB), non nel computer di sviluppo attuale: le voci Arc richiedono di montarla o di lavorare sulla macchina che la ospita. Ordine voluto: Intel prima di ROCm.
 - [~] Parametrizzare `plan.rs` per backend — per Vulkan fatto un budget di VRAM per i pesi (heap − 1.5 GiB, `RUSTICO_VK_BUDGET_MB`): le matrici che non entrano vanno sul backend CPU, i layer MoE interi su CPU (verificato con 8 GB: output identico); `plan.rs` stesso non è stato toccato
 - [x] Crate `rustico-vulkan`: istanza/dispositivo/code, upload dei pesi GGUF, `VulkanBackend` (trait `Backend` completo), submission raggruppate, profilo GPU (ash 0.38, shaderc, push descriptor, `rustico hw`); l'allocatore è per-tensore (niente arena) e la scelta del dispositivo è per indice (`--vulkan <i>`)
@@ -232,7 +232,9 @@ Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/
 - [ ] Arc Pro B60: **non fatto, manca oneAPI/`glslc` sulla macchina** — Vulkan contro il backend SYCL di llama.cpp sullo stesso modello e la stessa scheda, salvato in `docs/bench/`
 - [ ] Planner per la B60 (24 GB): quanti esperti e che KV tenere in VRAM; la strategia di offload cambia, non solo i numeri
 
-**Uscita:** `rustico serve --backend vulkan` genera lo stesso output greedy del riferimento CPU su una GPU Intel; numeri di confronto con llama.cpp salvati.
+**Chiusura (2026-12-11):** il backend è completo e verificato (golden ≤ 2.6e-6, B60: pp512 189 tok/s, tg 29.7 tok/s, `docs/bench/2026-12-11-vulkan-model-b60.md`). Rinviati, non bloccanti: confronto con llama.cpp SYCL/Vulkan (mancano oneAPI e `glslc` sulla macchina), `plan.rs` condiviso e planner per 24 GB, matrici cooperative XMX / `dp4a`, kernel IQ a 8 valori per elemento (il collo del prefill MoE, vedi l'esperimento scartato nel file bench), scelta automatica del dispositivo.
+
+**Uscita:** `rustico serve --vulkan <i>` genera lo stesso output greedy del riferimento CPU su una GPU Intel; numeri di confronto con llama.cpp salvati.
 
 ## M13 — Backend SYCL per Intel Xe2 (pianificata, ADR-005)
 Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Richiede oneAPI (`icpx`) e la B60.

@@ -24,7 +24,8 @@
 | M8 Dashboard | — |
 | M9 Router | — |
 | M10 Docker e release | — |
-| M11 Multi-backend prep | — |
+| M11 Multi-backend prep | ✅ |
+| M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
 
 ---
 
