@@ -263,8 +263,9 @@ numeri oscillano molto: confronta sempre A/B alternati, non run lontani nel temp
 
 ### 4.5 Immagini (vision, sperimentale)
 
-Serve il file del proiettore multimodale, `mmproj-*.gguf` (0,9 GB, a parte dal modello). L'encoder visivo gira sulla **CPU**
-(circa 2 GB di RAM e ~12-14 s per una foto da ~200 token: la GPU è prevista) e il modello di linguaggio sulla GPU come sempre.
+Serve il file del proiettore multimodale, `mmproj-*.gguf` (0,9 GB, a parte dal modello). L'encoder visivo gira sulla **GPU** (pesi
+caricati a ogni immagine, fino a 1 GiB di VRAM, ~1 s per una foto da ~200 token); con `--cpu`, senza CUDA o se la VRAM non basta
+ripiega sulla CPU (~12 s e 2 GB di RAM per immagine).
 
 ```bash
 # Una sola immagine da riga di comando

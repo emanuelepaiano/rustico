@@ -279,7 +279,7 @@ Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embed
 → `post_ln` → merge 4 patch (4608) → `mm.0` GELU `mm.2` → N token da 2048, tra `<|vision_start|>` e `<|vision_end|>`.
 - [x] Caricamento config mmproj e preprocessing immagine (`rustico-vision`: decodifica PNG/JPEG, smart-resize, bicubico Pillow bit-identico, normalizzazione); il caricamento dei tensori arriva con l'encoder
 - [x] Encoder di riferimento CPU f32 (`VisionEncoder`), golden contro `llama-mtmd-debug` su grigio 128 e arcobaleno 160 (tolleranza 4e-3; 1.2 s per 100 patch su 16 core)
-- [ ] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento
+- [x] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento — fatto: `rustico-cuda/src/vision.rs` + `kernels/vision.cu`, differenza dalla CPU ≤ 1.3e-5, 0.9 s per 225 token (docs/bench/2026-12-11-vision-encoder-gpu.md)
 - [x] Lato LLM: `Media` nello stato (embedding al posto dei token, posizioni mRoPE t/h/w dalla griglia, il testo dopo l'immagine riparte da `p + max(gh, gw)`), `Backend::set_rope_positions` (CUDA; il riferimento CPU rifiuta); `rustico describe` per provarlo end to end. Non fatti: checkpoint su disco e prefix cache con immagini, MTP dopo un'immagine, immagini multiple per prompt nel CLI
 - [x] Server: `--mmproj`, parti `image_url` (solo URL `data:`) nelle chat, espansione di `<|image_pad|>`, `Request.media`; le richieste con immagini non usano né alimentano le cache (nessun riuso tra turni: da fare con l'hash dell'immagine nelle chiavi)
 - [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti (caricarlo a richiesta o girare sulla CPU)

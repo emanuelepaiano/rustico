@@ -7,7 +7,7 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 ## [Non rilasciato]
 
 ### Aggiunto
-- Vision (sperimentale): crate `rustico-vision` (config mmproj, preprocessing Pillow-exact, encoder CPU f32 verificato contro llama.cpp), `rustico describe`, `rustico serve --mmproj` con parti `image_url` (URL `data:`) nelle chat.
+- Vision (sperimentale; encoder su GPU con ripiego CPU, `--cpu` per forzarlo): crate `rustico-vision` (config mmproj, preprocessing Pillow-exact, encoder CPU f32 verificato contro llama.cpp), `rustico describe`, `rustico serve --mmproj` con parti `image_url` (URL `data:`) nelle chat.
 - `rustico serve --profile chat|coding|agent|batch` e `rustico profiles`.
 - Suggerimenti online (`/api/advice`, scheda nella dashboard) dalle richieste reali.
 - `rustico tune`: candidati dal planner, misura su un carico sintetico del profilo, verdetto con margine di rumore.

@@ -38,6 +38,12 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M15 voce 3: encoder visivo su GPU
+- `rustico-cuda`: `VitGpu` (stream, cuBLAS e pool propri, tetto 1 GiB) + `kernels/vision.cu` (convert BF16/F16/F32, bias, GELU, LayerNorm, RoPE visivo, attenzione piena con punteggi in shared memory, ≤ 10 000 patch). SGEMM f32 pieno; i pesi vanno su un tensore alla volta e si rilasciano a fine blocco.
+- `rustico-vision`: `InputPrep`/`TowerInput` (patch, posizioni, tabella RoPE in ordine di token) con helper condivisi con l'encoder CPU; `rustico-cli/src/vision.rs`: `ImageTower` (GPU con ripiego CPU per immagine) usato da `describe` e `serve --mmproj`; con `--cpu` solo CPU.
+- Golden GPU vs CPU: diff max 1.3e-5 su 3 immagini sintetiche. Server vero: richiesta con immagine 20.0 s → 8.4 s (6.9 s la seconda); il collo di bottiglia ora è il prefill. Bench in `docs/bench/2026-12-11-vision-encoder-gpu.md`.
+- Aperto: foto grandi e VRAM di picco non misurate, caricamento pesi a ogni immagine (si può tenere BF16 residente se c'è VRAM), attenzione non tiled oltre 10 000 patch, cache del prefisso con hash immagine, logit contro `llama-mtmd-cli`.
+
 ### 2026-12-11 — M15 voce 5: immagini nel server
 - `rustico-server/src/vision.rs`: trait `ImageEncoder`, base64 proprio, `extract_images` (solo URL `data:`, niente fetch), `expand_pads`; `chat_completions` codifica
   (spawn_blocking), espande i `<|image_pad|>` e passa `Request.media`. `rustico serve --mmproj` (anche `RUSTICO_MMPROJ`) con `CpuImageEncoder` (un'immagine alla volta).

@@ -147,20 +147,10 @@ impl VisionEncoder {
         let (nx, ny) = (img.w / p, img.h / p);
         let n = nx * ny;
 
-        // Token order: merge block (ty, tx), then dy, then dx.
-        let mut coords = Vec::with_capacity(n); // (y, x) of each token
-        for ty in 0..ny / m {
-            for tx in 0..nx / m {
-                for dy in 0..m {
-                    for dx in 0..m {
-                        coords.push((ty * m + dy, tx * m + dx));
-                    }
-                }
-            }
-        }
+        let coords = token_coords(nx, ny, m);
 
         // Patch embedding (conv 16×16 stride 16) + bias + interpolated position embedding.
-        let pos = self.interpolated_positions(nx, ny);
+        let pos = interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny);
         let mut x = vec![0f32; n * e];
         let plane = img.w * img.h;
         par_chunks(&mut x, e, |t, row| {
@@ -178,21 +168,9 @@ impl VisionEncoder {
             }
         });
 
-        // Rotary tables of every token: cos/sin of the y angles then the x angles.
         let hd = c.head_dim();
         let half = hd / 2; // rotated pairs per head: (i, i + half)
-        let sect = half / 2; // pairs driven by y, then by x
-        let theta_scale = 10000f32.powf(-2.0 / half as f32);
-        let rope: Vec<(f32, f32)> = coords
-            .iter()
-            .flat_map(|&(y, xx)| {
-                (0..half).map(move |i| {
-                    let (pos, k) = if i < sect { (y, i) } else { (xx, i - sect) };
-                    let th = pos as f32 * theta_scale.powi(k as i32);
-                    (th.cos(), th.sin())
-                })
-            })
-            .collect();
+        let rope = rope_table(&coords, hd);
 
         trace("inp_pos_emb", &x);
         let mut cur = vec![0f32; n * e];
@@ -206,7 +184,7 @@ impl VisionEncoder {
                     for h in 0..c.n_head {
                         let v = &mut qkv[t * 3 * e + part * e + h * hd..][..hd];
                         for i in 0..half {
-                            let (cs, sn) = rope[t * half + i];
+                            let (cs, sn) = (rope[(t * half + i) * 2], rope[(t * half + i) * 2 + 1]);
                             let (a, bb) = (v[i], v[i + half]);
                             v[i] = a * cs - bb * sn;
                             v[i + half] = a * sn + bb * cs;
@@ -244,44 +222,139 @@ impl VisionEncoder {
         trace("out", &out);
         Ok(out)
     }
+}
 
-    /// The learned `n_pos_side²` grid resampled to `nx × ny` (bilinear, align-corners), row
-    /// `y · nx + x`.
-    fn interpolated_positions(&self, nx: usize, ny: usize) -> Vec<f32> {
-        let (s, e) = (self.cfg.n_pos_side, self.cfg.n_embd);
-        if nx == s && ny == s {
-            return self.pos.clone();
-        }
-        let scale = |n_out: usize| {
-            if n_out > 1 {
-                (s - 1) as f32 / (n_out - 1) as f32
-            } else {
-                0.0
-            }
-        };
-        let (sx, sy) = (scale(nx), scale(ny));
-        let mut out = vec![0f32; nx * ny * e];
-        for y in 0..ny {
-            let fy = y as f32 * sy;
-            let y0 = (fy.floor() as usize).min(s - 1);
-            let y1 = (y0 + 1).min(s - 1);
-            let dy = (fy - y0 as f32).clamp(0.0, 1.0);
-            for x in 0..nx {
-                let fx = x as f32 * sx;
-                let x0 = (fx.floor() as usize).min(s - 1);
-                let x1 = (x0 + 1).min(s - 1);
-                let dx = (fx - x0 as f32).clamp(0.0, 1.0);
-                let g = |yy: usize, xx: usize| &self.pos[(yy * s + xx) * e..][..e];
-                let (a, b, c, d) = (g(y0, x0), g(y0, x1), g(y1, x0), g(y1, x1));
-                for (i, o) in out[(y * nx + x) * e..][..e].iter_mut().enumerate() {
-                    *o = a[i] * (1.0 - dx) * (1.0 - dy)
-                        + b[i] * dx * (1.0 - dy)
-                        + c[i] * (1.0 - dx) * dy
-                        + d[i] * dx * dy;
+/// Token order of the LLM: merge block `(ty, tx)`, then `dy`, then `dx`; `(y, x)` of each patch.
+pub fn token_coords(nx: usize, ny: usize, m: usize) -> Vec<(usize, usize)> {
+    let mut coords = Vec::with_capacity(nx * ny);
+    for ty in 0..ny / m {
+        for tx in 0..nx / m {
+            for dy in 0..m {
+                for dx in 0..m {
+                    coords.push((ty * m + dy, tx * m + dx));
                 }
             }
         }
-        out
+    }
+    coords
+}
+
+/// `(cos, sin)` of every rotated pair of every token (`hd / 2` pairs: the first half driven by
+/// `y`, the second by `x`), flattened.
+pub fn rope_table(coords: &[(usize, usize)], hd: usize) -> Vec<f32> {
+    let half = hd / 2;
+    let sect = half / 2;
+    let theta_scale = 10000f32.powf(-2.0 / half as f32);
+    coords
+        .iter()
+        .flat_map(|&(y, xx)| {
+            (0..half).flat_map(move |i| {
+                let (pos, k) = if i < sect { (y, i) } else { (xx, i - sect) };
+                let th = pos as f32 * theta_scale.powi(k as i32);
+                [th.cos(), th.sin()]
+            })
+        })
+        .collect()
+}
+
+/// The learned `s × s` grid (`e` values each) resampled to `nx × ny` (bilinear, align-corners),
+/// row `y · nx + x`.
+pub fn interpolated_positions(pos: &[f32], s: usize, e: usize, nx: usize, ny: usize) -> Vec<f32> {
+    if nx == s && ny == s {
+        return pos.to_vec();
+    }
+    let scale = |n_out: usize| {
+        if n_out > 1 {
+            (s - 1) as f32 / (n_out - 1) as f32
+        } else {
+            0.0
+        }
+    };
+    let (sx, sy) = (scale(nx), scale(ny));
+    let mut out = vec![0f32; nx * ny * e];
+    for y in 0..ny {
+        let fy = y as f32 * sy;
+        let y0 = (fy.floor() as usize).min(s - 1);
+        let y1 = (y0 + 1).min(s - 1);
+        let dy = (fy - y0 as f32).clamp(0.0, 1.0);
+        for x in 0..nx {
+            let fx = x as f32 * sx;
+            let x0 = (fx.floor() as usize).min(s - 1);
+            let x1 = (x0 + 1).min(s - 1);
+            let dx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let g = |yy: usize, xx: usize| &pos[(yy * s + xx) * e..][..e];
+            let (a, b, c, d) = (g(y0, x0), g(y0, x1), g(y1, x0), g(y1, x1));
+            for (i, o) in out[(y * nx + x) * e..][..e].iter_mut().enumerate() {
+                *o = a[i] * (1.0 - dx) * (1.0 - dy)
+                    + b[i] * dx * (1.0 - dy)
+                    + c[i] * (1.0 - dx) * dy
+                    + d[i] * dx * dy;
+            }
+        }
+    }
+    out
+}
+
+/// What the GPU tower takes (see `rustico_cuda::VitInput`): patches, position embeddings and
+/// rotary tables in token order.
+pub struct TowerInput {
+    pub n: usize,
+    pub patches: Vec<f32>,
+    pub pos: Vec<f32>,
+    pub rope: Vec<f32>,
+}
+
+/// The host part of the GPU encoder: only the learned position grid is loaded here (10 MB); the
+/// matrices are streamed to the device from the file.
+pub struct InputPrep {
+    cfg: VisionConfig,
+    pos: Vec<f32>,
+}
+
+impl InputPrep {
+    pub fn load(f: &GgufFile, cfg: &VisionConfig) -> Result<Self, EncoderError> {
+        let want = cfg.n_embd * cfg.n_pos_side * cfg.n_pos_side;
+        Ok(Self {
+            cfg: cfg.clone(),
+            pos: load(f, "v.position_embd.weight", want)?,
+        })
+    }
+
+    pub fn prepare(&self, img: &PreprocessedImage) -> Result<TowerInput, EncoderError> {
+        let c = &self.cfg;
+        let (p, e, m) = (c.patch_size, c.n_embd, c.merge);
+        if img.w % c.align() != 0 || img.h % c.align() != 0 || img.w == 0 || img.h == 0 {
+            return Err(EncoderError::Size {
+                w: img.w,
+                h: img.h,
+                align: c.align(),
+            });
+        }
+        let (nx, ny) = (img.w / p, img.h / p);
+        let coords = token_coords(nx, ny, m);
+        let plane = img.w * img.h;
+        let mut patches = vec![0f32; coords.len() * 3 * p * p];
+        for (t, &(py, px)) in coords.iter().enumerate() {
+            let patch = &mut patches[t * 3 * p * p..][..3 * p * p];
+            for ch in 0..3 {
+                for ky in 0..p {
+                    let src = &img.data[ch * plane + (py * p + ky) * img.w + px * p..][..p];
+                    patch[(ch * p + ky) * p..][..p].copy_from_slice(src);
+                }
+            }
+        }
+        // Position rows in token order.
+        let grid = interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny);
+        let mut pos = vec![0f32; coords.len() * e];
+        for (t, &(py, px)) in coords.iter().enumerate() {
+            pos[t * e..][..e].copy_from_slice(&grid[(py * nx + px) * e..][..e]);
+        }
+        Ok(TowerInput {
+            n: coords.len(),
+            patches,
+            pos,
+            rope: rope_table(&coords, c.head_dim()),
+        })
     }
 }
 

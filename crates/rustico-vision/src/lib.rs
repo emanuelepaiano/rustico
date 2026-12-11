@@ -11,7 +11,10 @@ mod preprocess;
 mod synthetic;
 
 pub use config::{ConfigError, VisionConfig};
-pub use encoder::{EncoderError, VisionEncoder};
+pub use encoder::{
+    EncoderError, InputPrep, TowerInput, VisionEncoder, interpolated_positions, rope_table,
+    token_coords,
+};
 pub use preprocess::{
     PreprocessError, PreprocessedImage, Preprocessor, Rgb8, decode, resize_bicubic,
 };

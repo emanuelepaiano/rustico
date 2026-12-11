@@ -34,7 +34,7 @@ pub struct Args {
     )]
     splits: Vec<PathBuf>,
     /// Multimodal projector (`mmproj-*.gguf`): accept `image_url` parts in chat requests (also
-    /// `RUSTICO_MMPROJ`). The vision tower runs on the CPU and takes ~2 GB of RAM.
+    /// `RUSTICO_MMPROJ`). The vision tower runs on the GPU (streaming its weights; falls back to the CPU, ~12 s per image and 2 GB of RAM, with `--cpu` or when VRAM is short).
     #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
     mmproj: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1")]
@@ -311,10 +311,11 @@ where
     let state = match &a.mmproj {
         Some(p) => {
             let t = std::time::Instant::now();
-            let enc = crate::vision::CpuImageEncoder::load(p)?;
+            let enc = crate::vision::ImageTower::load(p, !a.cpu)?;
             eprintln!(
-                "vision: {} loaded in {:.1} s",
+                "vision: {} on the {}, loaded in {:.1} s",
                 p.display(),
+                if enc.on_gpu() { "GPU" } else { "CPU" },
                 t.elapsed().as_secs_f64()
             );
             state.with_vision(std::sync::Arc::new(enc))

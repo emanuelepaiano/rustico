@@ -10,7 +10,6 @@ use anyhow::{Context, Result, bail};
 use rustico_engine::{ModelRunner, scheduler::Forward};
 use rustico_model::qwen4exp::Media;
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
-use rustico_vision::{Preprocessor, VisionConfig, VisionEncoder};
 
 use crate::gpu::GpuArgs;
 
@@ -50,22 +49,15 @@ pub fn run(_: &Args) -> Result<()> {
 pub fn run(a: &Args) -> Result<()> {
     let t0 = Instant::now();
     // 1. The image through the tower.
-    let vf = rustico_gguf::GgufFile::open(&a.mmproj).context("open mmproj")?;
-    let vcfg = VisionConfig::from_header(&vf.header)?;
-    let img = rustico_vision::decode(&std::fs::read(&a.image).context("read image")?)?;
-    let pre = Preprocessor::new(&vcfg).run(&img)?;
-    let (gw, gh) = (pre.w / vcfg.align(), pre.h / vcfg.align());
+    let tower = crate::vision::ImageTower::load(&a.mmproj, true)?;
+    let enc = tower.encode(&std::fs::read(&a.image).context("read image")?)?;
+    let (gh, gw, embeds) = (enc.gh, enc.gw, enc.embeds);
     eprintln!(
-        "image {}×{} → {}×{} pixels, {} tokens",
-        img.w,
-        img.h,
-        pre.w,
-        pre.h,
-        gw * gh
+        "image → {gw}×{gh} = {} tokens, on the {}",
+        gw * gh,
+        if tower.on_gpu() { "GPU" } else { "CPU" }
     );
-    let enc = VisionEncoder::load(&vf, &vcfg)?;
-    let embeds = enc.encode(&pre)?;
-    drop(enc);
+    drop(tower);
     eprintln!("encoded in {:.1} s", t0.elapsed().as_secs_f32());
 
     // 2. The model and the prompt.
