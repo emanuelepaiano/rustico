@@ -248,6 +248,17 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 
 ---
 
+## M14 — Tuning automatico per profilo (pianificata)
+- [x] Profili statici `serve --profile chat|coding|agent|batch` e `rustico profiles` (i flag dell'utente vincono; cache RAM limitata dalla memoria disponibile)
+- [ ] `rustico tune`: sonda hardware + ricerca analitica col planner (ctx, KV, budget) senza caricare il modello
+- [ ] Misura di 2–4 candidati con A/B alternati, rilevamento del throttling, replay di una traccia di richieste (TTFT, hit prefix cache, tok/s)
+- [ ] Obiettivo per profilo (chat: TTFT; coding: tok/s a profondità + hit; agent: hit + throughput parallelo) e report in `docs/bench/`
+- [ ] Suggerimenti online dalla dashboard (es. hit rate basso → alza la prefix cache)
+
+**Uscita:** `rustico tune --profile coding` produce la riga di comando migliore misurata e un report; nessun flag dell'utente viene sovrascritto.
+
+---
+
 ## Backlog (non pianificato)
 - [ ] Grammar / JSON schema constrained decoding
 - [ ] Embeddings / reranking endpoint

@@ -18,6 +18,7 @@ use rustico_server::{AppState, ServerConfig};
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::gpu::GpuArgs;
+use crate::profile::{self, Profile};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -111,6 +112,11 @@ pub struct Args {
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
+    /// Usage profile: starting values for `--ctx`, `--parallel`, `--prefix-cache-ram`,
+    /// `--kv-disk-cache`, `--max-queue` and `--expert-stats` (see `rustico profiles`). Flags you
+    /// pass yourself always win; the caches live in `$RUSTICO_CACHE` (default `~/.cache/rustico`).
+    #[arg(long, value_enum)]
+    profile: Option<Profile>,
     /// Threads for the reference CPU backend (default: all).
     #[arg(short, long)]
     threads: Option<usize>,
@@ -121,7 +127,40 @@ pub struct Args {
     gpu: GpuArgs,
 }
 
-pub fn run(a: &Args) -> Result<()> {
+/// Sets the flags of `a.profile` that the user did not type; prints what it did.
+fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<()> {
+    let Some(p) = a.profile else { return Ok(()) };
+    let typed = |f: &str| {
+        m.value_source(&f.replace('-', "_"))
+            .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
+    };
+    let dir = profile::cache_dir();
+    let changes = profile::plan(p, &typed, profile::mem_available(), &dir);
+    eprintln!("profile {}: {}", p.name(), p.about());
+    for c in &changes {
+        match c.flag {
+            "ctx" => a.gpu.ctx = c.value.parse()?,
+            "parallel" => a.gpu.parallel = c.value.parse()?,
+            "prefix-cache-ram" => a.prefix_cache_ram = c.value.clone(),
+            "max-queue" => a.max_queue = c.value.parse()?,
+            "kv-disk-cache" => a.kv_disk_cache = Some(PathBuf::from(&c.value)),
+            "expert-stats" => a.gpu.expert_stats = Some(PathBuf::from(&c.value)),
+            other => bail!("profile sets an unknown flag {other}"),
+        }
+        eprintln!("  --{} {}", c.flag, c.value);
+    }
+    if changes
+        .iter()
+        .any(|c| c.flag == "kv-disk-cache" || c.flag == "expert-stats")
+    {
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
+    apply_profile(&mut args, matches)?;
+    let a = &args;
     let threads = match a.threads {
         Some(n) => n,
         None => std::thread::available_parallelism()?.get(),

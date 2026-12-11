@@ -58,6 +58,7 @@ L'immagine ha utente non root, volumi `/models` (sola lettura) e `/cache` (KV su
 | `--prefix-cache-ram`, `--kv-disk-cache` | prefix cache L1 (RAM) e L2 (disco) |
 | `--spec ngram\|mtp` | decoding speculativo (solo greedy; si spegne se non conviene) |
 | `--router router.toml` | instrada altri modelli verso altri motori ([esempio](docs/router.example.toml)) |
+| `--profile chat\|coding\|agent\|batch` | valori di partenza per l'uso previsto (`rustico profiles`) |
 | `--alias` | nome del modello nell'API |
 
 Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, `tokenize`,

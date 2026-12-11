@@ -4,6 +4,11 @@ Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/), versioni [SemV
 La versione è quella di `[workspace.package]` in `Cargo.toml` (mostrata da `rustico --version`).
 Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versioni minori.
 
+## [Non rilasciato]
+
+### Aggiunto
+- `rustico serve --profile chat|coding|agent|batch` e `rustico profiles`.
+
 ## [0.1.0] — 2026-12-11
 
 Prima versione completa del motore.

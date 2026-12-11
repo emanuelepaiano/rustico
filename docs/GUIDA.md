@@ -153,6 +153,49 @@ Riferimento sulla macchina di sviluppo: decode ~34–38 tok/s a contesti da 4k a
 ~150–180 tok/s ([bench/2026-12-10-long-context.md](bench/2026-12-10-long-context.md)). Con CPU calda i
 numeri oscillano molto: confronta sempre A/B alternati, non run lontani nel tempo.
 
+## 4b. Profili d'uso (`--profile`)
+
+Un profilo imposta i flag che dipendono da **come** usi il server. I flag che scrivi tu vincono sempre.
+
+```bash
+./target/release/rustico profiles          # tabella dei profili
+./target/release/rustico serve --model $M --profile coding
+./target/release/rustico serve --model $M --profile coding --ctx 20000   # il tuo --ctx vince
+```
+
+| Profilo | `--ctx` | `--parallel` | prefix cache RAM | tier disco | Per |
+|---------|--------:|-------------:|-----------------:|:----------:|-----|
+| `chat` | 16384 | 1 | 1G | no | prompt corti, storico che cresce |
+| `coding` | 32768 | 1 | 4G | sì | file del repository, prefissi ripetuti |
+| `agent` | 32768 | 2 | 4G | sì | system prompt e tool fissi, molte chiamate, alcune parallele |
+| `batch` | 16384 | 4 | 1G | no | molte richieste indipendenti |
+
+Ogni profilo imposta anche `--max-queue` e `--expert-stats` (in `$RUSTICO_CACHE`, default `~/.cache/rustico`,
+dove va anche il tier su disco). La cache RAM è limitata a 1/8 della memoria disponibile; sotto 256 MiB si
+spegne, e con lei il tier su disco. All'avvio il server stampa cosa ha impostato. Sono **punti di partenza
+ragionati**, non il risultato di un tuning: un tuning automatico è pianificato (M14).
+
+### Scaricare un modello e avviarlo con il profilo coding
+
+rustico supporta l'architettura GGUF **`qwen4exp`** (Qwen4-35B-A3B): un altro modello non si carica. Il
+quant di riferimento è `GSQ-RCO-IQ3_XXS`; in alternativa i quant `unsloth/Qwen4-35B-A3B-GGUF` (per esempio
+`UD-Q4_K_M`, ~35 GB, qualità migliore e meno veloce). I nomi esatti dei file controllali sulla pagina del modello.
+
+```bash
+pip install -U "huggingface_hub[cli]"
+huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_M*" --local-dir $RUSTICO_MODELS
+```
+
+```bash
+M=$RUSTICO_MODELS/<primo-file>-00001-of-0000N.gguf        # se è splittato, il primo; gli altri si trovano da soli
+./target/release/rustico inspect --model $M --config      # conferma l'architettura e le forme
+./target/release/rustico serve --model $M --profile coding --vram-budget 5.8G
+```
+
+Per un client di coding (editor, agente) punta a `http://127.0.0.1:8080/v1`. Il primo avvio crea
+`~/.cache/rustico/`; dal secondo la cache degli esperti parte già calda e i prefissi dei file riletti
+si riprendono dalla prefix cache invece di essere rielaborati.
+
 ## 5. Router verso altri motori
 
 Per mandare altri modelli a llama.cpp, vLLM, Ollama o a un'API OpenAI-compatibile in HTTP:

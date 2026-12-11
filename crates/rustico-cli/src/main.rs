@@ -5,13 +5,14 @@ mod inspect;
 mod load;
 mod ngram_build;
 mod perplexity;
+mod profile;
 mod run;
 mod serve;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
@@ -76,6 +77,8 @@ enum Cmd {
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
     /// and /health, /props, /tokenize, /detokenize.
     Serve(Box<serve::Args>),
+    /// List the usage profiles of `serve --profile` and the values they set.
+    Profiles,
     /// Router alone: forwards OpenAI-style requests to the upstream engines of a router.toml
     /// (no model is loaded).
     Router {
@@ -147,7 +150,13 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    match cli.cmd {
+        Cmd::Profiles => {
+            print!("{}", profile::table());
+            Ok(())
+        }
         Cmd::Hw {
             scan_gib: Some(n),
             threads,
@@ -179,7 +188,10 @@ fn main() -> Result<()> {
             reasoning_effort,
         ),
         Cmd::Run(a) => run::run(&a),
-        Cmd::Serve(a) => serve::run(&a),
+        Cmd::Serve(a) => serve::run(
+            *a,
+            matches.subcommand_matches("serve").expect("serve matches"),
+        ),
         Cmd::Router {
             config,
             host,

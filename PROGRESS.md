@@ -38,6 +38,15 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M14 (1/5): profili d'uso
+- Fatto: `rustico-cli/src/profile.rs` (chat/coding/agent/batch, piano dei flag, tetto di RAM, cartella cache),
+  `serve --profile` (i flag digitati dall'utente vincono, via `ArgMatches::value_source`), `rustico profiles`;
+  5 test unitari; sezione 4b in `docs/GUIDA.md`; M14 in MILESTONES.
+- Provato sul modello reale: `serve --profile coding --ctx 20000` → ctx 20000 (utente), prefix cache 3956M
+  (tetto 1/8 della RAM libera), tier disco ed `experts.bin` creati in `$RUSTICO_CACHE`.
+- Non misurato: i valori dei profili sono punti di partenza, nessun confronto tra profili su un carico reale.
+- Prossimo passo: `rustico tune` (ricerca analitica col planner).
+
 ### 2026-12-11 — Piano stack Intel: B60 e SYCL
 - L'utente ha una Intel Arc Pro B60 (non montata in questo computer: `lspci` mostra solo UHD + RTX 3060)
   e vuole usare anche SYCL, con Intel prima di ROCm. ADR-005 rivisto (Vulkan poi SYCL, FFI via
