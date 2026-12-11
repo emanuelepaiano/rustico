@@ -38,6 +38,16 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M15 voce 5: immagini nel server
+- `rustico-server/src/vision.rs`: trait `ImageEncoder`, base64 proprio, `extract_images` (solo URL `data:`, niente fetch), `expand_pads`; `chat_completions` codifica
+  (spawn_blocking), espande i `<|image_pad|>` e passa `Request.media`. `rustico serve --mmproj` (anche `RUSTICO_MMPROJ`) con `CpuImageEncoder` (un'immagine alla volta).
+- Scheduler: `Forward::media_supported/attach_media`; con immagini: stato nuovo, niente riuso di slot, niente cache del prefisso/disco, n-gram escluso, slot azzerato a fine richiesta.
+- Provato su server reale (UD-Q4_K_M, ctx 16384) con curl: immagine → «a yellow square and a red circle on a blue background, with the white text "RUSTICO"»;
+  230 token di prompt (4.1 s di prefill dopo ~12 s di encoder), decode 22.7 tok/s; URL http rifiutato con 400; una chat di solo testo subito dopo funziona, e una seconda richiesta con la stessa immagine pure.
+- Test: 2 nello scheduler (validazione, stato nuovo e slot vuoto dopo), 3 nel server su base64/estrazione/espansione, 1 sul rifiuto senza `--mmproj`.
+- Aperto: encoder su GPU (12 s per foto sono il collo di bottiglia), cache del prefisso con l'hash dell'immagine, più immagini per prompt non provate sul modello vero,
+  `docker/compose.yaml` senza `MMPROJ`, confronto dei logit con `llama-mtmd-cli`.
+
 ### 2026-12-11 — M15 voce 4: l'immagine arriva al modello
 - `rustico-model`: `Media{start, gh, gw, embeds}` in `State` (`push_media`), `rope_positions` (t,h,w per i token immagine; il testo dopo riparte da `p + max(gh,gw)`),
   iniezione degli embedding dopo `embed` in `forward` e `forward_multi`. 4 test sulle posizioni, anche a pezzi (chunk di prefill uguale al tutto).

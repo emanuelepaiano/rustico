@@ -281,7 +281,7 @@ Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embed
 - [x] Encoder di riferimento CPU f32 (`VisionEncoder`), golden contro `llama-mtmd-debug` su grigio 128 e arcobaleno 160 (tolleranza 4e-3; 1.2 s per 100 patch su 16 core)
 - [ ] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento
 - [x] Lato LLM: `Media` nello stato (embedding al posto dei token, posizioni mRoPE t/h/w dalla griglia, il testo dopo l'immagine riparte da `p + max(gh, gw)`), `Backend::set_rope_positions` (CUDA; il riferimento CPU rifiuta); `rustico describe` per provarlo end to end. Non fatti: checkpoint su disco e prefix cache con immagini, MTP dopo un'immagine, immagini multiple per prompt nel CLI
-- [ ] Server: `content` con parti `image_url` (data URL e file) nelle API chat, token `<|vision_start|>`/`<|vision_end|>`, prefix cache che tiene conto dell'immagine
+- [x] Server: `--mmproj`, parti `image_url` (solo URL `data:`) nelle chat, espansione di `<|image_pad|>`, `Request.media`; le richieste con immagini non usano né alimentano le cache (nessun riuso tra turni: da fare con l'hash dell'immagine nelle chiavi)
 - [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti (caricarlo a richiesta o girare sulla CPU)
 
 **Uscita:** una foto nella richiesta chat produce una descrizione corretta e il numero di token d'immagine coincide con llama.cpp.
