@@ -15,7 +15,7 @@ use rustico_backend::blocks::{
 };
 use rustico_backend::{AttentionMark, Backend, DeviceReport, EngramMark, QTensor};
 use rustico_cpu::CpuBackend;
-use rustico_cpu::reference::engram::{EngramState, EngramWeights};
+use rustico_cpu::reference::engram::{self, EngramWeights};
 use rustico_cpu::reference::moe::MoeWeights;
 use rustico_cpu::reference::{Matrix, WeightError};
 use rustico_gguf::GgmlType;
@@ -88,6 +88,24 @@ pub struct VkAttnState {
     kpool: usize,
     /// RoPE positions for the next call (see `set_rope_positions`).
     pos: Option<Vec<i32>>,
+}
+
+/// Engram weights: the table stays on the host (one row gathered per head and token).
+pub struct VkEngram<'m> {
+    host: EngramWeights<'m>,
+    key: VkMatrix<'m>,
+    value: VkMatrix<'m>,
+    norm_key: Buffer,
+    norm_query: Buffer,
+    norm_conv: Buffer,
+    conv1d: Buffer,
+}
+
+/// Engram state of a sequence: the previous tokens (host) and the conv history (device).
+pub struct VkEngramState {
+    prev: Vec<Option<u32>>,
+    conv: Buffer,
+    conv_len: usize,
 }
 
 /// One hyper-connection mixer on the device.
@@ -527,10 +545,10 @@ impl Backend for VulkanBackend {
     type DeltaNet<'m> = VkDeltaNet<'m>;
     type Attention<'m> = VkAttention<'m>;
     type Moe<'m> = VkMoe<'m>;
-    type Engram<'m> = EngramWeights<'m>;
+    type Engram<'m> = VkEngram<'m>;
     type DeltaNetState = VkDeltaState;
     type AttentionState = VkAttnState;
-    type EngramState = EngramState;
+    type EngramState = VkEngramState;
 
     fn name(&self) -> &str {
         "vulkan"
@@ -691,12 +709,17 @@ impl Backend for VulkanBackend {
         Ok(VkMoe { gpu, host })
     }
 
-    fn prepare_engram<'m>(
-        &self,
-        p: &EngramParams,
-        v: &EngramViews<'m>,
-    ) -> Result<EngramWeights<'m>> {
-        Ok(self.cpu.prepare_engram(p, v)?)
+    fn prepare_engram<'m>(&self, p: &EngramParams, v: &EngramViews<'m>) -> Result<VkEngram<'m>> {
+        let host = self.cpu.prepare_engram(p, v)?;
+        Ok(VkEngram {
+            key: self.prepare_matrix(&v.key)?,
+            value: self.prepare_matrix(&v.value)?,
+            norm_key: self.vec_buf(&host.norm_key)?,
+            norm_query: self.vec_buf(&host.norm_query)?,
+            norm_conv: self.vec_buf(&host.norm_conv)?,
+            conv1d: self.vec_buf(&host.conv1d)?,
+            host,
+        })
     }
 
     fn new_delta_net_state(&self, d: &DeltaNetDims) -> Result<VkDeltaState> {
@@ -728,8 +751,13 @@ impl Backend for VulkanBackend {
         Ok(st)
     }
 
-    fn new_engram_state(&self, p: &EngramParams) -> Result<EngramState> {
-        Ok(self.cpu.new_engram_state(p)?)
+    fn new_engram_state(&self, p: &EngramParams) -> Result<VkEngramState> {
+        let conv_len = p.width() * p.history();
+        Ok(VkEngramState {
+            prev: vec![None; p.ngram_size - 1],
+            conv: self.vec_buf(&vec![0.0; conv_len])?,
+            conv_len,
+        })
     }
 
     fn set_rope_positions(&self, st: &mut VkAttnState, pos: Option<Vec<i32>>) -> Result<()> {
@@ -1178,16 +1206,73 @@ impl Backend for VulkanBackend {
     fn engram(
         &self,
         p: &EngramParams,
-        w: &EngramWeights<'_>,
+        w: &VkEngram<'_>,
         tokens: &[u32],
-        state: &mut EngramState,
+        st: &mut VkEngramState,
         res: &mut VkBuf,
     ) -> Result<()> {
         let n = tokens.len();
-        let hres = self.host(res, n * p.width())?;
-        let mut hres = hres;
-        self.cpu.engram(p, w, tokens, state, &mut hres)?;
-        self.put(&hres, res)
+        let (ne, width, hist) = (p.n_embd, p.width(), p.history());
+        if hist > 32 || p.conv_kernel > 8 {
+            return Err(VkBackendError::Other("Engram conv dims unsupported".into()));
+        }
+        // hashing and the table rows on the host
+        let emb_w = p.n_heads() * p.head_dim;
+        let mut emb = vec![0.0; n * emb_w];
+        for (&tok, out) in tokens.iter().zip(emb.chunks_mut(emb_w)) {
+            let rows = rustico_backend::host::hash_rows(p, tok, &st.prev);
+            st.prev.rotate_right(1);
+            if let Some(first) = st.prev.first_mut() {
+                *first = Some(tok);
+            }
+            engram::gather(&w.host, &rows, out)?;
+        }
+        let b = |slot: usize, floats: usize| self.scratch(80 + slot, 4 * floats);
+        let (embb, key, value, gate, gated, normed) = (
+            b(0, n * emb_w)?,
+            b(1, n * width)?,
+            b(2, n * ne)?,
+            b(3, n * p.count)?,
+            b(4, n * width)?,
+            b(5, n * width)?,
+        );
+        self.write_f32(&emb, &embb)?;
+        self.matmul_raw(&w.key, &embb, &key, n)?;
+        self.matmul_raw(&w.value, &embb, &value, n)?;
+        let u = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut push = u(&[ne as u32, p.count as u32]);
+        push.extend_from_slice(&p.eps.to_le_bytes());
+        self.pipe("eg_gate", 5, 12)?.dispatch(
+            &[&key, &res.buf, &w.norm_key, &w.norm_query, &gate],
+            &push,
+            [p.count as u32, n as u32, 1],
+        )?;
+        let groups = ((n * width) as u32).div_ceil(256);
+        self.pipe("eg_mul", 3, 12)?.dispatch(
+            &[&value, &gate, &gated],
+            &u(&[n as u32, ne as u32, p.count as u32]),
+            [groups, 1, 1],
+        )?;
+        let mut push = (p.count as u32).to_le_bytes().to_vec();
+        push.extend_from_slice(&(ne as u32).to_le_bytes());
+        push.extend_from_slice(&p.eps.to_le_bytes());
+        self.pipe("rms_norm", 3, 12)?.dispatch(
+            &[&gated, &w.norm_conv, &normed],
+            &push,
+            [(n * p.count) as u32, 1, 1],
+        )?;
+        self.pipe("eg_conv", 5, 20)?.dispatch(
+            &[&normed, &gated, &w.conv1d, &st.conv, &res.buf],
+            &u(&[
+                n as u32,
+                width as u32,
+                p.conv_kernel as u32,
+                hist as u32,
+                p.ngram_size as u32,
+            ]),
+            [(width as u32).div_ceil(64), 1, 1],
+        )?;
+        Ok(())
     }
 
     fn save_delta_net(&self, s: &VkDeltaState) -> Result<Vec<f32>> {
@@ -1325,11 +1410,18 @@ impl Backend for VulkanBackend {
         Ok(())
     }
 
-    fn save_engram(&self, s: &EngramState) -> Result<EngramMark> {
-        Ok(self.cpu.save_engram(s)?)
+    fn save_engram(&self, s: &VkEngramState) -> Result<EngramMark> {
+        Ok(EngramMark {
+            prev: s.prev.clone(),
+            conv: self.read_f32(&s.conv, s.conv_len)?,
+        })
     }
 
-    fn load_engram(&self, s: &mut EngramState, m: &EngramMark) -> Result<()> {
-        Ok(self.cpu.load_engram(s, m)?)
+    fn load_engram(&self, s: &mut VkEngramState, m: &EngramMark) -> Result<()> {
+        if m.prev.len() != s.prev.len() || m.conv.len() != s.conv_len {
+            return Err(VkBackendError::Other("mark of another Engram shape".into()));
+        }
+        s.prev.clone_from(&m.prev);
+        self.write_f32(&m.conv, &s.conv)
     }
 }

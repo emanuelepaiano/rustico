@@ -1,0 +1,14 @@
+#version 450
+// gated[t][s][c] = value[t][c] * gate[t][s]
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer V { float value[]; };
+layout(std430, binding = 1) readonly buffer G { float gate[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint ne; uint count; } p;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint width = p.ne * p.count;
+    if (i >= p.n * width) return;
+    const uint t = i / width, s = (i % width) / p.ne, c = i % p.ne;
+    o[i] = value[t * p.ne + c] * gate[t * p.count + s];
+}
