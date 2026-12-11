@@ -1,4 +1,5 @@
 // SYCL implementation (RSYCL_STUB undefined, built with `icpx -fsycl`) and host stub.
+#include "dequant.h"
 #include "rsycl.h"
 
 #include <cstdlib>
@@ -64,12 +65,14 @@ int rsycl_wait(rsycl_ctx* c) {
     }
 }
 
-// One work-group of one sub-group (32 lanes) per (row, token); lane l takes blocks l, l+32, ...
-// and the sub-group reduces the partial sums (the same shape as the Vulkan matvec).
-int rsycl_matvec_q8_0(rsycl_ctx* c, const void* w, const float* x, float* y, int rows, int cols,
-                      int tokens) {
-    if (cols % 32 != 0) return 2;
-    const int nb = cols / 32;
+// One work-group of one sub-group (32 lanes) per (token, row); lane l takes blocks l, l+32, ...
+// and the sub-group reduces the partial sums (the same shape as the Vulkan matvec). The decoding
+// is rd::lane_sum_t, shared with the host stub.
+int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y, int rows, int cols,
+                 int tokens, const uint32_t* tables) {
+    if (type < 0 || type >= rd::N_TYPES || cols % rd::block_vals(type) != 0) return 2;
+    const int nb = cols / rd::block_vals(type);
+    const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
     const uint8_t* wb = static_cast<const uint8_t*>(w);
     try {
         c->q.submit([&](sycl::handler& h) {
@@ -79,18 +82,7 @@ int rsycl_matvec_q8_0(rsycl_ctx* c, const void* w, const float* x, float* y, int
                 [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
                     const size_t t = it.get_group(0), r = it.get_group(1);
                     const int lane = (int)it.get_local_id(1);
-                    const uint8_t* row = wb + r * (size_t)nb * 34;
-                    const float* xt = x + t * (size_t)cols;
-                    float acc = 0.f;
-                    for (int b = lane; b < nb; b += 32) {
-                        const uint8_t* blk = row + (size_t)b * 34;
-                        const uint16_t hb = (uint16_t)(blk[0] | (blk[1] << 8));
-                        const float d = (float)sycl::bit_cast<sycl::half>(hb);
-                        float s = 0.f;
-                        for (int k = 0; k < 32; k++)
-                            s += (float)(int8_t)blk[2 + k] * xt[b * 32 + k];
-                        acc += d * s;
-                    }
+                    float acc = rd::lane_sum_t(type, wb + r * row_bytes, tables, x + t * (size_t)cols, nb, lane, 32);
                     acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
                     if (lane == 0) y[t * (size_t)rows + r] = acc;
                 });
@@ -104,15 +96,6 @@ int rsycl_matvec_q8_0(rsycl_ctx* c, const void* w, const float* x, float* y, int
 #else  // ---- host stub: same interface, plain C++ ----------------------------------------------
 
 struct rsycl_ctx {};
-
-static float half_to_float(uint16_t h) {
-    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
-    float v;
-    if (e == 0) v = (float)m * 5.9604645e-8f;  // subnormal: m * 2^-24
-    else if (e == 31) v = m ? __builtin_nanf("") : __builtin_inff();
-    else v = (1.f + (float)m / 1024.f) * (float)(1 << e) / 32768.f;  // 2^(e-15)
-    return s ? -v : v;
-}
 
 int rsycl_is_stub(void) { return 1; }
 int rsycl_device_count(void) { return 0; }
@@ -129,22 +112,19 @@ int rsycl_download(rsycl_ctx* c, void* dst, const void* src, size_t n) {
     return rsycl_upload(c, dst, src, n);
 }
 int rsycl_wait(rsycl_ctx*) { return 0; }
-int rsycl_matvec_q8_0(rsycl_ctx*, const void* w, const float* x, float* y, int rows, int cols,
-                      int tokens) {
-    if (cols % 32 != 0) return 2;
-    const int nb = cols / 32;
+int rsycl_matvec(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols,
+                 int tokens, const uint32_t* tables) {
+    if (type < 0 || type >= rd::N_TYPES || cols % rd::block_vals(type) != 0) return 2;
+    const int nb = cols / rd::block_vals(type);
+    const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
     const uint8_t* wb = static_cast<const uint8_t*>(w);
     for (int t = 0; t < tokens; t++)
         for (int r = 0; r < rows; r++) {
-            double acc = 0;
-            for (int b = 0; b < nb; b++) {
-                const uint8_t* blk = wb + ((size_t)r * nb + b) * 34;
-                const float d = half_to_float((uint16_t)(blk[0] | (blk[1] << 8)));
-                float s = 0.f;
-                for (int k = 0; k < 32; k++) s += (float)(int8_t)blk[2 + k] * x[(size_t)t * cols + b * 32 + k];
-                acc += d * s;
-            }
-            y[(size_t)t * rows + r] = (float)acc;
+            // the same lane split and summation order as the SYCL kernel (32 lanes, then a sum)
+            float acc = 0.f;
+            for (int lane = 0; lane < 32; lane++)
+                acc += rd::lane_sum_t(type, wb + (size_t)r * row_bytes, tables, x + (size_t)t * cols, nb, lane, 32);
+            y[(size_t)t * rows + r] = acc;
         }
     return 0;
 }

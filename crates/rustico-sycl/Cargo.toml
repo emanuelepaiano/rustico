@@ -7,7 +7,16 @@ rust-version.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+rustico-backend = { path = "../rustico-backend" }
+rustico-cpu = { path = "../rustico-cpu" }
+rustico-gguf = { path = "../rustico-gguf" }
+rustico-quant = { path = "../rustico-quant" }
 
 [features]
-# Reserved: the `rustico-cli` wiring comes with the Backend implementation (M13).
 default = []
+golden = []
+
+[dev-dependencies]
+rustico-model = { path = "../rustico-model" }
+# only for `testutil::random_weights` (valid random blocks of every type)
+rustico-vulkan = { path = "../rustico-vulkan" }

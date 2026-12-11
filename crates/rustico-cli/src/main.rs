@@ -312,6 +312,16 @@ fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()>
     }
     drop((small, huge));
 
+    #[cfg(feature = "sycl")]
+    if !no_gpu {
+        println!("\n## SYCL devices\n");
+        if rustico_sycl::is_stub() {
+            println!("(host stub: built without oneAPI, nothing runs on a GPU)");
+        }
+        for (i, n) in rustico_sycl::devices().iter().enumerate() {
+            println!("- [{i}] {n}");
+        }
+    }
     #[cfg(feature = "vulkan")]
     if !no_gpu {
         println!("\n## Vulkan devices\n");

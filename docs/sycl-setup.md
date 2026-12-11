@@ -26,3 +26,15 @@ RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21 cargo test -p rustico-sycl -- --nocapture
 ```
 
 `stub: false` e l'errore relativo ≲ 1e-6 sono il criterio di riuscita dello spike. Se `icpx` non compila `cpp/rsycl.cpp`, l'errore è nel codice SYCL, mai provato: riportalo e si corregge.
+
+## 3. Provare il modello (dopo lo spike)
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+cargo build --release -p rustico-cli --features sycl
+./target/release/rustico hw                      # sezione "SYCL devices": non deve dire "host stub"
+./target/release/rustico run --model M.gguf --sycl 0 --prompt "The capital of France is" -n 16 --temp 0
+RUSTICO_SYCL_DEVICE=0 RUSTICO_MODELS=$HOME/Modelli cargo test --release -p rustico-sycl --features golden --test golden_sycl -- --ignored --nocapture
+```
+
+Oggi solo i prodotti matrice-vettore densi girano su SYCL; il resto del modello sta sulla CPU, quindi la velocità sarà bassa: il test serve a verificare la correttezza (stesso output di CPU e Vulkan), non le prestazioni.

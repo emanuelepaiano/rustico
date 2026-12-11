@@ -240,9 +240,9 @@ Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/
 Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Richiede oneAPI (`icpx`) e la B60.
 - [~] Spike: matvec Q8_0 in SYCL su B60 corretto contro il riferimento CPU — **scritto ma non compilato né eseguito su SYCL**: manca oneAPI sulla macchina; la libreria C++ ha uno stub host con la stessa interfaccia C e il test (`crates/rustico-sycl/tests/matvec.rs`) passa solo sullo stub. Installazione di oneAPI in `docs/sycl-setup.md`
 - [~] Crate `rustico-sycl` (creato: libreria C++ `cpp/rsycl.{h,cpp}`, `build.rs` che usa `icpx` se c'è e altrimenti lo stub, FFI sicura, `is_stub()`; manca l'integrazione col trait `Backend` e la feature nel CLI): libreria C++ (`icpx`) con interfaccia C piatta + FFI Rust, `build.rs`, feature `sycl` spenta di default; nessun tipo SYCL fuori dal crate
-- [ ] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo
+- [~] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo — matvec generico per 14 tipi (`cpp/dequant.h`, porting dei `val` degli shader Vulkan), corretto contro `rustico_quant` **sullo stub host**; SYCL non compilato, nessun micro-benchmark, nessuna ottimizzazione
 - [ ] Matrici con `joint_matrix` (XMX) per prefill e MoE a batch; oneMKL per le matmul dense
-- [ ] Blocchi del trait e golden test identici a quelli di Vulkan
+- [~] Blocchi del trait e golden test identici a quelli di Vulkan — `SyclBackend` (matmul sul dispositivo, resto delegato al `CpuBackend`, attivazioni sull'host) con golden a 4 layer: 6.7e-7 **sullo stub**; `rustico run --sycl <i>` genera correttamente (stub); i blocchi su SYCL mancano
 - [ ] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`); tenere come percorso Intel di riferimento quello chiaramente più veloce (soglia in ADR-005)
 - [ ] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri`
 

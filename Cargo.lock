@@ -725,6 +725,7 @@ dependencies = [
  "rustico-moe",
  "rustico-server",
  "rustico-spec",
+ "rustico-sycl",
  "rustico-tokenizer",
  "rustico-vision",
  "rustico-vulkan",
@@ -841,6 +842,12 @@ version = "0.1.0"
 name = "rustico-sycl"
 version = "0.1.0"
 dependencies = [
+ "rustico-backend",
+ "rustico-cpu",
+ "rustico-gguf",
+ "rustico-model",
+ "rustico-quant",
+ "rustico-vulkan",
  "thiserror",
 ]
 

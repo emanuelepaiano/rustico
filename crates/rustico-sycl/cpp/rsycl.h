@@ -27,10 +27,13 @@ int rsycl_upload(rsycl_ctx*, void* dst, const void* src, size_t bytes);
 int rsycl_download(rsycl_ctx*, void* dst, const void* src, size_t bytes);
 int rsycl_wait(rsycl_ctx*);
 
-// y[t * rows + r] = sum_c W[r][c] * x[t * cols + c], W in GGUF Q8_0 layout (34 bytes per 32
-// values: f16 scale, 32 int8), `tokens` rows of x. cols % 32 == 0. Returns 0 on success.
-int rsycl_matvec_q8_0(rsycl_ctx*, const void* w, const float* x, float* y, int rows, int cols,
-                      int tokens);
+// y[t * rows + r] = sum_c W[r][c] * x[t * cols + c] for `tokens` rows of x. `type` is the
+// rd::Type of cpp/dequant.h (0 f32, 1 f16, 2 bf16, 3 q8_0, 4 q4_k, 5 q5_k, 6 q6_k, 7 iq4_xs,
+// 8 iq2_xxs, 9 iq2_xs, 10 iq2_s, 11 iq3_xxs, 12 iq3_s, 13 iq1_s, 14 iq1_m), W in the GGUF layout,
+// `tables` the device copy of rustico_quant::iq_buffer (8480 words; may be NULL for non-IQ types).
+// cols must be a multiple of the type's block values. Returns 0 on success.
+int rsycl_matvec(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols,
+                 int tokens, const uint32_t* tables);
 
 #ifdef __cplusplus
 }

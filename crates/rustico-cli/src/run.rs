@@ -62,6 +62,10 @@ pub struct Args {
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
     #[arg(long, value_name = "INDEX")]
     vulkan: Option<usize>,
+    /// Run on the SYCL device with this index (`rustico hw`); needs the `sycl` feature (M13: dense
+    /// matrix products on the device, the other blocks on the CPU).
+    #[arg(long, value_name = "INDEX")]
+    sycl: Option<usize>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -92,6 +96,15 @@ pub fn run(a: &Args) -> Result<()> {
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
+            return generate(a, &m, &model, t_load);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {

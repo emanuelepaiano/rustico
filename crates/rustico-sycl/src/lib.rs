@@ -1,5 +1,5 @@
 //! SYCL backend of rustico for Intel GPUs (M13, ADR-005). For now: the build of the C++ library,
-//! the FFI layer and the first kernel (Q8_0 matvec), checked against a scalar reference. The
+//! the FFI layer and the generic quantized matvec (15 types), checked against a scalar reference. The
 //! `Backend` trait implementation follows the Vulkan one (`rustico-vulkan`).
 //!
 //! No SYCL type appears in this crate's API: the C++ side only exposes the flat interface of
@@ -7,6 +7,10 @@
 //! its tests run anywhere; the stub is *not* evidence that the SYCL code works.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::Arc;
+
+mod backend;
+pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
 
 #[repr(C)]
 struct RawCtx {
@@ -24,14 +28,16 @@ unsafe extern "C" {
     fn rsycl_upload(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
     fn rsycl_download(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
     fn rsycl_wait(c: *mut RawCtx) -> c_int;
-    fn rsycl_matvec_q8_0(
+    fn rsycl_matvec(
         c: *mut RawCtx,
+        ty: c_int,
         w: *const c_void,
         x: *const f32,
         y: *mut f32,
         rows: c_int,
         cols: c_int,
         tokens: c_int,
+        tables: *const u32,
     ) -> c_int;
 }
 
@@ -69,15 +75,26 @@ pub fn devices() -> Vec<String> {
     }
 }
 
-/// A SYCL queue on one device.
-pub struct SyclDevice {
-    ctx: *mut RawCtx,
-}
+/// Owner of the C++ context (queue); shared by the device handle and its buffers.
+struct Ctx(*mut RawCtx);
 
 // SAFETY: the queue is in-order and the C++ side serializes through it; the handle is only used
-// through `&self` methods that call thread-safe SYCL APIs.
-unsafe impl Send for SyclDevice {}
-unsafe impl Sync for SyclDevice {}
+// through calls into thread-safe SYCL APIs.
+unsafe impl Send for Ctx {}
+unsafe impl Sync for Ctx {}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        // SAFETY: came from `rsycl_ctx_new`; buffers hold an `Arc` of this, so none outlives it.
+        unsafe { rsycl_ctx_free(self.0) }
+    }
+}
+
+/// A SYCL queue on one device. Cheap to clone.
+#[derive(Clone)]
+pub struct SyclDevice {
+    ctx: Arc<Ctx>,
+}
 
 impl SyclDevice {
     pub fn new(index: usize) -> Result<Self> {
@@ -86,17 +103,19 @@ impl SyclDevice {
         if ctx.is_null() {
             return Err(SyclError::NoDevice(index));
         }
-        Ok(Self { ctx })
+        Ok(Self {
+            ctx: Arc::new(Ctx(ctx)),
+        })
     }
 
-    pub fn alloc(&self, bytes: usize) -> Result<DeviceBuf<'_>> {
+    pub fn alloc(&self, bytes: usize) -> Result<DeviceBuf> {
         // SAFETY: `ctx` is live; a NULL result is an error.
-        let p = unsafe { rsycl_alloc(self.ctx, bytes) };
+        let p = unsafe { rsycl_alloc(self.ctx.0, bytes) };
         if p.is_null() {
             return Err(SyclError::Alloc(bytes));
         }
         Ok(DeviceBuf {
-            dev: self,
+            ctx: self.ctx.clone(),
             ptr: p,
             bytes,
         })
@@ -104,61 +123,122 @@ impl SyclDevice {
 
     pub fn wait(&self) -> Result<()> {
         // SAFETY: `ctx` is live.
-        chk("wait", unsafe { rsycl_wait(self.ctx) })
+        chk("wait", unsafe { rsycl_wait(self.ctx.0) })
     }
 
     /// `y[t * rows + r] = sum_c W[r][c] * x[t * cols + c]` for `tokens` rows of `x`; `w` is a
-    /// GGUF Q8_0 matrix (34 bytes per 32 values).
-    pub fn matvec_q8_0(
+    /// matrix in the GGUF layout of `ty`. `tables` is the device copy of
+    /// `rustico_quant::iq_buffer::iq_tables()`, required by the IQ types.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec(
         &self,
-        w: &DeviceBuf<'_>,
-        x: &DeviceBuf<'_>,
-        y: &DeviceBuf<'_>,
+        ty: QuantType,
+        w: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
         rows: usize,
         cols: usize,
         tokens: usize,
+        tables: Option<&DeviceBuf>,
     ) -> Result<()> {
-        if cols % 32 != 0 {
+        let (bytes, vals) = ty.block();
+        if cols % vals != 0 {
             return Err(SyclError::Shape(format!(
-                "cols {cols} is not a multiple of 32"
+                "cols {cols} is not a multiple of {vals}"
             )));
         }
-        if w.bytes < rows * cols / 32 * 34
+        if ty.needs_tables() && tables.is_none() {
+            return Err(SyclError::Shape(format!("{ty:?} needs the IQ tables")));
+        }
+        if w.bytes < rows * cols / vals * bytes
             || x.bytes < 4 * tokens * cols
             || y.bytes < 4 * tokens * rows
         {
             return Err(SyclError::Shape("buffer too small".into()));
         }
+        let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
         // SAFETY: sizes checked above; all buffers belong to this context.
-        chk("matvec_q8_0", unsafe {
-            rsycl_matvec_q8_0(
-                self.ctx,
+        chk("matvec", unsafe {
+            rsycl_matvec(
+                self.ctx.0,
+                ty as c_int,
                 w.ptr,
                 x.ptr as *const f32,
                 y.ptr as *mut f32,
                 rows as c_int,
                 cols as c_int,
                 tokens as c_int,
+                tab,
             )
         })
     }
 }
 
-impl Drop for SyclDevice {
-    fn drop(&mut self) {
-        // SAFETY: `ctx` came from `rsycl_ctx_new` and buffers borrow `self`, so none is alive.
-        unsafe { rsycl_ctx_free(self.ctx) }
+/// The GGUF types with a matvec; the numbering is `rd::Type` in `cpp/dequant.h`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum QuantType {
+    F32,
+    F16,
+    Bf16,
+    Q8_0,
+    Q4K,
+    Q5K,
+    Q6K,
+    Iq4Xs,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Iq1S,
+    Iq1M,
+}
+
+impl QuantType {
+    /// (bytes, values) of one block; f32/f16/bf16 count two values per "block".
+    pub fn block(self) -> (usize, usize) {
+        match self {
+            Self::F32 => (8, 2),
+            Self::F16 | Self::Bf16 => (4, 2),
+            Self::Q8_0 => (34, 32),
+            Self::Q4K => (144, 256),
+            Self::Q5K => (176, 256),
+            Self::Q6K => (210, 256),
+            Self::Iq4Xs => (136, 256),
+            Self::Iq2Xxs => (66, 256),
+            Self::Iq2Xs => (74, 256),
+            Self::Iq2S => (82, 256),
+            Self::Iq3Xxs => (98, 256),
+            Self::Iq3S => (110, 256),
+            Self::Iq1S => (50, 256),
+            Self::Iq1M => (56, 256),
+        }
+    }
+
+    /// Whether the kernel reads the IQ lookup tables (IQ4_XS has its own constant table).
+    pub fn needs_tables(self) -> bool {
+        matches!(
+            self,
+            Self::Iq2Xxs
+                | Self::Iq2Xs
+                | Self::Iq2S
+                | Self::Iq3Xxs
+                | Self::Iq3S
+                | Self::Iq1S
+                | Self::Iq1M
+        )
     }
 }
 
 /// Device memory; freed on drop.
-pub struct DeviceBuf<'d> {
-    dev: &'d SyclDevice,
+pub struct DeviceBuf {
+    ctx: Arc<Ctx>,
     ptr: *mut c_void,
     bytes: usize,
 }
 
-impl DeviceBuf<'_> {
+impl DeviceBuf {
     pub fn len(&self) -> usize {
         self.bytes
     }
@@ -171,7 +251,7 @@ impl DeviceBuf<'_> {
         }
         // SAFETY: bounds checked; `ptr` is a live allocation of this context.
         chk("upload", unsafe {
-            rsycl_upload(self.dev.ctx, self.ptr, data.as_ptr().cast(), data.len())
+            rsycl_upload(self.ctx.0, self.ptr, data.as_ptr().cast(), data.len())
         })
     }
     pub fn read(&self, out: &mut [u8]) -> Result<()> {
@@ -180,15 +260,19 @@ impl DeviceBuf<'_> {
         }
         // SAFETY: as in `write`.
         chk("download", unsafe {
-            rsycl_download(self.dev.ctx, out.as_mut_ptr().cast(), self.ptr, out.len())
+            rsycl_download(self.ctx.0, out.as_mut_ptr().cast(), self.ptr, out.len())
         })
     }
 }
 
-impl Drop for DeviceBuf<'_> {
+// SAFETY: a USM allocation is a plain pointer; use is serialized by the in-order queue.
+unsafe impl Send for DeviceBuf {}
+unsafe impl Sync for DeviceBuf {}
+
+impl Drop for DeviceBuf {
     fn drop(&mut self) {
         // SAFETY: allocated by `rsycl_alloc` on this context, freed once.
-        unsafe { rsycl_free(self.dev.ctx, self.ptr) }
+        unsafe { rsycl_free(self.ctx.0, self.ptr) }
     }
 }
 

@@ -27,6 +27,7 @@ fn find_icpx() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=cpp/rsycl.cpp");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
+    println!("cargo:rerun-if-changed=cpp/dequant.h");
     println!("cargo:rerun-if-env-changed=ICPX");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_STUB");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_TARGETS");
