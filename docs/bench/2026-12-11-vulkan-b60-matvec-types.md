@@ -38,3 +38,5 @@ Riscritti Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS con pesi letti come `uint` e x come `ve
 
 ¹ Q4_K/Q5_K sono **più lenti** di prima (la versione a byte aveva più parallelismo per riga): il guadagno vale solo per Q8_0 (+16%, ormai al 96% del tetto di 430 GB/s), Q6_K (+11%) e IQ4_XS (+6%). Da non considerare chiusa l'ottimizzazione: per Q4_K/Q5_K conviene tornare alla versione a byte o fare una variante con più lane per blocco.
 Provato e scartato: prodotto intero (`dotPacked4x8EXT`, via WGSL/naga perché glslang di shaderc non ha l'estensione) su Q8_0: 419 contro 412 GB/s, non vale la dipendenza.
+
+**Esito finale:** Q4_K e Q5_K ripristinati alla versione a byte (274 e 253 GB/s, test verdi); le letture a 32 bit restano per Q8_0, Q6_K e IQ4_XS. `mv32_head.glsl` serve solo a questi tre.

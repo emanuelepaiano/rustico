@@ -39,7 +39,7 @@
 -->
 
 ### 2026-12-11 — M12: matvec per tipo e kernel base sulla B60
-- Ottimizzazione letture a 32 bit (`mv32_head.glsl`): Q8_0 412 GB/s (+16%), Q6_K +11%, IQ4_XS +6%, ma Q4_K/Q5_K PEGGIORANO (225/221 GB/s contro 279/253): da sistemare (tornare ai byte o più lane per blocco). Prodotto intero su Q8_0 provato: +1%, scartato. Dettagli in `docs/bench/2026-12-11-vulkan-b60-matvec-types.md`.
+- Ottimizzazione letture a 32 bit (`mv32_head.glsl`): Q8_0 412 GB/s (+16%), Q6_K +11%, IQ4_XS +6%, Q4_K/Q5_K peggioravano (225/221 GB/s) e sono stati riportati alla versione a byte (274/253 GB/s). Prodotto intero su Q8_0 provato: +1%, scartato. Dettagli in `docs/bench/2026-12-11-vulkan-b60-matvec-types.md`.
 - Shader `matvec_{q4_k,q5_k,q6_k,iq4_xs,bf16,f32}.comp` (header comune `mv_head.glsl`/`mv_main.glsl`) e `rms_norm`, `softmax`, `swiglu`, `add_assign`, `rope` (+ `red.glsl` per le riduzioni a workgroup). Tutti corretti al primo giro contro `rustico_quant::dequantize`/riferimenti f64; unico bug trovato e corretto: la riduzione di blocco dava il totale solo al primo subgroup (ora ogni lane legge i parziali: serve subgroup ≥ 16).
 - Misure (`docs/bench/2026-12-11-vulkan-b60-matvec-types.md`): tetto f32 430 GB/s; quantizzati 165–356 GB/s, limitati dalle istruzioni (letture a byte). Prossimo: letture a 32 bit, poi IQ3_*/IQ2_*/IQ1_M.
 - Aperto: gather degli embedding, allocatore/arena e upload dei pesi del modello, i ~40 metodi del trait `Backend`, `plan.rs`, `--backend vulkan`.

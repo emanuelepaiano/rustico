@@ -1,44 +1,36 @@
 #version 450
-#include "mv32_head.glsl"
+#include "mv_head.glsl"
 #define BLOCK_BYTES 144u
 #define BLOCK_VALS 256u
-// scale/min of sub-block j from the 12 scale bytes held in three words
-void sm(uvec3 s, uint j, out float sc, out float mn) {
-    #define SB(k) ((s[(k) >> 2] >> (((k) & 3u) * 8u)) & 255u)
+// scale and min of sub-block j (get_scale_min_k4), scales at byte 4 of the block
+void sm(uint o, uint j, out float s, out float m) {
+    uint sc, mn;
     if (j < 4u) {
-        sc = float(SB(j) & 63u);
-        mn = float(SB(j + 4u) & 63u);
+        sc = u8(o + 4u + j) & 63u;
+        mn = u8(o + 4u + j + 4u) & 63u;
     } else {
-        sc = float((SB(j + 4u) & 15u) | ((SB(j - 4u) >> 6) << 4));
-        mn = float((SB(j + 4u) >> 4) | ((SB(j) >> 6) << 4));
+        sc = (u8(o + 4u + j + 4u) & 15u) | ((u8(o + 4u + j - 4u) >> 6) << 4);
+        mn = (u8(o + 4u + j + 4u) >> 4) | ((u8(o + 4u + j) >> 6) << 4);
     }
+    s = float(sc);
+    m = float(mn);
 }
-// Lane l reads word l of qs: chunk c = l/8, bytes p0 = 4(l%8)..+3 of it: low nibbles are values
-// 64c+p0+i, high nibbles 64c+32+p0+i.
-float blk(uint base, uint lane, uint b) {
-    const uint c = lane >> 3, p0 = 4u * (lane & 7u);
-    {
-        const uint o = base + b * BLOCK_BYTES, wo = o >> 2;
-        const uint dd = w[wo];
-        const float d = unpackHalf2x16(dd & 0xFFFFu).x, dmin = unpackHalf2x16(dd >> 16).x;
-        const uvec3 s = uvec3(w[wo + 1u], w[wo + 2u], w[wo + 3u]);
-        float s0, m0, s1, m1;
-        sm(s, 2u * c, s0, m0);
-        sm(s, 2u * c + 1u, s1, m1);
-        const uint q = w[wo + 4u + lane];
-        const uint xi = (b * 256u + 64u * c + p0) >> 2;
-        const vec4 xl = x4[xi], xh = x4[xi + 8u];
-        return d * s0 * dot(lo4(q), xl) - dmin * m0 * (xl.x + xl.y + xl.z + xl.w)
-             + d * s1 * dot(hi4(q), xh) - dmin * m1 * (xh.x + xh.y + xh.z + xh.w);
-    }
-}
-
+// Lane l: byte l of each of the 4 chunks of 32 bytes: low nibble = value 64c+l, high = 64c+32+l.
 float partial(uint base, uint lane, uint nb) {
     float acc = 0.0;
-    uint b = 0u;
-    for (; b + 4u <= nb; b += 4u)
-        acc += (blk(base, lane, b) + blk(base, lane, b + 1u)) + (blk(base, lane, b + 2u) + blk(base, lane, b + 3u));
-    for (; b < nb; b++) acc += blk(base, lane, b);
+    for (uint b = 0u; b < nb; b++) {
+        const uint o = base + b * BLOCK_BYTES;
+        const float d = f16(o), dmin = f16(o + 2u);
+        for (uint c = 0u; c < 4u; c++) {
+            float s0, m0, s1, m1;
+            sm(o, 2u * c, s0, m0);
+            sm(o, 2u * c + 1u, s1, m1);
+            const uint q = u8(o + 16u + 32u * c + lane);
+            const uint xi = b * 256u + 64u * c + lane;
+            acc += (d * s0 * float(q & 15u) - dmin * m0) * x[xi]
+                 + (d * s1 * float(q >> 4) - dmin * m1) * x[xi + 32u];
+        }
+    }
     return acc;
 }
 #include "mv_main.glsl"
