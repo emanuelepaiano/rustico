@@ -1,6 +1,9 @@
 # docker compose -f docker/compose.yaml up
 #
 #   MODEL_FILE   nome del primo .gguf dentro $MODELS_DIR (obbligatorio)
+#   RUSTICO_SPLIT  percorso NEL CONTAINER del secondo file se il suo nome non segue «-00002-of-00002»
+#                  (es. RUSTICO_SPLIT=/models/ngram/xxx.gguf); opzionale
+#   MODELS_DIR deve essere la cartella REALE dei file: dei link simbolici che puntano fuori da essa nel container sono rotti
 #   MODELS_DIR   cartella dei modelli sull'host (default ./models)
 #   RUSTICO_API_KEY  chiave richiesta dai client (default: nessuna)
 #
@@ -23,8 +26,10 @@ services:
       - --prefix-cache-ram=2G
       - --kv-disk-cache=/cache/kv
       - --router=/etc/rustico/router.toml
+    # Variabili passate dall'host solo se impostate: un valore vuoto farebbe fallire clap.
     environment:
-      RUSTICO_API_KEY: ${RUSTICO_API_KEY:-}
+      - RUSTICO_API_KEY
+      - RUSTICO_SPLIT
     ports:
       - "${PORT:-8080}:8080"
     volumes:

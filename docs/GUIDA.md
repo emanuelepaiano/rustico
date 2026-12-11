@@ -258,15 +258,40 @@ Dettagli (priorità, pesi, fallback, health check, circuit breaker) nei commenti
 
 ## 6. Docker
 
+Serve l'NVIDIA Container Toolkit e l'utente nel gruppo `docker` (dopo `usermod -aG docker $USER` serve un nuovo login).
+
 ```bash
-MODELS_DIR=$HOME/Modelli/Qwen4-35b-a3b \
+docker build -f docker/Dockerfile -t rustico .        # la prima volta scarica ~3 GB e compila: diversi minuti
+docker run --rm --gpus all rustico --version
+```
+
+**Attenzione ai file del modello.** Nel container esiste solo ciò che monti. Se i tuoi `.gguf` sono *link simbolici*
+verso un'altra cartella (come in `~/Modelli`), montare la cartella dei link non basta: i link puntano a percorsi che
+nel container non esistono. Monta la cartella **reale** e, se il secondo file non si chiama `…-00002-of-00002.gguf`,
+indicalo con `--split`:
+
+```bash
+docker run --rm --gpus all -p 8080:8080 \
+  -v /percorso/reale/Qwen4-35b-a3b:/models:ro -v rustico-cache:/cache \
+  rustico serve --model /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --split /models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --host 0.0.0.0 --profile coding
+```
+
+Il `HOME` dell'utente del container è `/cache`: cache dei profili ed esperti restano nel volume `rustico-cache`.
+
+Con compose:
+
+```bash
+MODELS_DIR=/percorso/reale/Qwen4-35b-a3b \
 MODEL_FILE=Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+RUSTICO_SPLIT=/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
   docker compose -f docker/compose.yaml up --build
 ```
 
-Serve l'NVIDIA Container Toolkit e l'utente nel gruppo `docker`. Variabili: `PORT`, `CTX`,
-`CUDA_ARCHS`, `RUSTICO_API_KEY`, `FALLBACK_MODEL` (con `--profile router`). L'immagine non è ancora
-stata verificata end-to-end (vedi PROGRESS.md, M10).
+`RUSTICO_SPLIT` (percorso *nel container*) serve solo se il secondo file ha un nome non standard; `RUSTICO_API_KEY`
+imposta la chiave. Altre variabili: `PORT`, `CTX`, `CUDA_ARCHS`, `FALLBACK_MODEL` (con `--profile router`).
+Lo stato: l'immagine si costruisce (verificato); l'avvio con GPU va ancora confermato da `docker run --gpus all` (vedi PROGRESS.md, M10).
 
 ## 7. Setup e tuning su hardware diverso
 

@@ -42,6 +42,10 @@
 - Errore: lo stage runtime falliva (`Held packages were changed`): `nvidia/cuda:*-runtime` ha già `libcublas-12-8`
   (held) e il Dockerfile lo reinstallava. Corretto: si installa solo `curl`. Il resto della build (chef/builder) non è
   ancora stato visto completare.
+- Dopo la correzione `docker build` riesce (`rustico:latest`, 5.63 GB su disco). Avvio con GPU non ancora confermato.
+- Scoperto con la macchina dell'utente: i GGUF sono link simbolici (il secondo file è `ngram/…-ngram-Q8_0.gguf`), che nel
+  container risultano rotti. `serve --split` ora legge anche `RUSTICO_SPLIT`; compose passa `RUSTICO_SPLIT` e `RUSTICO_API_KEY`
+  dall'host solo se impostate (un valore vuoto fa fallire clap: era un bug latente del compose con `RUSTICO_API_KEY`).
 
 ### 2026-12-11 — M14 (5/5): suggerimenti online
 - Fatto: `rustico-server/src/advice.rs` (7 regole sullo snapshot di monitoraggio, soglie minime di evidenza: 60 s e 10

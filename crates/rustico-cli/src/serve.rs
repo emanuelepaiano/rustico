@@ -25,8 +25,13 @@ pub struct Args {
     /// First (or only) .gguf file of the model.
     #[arg(long)]
     model: PathBuf,
-    /// Extra split files with non-standard names.
-    #[arg(long = "split", value_name = "FILE")]
+    /// Extra split files with non-standard names (also `RUSTICO_SPLIT`, comma separated).
+    #[arg(
+        long = "split",
+        value_name = "FILE",
+        env = "RUSTICO_SPLIT",
+        value_delimiter = ','
+    )]
     splits: Vec<PathBuf>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
