@@ -38,6 +38,18 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-11 — M14 (2–4/5): `rustico tune`
+- Fatto: `rustico-cli/src/tune.rs` — candidati dal planner, avvio di veri `rustico serve` figli (cache nuove), carico
+  sintetico per profilo via HTTP (client std, nessuna dipendenza nuova) con i tempi del server, punteggio pesato per
+  profilo, profilo misurato prima e dopo per stimare il rumore, verdetto (vince solo chi batte max(5%, rumore)),
+  report Markdown. 7 test unitari (candidati, forma dei carichi, parsing, riassunti, punteggi, verdetto).
+- Provato sul modello reale (`--profile coding --quick`): profilo 28.5 / 26.3 tok/s (rumore 7.8%), batch-1024
+  27.4 tok/s con prefill warm leggermente più basso (+7.1% di punteggio) → «tieni il profilo». Bench in
+  `docs/bench/2026-12-11-tune-coding-quick.md`.
+- Limiti: carico sintetico; una sola esecuzione per candidato; con 6 GB e ctx 32k il KV q4_0 non libera abbastanza
+  VRAM per diventare candidato; i profili agent/batch/chat non sono ancora stati provati con `tune`.
+- Prossimo passo: suggerimenti online dalla dashboard (voce 5), replay di una traccia reale.
+
 ### 2026-12-11 — M14 (1/5): profili d'uso
 - Fatto: `rustico-cli/src/profile.rs` (chat/coding/agent/batch, piano dei flag, tetto di RAM, cartella cache),
   `serve --profile` (i flag digitati dall'utente vincono, via `ArgMatches::value_source`), `rustico profiles`;

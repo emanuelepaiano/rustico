@@ -196,6 +196,35 @@ Per un client di coding (editor, agente) punta a `http://127.0.0.1:8080/v1`. Il 
 `~/.cache/rustico/`; dal secondo la cache degli esperti parte già calda e i prefissi dei file riletti
 si riprendono dalla prefix cache invece di essere rielaborati.
 
+### Tuning automatico (`rustico tune`)
+
+`tune` sceglie i flag per un profilo **misurando**:
+
+```bash
+./target/release/rustico tune --model $M --profile coding --plan-only   # solo i candidati del planner
+./target/release/rustico tune --model $M --profile coding --quick       # misura veloce (2 candidati)
+./target/release/rustico tune --model $M --profile coding               # misura completa (fino a 4)
+./target/release/rustico tune --model $M --profile agent -- --cpu-threads 8   # flag passati a ogni candidato
+```
+
+Come funziona:
+
+1. Il **planner** (nessun modello caricato) propone i candidati e scarta quelli che non entrano: il profilo così com'è,
+   KV `q4_0` se libera VRAM per gli esperti (≥ 8%), un budget VRAM più grande se la GPU ha più di 1 GiB di margine,
+   `--batch 1024` per coding e agent.
+2. Ogni candidato gira come un vero `rustico serve` (cache **nuove**, così nessuno parte dallo stato caldo di un altro) e
+   riceve un carico sintetico del profilo (chat a turni, repository ripetuto, chiamate di un agente con alcune in parallelo,
+   richieste indipendenti), misurato con i tempi del server: tok/s, prefill delle richieste che dovrebbero trovare la cache,
+   hit della prefix cache, throughput in parallelo.
+3. Il profilo di partenza è misurato **due volte** (all'inizio e alla fine): la differenza è il rumore (throttling).
+   Un candidato vince solo se batte il profilo di più del rumore e del 5%; altrimenti l'esito è "tieni il profilo".
+4. Stampa la riga di comando e scrive un report (`$RUSTICO_CACHE`, o `--out`) da copiare in `docs/bench/`.
+
+Il punteggio pesa ciò che conta per il profilo: chat (decode 50%, prefill warm 50%), coding (30/70), agent
+(25/35/40 con il throughput parallelo), batch (solo throughput). Il carico è **sintetico** (testo ripetuto simile a codice):
+misura velocità e cache, non la qualità delle risposte. Ci vogliono alcuni minuti per candidato; durante la misura non usare
+la GPU per altro e fissa l'alimentazione (vedi §7.4).
+
 ## 5. Router verso altri motori
 
 Per mandare altri modelli a llama.cpp, vLLM, Ollama o a un'API OpenAI-compatibile in HTTP:

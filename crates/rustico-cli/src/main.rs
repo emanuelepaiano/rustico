@@ -8,6 +8,7 @@ mod perplexity;
 mod profile;
 mod run;
 mod serve;
+mod tune;
 
 use std::path::PathBuf;
 
@@ -77,6 +78,8 @@ enum Cmd {
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
     /// and /health, /props, /tokenize, /detokenize.
     Serve(Box<serve::Args>),
+    /// Pick the serving flags for a usage profile by measuring candidate configurations.
+    Tune(tune::Args),
     /// List the usage profiles of `serve --profile` and the values they set.
     Profiles,
     /// Router alone: forwards OpenAI-style requests to the upstream engines of a router.toml
@@ -153,6 +156,7 @@ fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.cmd {
+        Cmd::Tune(a) => tune::run(&a),
         Cmd::Profiles => {
             print!("{}", profile::table());
             Ok(())
