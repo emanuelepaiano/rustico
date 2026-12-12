@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="rustico (logo provvisorio)">
-  <!-- LOGO PROVVISORIO: sostituisci questo file con il logo definitivo (stesso nome, oppure aggiorna site.js) -->
-  <rect width="64" height="64" rx="14" fill="#b4440f"/>
-  <path d="M10 50V30l22-14 22 14v20z" fill="#f6efe2"/>
-  <path d="M24 50V36a8 8 0 0 1 16 0v14z" fill="#b4440f"/>
-  <circle cx="32" cy="26" r="3.2" fill="#b4440f"/>
-</svg>
