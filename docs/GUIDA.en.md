@@ -1,0 +1,557 @@
+# A practical guide to rustico
+
+*[Italiano](GUIDA.md) · English*
+
+Installation, setup, starting the server, usage examples and tuning on different hardware.
+Technical documentation (architecture, flows, API): [tecnica.html](tecnica.html) (Italian only).
+
+> **What is measured and what is not.** The performance figures quoted are those of the reference machine
+> (RTX 3060 Laptop 6 GB, i7-11800H, 38 GB DDR4-2933), saved in [bench/](bench/). The notes for
+> other hardware in §7 are **reasoned sizing rules, not measurements**: verify them with
+> `rustico hw` and `rustico bench` before trusting them.
+
+## 1. Requirements
+
+| What | Minimum | Notes |
+|------|---------|-------|
+| OS | Linux x86-64 | tested on Pop!_OS 24.04 |
+| GPU | NVIDIA with ≥ 6 GB, driver with CUDA 12.x | tested on RTX 3060 Laptop (sm_86); other architectures with `CUDA_ARCHS` |
+| RAM | 32 GB recommended | the model's experts (~11.8 GiB) live in RAM; the Engram table (20.3 GiB) stays on disk |
+| Disk | ~35 GB for the model, NVMe SSD | Engram is read on demand: a slow disk slows down the first tokens |
+| Toolchain | Stable Rust (edition 2024), `nvcc` (CUDA Toolkit) | without `nvcc` the kernels are compiled at runtime with NVRTC |
+| Model | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 files) | the engine reads the hyperparameters from the metadata. Supported quants: experts IQ1_M, IQ2_*, IQ3_*, IQ4_XS, Q4_K, Q5_K, Q6_K (CPU kernels); `UD-Q4_K_M` runs at ~27–29 tok/s on this machine |
+
+The CPU-only path (reference, slow) needs neither a GPU nor CUDA.
+
+## 2. Installation
+
+The simplest way, with prerequisite checks and GPU detection:
+
+```bash
+git clone <repository-url> rustico && cd rustico
+make check        # cargo, C compiler, nvcc, GPU, RAM: tells you what is missing without building
+make build        # builds in release; writes target/release/rustico
+make install      # (optional) copies the binary to ~/.local/bin
+make help         # all commands: cpu, nvrtc, test, test-cpu, lint, fmt, docker, run-docker
+```
+
+`make build` calls [scripts/build.sh](../scripts/build.sh), which chooses on its own:
+
+| Situation found | What it does |
+|-----------------|--------------|
+| NVIDIA GPU and `nvcc` | CUDA build, with the architecture read from `nvidia-smi` (e.g. `sm_86`) |
+| GPU but no `nvcc` | NVRTC build: kernels are compiled at startup (slower to start) |
+| no GPU | CPU-only build (slow reference, useful for tests) |
+
+Script options (without Make: `scripts/build.sh --help`): `--cpu`, `--nvrtc`, `--archs 86,89`, `--check`, `--install`.
+Prerequisites: stable Rust (<https://rustup.rs>), a C compiler (`sudo apt install build-essential`) and, for the optimized
+kernels, the CUDA Toolkit. The first build takes a few minutes (it also compiles the kernels); later ones are incremental.
+
+By hand, if you prefer cargo:
+
+```bash
+cargo build --release                        # kernels for sm_86 (default)
+CUDA_ARCHS=86,89 cargo build --release       # 30xx + 40xx (the last architecture also includes PTX for newer GPUs)
+NVCC=/path/to/nvcc cargo build --release     # nvcc in a non-standard path
+RUSTICO_NVRTC=1 cargo build --release        # no nvcc: kernels compiled at startup with NVRTC
+cargo build --release --no-default-features  # CPU only, no CUDA
+```
+
+Check:
+
+```bash
+./target/release/rustico --version
+./target/release/rustico hw          # RAM, PCIe, VRAM bandwidth of your machine
+```
+
+## 2b. Installing and trying on another machine
+
+### Repository scripts
+
+| Script / command | What it is for |
+|------------------|----------------|
+| `make help` | list of the [Makefile](../Makefile) commands |
+| `make check` · `scripts/build.sh --check` | checks cargo, C compiler, `nvcc`, GPU, architecture, RAM; does not build |
+| `make build` · `scripts/build.sh` | builds, choosing CUDA / NVRTC / CPU-only based on the machine |
+| `make test` · `make test-cpu` | workspace tests with and without CUDA (no models needed: they use fake models) |
+| `make lint` · `scripts/check.sh [--cpu]` | formatting, clippy and tests like the local CI |
+| `make docker` · `make run-docker …` | image and container ([§6](#6-docker)) |
+| `rustico hw` | measures the machine's RAM, PCIe and VRAM bandwidth |
+| `scripts/openai_client.py` | compatibility test with the official OpenAI Python client against a running server |
+| `scripts/prefix_cache_check.py` | checks that the prefix cache gives the same texts and a lower TTFT |
+| `scripts/needle.py` | needle in a haystack at 16k/32k/64k (needs the WikiText corpus) |
+| `scripts/spec_check.py` | speculative decoding comparison (greedy) with and without |
+| `scripts/bench-llamacpp.sh`, `scripts/quant-quality.sh` | references with llama.cpp (need its build and the models) |
+| `scripts/gen-*.py` | regenerate code tables from llama.cpp: only for developers |
+
+### Sequence for a new machine
+
+```bash
+# 1. Prerequisites (Ubuntu/Debian; for CUDA you need the NVIDIA driver and NVIDIA's CUDA Toolkit)
+sudo apt install build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh        # then reopen the shell
+
+# 2. Code (git clone, or rsync -a --exclude target/ from another machine)
+git clone <repository-url> rustico && cd rustico
+
+# 3. Check, build, test (without a model)
+make check
+make build
+make test              # without a GPU: make test-cpu
+./target/release/rustico hw
+```
+
+`make check` says explicitly what is missing (for example «GPU found but no nvcc: using NVRTC»). If it passes without errors and
+`make test` is green, the machine is ready: only the model is left.
+
+### Trying it with the model (smoke test)
+
+```bash
+R=/folder/with/the/gguf                    # see §3 if the second file has a non-standard name
+M=$R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 8192      # does the memory plan fit?
+./target/release/rustico bench --model $M --pp 512 --tg 64 --ctx 8192          # base speed
+./target/release/rustico serve --model $M --profile coding --port 8181 &       # server
+pip install openai && python3 scripts/openai_client.py --url http://127.0.0.1:8181/v1
+python3 scripts/prefix_cache_check.py --url http://127.0.0.1:8181
+./target/release/rustico tune --model $M --profile coding --quick              # after stopping the server
+```
+
+The OpenAI client and prefix cache tests must finish without errors; `tune` tells you whether the profile is fine or whether a
+candidate is better **on that machine**. Save the output of `rustico hw` and `bench` to compare different machines
+([bench/hw.md](bench/hw.md) is the reference format).
+
+### Copying only the binary
+
+The `target/release/rustico` binary depends only on `libc`: CUDA and the driver are loaded at runtime and the kernels are
+embedded. You can therefore copy it to another Linux x86-64 machine with a **glibc equal to or newer than** yours,
+as long as the NVIDIA driver is present and the GPU architecture is among those compiled (`CUDA_ARCHS`; the last one also includes PTX
+for newer GPUs). If you are not sure, build there: `make check` takes a minute.
+
+## 3. The model
+
+The model consists of **two files**: always point to the first, the second is found by name
+(`…-00001-of-00002.gguf` → `…-00002-of-00002.gguf`). If the names do not follow the convention, add
+`--split <file>`.
+
+```bash
+export RUSTICO_MODELS=$HOME/Models/Qwen4-35b-a3b         # folder with the .gguf files (never inside the repo)
+M=$RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+
+./target/release/rustico inspect --model $M              # metadata and memory budget
+./target/release/rustico inspect --model $M --config     # loads all splits and checks the shapes
+```
+
+### Second file with a non-standard name
+
+The second file is found by name only if it follows `…-00002-of-00002.gguf` in the same folder. If yours is elsewhere or is
+named differently (real example: `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`), you have three equivalent ways:
+
+```bash
+R=/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b        # real folder of the files
+
+# 1. flag
+./target/release/rustico serve --model $R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --split $R/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --profile coding
+
+# 2. environment variable (several files separated by commas)
+RUSTICO_SPLIT=$R/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  ./target/release/rustico serve --model $R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --profile coding
+
+# 3. a folder of symlinks with the expected names (this is the ~/Models solution on the development machine)
+mkdir -p ~/Models/Qwen4-35b-a3b && cd ~/Models/Qwen4-35b-a3b
+ln -s $R/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf .
+ln -s $R/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+./target/release/rustico serve --model ~/Models/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --profile coding
+```
+
+Symlinks work on the host but **not in Docker** (see §6). Do not run the server with `sudo`: it is not needed, and the profile
+caches would end up in `/root/.cache/rustico` instead of `~/.cache/rustico`.
+
+Before starting, see where the memory will end up with your VRAM budget:
+
+```bash
+./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 8192
+```
+
+It prints the plan: resident weights, KV, workspace and how much VRAM is left for the **expert cache**.
+
+## 4. First run
+
+### 4.1 A generation from the command line
+
+```bash
+./target/release/rustico run --model $M --chat \
+    -p "Explain in three sentences what a MoE model is." -n 200 --temp 0.7 --ctx 4096
+```
+
+`--chat` applies the model's chat template. Without `--chat` the prompt is raw text.
+The first start is slow (reading the model, calibrating threads); later ones take advantage of the
+system page cache.
+
+### 4.2 The server (recommended for development)
+
+```bash
+./target/release/rustico serve --model $M \
+    --host 127.0.0.1 --port 8080 \
+    --ctx 16384 --vram-budget 5.8G \
+    --prefix-cache-ram 2G --kv-disk-cache ~/.cache/rustico \
+    --expert-stats ~/.cache/rustico/experts.bin
+```
+
+What each option does here:
+
+| Option | Effect |
+|--------|--------|
+| `--ctx 16384` | total context for which the plan reserves KV (with `--parallel N` it is split among sequences) |
+| `--vram-budget 5.8G` | VRAM the plan may use; the rest goes to the driver and desktop |
+| `--prefix-cache-ram 2G` | reuses prompt prefixes that were already computed (system prompt, repeated documents) |
+| `--kv-disk-cache DIR` | the same blocks on disk: they survive restarts |
+| `--expert-stats FILE` | saves at the end of a run which experts are "hot" and preloads them at the next start |
+
+When `listening on http://127.0.0.1:8080` appears, open **<http://127.0.0.1:8080/>**: dashboard
+(charts, map of the cached experts, memory, requests) and playground (chat with token probabilities).
+
+To use it from other machines: `--host 0.0.0.0` **and** `--api-key <key>` (or `RUSTICO_API_KEY`).
+Do not expose the server without a key.
+
+### 4.3 Calling the API
+
+```bash
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Tell me three colors."}],
+  "max_tokens": 64, "temperature": 0
+}'
+```
+
+Streaming (SSE) and token probabilities:
+
+```bash
+curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Hello!"}],
+  "max_tokens": 32, "stream": true, "logprobs": true, "top_logprobs": 3
+}'
+```
+
+With the OpenAI Python client:
+
+```python
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="anything")  # the key only matters with --api-key
+r = c.chat.completions.create(
+    model="anything",
+    messages=[{"role": "user", "content": "Write a haiku about Rust."}],
+    max_tokens=80, stream=True,
+)
+for ch in r:
+    print(ch.choices[0].delta.content or "", end="", flush=True)
+```
+
+Other useful endpoints: `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`, `/detokenize`,
+`/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`.
+
+### 4.4 Quick development checks
+
+```bash
+./target/release/rustico bench --model $M --pp 512 --tg 128 --ctx 8192              # base speed
+./target/release/rustico bench --model $M --depth 0,4096,16384 --pp 512 --tg 64 --ctx 20000
+curl -s localhost:8080/api/stats | python3 -m json.tool | head -40                   # server state
+curl -s localhost:8080/metrics | grep -E 'tokens_total|seconds_total'
+```
+
+Reference on the development machine: decode ~34–38 tok/s at contexts from 4k to 64k, prefill
+~150–180 tok/s ([bench/2026-12-10-long-context.md](bench/2026-12-10-long-context.md)). With a hot CPU the
+numbers fluctuate a lot: always compare alternating A/B, not runs far apart in time.
+
+### 4.5 Images (vision, experimental)
+
+You need the multimodal projector file, `mmproj-*.gguf` (0.9 GB, separate from the model). The vision encoder runs on the **GPU** (weights
+loaded for each image, up to 1 GiB of VRAM, ~1 s for a photo of ~200 tokens); with `--cpu`, without CUDA or if VRAM is not enough
+it falls back to the CPU (~12 s and 2 GB of RAM per image).
+
+```bash
+# A single image from the command line
+./target/release/rustico describe --model $M --mmproj /path/to/mmproj-BF16.gguf \
+    --image photo.png -p "What is in the photo?"
+
+# Server: accepts image_url parts in chats (only base64 data: URLs; the server downloads nothing)
+./target/release/rustico serve --model $M --mmproj /path/to/mmproj-BF16.gguf --profile coding
+B64=$(base64 -w0 photo.png)
+cat > req.json <<JSON
+{"messages":[{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,$B64"}},
+  {"type":"text","text":"Describe the image."}]}],"max_tokens":300}
+JSON
+curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -d @req.json
+```
+
+Formats: PNG and JPEG; sides are brought to multiples of 32 (from 8 to 2116 tokens per image). Current limits: requests with images
+neither use nor feed the prefix and disk caches (the prompt, image included, is reprocessed every turn) and the slot is emptied at the end of the request.
+
+### 4.6 Chat template and reasoning
+
+Like llama.cpp: the model's template can be replaced, given variables, and you control how much the model "thinks". The options apply to `serve` (server defaults), `run --chat` and `tokenize --chat` (which prints the rendered prompt: the quickest way to see the effect).
+
+| Flag | Effect |
+|---|---|
+| `--chat-template TEXT` / `--chat-template-file FILE` | use this Jinja template instead of the GGUF's (`chatml` is included) |
+| `--chat-template-kwargs '{"enable_thinking":false}'` | extra template variables (JSON); those in the request override them |
+| `--reasoning on\|off\|auto` | sets `enable_thinking` (auto: the template decides) |
+| `--reasoning-effort low\|high\|xhigh\|off` | effort for templates that support it (also OpenAI's `none`, `minimal`, `medium`, mapped to `off`, `low`, `high`) |
+| `--reasoning-format auto\|deepseek\|none` | `none` leaves the thinking in `content`; the others move it to `reasoning_content` (default) |
+| `--reasoning-budget N` | maximum thinking tokens: `-1` unlimited (default), `0` no thinking, `N` the server closes the `</think>` block when they are used up and the model continues with the answer (`serve` only) |
+| `--reasoning-budget-message TEXT` | sentence written before `</think>` when the budget runs out |
+
+From the harness (client) the same controls go in the body of `/v1/chat/completions`, and take precedence over the server defaults:
+
+```json
+{"messages": [...],
+ "reasoning_effort": "low",              // also "off", "high", "xhigh"
+ "reasoning_budget": 256,                 // alias: thinking_budget_tokens; -1 unlimited, 0 off
+ "reasoning_format": "deepseek",          // or "none"
+ "enable_thinking": false,                // shortcut for chat_template_kwargs.enable_thinking
+ "chat_template_kwargs": {"preserve_thinking": false}}
+```
+
+The response carries `message.reasoning_content` (and, when streaming, `delta.reasoning_content`) separate from `content`. When you send the history back, the `reasoning_content` field of the model's messages is read by the template. The budget counts the generated thinking tokens; thinking forced to close counts as completion in `usage`.
+
+## 4b. Usage profiles (`--profile`)
+
+A profile sets the flags that depend on **how** you use the server. The flags you write always win.
+
+```bash
+./target/release/rustico profiles          # table of profiles
+./target/release/rustico serve --model $M --profile coding
+./target/release/rustico serve --model $M --profile coding --ctx 20000   # your --ctx wins
+```
+
+| Profile | `--ctx` | `--parallel` | prefix cache RAM | disk tier | For |
+|---------|--------:|-------------:|-----------------:|:---------:|-----|
+| `chat` | 16384 | 1 | 1G | no | short prompts, growing history |
+| `coding` | 32768 | 1 | 4G | yes | repository files, repeated prefixes |
+| `agent` | 32768 | 2 | 4G | yes | fixed system prompt and tools, many calls, some in parallel |
+| `batch` | 16384 | 4 | 1G | no | many independent requests |
+
+Each profile also sets `--max-queue` and `--expert-stats` (in `$RUSTICO_CACHE`, default `~/.cache/rustico`,
+which is also where the disk tier goes). The RAM cache is capped at 1/8 of the available memory; below 256 MiB it
+switches off, and the disk tier with it. At startup the server prints what it set. They are **reasoned starting
+points**, not the result of tuning: automatic tuning is planned (M14).
+
+### Downloading a model and starting it with the coding profile
+
+rustico supports the GGUF architecture **`qwen4exp`** (Qwen4-35B-A3B): any other model will not load. The
+reference quant is `GSQ-RCO-IQ3_XXS`; alternatively the `unsloth/Qwen4-35B-A3B-GGUF` quants (for example
+`UD-Q4_K_M`, ~35 GB, better quality and less fast). Check the exact file names on the model page.
+
+```bash
+pip install -U "huggingface_hub[cli]"
+huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_M*" --local-dir $RUSTICO_MODELS
+```
+
+```bash
+M=$RUSTICO_MODELS/<first-file>-00001-of-0000N.gguf        # if it is split, the first one; the others are found automatically
+./target/release/rustico inspect --model $M --config      # confirms the architecture and the shapes
+./target/release/rustico serve --model $M --profile coding --vram-budget 5.8G
+```
+
+For a coding client (editor, agent) point to `http://127.0.0.1:8080/v1`. The first start creates
+`~/.cache/rustico/`; from the second, the expert cache starts already warm and the prefixes of re-read files
+are picked up from the prefix cache instead of being reprocessed.
+
+### Automatic tuning (`rustico tune`)
+
+`tune` chooses the flags for a profile by **measuring**:
+
+```bash
+./target/release/rustico tune --model $M --profile coding --plan-only   # only the planner's candidates
+./target/release/rustico tune --model $M --profile coding --quick       # quick measurement (2 candidates)
+./target/release/rustico tune --model $M --profile coding               # full measurement (up to 4)
+./target/release/rustico tune --model $M --profile agent -- --cpu-threads 8   # flags passed to every candidate
+```
+
+How it works:
+
+1. The **planner** (no model loaded) proposes candidates and discards those that do not fit: the profile as it is,
+   KV `q4_0` if it frees VRAM for the experts (≥ 8%), a larger VRAM budget if the GPU has more than 1 GiB of margin,
+   `--batch 1024` for coding and agent.
+2. Each candidate runs as a real `rustico serve` (**fresh** caches, so none starts from another's warm state) and
+   receives a synthetic workload for the profile (turn-based chat, repeated repository, an agent's calls with some in parallel,
+   independent requests), measured with the server's timings: tok/s, prefill of requests that should find the cache,
+   prefix cache hits, parallel throughput.
+3. The starting profile is measured **twice** (at the beginning and at the end): the difference is the noise (throttling).
+   A candidate wins only if it beats the profile by more than the noise and by 5%; otherwise the verdict is "keep the profile".
+4. It prints the command line and writes a report (`$RUSTICO_CACHE`, or `--out`) to copy into `docs/bench/`.
+
+The score weights what matters for the profile: chat (decode 50%, warm prefill 50%), coding (30/70), agent
+(25/35/40 with parallel throughput), batch (throughput only). The workload is **synthetic** (repeated code-like text):
+it measures speed and caches, not the quality of the answers. It takes a few minutes per candidate; during measurement do not use
+the GPU for anything else and fix the power profile (see §7.4).
+
+### Suggestions from the running server
+
+While the server works, the dashboard shows a **Suggestions** card (and `GET /api/advice` the same list as JSON)
+when real requests point to a flag to change. Each suggestion carries the evidence (real numbers) and stays quiet until
+there is enough: at least one minute of uptime and 10 completed requests.
+
+| Rule | Fires when | Suggests |
+|------|------------|----------|
+| `ram-low` | available RAM < 2 GiB or < 5% | reduce `--prefix-cache-ram`, close other programs (swap risk) |
+| `rejected` | requests rejected with 429 | `--max-queue`, `--parallel` |
+| `queueing` | median wait for a slot > 2 s | `--parallel N+1` (and `--ctx` if the longest prompt does not fit in N+1 slots) |
+| `context-pressure` | requests ended by context, or ≥ 20% within 10% of the limit | larger `--ctx` or less `--parallel` |
+| `prefix-cache-off` | cache off, median prompt ≥ 1000 tokens and < 30% reused | `--prefix-cache-ram`, `--kv-disk-cache` |
+| `prefix-cache-full` | RAM cache at 90%+ with many evictions | more `--prefix-cache-ram` or the disk tier |
+| `expert-cache-cold` | < 60% of expert bytes from the VRAM cache (after ≥ 2 GiB of traffic) | `--expert-stats`, smaller `--ctx`, KV `q4_0`, `rustico tune` |
+
+They are **hints, not measurements**: they do not know whether your requests really share a prefix. To decide with numbers use `rustico tune`.
+
+## 5. Router to other engines
+
+To send other models to llama.cpp, vLLM, Ollama or an OpenAI-compatible API over HTTP:
+
+```bash
+cp docs/router.example.toml router.toml        # edit upstreams and aliases
+./target/release/rustico serve --model $M --router router.toml          # the local model is one target
+./target/release/rustico router --config router.toml --port 8081        # router alone, without a model
+```
+
+Details (priorities, weights, fallback, health checks, circuit breaker) in the comments of
+[router.example.toml](router.example.toml). Upstreams must be `http://`.
+
+## 6. Docker
+
+You need the NVIDIA Container Toolkit and your user in the `docker` group (after `usermod -aG docker $USER` a new login is required).
+
+```bash
+docker build -f docker/Dockerfile -t rustico .        # the first time it downloads ~3 GB and builds: several minutes
+docker run --rm --gpus all rustico --version
+```
+
+**Mind the model files.** Inside the container only what you mount exists. If your `.gguf` files are *symlinks*
+to another folder (as in `~/Models`), mounting the folder of links is not enough: the links point to paths that
+do not exist in the container. Mount the **real** folder and, if the second file is not named `…-00002-of-00002.gguf`,
+indicate it with `--split`:
+
+```bash
+docker run --rm --gpus all -p 8080:8080 \
+  -v /real/path/Qwen4-35b-a3b:/models:ro -v rustico-cache:/cache \
+  rustico serve --model /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --split /models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --host 0.0.0.0 --profile coding
+```
+
+With the development machine's paths:
+
+```bash
+R=/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b
+docker run --rm --gpus all -p 8080:8080 -v $R:/models:ro -v rustico-cache:/cache \
+  rustico serve --model /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --split /models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --host 0.0.0.0 --profile coding
+```
+
+Then, from another tab: `curl -s localhost:8080/health`; after about 3 minutes `docker ps` shows `(healthy)`.
+
+The container user's `HOME` is `/cache`: profile and expert caches stay in the `rustico-cache` volume.
+
+With compose:
+
+```bash
+MODELS_DIR=/real/path/Qwen4-35b-a3b \
+MODEL_FILE=Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+RUSTICO_SPLIT=/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  docker compose -f docker/compose.yaml up --build
+```
+
+`RUSTICO_SPLIT` (path *inside the container*) is only needed if the second file has a non-standard name; `RUSTICO_API_KEY`
+sets the key. Other variables: `PORT`, `CTX`, `CUDA_ARCHS`, `FALLBACK_MODEL` (with `--profile router`).
+Status: the image builds (verified); starting with a GPU still has to be confirmed with `docker run --gpus all` (see PROGRESS.md, M10).
+
+## 7. Setup and tuning on different hardware
+
+### 7.1 Method (applies everywhere)
+
+1. **Measure the machine**: `rustico hw` (RAM bandwidth by thread count, PCIe H2D/D2H, VRAM).
+   `rustico hw --scan-gib 24` reveals RAM regions with different bandwidth (asymmetric DIMMs).
+2. **Look at the plan**: `rustico inspect --model $M --vram-budget <X> --ctx <N>`.
+3. **Measure the baseline**: `rustico bench` with the context you will really use.
+4. **Change one thing at a time** and repeat the bench, alternating A/B.
+5. **Look at the dashboard**: expert cache hit rate, experts on CPU, memory, throttling.
+
+### 7.2 Levers and what they do
+
+| Lever | When to raise / lower it | Cost |
+|-------|--------------------------|------|
+| `--vram-budget` | raise it while `nvidia-smi` shows margin (~0.3–0.5 GB for driver/desktop); lower it if you see OOM or if the desktop uses the GPU | more budget = more expert cache = higher hit rate |
+| `--ctx` | only as much as needed: the KV grows with context and takes space from the expert cache | long context = less VRAM for experts |
+| `--cache-type-k/-v` | `q8_0` (default) is the compromise; `q4_0` halves the KV; `f16` only if you have VRAM to spare | quality vs VRAM |
+| `--kv-offload ram` | contexts beyond VRAM (decode reads the KV over PCIe) | slower decode, context limited by RAM |
+| `--expert-cache` | limits the expert cache (default: everything the plan leaves) | use it to reserve VRAM for something else |
+| `--cpu-threads` | default calibrated at startup; try 6–8 if RAM bandwidth saturates with few threads | too many threads = thermal throttling with no gain |
+| `--expert-stats FILE` | always, on a machine that restarts: starts with the cache already "warm" | a small file |
+| `--hugepages` | plenty of RAM and a kernel with THP: fewer TLB misses on experts | extra anonymous memory (copy from the GGUF) |
+| `--mlock` | prevents the experts from swapping | needs a high `ulimit -l` and free RAM |
+| `--prefix-cache-ram`, `--kv-disk-cache` | prompts with repeated prefixes | RAM/disk; ~63 MB of recurrent state per block |
+| `--parallel N` | more simultaneous users | each sequence has ctx/N and a DeltaNet state (~65 MB) |
+| `--engram-cache` | RAM for the Engram rows read from disk (default 256M) | raise it if you have RAM and a slow disk |
+| `--batch`, `--prefill-gpu-min-tokens` | prefill: chunk size and the threshold above which experts go to the GPU | calibrated defaults; touch only with a bench in hand |
+| `--spec ngram\|mtp` | greedy output only and only to experiment | **does not speed things up on this hardware** (D-040): leave it off |
+
+### 7.3 Starting profiles (estimates, to be verified)
+
+| Hardware | Starting point | What to expect |
+|----------|----------------|----------------|
+| **6 GB VRAM, 32–38 GB RAM** (reference, measured) | `--vram-budget 5.8G --ctx 16384 --cache-type-k q8_0 --expert-stats …` | decode 34–38 tok/s |
+| **8–12 GB VRAM** | `--vram-budget` = VRAM − 0.4G, the rest the same | larger expert cache → higher hit rate, less CPU work; the gain grows until the cache covers the hot experts |
+| **24 GB VRAM** | budget ~23G; consider `--cache-type-k f16` and a large `--ctx` | most experts in VRAM; the bottleneck moves from the CPU to the GPU |
+| **RAM < 24 GB** | small `--engram-cache`, no `--hugepages`/`--mlock`, low `--prefix-cache-ram` | the experts (~11.8 GiB) must stay in the page cache: if RAM is not enough the system will swap and slow down a lot |
+| **Slow disk (HDD/SATA)** | `--engram-cache` as high as possible, warm up with a first request | the first tokens of every new context cost Engram reads |
+| **Slow PCIe (x4, eGPU)** | do not touch the prefill threshold (it recalibrates itself) | prefill with expert upload costs more |
+| **CPU without AVX-512** | nothing to do: the AVX2 path exists, chosen at runtime | a bit slower on CPU experts |
+| **CPU only** | `--no-default-features` build, `--cpu` | correct but very slow reference: for tests, not for use |
+
+RAM bandwidth: decode reads the missing experts from RAM, so it depends on bandwidth. A
+single-channel machine already saturates with 1–2 threads (~20 GB/s on the reference): more threads do not help. A
+dual-channel (or more) machine scales better. `rustico hw` shows you.
+
+### 7.4 Heat and power (matters as much as the flags)
+
+On the reference laptop the same configuration goes from 17 to 31 tok/s depending on
+throttling. For repeatable measurements: *Performance* power profile, `performance` CPU governor,
+fans at maximum. For normal use feel free to leave it on automatic, but know that the numbers fluctuate.
+
+```bash
+cpupower frequency-set -g performance      # or the desktop environment's "Performance" profile
+```
+
+### 7.5 Other GPUs in the future
+
+The code is ready for other backends (no CUDA types outside `rustico-cuda`), but there is no working one
+yet. Plan: Vulkan (M12), SYCL for Intel Arc/Xe2 (M13), ROCm after
+([ADR-004](adr/ADR-004-second-backend.en.md), [ADR-005](adr/ADR-005-intel-stack.en.md)).
+
+## 8. Common problems
+
+| Symptom | Likely cause | What to do |
+|---------|--------------|------------|
+| `nvcc not found` when starting the build | CUDA Toolkit missing or not in `PATH` | `make check` shows it; `NVCC=…` or `make nvrtc` |
+| OOM in VRAM | `--vram-budget` too high or the desktop is using the GPU | lower the budget by 0.3–0.5G, reduce `--ctx` |
+| Very slow and disk always busy | not enough RAM: experts in swap | close other processes, avoid large `--prefix-cache-ram` |
+| Throughput fluctuating a lot | thermal throttling | see §7.4 |
+| `opening …-00001-of-00002.gguf` with `Caused by: … -00002-of-00002.gguf: No such file or directory` | the second file does not have the expected name or is in another folder | `--split` or `RUSTICO_SPLIT` (see §3) |
+| In Docker `No such file` on a file that exists on the host | the `.gguf` files are symlinks outside the mounted folder | mount the real folder and use `--split` (see §6) |
+| `the CPU expert kernels have no … dot product` | a quant with an expert type that has no CPU kernel (e.g. Q8_0, BF16) | use a quant whose experts are among the supported ones |
+| `a value is required for '--split'` | `RUSTICO_SPLIT` variable set but empty | do not set it, or give it a path |
+| `permission denied … docker.sock` | user outside the `docker` group | `sudo usermod -aG docker $USER`, then a new login |
+| 429 from the server | queue full (`--max-queue`, default 64) | raise `--max-queue` or `--parallel` |
+| Different output between two identical runs | execution is not bit-for-bit deterministic (experts on GPU or CPU depending on the cache) | normal with greedy on near-ties; see the prefix cache bench |
+| 404 response `no upstream serves the model` | router active and model not declared | add `models = […]` to the upstream or an alias |
+
+## 9. Checklist for a development test
+
+- [ ] `cargo build --release` and `cargo test --workspace` green
+- [ ] `rustico hw` saved (comparable with [bench/hw.md](bench/hw.md))
+- [ ] `rustico inspect --model $M --vram-budget … --ctx …` read
+- [ ] base `rustico bench` noted (and CPU cooled / power fixed)
+- [ ] `rustico serve` + a curl request + dashboard open
+- [ ] A request with a repeated prefix: the second TTFT must drop (prefix cache)
+- [ ] `/metrics` and `/api/stats` consistent with what you see in the dashboard
