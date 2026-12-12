@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install — rustico</title>
+<meta name="description" content="How to install rustico: requirements, building with CUDA, NVRTC or CPU only, downloading the Qwen4-35B-A3B model and the first run.">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="install" data-lang="en" data-assets="../">
+<div id="site-header"></div>
+
+<div class="max-w-6xl mx-auto px-4 pt-12 grid lg:grid-cols-[14rem_1fr] gap-10">
+  <aside class="hidden lg:block">
+    <nav class="toc sticky top-24">
+      <a href="#requisiti">Requirements</a>
+      <a href="#build">Build</a>
+      <a href="#modello">Download the model</a>
+      <a href="#avvio">First run</a>
+      <a href="#docker">Docker</a>
+      <a href="#altre-gpu">Intel / Vulkan</a>
+      <a href="#problemi">If something goes wrong</a>
+    </nav>
+  </aside>
+
+  <article class="prose-r min-w-0">
+    <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Install</h1>
+    <p class="text-lg">From zero to a local OpenAI-compatible server. You need Linux, an NVIDIA GPU and a bit of patience to download 35&nbsp;GB of model.</p>
+
+    <h2 id="requisiti">1. Requirements</h2>
+    <table>
+      <tr><th>What</th><th>Minimum</th><th>Notes</th></tr>
+      <tr><td>System</td><td>Linux x86-64</td><td>Tested on Pop!_OS 24.04. No Windows or macOS.</td></tr>
+      <tr><td>GPU</td><td>NVIDIA, ≥ 6&nbsp;GB, CUDA 12.x driver</td><td>Tested on RTX 3060 Laptop (sm_86). Other architectures via <code class="i">CUDA_ARCHS</code>.</td></tr>
+      <tr><td>RAM</td><td>32&nbsp;GB recommended</td><td>The experts (~11.8&nbsp;GiB) must stay in RAM; with little RAM the system swaps and slows down a lot.</td></tr>
+      <tr><td>Disk</td><td>~35&nbsp;GB, NVMe preferred</td><td>The Engram table (20&nbsp;GiB) is read on demand: a slow disk slows down the first tokens.</td></tr>
+      <tr><td>Toolchain</td><td>Stable Rust, C compiler, <code class="i">nvcc</code></td><td>Without <code class="i">nvcc</code> the kernels are compiled at startup with NVRTC.</td></tr>
+    </table>
+    <pre class="code"><span class="c"># Ubuntu / Debian</span>
+sudo apt install build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   <span class="c"># then reopen your shell</span>
+<span class="c"># + NVIDIA driver and CUDA Toolkit from NVIDIA's site (recommended for the optimized kernels)</span></pre>
+
+    <h2 id="build">2. Build</h2>
+    <pre class="code">git clone https://github.com/emanuelepaiano/rustico.git
+cd rustico
+make check     <span class="c"># tells you what is missing (cargo, cc, nvcc, GPU, RAM) without building</span>
+make build     <span class="c"># picks CUDA / NVRTC / CPU-only on its own; writes target/release/rustico</span>
+make install   <span class="c"># optional: copies the binary to ~/.local/bin</span></pre>
+    <p>The first build takes a few minutes because it also compiles the CUDA kernels. What <code class="i">make build</code> chooses:</p>
+    <table>
+      <tr><th>It finds</th><th>It does</th></tr>
+      <tr><td>NVIDIA GPU + <code class="i">nvcc</code></td><td>CUDA build, with the architecture read from <code class="i">nvidia-smi</code> (e.g. <code class="i">sm_86</code>)</td></tr>
+      <tr><td>GPU, no <code class="i">nvcc</code></td><td>NVRTC build: kernels are compiled at startup (slower to start)</td></tr>
+      <tr><td>no GPU</td><td>CPU only: slow, useful for tests</td></tr>
+    </table>
+    <p>With cargo by hand:</p>
+    <pre class="code">cargo build --release                        <span class="c"># kernels for sm_86 (RTX 30xx), the default</span>
+CUDA_ARCHS=86,89 cargo build --release      <span class="c"># 30xx + 40xx</span>
+RUSTICO_NVRTC=1 cargo build --release       <span class="c"># without nvcc</span>
+cargo build --release --no-default-features --features cpu   <span class="c"># CPU only</span></pre>
+    <p>Check it:</p>
+    <pre class="code">./target/release/rustico --version
+./target/release/rustico hw     <span class="c"># measures RAM, PCIe and VRAM bandwidth on your machine</span></pre>
+
+    <h2 id="modello">3. Download the model</h2>
+    <p>rustico runs a single architecture: <strong>Qwen4-35B-A3B</strong> in GGUF format (<code class="i">qwen4exp</code>). Any other model will not load.
+       The reference quant is <code class="i">GSQ-RCO-IQ3_XXS</code>, in <strong>two files</strong>; alternatively, the quants from <code class="i">unsloth/Qwen4-35B-A3B-GGUF</code>
+       (for example <code class="i">UD-Q4_K_M</code>, ~35&nbsp;GB: better quality, a bit slower: ~27–29&nbsp;tok/s on the reference machine).</p>
+    <pre class="code">pip install -U "huggingface_hub[cli]"
+export RUSTICO_MODELS=$HOME/Models/Qwen4-35b-a3b      <span class="c"># never inside the repository</span>
+huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_M*" --local-dir $RUSTICO_MODELS</pre>
+    <div class="note">Check the exact file names on the model page. The <code class="i">GSQ-RCO-IQ3_XXS</code> quant is not among unsloth's: if you have it, keep the two files in the same folder and name them <code class="i">…-00001-of-00002.gguf</code> and <code class="i">…-00002-of-00002.gguf</code>.</div>
+    <p>Always point to the <strong>first</strong> file: the second one is found by name. If it has a different name, use <code class="i">--split FILE</code> (or the <code class="i">RUSTICO_SPLIT</code> variable).</p>
+    <pre class="code">M=$RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+./target/release/rustico inspect --model $M --config    <span class="c"># confirms the architecture and the tensor shapes</span></pre>
+
+    <h2 id="avvio">4. First run</h2>
+    <p>First check whether the memory plan fits your GPU:</p>
+    <pre class="code">./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 16384</pre>
+    <p>Then a generation from the command line:</p>
+    <pre class="code">./target/release/rustico run --model $M --chat \
+    -p "Explain in three sentences what a MoE model is." -n 200 --temp 0.7 --ctx 4096</pre>
+    <p>And the server:</p>
+    <pre class="code">./target/release/rustico serve --model $M --profile coding --vram-budget 5.8G</pre>
+    <p>When <code class="i">listening on http://127.0.0.1:8080</code> appears, open <a href="http://127.0.0.1:8080/">http://127.0.0.1:8080/</a>: dashboard and playground.
+       The first start is slow (reading the model and calibrating threads); from the second one the page cache and the expert cache help.</p>
+    <div class="note warn">To use the server from other machines you need <code class="i">--host 0.0.0.0</code> <strong>and</strong> <code class="i">--api-key &lt;key&gt;</code>. Never expose the server without a key, and never run it with <code class="i">sudo</code>.</div>
+    <p>Ready to really try it? Go to the <a href="examples.html">examples for RTX 3060 with 6 and 12&nbsp;GB</a>.</p>
+
+    <h2 id="docker">5. Docker</h2>
+    <p>You need the NVIDIA Container Toolkit and your user in the <code class="i">docker</code> group.</p>
+    <pre class="code">docker build -f docker/Dockerfile -t rustico .
+docker run --rm --gpus all rustico --version
+
+docker run --rm --gpus all -p 8080:8080 \
+  -v /real/path/Qwen4-35b-a3b:/models:ro -v rustico-cache:/cache \
+  rustico serve --model /models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --host 0.0.0.0 --profile coding</pre>
+    <div class="note">Mount the <strong>real</strong> models folder: if the <code class="i">.gguf</code> files are symlinks pointing elsewhere, inside the container the links point to paths that do not exist.
+       Status: the image builds (verified); starting with a GPU still has to be confirmed with <code class="i">docker run --gpus all</code>.</div>
+
+    <h2 id="altre-gpu">6. Intel and Vulkan (experimental)</h2>
+    <p>The code is organized so that no CUDA type leaves <code class="i">rustico-cuda</code>. Today there are two alternative backends, both under development:</p>
+    <ul>
+      <li><strong>Vulkan</strong>: whole model tested on an Intel Arc Pro B60 (29.7&nbsp;tok/s decode). <code class="i">cargo build --release --features vulkan</code>, then <code class="i">--vulkan &lt;index&gt;</code>; <code class="i">rustico hw</code> lists the devices.</li>
+      <li><strong>SYCL</strong> (Intel oneAPI): only the dense matrix-vector products run on the GPU, the rest on the CPU; correctness is verified on the host stub, not yet on real SYCL. See <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/sycl-setup.md">docs/sycl-setup.md</a>.</li>
+    </ul>
+
+    <h2 id="problemi">7. If something goes wrong</h2>
+    <table>
+      <tr><th>Symptom</th><th>What to do</th></tr>
+      <tr><td><code class="i">nvcc not found</code></td><td><code class="i">make check</code> shows it; set <code class="i">NVCC=/path/to/nvcc</code> or <code class="i">RUSTICO_NVRTC=1</code>.</td></tr>
+      <tr><td>OOM in VRAM</td><td>lower <code class="i">--vram-budget</code> by 0.3–0.5&nbsp;G (the desktop uses the GPU) or reduce <code class="i">--ctx</code>.</td></tr>
+      <tr><td>Very slow, disk always busy</td><td>not enough RAM: the experts are swapping. Close other processes, reduce <code class="i">--prefix-cache-ram</code>.</td></tr>
+      <tr><td><code class="i">…-00002-of-00002.gguf</code> is missing</td><td>the second file has a different name: use <code class="i">--split</code>.</td></tr>
+      <tr><td>Fluctuating speed</td><td>thermal throttling: <em>Performance</em> power profile and fans at maximum.</td></tr>
+    </table>
+    <p>More cases in the <a href="docs.html#problemi">documentation</a>.</p>
+  </article>
+</div>
+
+<div id="site-footer"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

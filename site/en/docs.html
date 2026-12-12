@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation — rustico</title>
+<meta name="description" content="rustico documentation: architecture, commands, flags, usage profiles, HTTP API, reasoning, vision, router, caches and troubleshooting.">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="docs" data-lang="en" data-assets="../">
+<div id="site-header"></div>
+
+<div class="max-w-6xl mx-auto px-4 pt-12 grid lg:grid-cols-[14rem_1fr] gap-10">
+  <aside class="hidden lg:block">
+    <nav class="toc sticky top-24 max-h-[calc(100vh-7rem)] overflow-y-auto">
+      <a href="#architettura">Architecture</a>
+      <a href="#memoria">Memory and placement</a>
+      <a href="#comandi">Commands</a>
+      <a href="#flag">Main flags</a>
+      <a href="#profili">Usage profiles</a>
+      <a href="#tune">Automatic tuning</a>
+      <a href="#api">HTTP API</a>
+      <a href="#reasoning">Templates and reasoning</a>
+      <a href="#vision">Images</a>
+      <a href="#cache">Caches</a>
+      <a href="#router">Router</a>
+      <a href="#osservabilita">Dashboard and metrics</a>
+      <a href="#hardware">Other hardware</a>
+      <a href="#problemi">Common problems</a>
+      <a href="#contribuire">Contributing</a>
+    </nav>
+  </aside>
+
+  <article class="prose-r min-w-0">
+    <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Documentation</h1>
+    <p class="text-lg">An overview for people who use rustico. The complete technical version (flows, API, how to extend) is in
+      <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/tecnica.html">docs/tecnica.html</a> (in Italian); the specifications are in
+      <a href="https://github.com/emanuelepaiano/rustico/blob/main/APP.md">APP.md</a>.</p>
+
+    <div class="note">The performance figures quoted are measurements on the reference machine (RTX 3060 Laptop 6&nbsp;GB, i7-11800H, 38&nbsp;GB DDR4-2933) and are in
+      <a href="https://github.com/emanuelepaiano/rustico/tree/main/docs/bench">docs/bench</a>. The notes for other hardware are reasoned sizing rules, <strong>not measurements</strong>: verify them with <code class="i">rustico hw</code> and <code class="i">rustico bench</code>.</div>
+
+    <h2 id="architettura">Architecture</h2>
+    <p>A Cargo workspace of small crates. The engine does not hardcode model hyperparameters: it reads them from the GGUF metadata.</p>
+    <table>
+      <tr><th>Crate</th><th>Role</th></tr>
+      <tr><td><code class="i">rustico-gguf</code>, <code class="i">rustico-quant</code></td><td>GGUF parser (including split files, mmap), ggml quantized formats with reference dequantization</td></tr>
+      <tr><td><code class="i">rustico-tokenizer</code></td><td>byte-level BPE and chat template (Jinja)</td></tr>
+      <tr><td><code class="i">rustico-backend</code></td><td>the <code class="i">Backend</code> trait: layer-level operations, no CUDA types in the public APIs</td></tr>
+      <tr><td><code class="i">rustico-cuda</code>, <code class="i">rustico-cpu</code></td><td>CUDA kernels (<code class="i">.cu</code>) and AVX2/AVX-512 SIMD CPU kernels with a scalar fallback chosen at runtime</td></tr>
+      <tr><td><code class="i">rustico-vulkan</code>, <code class="i">rustico-sycl</code></td><td>experimental alternative backends</td></tr>
+      <tr><td><code class="i">rustico-moe</code>, <code class="i">rustico-kv</code></td><td>expert placement and cache; paged KV, recurrent states, prefix cache</td></tr>
+      <tr><td><code class="i">rustico-model</code>, <code class="i">rustico-spec</code>, <code class="i">rustico-vision</code></td><td>model graph; speculative decoding; vision encoder</td></tr>
+      <tr><td><code class="i">rustico-engine</code></td><td>slot scheduler, sampler, sessions, metrics</td></tr>
+      <tr><td><code class="i">rustico-server</code>, <code class="i">rustico-cli</code></td><td>HTTP API (axum), router, dashboard; the <code class="i">rustico</code> binary</td></tr>
+    </table>
+
+    <h2 id="memoria">Memory and placement</h2>
+    <p>Qwen4-35B-A3B has 40 layers (30 Gated DeltaNet + 10 sparse attention), 256 experts per layer of which 8 are active, and an n-gram embedding table (Engram) with 20 billion parameters.
+       With the reference quant:</p>
+    <table>
+      <tr><th>What</th><th>Where</th><th>Size</th></tr>
+      <tr><td>Attention, DeltaNet, router, shared expert, <code class="i">lm_head</code></td><td>VRAM</td><td>~3&nbsp;GiB (with pool rounding)</td></tr>
+      <tr><td>KV cache + indexer keys at 64k (q8_0)</td><td>VRAM</td><td>~0.74&nbsp;GiB</td></tr>
+      <tr><td>Routed experts</td><td>RAM</td><td>~11.3&nbsp;GiB</td></tr>
+      <tr><td>Engram table</td><td>disk (+ LRU cache in RAM)</td><td>~20.3&nbsp;GiB</td></tr>
+      <tr><td><strong>Hot-expert cache</strong></td><td>VRAM</td><td>whatever is left of the budget</td></tr>
+    </table>
+    <p>In decode every token activates 8 experts per layer. Those in the VRAM cache are computed by the GPU; the others are computed by the <strong>CPU</strong> reading them from RAM, in parallel.
+       Transferring them over PCIe would cost more than computing them in place. An LFU policy with decay decides what to keep in the cache, and <code class="i">--expert-stats</code> saves it across restarts.
+       In prefill (many tokens) almost all experts are active: there they are streamed to the GPU in chunks, uploading layer <em>L+1</em> while layer <em>L</em> is being computed.</p>
+    <p>With sparse attention each layer reads at most 2048 KV tokens: the decode cost stays almost constant with context (34–38&nbsp;tok/s from 4k to 64k). Long context is a capacity problem, not a bandwidth one.</p>
+
+    <h2 id="comandi">Commands</h2>
+    <table>
+      <tr><th>Command</th><th>What it is for</th></tr>
+      <tr><td><code class="i">rustico serve</code></td><td>HTTP server (OpenAI API, dashboard, metrics)</td></tr>
+      <tr><td><code class="i">rustico run</code></td><td>command-line generation (<code class="i">--chat</code> applies the template)</td></tr>
+      <tr><td><code class="i">rustico inspect</code></td><td>GGUF metadata and memory plan for a given <code class="i">--vram-budget</code> and <code class="i">--ctx</code></td></tr>
+      <tr><td><code class="i">rustico bench</code></td><td>prefill and decode speed at different depths, like <code class="i">llama-bench</code></td></tr>
+      <tr><td><code class="i">rustico hw</code></td><td>micro-benchmark of RAM, PCIe and VRAM bandwidth</td></tr>
+      <tr><td><code class="i">rustico tune</code></td><td>picks the flags for a profile by measuring candidates</td></tr>
+      <tr><td><code class="i">rustico profiles</code></td><td>lists the usage profiles and the values they set</td></tr>
+      <tr><td><code class="i">rustico router</code></td><td>only the router towards other engines, without a model</td></tr>
+      <tr><td><code class="i">rustico describe</code></td><td>describes an image (vision, experimental)</td></tr>
+      <tr><td><code class="i">rustico tokenize</code>, <code class="i">perplexity</code></td><td>verification tools (tokenization, perplexity like <code class="i">llama-perplexity</code>)</td></tr>
+    </table>
+
+    <h2 id="flag">Main flags</h2>
+    <table>
+      <tr><th>Flag</th><th>Effect</th></tr>
+      <tr><td><code class="i">--vram-budget 5.8G</code></td><td>VRAM the plan may use; the rest goes to driver and desktop. More budget = more expert cache = more hits.</td></tr>
+      <tr><td><code class="i">--ctx N</code></td><td>total context for which KV is reserved (split among sequences with <code class="i">--parallel</code>). Only as much as you need: it takes space from the expert cache.</td></tr>
+      <tr><td><code class="i">--cache-type-k/-v</code></td><td><code class="i">q8_0</code> (default), <code class="i">q4_0</code> halves the KV, <code class="i">f16</code> only with plenty of VRAM</td></tr>
+      <tr><td><code class="i">--kv-offload ram</code></td><td>contexts beyond VRAM: the KV sits in RAM and decode reads it over PCIe (slower)</td></tr>
+      <tr><td><code class="i">--expert-stats FILE</code></td><td>saves and reloads the «hot» experts: the cache restarts already warm</td></tr>
+      <tr><td><code class="i">--expert-cache SIZE</code></td><td>limits the expert cache (default: everything the plan leaves)</td></tr>
+      <tr><td><code class="i">--cpu-threads N</code></td><td>threads for the experts on CPU; the default is calibrated at startup. With saturated RAM bandwidth try 6–8.</td></tr>
+      <tr><td><code class="i">--prefix-cache-ram 2G</code></td><td>reuses prompt prefixes that were already computed</td></tr>
+      <tr><td><code class="i">--kv-disk-cache DIR</code></td><td>the same blocks on disk: they survive restarts</td></tr>
+      <tr><td><code class="i">--parallel N</code></td><td>simultaneous sequences (each has ctx/N and ~65&nbsp;MB of DeltaNet state)</td></tr>
+      <tr><td><code class="i">--hugepages</code>, <code class="i">--mlock</code></td><td>fewer TLB misses on the experts; no swap (needs a high <code class="i">ulimit -l</code>)</td></tr>
+      <tr><td><code class="i">--engram-cache</code></td><td>RAM for the Engram rows read from disk (default 256M)</td></tr>
+      <tr><td><code class="i">--api-key</code>, <code class="i">--host</code>, <code class="i">--port</code></td><td>network and authentication (or <code class="i">RUSTICO_API_KEY</code>)</td></tr>
+      <tr><td><code class="i">--spec ngram|mtp</code></td><td>speculative decoding, greedy only. On this hardware it does not speed things up: leave it off.</td></tr>
+    </table>
+    <p>Useful environment variables: <code class="i">RUSTICO_MODELS</code>, <code class="i">RUSTICO_SPLIT</code>, <code class="i">RUSTICO_CACHE</code> (default <code class="i">~/.cache/rustico</code>), <code class="i">RUSTICO_API_KEY</code>.</p>
+
+    <h2 id="profili">Usage profiles</h2>
+    <p>A profile sets the flags that depend on <em>how</em> you use the server. The flags you write always win. They are reasoned starting points, not the result of tuning.</p>
+    <table>
+      <tr><th>Profile</th><th>ctx</th><th>parallel</th><th>prefix cache RAM</th><th>disk</th><th>For</th></tr>
+      <tr><td><code class="i">chat</code></td><td>16384</td><td>1</td><td>1G</td><td>no</td><td>short prompts, growing history</td></tr>
+      <tr><td><code class="i">coding</code></td><td>32768</td><td>1</td><td>4G</td><td>yes</td><td>repository files, repeated prefixes</td></tr>
+      <tr><td><code class="i">agent</code></td><td>32768</td><td>2</td><td>4G</td><td>yes</td><td>fixed system prompt and tools, many calls</td></tr>
+      <tr><td><code class="i">batch</code></td><td>16384</td><td>4</td><td>1G</td><td>no</td><td>many independent requests</td></tr>
+    </table>
+    <p>The RAM cache is capped at 1/8 of the available memory; below 256&nbsp;MiB it switches off, and the disk tier with it.</p>
+
+    <h2 id="tune">Automatic tuning</h2>
+    <p><code class="i">rustico tune</code> proposes candidates from the planner, runs them as real servers with fresh caches and a synthetic workload for the profile, and declares a winner only if it beats the starting profile by more than the measured noise and by 5%.</p>
+    <pre class="code">rustico tune --model $M --profile coding --plan-only   <span class="c"># only the candidates, no measurements</span>
+rustico tune --model $M --profile coding --quick       <span class="c"># 2 candidates</span>
+rustico tune --model $M --profile coding               <span class="c"># up to 4 candidates, a few minutes each</span></pre>
+    <p>While the server works, the dashboard also shows a <em>Suggestions</em> card (<code class="i">GET /api/advice</code>) with rules based on real requests: full queue, prefix cache off, experts rarely cached, low RAM. They are hints, not measurements.</p>
+
+    <h2 id="api">HTTP API</h2>
+    <p>OpenAI-compatible, plus llama.cpp's service endpoints.</p>
+    <table>
+      <tr><th>Endpoint</th><th>Notes</th></tr>
+      <tr><td><code class="i">POST /v1/chat/completions</code></td><td>SSE streaming, <code class="i">logprobs</code>, <code class="i">top_logprobs</code>, <code class="i">image_url</code> parts, reasoning controls</td></tr>
+      <tr><td><code class="i">POST /v1/completions</code></td><td>raw text completion</td></tr>
+      <tr><td><code class="i">GET /v1/models</code></td><td>exposed models (including the router's)</td></tr>
+      <tr><td><code class="i">/health</code>, <code class="i">/props</code></td><td>server status and properties</td></tr>
+      <tr><td><code class="i">/tokenize</code>, <code class="i">/detokenize</code></td><td>the model's tokenizer</td></tr>
+      <tr><td><code class="i">/slots</code>, <code class="i">/cache/stats</code></td><td>active slots, save/restore, cache statistics</td></tr>
+      <tr><td><code class="i">/metrics</code>, <code class="i">/api/stats</code>, <code class="i">/api/stats/stream</code></td><td>Prometheus, JSON, SSE for the dashboard</td></tr>
+    </table>
+    <p>With <code class="i">--api-key</code> requests must carry <code class="i">Authorization: Bearer &lt;key&gt;</code>. With too many queued requests (<code class="i">--max-queue</code>, default 64) the server answers 429.</p>
+
+    <h2 id="reasoning">Chat template and reasoning</h2>
+    <p>As in llama.cpp: you can replace the template, pass it variables and control how much the model «thinks».</p>
+    <table>
+      <tr><th>Flag</th><th>Effect</th></tr>
+      <tr><td><code class="i">--chat-template[-file]</code></td><td>Jinja template in place of the GGUF's</td></tr>
+      <tr><td><code class="i">--chat-template-kwargs '{…}'</code></td><td>extra template variables; those in the request override them</td></tr>
+      <tr><td><code class="i">--reasoning on|off|auto</code></td><td>sets <code class="i">enable_thinking</code></td></tr>
+      <tr><td><code class="i">--reasoning-effort</code></td><td><code class="i">low</code>, <code class="i">high</code>, <code class="i">xhigh</code>, <code class="i">off</code></td></tr>
+      <tr><td><code class="i">--reasoning-format</code></td><td><code class="i">deepseek</code> (default) moves the thinking into <code class="i">reasoning_content</code>; <code class="i">none</code> leaves it in <code class="i">content</code></td></tr>
+      <tr><td><code class="i">--reasoning-budget N</code></td><td>maximum thinking tokens: <code class="i">-1</code> unlimited, <code class="i">0</code> off; at the limit the server closes <code class="i">&lt;/think&gt;</code></td></tr>
+    </table>
+    <p>The same controls can go in the request body (<code class="i">reasoning_effort</code>, <code class="i">reasoning_budget</code>, <code class="i">enable_thinking</code>, <code class="i">chat_template_kwargs</code>) and take precedence over the server defaults.</p>
+
+    <h2 id="vision">Images (experimental)</h2>
+    <p>You need the multimodal projector <code class="i">mmproj-*.gguf</code> (0.9&nbsp;GB, separate). The encoder runs on the GPU (up to 1&nbsp;GiB of VRAM, ~1&nbsp;s per photo) and falls back to the CPU if VRAM is not enough (~12&nbsp;s and 2&nbsp;GB of RAM). The server accepts only base64 <code class="i">data:</code> URLs: it downloads nothing. PNG and JPEG formats. Requests with images neither use nor feed the prefix caches.</p>
+
+    <h2 id="cache">Tiered caches</h2>
+    <ul>
+      <li><strong>Expert cache (VRAM)</strong>: the most used experts, LFU with decay, persistent with <code class="i">--expert-stats</code>.</li>
+      <li><strong>Prefix cache (RAM → disk)</strong>: KV blocks and recurrent state reused when a prompt starts with the same prefix. In the measured test, the first token after a 7k-token prefix goes from 23&nbsp;s to 4&nbsp;s (7&nbsp;s after a restart, from disk).</li>
+      <li><strong>Engram (disk → RAM)</strong>: the 20&nbsp;GiB table is mapped and the rows that are read stay in an LRU cache.</li>
+      <li><strong>n-gram cache</strong>: used by speculative decoding, if you turn it on.</li>
+    </ul>
+
+    <h2 id="router">Router to other engines</h2>
+    <p>To route other models to llama.cpp, vLLM, Ollama or any OpenAI-compatible API over HTTP:</p>
+    <pre class="code">cp docs/router.example.toml router.toml                         <span class="c"># edit upstreams and aliases</span>
+rustico serve --model $M --router router.toml                   <span class="c"># the local model is one target</span>
+rustico router --config router.toml --port 8081                 <span class="c"># router alone, without a model</span></pre>
+    <p>It supports priorities, weights, fallback, retries, health checks and circuit breakers (commented in <code class="i">router.example.toml</code>). Upstreams must be <code class="i">http://</code>.</p>
+
+    <h2 id="osservabilita">Dashboard and metrics</h2>
+    <p>Opening <code class="i">http://127.0.0.1:8080/</code> you get live charts of decode and prefill, memory, cache hit rates, a map of the cached experts, requests, and a playground with token probabilities. The dashboard is served by the binary itself: no Node build. <code class="i">/metrics</code> exposes the same data in Prometheus format.</p>
+
+    <h2 id="hardware">Other hardware</h2>
+    <p>Method: <code class="i">rustico hw</code> → <code class="i">rustico inspect</code> → <code class="i">rustico bench</code> → change <em>one</em> thing at a time, alternating A/B.</p>
+    <table>
+      <tr><th>Hardware</th><th>Starting point (estimate)</th></tr>
+      <tr><td>6&nbsp;GB VRAM, 32–38&nbsp;GB RAM</td><td>measured reference: <code class="i">--vram-budget 5.8G --ctx 16384</code>, decode 34–38&nbsp;tok/s</td></tr>
+      <tr><td>8–12&nbsp;GB VRAM</td><td><code class="i">--vram-budget</code> = VRAM − 0.5G: bigger expert cache, less CPU work. <a href="examples.html#12gb">Plan for 12&nbsp;GB</a></td></tr>
+      <tr><td>24&nbsp;GB VRAM</td><td>budget ~23G; consider <code class="i">--cache-type-k f16</code> and large contexts</td></tr>
+      <tr><td>RAM &lt; 24&nbsp;GB</td><td>small <code class="i">--engram-cache</code> and <code class="i">--prefix-cache-ram</code>, no <code class="i">--hugepages</code>/<code class="i">--mlock</code>; the experts must stay in RAM</td></tr>
+      <tr><td>Slow disk</td><td><code class="i">--engram-cache</code> as high as possible; the first tokens of every new context cost Engram reads</td></tr>
+      <tr><td>CPU without AVX-512</td><td>nothing to do: the AVX2 path is chosen at runtime</td></tr>
+    </table>
+    <p>On the reference laptop the same configuration goes from 17 to 31&nbsp;tok/s depending on throttling. For repeatable measurements: <em>Performance</em> profile, CPU governor <code class="i">performance</code>, fans at maximum.</p>
+
+    <h2 id="problemi">Common problems</h2>
+    <table>
+      <tr><th>Symptom</th><th>Cause and fix</th></tr>
+      <tr><td>OOM in VRAM</td><td><code class="i">--vram-budget</code> too high or the desktop is using the GPU: lower it by 0.3–0.5G, reduce <code class="i">--ctx</code>.</td></tr>
+      <tr><td>Very slow, disk always busy</td><td>experts in swap: close other processes, avoid large <code class="i">--prefix-cache-ram</code>.</td></tr>
+      <tr><td><code class="i">…-00002-of-00002.gguf: No such file</code></td><td>the second file has another name: <code class="i">--split</code> or <code class="i">RUSTICO_SPLIT</code>.</td></tr>
+      <tr><td>In Docker <code class="i">No such file</code></td><td>the <code class="i">.gguf</code> files are symlinks outside the mounted folder: mount the real folder.</td></tr>
+      <tr><td><code class="i">CPU expert kernels have no … dot product</code></td><td>a quant whose experts have no CPU kernel (e.g. Q8_0, BF16): use one among IQ1_M, IQ2_*, IQ3_*, IQ4_XS, Q4_K, Q5_K, Q6_K.</td></tr>
+      <tr><td>429 from the server</td><td>queue full: raise <code class="i">--max-queue</code> or <code class="i">--parallel</code>.</td></tr>
+      <tr><td>404 <code class="i">no upstream serves the model</code></td><td>router active and model not declared: add <code class="i">models = […]</code> to the upstream or an alias.</td></tr>
+      <tr><td>Different outputs between two identical runs</td><td>normal: experts run on GPU or CPU depending on the cache, so there is no bit-for-bit determinism.</td></tr>
+    </table>
+
+    <h2 id="contribuire">Contributing</h2>
+    <p>The project is released under the <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0</a> license. Working rules (in <a href="https://github.com/emanuelepaiano/rustico/blob/main/AGENTS.md">AGENTS.md</a>, in Italian):</p>
+    <ul>
+      <li>Correct before fast: no optimization without a correctness test; every kernel has an f32 CPU reference.</li>
+      <li>Every performance claim has a dated benchmark in <code class="i">docs/bench/</code>.</li>
+      <li>No CUDA types outside <code class="i">rustico-cuda</code>: the rest of the code uses the <code class="i">Backend</code> trait.</li>
+      <li><code class="i">cargo fmt</code>, <code class="i">cargo clippy --workspace --all-targets -- -D warnings</code> and <code class="i">cargo test --workspace</code> (no models needed: tests use fake models) must pass. Commits in Conventional Commits style.</li>
+    </ul>
+    <pre class="code">make test         <span class="c"># workspace tests, with CUDA</span>
+make test-cpu     <span class="c"># without a GPU</span>
+make lint         <span class="c"># fmt + clippy + tests, like the local CI</span></pre>
+  </article>
+</div>
+
+<div id="site-footer"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

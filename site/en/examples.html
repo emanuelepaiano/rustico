@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Examples on RTX 3060 with 6 and 12 GB — rustico</title>
+<meta name="description" content="How to use rustico on an RTX 3060 with 6 GB or 12 GB of VRAM: memory plans, commands, profiles, OpenAI client, reasoning and images.">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="examples" data-lang="en" data-assets="../">
+<div id="site-header"></div>
+
+<div class="max-w-4xl mx-auto px-4 pt-12 prose-r">
+  <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">RTX 3060 examples: 6 and 12&nbsp;GB</h1>
+  <p class="text-lg">The same architecture (Ampere, <code class="i">sm_86</code>), two memory sizes. What changes is how much VRAM is left for the <strong>expert cache</strong>: the bigger it is,
+    the fewer experts the CPU has to compute. In the examples <code class="i">$M</code> is the first file of the model:</p>
+  <pre class="code">export RUSTICO_MODELS=$HOME/Models/Qwen4-35b-a3b
+M=$RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf</pre>
+  <p>The numbers in the «expert cache» column come from <code class="i">rustico inspect</code> run on the real model: they are the memory plan, not an eyeballed estimate.
+     Speeds are measured only where it says so.</p>
+
+  <div data-tabs class="mt-8">
+    <div class="flex gap-2" role="tablist">
+      <button class="tab-btn rounded-lg border border-stone-300 bg-white px-5 py-2.5 font-semibold text-stone-700" data-target="6gb" role="tab">RTX 3060 · 6 GB</button>
+      <button class="tab-btn rounded-lg border border-stone-300 bg-white px-5 py-2.5 font-semibold text-stone-700" data-target="12gb" role="tab">RTX 3060 · 12 GB</button>
+    </div>
+
+    <!-- ============ 6 GB ============ -->
+    <section id="6gb" class="tab-panel" role="tabpanel">
+      <div class="note ok"><strong>Measured.</strong> This is the project's reference machine: RTX 3060 Laptop 6&nbsp;GB, i7-11800H, 38&nbsp;GB DDR4-2933.</div>
+
+      <h2 style="margin-top:1.5rem">Before you start</h2>
+      <ul>
+        <li>At least 32&nbsp;GB of RAM: the experts (~11.3&nbsp;GiB) plus everything else stay resident; if they swap, the engine slows down enormously.</li>
+        <li>If the desktop uses the GPU, keep the budget at <code class="i">5.8G</code> or less. Check with <code class="i">nvidia-smi</code>.</li>
+        <li>Close programs that use VRAM (browsers with acceleration, other models).</li>
+      </ul>
+
+      <h2>The memory plan</h2>
+      <pre class="code">rustico inspect --model $M --vram-budget 5.8G --ctx 16384</pre>
+      <table>
+        <tr><th>Configuration</th><th>VRAM without cache</th><th>Expert cache</th><th>Experts in cache</th></tr>
+        <tr><td>16k, KV q8_0</td><td>3.06&nbsp;GiB</td><td><strong>2.74&nbsp;GiB</strong></td><td>24.3&nbsp;% of bytes</td></tr>
+        <tr><td>32k, KV q8_0</td><td>3.26&nbsp;GiB</td><td><strong>2.54&nbsp;GiB</strong></td><td>22.5&nbsp;%</td></tr>
+        <tr><td>64k, KV q8_0</td><td>3.66&nbsp;GiB</td><td><strong>2.14&nbsp;GiB</strong></td><td>19.0&nbsp;%</td></tr>
+        <tr><td>64k, KV q4_0</td><td>3.32&nbsp;GiB</td><td><strong>2.48&nbsp;GiB</strong></td><td>22.0&nbsp;%</td></tr>
+      </table>
+      <p>RAM required by the plan: 12.5&nbsp;GiB; disk (Engram): 20.3&nbsp;GiB. The CPU computes the rest of the experts.</p>
+
+      <h2>Everyday chat (16k)</h2>
+      <pre class="code">rustico serve --model $M --profile chat \
+    --vram-budget 5.8G --ctx 16384 \
+    --expert-stats ~/.cache/rustico/experts.bin</pre>
+      <p><code class="i">--expert-stats</code> saves the «hot» experts at the end of the session and preloads them at the next start: from the second start the cache is already warm.</p>
+
+      <h2>Coding with an editor or agent (32k)</h2>
+      <pre class="code">rustico serve --model $M --profile coding --vram-budget 5.8G</pre>
+      <p>The <code class="i">coding</code> profile turns on 4&nbsp;GB of prefix cache in RAM and the disk tier: files re-read on every request are not reprocessed.
+         Point your editor at <code class="i">http://127.0.0.1:8080/v1</code>.</p>
+
+      <h2>Long context (64k)</h2>
+      <pre class="code">rustico serve --model $M --vram-budget 5.8G --ctx 65536 \
+    --cache-type-k q8_0 --cache-type-v q8_0 --expert-stats ~/.cache/rustico/experts.bin</pre>
+      <p>With <code class="i">--cache-type-k q4_0 --cache-type-v q4_0</code> the KV costs half and the expert cache grows by ~0.34&nbsp;GiB, at the price of some quality: try it on your own workload before adopting it. Beyond 64k the KV can go to RAM with <code class="i">--kv-offload ram</code> (slower decode).</p>
+
+      <h2>What to expect (measured)</h2>
+      <table>
+        <tr><th>Context</th><th>Decode</th><th>Notes</th></tr>
+        <tr><td>4k</td><td>34.3&nbsp;tok/s</td><td rowspan="4">prefill ~150–180&nbsp;tok/s; at 64k VRAM peak 5.38&nbsp;GB, «needle in a haystack» test 9/9</td></tr>
+        <tr><td>16k</td><td>38.0&nbsp;tok/s</td></tr>
+        <tr><td>32k</td><td>37.8&nbsp;tok/s</td></tr>
+        <tr><td>64k</td><td>37.5&nbsp;tok/s</td></tr>
+      </table>
+      <p>Source: <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/bench/2026-12-10-long-context.md">docs/bench/2026-12-10-long-context.md</a>. On the laptop the same configuration fluctuates between 17 and 31&nbsp;tok/s under thermal throttling: use the <em>Performance</em> power profile and fans at maximum for repeatable measurements.</p>
+    </section>
+
+    <!-- ============ 12 GB ============ -->
+    <section id="12gb" class="tab-panel" role="tabpanel" hidden>
+      <div class="note warn"><strong>Plan computed, speed not measured.</strong> The memory plan below is the real output of <code class="i">rustico inspect</code> on the model.
+        We do not have a benchmark on a 12&nbsp;GB card yet: you will not find a promised tok/s here. The notes on what changes are design reasoning; measure with <code class="i">rustico bench</code>.</div>
+
+      <h2 style="margin-top:1.5rem">What changes with 12 GB</h2>
+      <p>The resident weights (attention, DeltaNet, KV…) take roughly the same ~3–4&nbsp;GiB in both cases. The extra 6&nbsp;GiB all go to the expert cache, which goes from about a quarter to about three quarters of the experts' bytes.
+         All experts still stay in RAM as well (12.5&nbsp;GiB), so the RAM and disk requirements do not change.</p>
+      <p>The fraction of experts served from the cache depends on the workload (the cache keeps the most used ones): you can read it in the dashboard as the hit rate. More hits means less CPU work, and the CPU is the measured bottleneck of decode on the 6&nbsp;GB machine.</p>
+
+      <h2>The memory plan</h2>
+      <pre class="code">rustico inspect --model $M --vram-budget 11.5G --ctx 32768</pre>
+      <p>The budget is 11.5&nbsp;GiB out of 12: it leaves ~0.5&nbsp;GiB for driver and desktop, as with the 6&nbsp;GB card.</p>
+      <table>
+        <tr><th>Configuration</th><th>VRAM without cache</th><th>Expert cache</th><th>Experts in cache</th></tr>
+        <tr><td>16k, KV q8_0</td><td>3.06&nbsp;GiB</td><td><strong>8.44&nbsp;GiB</strong></td><td>74.9&nbsp;% of bytes</td></tr>
+        <tr><td>32k, KV q8_0</td><td>3.26&nbsp;GiB</td><td><strong>8.24&nbsp;GiB</strong></td><td>73.1&nbsp;%</td></tr>
+        <tr><td>64k, KV q8_0</td><td>3.66&nbsp;GiB</td><td><strong>7.84&nbsp;GiB</strong></td><td>69.5&nbsp;%</td></tr>
+        <tr><td>64k, 2 sequences</td><td>4.55&nbsp;GiB</td><td><strong>6.95&nbsp;GiB</strong></td><td>61.7&nbsp;%</td></tr>
+        <tr><td>128k, KV q8_0</td><td>4.51&nbsp;GiB</td><td><strong>6.99&nbsp;GiB</strong></td><td>62.0&nbsp;%</td></tr>
+      </table>
+      <p>128k is only a memory plan: it has not been tried on 12&nbsp;GB.</p>
+
+      <h2>Coding with more context (64k)</h2>
+      <pre class="code">rustico serve --model $M --profile coding \
+    --vram-budget 11.5G --ctx 65536 \
+    --expert-stats ~/.cache/rustico/experts.bin</pre>
+
+      <h2>Agent with parallel calls</h2>
+      <pre class="code">rustico serve --model $M --profile agent \
+    --vram-budget 11.5G --ctx 65536 --parallel 2</pre>
+      <p>With <code class="i">--parallel 2</code> the context is split between the two sequences (32k each) and each carries its own DeltaNet state (~65&nbsp;MB). The 2-sequence plan is in the table above.</p>
+
+      <h2>A better quant</h2>
+      <p>With more VRAM it makes sense to try <code class="i">UD-Q4_K_M</code> (~35&nbsp;GB, perplexity +0.31&nbsp;% versus +1.85&nbsp;% for the reference quant, measured on the project): the experts are bigger, so the cache holds fewer of them, but quality goes up. On the 6&nbsp;GB machine it runs at ~27–29&nbsp;tok/s.
+         Check the plan with <code class="i">rustico inspect</code> on its file before starting it.</p>
+
+      <h2>Measure and share</h2>
+      <pre class="code">rustico hw                                                    <span class="c"># RAM, PCIe, VRAM bandwidth</span>
+rustico bench --model $M --pp 512 --tg 128 --ctx 8192        <span class="c"># base speed</span>
+rustico bench --model $M --depth 0,4096,16384 --pp 512 --tg 64 --ctx 20000
+rustico tune  --model $M --profile coding --quick            <span class="c"># with the server stopped</span></pre>
+      <p>If you have a 12&nbsp;GB 3060, an issue with the output of <code class="i">rustico hw</code> and <code class="i">bench</code> (format <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/bench/hw.md">docs/bench/hw.md</a>) is the most useful contribution you can make to this page.</p>
+    </section>
+  </div>
+
+  <!-- ============ common ============ -->
+  <h2 id="client">Using the server (valid for both)</h2>
+  <p>Once it is up, the server speaks the OpenAI dialect. The dashboard and playground are at <code class="i">http://127.0.0.1:8080/</code>.</p>
+
+  <h3>curl, also streaming</h3>
+  <pre class="code">curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Tell me three colors."}],
+  "max_tokens": 64, "temperature": 0
+}'
+
+curl -N localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Hello!"}],
+  "max_tokens": 32, "stream": true, "logprobs": true, "top_logprobs": 3
+}'</pre>
+
+  <h3>Official Python client</h3>
+  <pre class="code">from openai import OpenAI
+
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="anything")  # the key only matters with --api-key
+r = c.chat.completions.create(
+    model="anything",
+    messages=[{"role": "user", "content": "Write a haiku about Rust."}],
+    max_tokens=80, stream=True,
+)
+for ch in r:
+    print(ch.choices[0].delta.content or "", end="", flush=True)</pre>
+
+  <h3>Controlling the «thinking»</h3>
+  <p>The model reasons before answering. You can turn that off, limit it, or read it separately (<code class="i">reasoning_content</code>):</p>
+  <pre class="code">curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"What is 17 × 23?"}],
+  "enable_thinking": false, "max_tokens": 64
+}'
+
+<span class="c"># or: at most 256 thinking tokens, then the server closes the block and the model answers</span>
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role":"user","content":"Plan a three-day trip to Lecce."}],
+  "reasoning_budget": 256, "max_tokens": 600
+}'</pre>
+
+  <h3>Images (experimental)</h3>
+  <p>You need the <code class="i">mmproj-*.gguf</code> file. The encoder uses up to 1&nbsp;GiB of VRAM per image, and falls back to the CPU if it does not fit (slower).</p>
+  <pre class="code">rustico describe --model $M --mmproj /path/to/mmproj-BF16.gguf --image photo.png -p "What is in the photo?"
+
+rustico serve --model $M --mmproj /path/to/mmproj-BF16.gguf --profile coding
+B64=$(base64 -w0 photo.png)
+curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,'"$B64"'"}},
+  {"type":"text","text":"Describe the image."}]}],"max_tokens":300}'</pre>
+
+  <h3>Server on the network, with a key</h3>
+  <pre class="code">RUSTICO_API_KEY=$(openssl rand -hex 24) \
+rustico serve --model $M --profile chat --vram-budget 5.8G --host 0.0.0.0</pre>
+
+  <h3>Docker Compose</h3>
+  <pre class="code">MODELS_DIR=/real/path/Qwen4-35b-a3b \
+MODEL_FILE=Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  docker compose -f docker/compose.yaml up --build</pre>
+
+  <h3>Sending other models to llama.cpp</h3>
+  <pre class="code">cp docs/router.example.toml router.toml     <span class="c"># declares the upstreams and aliases</span>
+rustico serve --model $M --router router.toml</pre>
+  <p>This way a single address serves the local model and, with automatic fallback, the other engines too.</p>
+
+  <div class="note">Have a problem or a number that does not add up? See <a href="docs.html#problemi">Common problems</a> or open an issue on
+    <a href="https://github.com/emanuelepaiano/rustico/issues">GitHub</a>.</div>
+</div>
+
+<div id="site-footer"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>
