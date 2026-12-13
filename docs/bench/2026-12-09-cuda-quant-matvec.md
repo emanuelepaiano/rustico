@@ -1,13 +1,15 @@
-# 2026-12-09 — matvec quantizzato e matmul (dequant + SGEMM) su CUDA
+# 2026-12-09 — quantized matvec and matmul (dequant + SGEMM) on CUDA
 
-- Hardware: RTX 3060 Laptop 6 GB (sm_86, 30 SM), driver di sistema, CUDA 13 (cuBLAS 13).
-- Comando: `cargo test --release -p rustico-cuda --test quant_kernels bench -- --ignored --nocapture`
-- Kernel: `crates/rustico-cuda/kernels/quant.cu` (`matvec_*`: un warp per riga, x in shared
-  memory con padding anti-bank-conflict, fino a 8 token per lettura dei pesi); per n > 16 token
-  `quant::matmul` dequantizza tile di 64 MiB a f32 e usa cuBLAS SGEMM.
-- Matrici costruite ripetendo i blocchi finiti delle fixture `tests/golden/dequant/` (il tipo di
-  dato determina la velocità di dequantizzazione, non i valori).
-- "weight GB/s" = byte dei pesi letti / tempo (una lettura per chunk di 8 token); GFLOP/s = 2·r·c·n / tempo.
+*[Italiano](2026-12-09-cuda-quant-matvec.it.md) · English*
+
+- Hardware: RTX 3060 Laptop 6 GB (sm_86, 30 SMs), system driver, CUDA 13 (cuBLAS 13).
+- Command: `cargo test --release -p rustico-cuda --test quant_kernels bench -- --ignored --nocapture`
+- Kernel: `crates/rustico-cuda/kernels/quant.cu` (`matvec_*`: one warp per row, x in shared
+  memory with anti-bank-conflict padding, up to 8 tokens per weight read); for n > 16 tokens
+  `quant::matmul` dequantizes 64 MiB tiles to f32 and uses cuBLAS SGEMM.
+- Matrices built by repeating the complete blocks of the `tests/golden/dequant/` fixtures (the data
+  type determines the dequantization speed, not the values).
+- "weight GB/s" = weight bytes read / time (one read per chunk of 8 tokens); GFLOP/s = 2·r·c·n / time.
 
 | type | shape | tokens | µs | weight GB/s | GFLOP/s |
 |---|---|---:|---:|---:|---:|
@@ -42,15 +44,15 @@
 | BF16 | 2048→8192 | 8 | 833.0 | 40 | 322 |
 | BF16 | 2048→8192 | 512 | 3670.2 | 9 | 4681 |
 
-## Osservazioni
+## Observations
 
-- Prima versione (x letta da memoria globale con stride 128 B per lane, 4 righe per blocco):
-  Q4_K 2048→12288 a 1 token 668 µs (21 GB/s). Con lo staging di x in shared memory e 8 warp per
-  blocco: 125 µs (113 GB/s), ~5× più veloce.
-- Decode (1 token): 100–125 GB/s sui K-quant/IQ4_XS grandi, circa 1/3 della banda di picco
-  (~336 GB/s). Le matrici piccole (2048→512, ~0.3–1 MB) sono dominate dalla latenza di lancio
+- First version (x read from global memory with a 128 B stride per lane, 4 rows per block):
+  Q4_K 2048→12288 at 1 token 668 µs (21 GB/s). With x staged in shared memory and 8 warps per
+  block: 125 µs (113 GB/s), ~5× faster.
+- Decode (1 token): 100–125 GB/s on the large K-quants/IQ4_XS, about 1/3 of peak bandwidth
+  (~336 GB/s). The small matrices (2048→512, ~0.3–1 MB) are dominated by launch latency
   (~9 µs).
-- 8 token costano ~4× un token: il kernel è limitato dal calcolo (dequantizzazione per lane + FMA
-  f32). L'ottimizzazione naturale è il percorso ggml mmvq (attivazioni quantizzate q8_1 + `dp4a`),
-  rimandata alla fase di performance (vedi PROGRESS D-019).
-- Prefill (512 token, dequant + SGEMM): ~4 TFLOP/s indipendentemente dal tipo.
+- 8 tokens cost ~4× one token: the kernel is compute-bound (per-lane dequantization + f32
+  FMA). The natural optimization is the ggml mmvq path (q8_1 quantized activations + `dp4a`),
+  postponed to the performance phase (see PROGRESS D-019).
+- Prefill (512 tokens, dequant + SGEMM): ~4 TFLOP/s regardless of type.

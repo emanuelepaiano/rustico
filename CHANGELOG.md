@@ -1,36 +1,38 @@
 # Changelog
 
-Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/), versioni [SemVer](https://semver.org/lang/it/).
-La versione è quella di `[workspace.package]` in `Cargo.toml` (mostrata da `rustico --version`).
-Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versioni minori.
+*[Italiano](CHANGELOG.it.md) · English*
 
-## [Non rilasciato]
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions: [SemVer](https://semver.org/).
+The version is the one in `[workspace.package]` in `Cargo.toml` (shown by `rustico --version`).
+While the major version is 0, the HTTP API and flags may change between minor versions.
 
-### Aggiunto
-- Backend Vulkan (in sviluppo, M12): crate `rustico-vulkan`, `rustico hw` elenca i dispositivi con `--features vulkan`; matvec Q8_0 verificato su Intel Arc Pro B60.
-- Chat template e reasoning come llama.cpp: `--chat-template[-file]`, `--chat-template-kwargs`, `--reasoning`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget[-message]` (anche per richiesta), `reasoning_content` nelle risposte e budget di pensiero con chiusura forzata di `</think>`.
-- Vision (sperimentale; encoder su GPU con ripiego CPU, `--cpu` per forzarlo): crate `rustico-vision` (config mmproj, preprocessing Pillow-exact, encoder CPU f32 verificato contro llama.cpp), `rustico describe`, `rustico serve --mmproj` con parti `image_url` (URL `data:`) nelle chat.
-- `rustico serve --profile chat|coding|agent|batch` e `rustico profiles`.
-- Suggerimenti online (`/api/advice`, scheda nella dashboard) dalle richieste reali.
-- `rustico tune`: candidati dal planner, misura su un carico sintetico del profilo, verdetto con margine di rumore.
+## [Unreleased]
+
+### Added
+- Vulkan backend (in development, M12): `rustico-vulkan` crate, `rustico hw` lists the devices with `--features vulkan`; Q8_0 matvec verified on Intel Arc Pro B60.
+- Chat template and reasoning like llama.cpp: `--chat-template[-file]`, `--chat-template-kwargs`, `--reasoning`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget[-message]` (also per request), `reasoning_content` in responses, and a thinking budget with forced closing of `</think>`.
+- Vision (experimental; GPU encoder with CPU fallback, `--cpu` to force it): `rustico-vision` crate (mmproj config, Pillow-exact preprocessing, f32 CPU encoder verified against llama.cpp), `rustico describe`, `rustico serve --mmproj` with `image_url` parts (`data:` URLs) in chats.
+- `rustico serve --profile chat|coding|agent|batch` and `rustico profiles`.
+- Online suggestions (`/api/advice`, dashboard card) from real requests.
+- `rustico tune`: candidates from the planner, measurement on a synthetic workload of the profile, verdict with a noise margin.
 
 ## [0.1.0] — 2026-12-11
 
-Prima versione completa del motore.
+First complete version of the engine.
 
-### Aggiunto
-- Lettura GGUF (anche split), tokenizer BPE e chat template di Qwen4-35B-A3B, riferimento CPU f32.
-- Backend CUDA con offloading degli esperti MoE (cache VRAM, esperti mancanti sulla CPU), KV cache
-  paginata e quantizzata, Engram, attenzione sparsa, DeltaNet.
-- Server OpenAI-compatibile (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, streaming,
-  logprobs), scheduler a slot con prefix cache RAM + disco, `/slots` e `/cache/stats`.
-- Decoding speculativo (n-gram e MTP, solo greedy, attivo se conviene al modello di costo).
-- Dashboard e playground integrati (`/`), metriche Prometheus (`/metrics`), `/api/stats`.
-- Router verso altri motori (`router.toml`): fallback, retry, health check, circuit breaker,
-  `rustico serve --router` e `rustico router`.
-- Immagine Docker (`docker/Dockerfile`, utente non root, volumi `/models` e `/cache`,
-  `HEALTHCHECK`) e `docker/compose.yaml`.
+### Added
+- GGUF reading (including split files), BPE tokenizer and chat template for Qwen4-35B-A3B, f32 CPU reference.
+- CUDA backend with MoE expert offloading (VRAM cache, missing experts on the CPU), paged and
+  quantized KV cache, Engram, sparse attention, DeltaNet.
+- OpenAI-compatible server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, streaming,
+  logprobs), slot scheduler with RAM + disk prefix cache, `/slots` and `/cache/stats`.
+- Speculative decoding (n-gram and MTP, greedy only, enabled when the cost model says it pays).
+- Built-in dashboard and playground (`/`), Prometheus metrics (`/metrics`), `/api/stats`.
+- Router towards other engines (`router.toml`): fallback, retry, health checks, circuit breaker,
+  `rustico serve --router` and `rustico router`.
+- Docker image (`docker/Dockerfile`, non-root user, `/models` and `/cache` volumes,
+  `HEALTHCHECK`) and `docker/compose.yaml`.
 
-### Noto
-- Il decoding speculativo non accelera su questo hardware (verifica ≈ n × decode, vedi PROGRESS D-040).
-- Gli upstream del router sono solo `http://`.
+### Known issues
+- Speculative decoding does not speed things up on this hardware (verification ≈ n × decode, see PROGRESS D-040).
+- Router upstreams are `http://` only.

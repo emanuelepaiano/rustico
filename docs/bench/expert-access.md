@@ -1,50 +1,52 @@
-# Distribuzione degli accessi agli esperti e hit rate della cache VRAM (2026-12-09)
+# Expert access distribution and VRAM cache hit rate (2026-12-09)
 
-## Metodo
+*[Italiano](expert-access.it.md) · English*
 
-1. **Tracce del router** con [`tools/expert-trace`](../../tools/expert-trace): llama.cpp `5c28615b8` come
-   riferimento, eval callback sui tensori `ffn_moe_topk-<layer>`, esperti routed su CPU, output richiesti
-   per tutti i token (altrimenti llama.cpp pota le righe prima dell'ultimo layer). Testo elaborato a
-   blocchi di 1024 token con contesto azzerato a ogni blocco. Si registrano gli 8 esperti scelti per
-   ogni token in ognuno dei 40 layer principali (MTP escluso).
-2. **Simulazione** con [`tools/expert-sim`](../../tools/expert-sim) (Rust, usa `rustico-gguf` per la
-   dimensione reale di ogni esperto per layer). Metrica: **hit rate in byte** = byte di esperti trovati
-   in cache / byte di esperti richiesti, perché il tempo CPU è proporzionale ai byte letti dalla RAM.
-   Cache globale su tutti i layer con budget in byte.
-3. Modello: GSQ-RCO-IQ3_XXS (esperti 11.28 GiB, 378 MB/token).
+## Method
 
-### Corpus (116 774 token)
+1. **Router traces** with [`tools/expert-trace`](../../tools/expert-trace): llama.cpp `5c28615b8` as the
+   reference, eval callback on the `ffn_moe_topk-<layer>` tensors, routed experts on CPU, outputs requested
+   for all tokens (otherwise llama.cpp prunes rows before the last layer). Text processed in
+   blocks of 1024 tokens with the context reset at every block. The 8 experts chosen for
+   each token in each of the 40 main layers are recorded (MTP excluded).
+2. **Simulation** with [`tools/expert-sim`](../../tools/expert-sim) (Rust, uses `rustico-gguf` for the
+   real size of each expert per layer). Metric: **byte hit rate** = bytes of experts found
+   in cache / bytes of experts requested, because CPU time is proportional to the bytes read from RAM.
+   Global cache across all layers with a byte budget.
+3. Model: GSQ-RCO-IQ3_XXS (experts 11.28 GiB, 378 MB/token).
 
-| nome | contenuto | token |
-|------|-----------|------:|
-| `it` | documentazione di rustico (italiano tecnico, Markdown) | 26 280 |
-| `code` | C++ di llama.cpp + Rust di `clap_builder` | 44 165 |
-| `en` | `llama.cpp/docs/*.md` (inglese tecnico, con comandi) | 46 329 |
+### Corpora (116 774 tokens)
 
-Ogni corpus è usato come test; le statistiche della politica statica sono calcolate sugli altri due
-(**cross-domain**, il caso realistico di statistiche persistite da sessioni precedenti).
+| name | content | tokens |
+|------|---------|-------:|
+| `it` | rustico documentation (technical Italian, Markdown) | 26 280 |
+| `code` | llama.cpp C++ + `clap_builder` Rust | 44 165 |
+| `en` | `llama.cpp/docs/*.md` (technical English, with commands) | 46 329 |
 
-### Politiche
+Each corpus is used as the test; the static policy's statistics are computed on the other two
+(**cross-domain**, the realistic case of statistics persisted from previous sessions).
 
-- **uniform**: frazione della dimensione totale degli esperti che sta in cache (nessuna località).
-- **static (train)**: esperti più frequenti negli *altri* corpus, fissi (warm-up da statistiche persistite).
-- **static (oracle)**: esperti più frequenti nello *stesso* corpus (limite superiore di una cache statica).
-- **LRU**: ogni miss viene caricato in VRAM, si scarta il meno recente.
-- **LFU-decay**: frequenza con decadimento esponenziale (emivita 256 token); un miss viene caricato
-  solo se il suo punteggio supera quello degli esperti che dovrebbe scartare.
+### Policies
 
-"upload MB/tok" = byte caricati via PCIe per token (con 6.5 GB/s, 7 MB ≈ 1.1 ms, asincroni).
+- **uniform**: fraction of the experts' total size that fits in cache (no locality).
+- **static (train)**: most frequent experts in the *other* corpora, fixed (warm-up from persisted statistics).
+- **static (oracle)**: most frequent experts in the *same* corpus (upper bound of a static cache).
+- **LRU**: every miss is loaded into VRAM, the least recent is discarded.
+- **LFU-decay**: frequency with exponential decay (half-life 256 tokens); a miss is loaded
+  only if its score exceeds that of the experts it would have to evict.
 
-## Concentrazione degli accessi (per layer, media sui 40 layer)
+"upload MB/tok" = bytes loaded over PCIe per token (at 6.5 GB/s, 7 MB ≈ 1.1 ms, asynchronous).
 
-| quota di esperti più usati | `code` | `it` | `en` |
+## Access concentration (per layer, average over the 40 layers)
+
+| share of most-used experts | `code` | `it` | `en` |
 |---------------------------:|-------:|-----:|-----:|
-| top 5% (13 esperti) | 46.1% | 40.3% | 31.4% |
+| top 5% (13 experts) | 46.1% | 40.3% | 31.4% |
 | top 10% | 63.4% | 56.0% | 46.6% |
 | top 20% | 78.7% | 74.2% | 65.3% |
 | top 50% | 94.6% | 95.3% | 91.3% |
 
-## Hit rate in byte
+## Byte hit rate
 
 ### test = `code`
 
@@ -73,32 +75,33 @@ Ogni corpus è usato come test; le statistiche della politica statica sono calco
 | 2.3 | 20.4% | 55.5% | 67.2% | 81.2% | 71.1 | **78.2%** | 7.5 |
 | 3.0 | 26.6% | 64.6% | 75.1% | 87.1% | 49.0 | 85.0% | 7.3 |
 
-Verifica indipendente: lo "static oracle" per `code` a 1 GiB ricalcolato in Python dà lo stesso 62.3%.
+Independent check: the "static oracle" for `code` at 1 GiB recomputed in Python gives the same 62.3%.
 
-## Conclusioni
+## Conclusions
 
-1. **La località temporale è molto forte.** Con 2.3 GiB di cache (20% dei byte) una LFU con
-   decadimento trova in VRAM il **78–84%** dei byte richiesti. La stima usata finora (25–35%,
-   `docs/budget-decode.md`) era molto pessimistica.
-2. **Una cache statica non basta**: con statistiche di altre sessioni si arriva al 47–56%, e anche
-   l'oracolo statico (67–80%) è sotto la cache adattiva. Il warm-up da statistiche persistite (M4) è
-   utile solo come punto di partenza.
-3. **LRU ha un hit rate simile ma è inutilizzabile**: carica 62–71 MB/token via PCIe (~10 ms/token a
-   6.5 GB/s). **LFU-decay** ottiene quasi lo stesso hit rate con **6–7.5 MB/token** (~1.1 ms, asincroni):
-   è la politica da implementare (APP.md §5.1 la prevede già).
-4. La cache layer-statica di llama.cpp (`--n-cpu-moe`) usa la VRAM male: 10 layer = 24% di hit.
+1. **Temporal locality is very strong.** With 2.3 GiB of cache (20% of the bytes) an LFU with
+   decay finds **78–84%** of the requested bytes in VRAM. The estimate used so far (25–35%,
+   `docs/budget-decode.md`) was very pessimistic.
+2. **A static cache is not enough**: with statistics from other sessions you get 47–56%, and even
+   the static oracle (67–80%) is below the adaptive cache. Warm-up from persisted statistics (M4) is
+   only useful as a starting point.
+3. **LRU has a similar hit rate but is unusable**: it loads 62–71 MB/token over PCIe (~10 ms/token at
+   6.5 GB/s). **LFU-decay** gets almost the same hit rate with **6–7.5 MB/token** (~1.1 ms, asynchronous):
+   it is the policy to implement (APP.md §5.1 already provides for it).
+4. llama.cpp's layer-static cache (`--n-cpu-moe`) uses VRAM poorly: 10 layers = 24% hit.
 
-## Limiti
+## Limitations
 
-- Le tracce vengono da testo esistente elaborato in prefill, non da testo generato dal modello: il
-  router vede gli stessi token, ma la distribuzione di un output generato può differire.
-- I corpus sono tutti tecnici; manca chat generica e testo narrativo.
-- Il contesto è azzerato ogni 1024 token: in sessioni lunghe la località potrebbe essere più alta.
-- La simulazione considera un esperto caricato come disponibile dall'accesso successivo; il caricamento
-  (~0.2 ms per esperto) avviene in realtà tra un token e l'altro, quindi l'ipotesi è ragionevole.
-- Emivita della LFU (256 token) non ottimizzata.
+- The traces come from existing text processed in prefill, not from text generated by the model: the
+  router sees the same tokens, but the distribution of generated output may differ.
+- The corpora are all technical; generic chat and narrative text are missing.
+- The context is reset every 1024 tokens: in long sessions locality might be higher.
+- The simulation treats a loaded expert as available from the next access; the loading
+  (~0.2 ms per expert) actually happens between one token and the next, so the assumption is
+  reasonable.
+- LFU half-life (256 tokens) not optimized.
 
-## Riproduzione
+## Reproduction
 
 ```bash
 tools/expert-trace/build.sh

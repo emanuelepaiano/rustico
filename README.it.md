@@ -1,0 +1,97 @@
+# rustico
+
+*Italiano · [English](README.md)*
+
+**Sito web:** <https://emanuelepaiano.github.io/rustico>
+
+Motore di inferenza in Rust per **Qwen4-35B-A3B** (MoE) su una GPU piccola: gli esperti vivono in
+RAM, quelli caldi in una cache VRAM, il resto gira sulla CPU. Pensato per una RTX 3060 da 6 GB.
+Espone un'API compatibile OpenAI, una dashboard e un router verso altri motori.
+
+**Documentazione**
+- [docs/GUIDA.it.md](docs/GUIDA.it.md) — installazione, setup, avvio del server, esempi, tuning su hardware diverso, problemi comuni
+- [docs/tecnica.html](docs/tecnica.html) — documentazione tecnica (architettura, memoria, flussi, API, estendere)
+- Libri: [docs/libro/](docs/libro/) — guida per principianti e guida per sviluppatori che passano all'AI engineering (PDF in italiano e inglese)
+
+Specifiche: [APP.md](APP.md) · piano: [MILESTONES.md](MILESTONES.md) · stato: [PROGRESS.md](PROGRESS.md).
+
+## Quickstart
+
+Guida completa con tuning per altro hardware: [docs/GUIDA.it.md](docs/GUIDA.it.md).
+
+```bash
+make check && make build                    # controlla i prerequisiti e compila (rileva GPU e architettura)
+# oppure: cargo build --release              # richiede nvcc (altrimenti NVRTC a runtime)
+export RUSTICO_MODELS=~/models
+./target/release/rustico serve --model $RUSTICO_MODELS/Qwen4-35B-A3B-…-00001-of-00002.gguf \
+    --ctx 8192 --prefix-cache-ram 2G
+```
+
+Poi apri <http://127.0.0.1:8080/> (dashboard e playground) oppure usa un client OpenAI:
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Ciao!"}],"max_tokens":64,"stream":true}'
+```
+
+Solo CPU: `cargo build --release --no-default-features --features cpu` e `--cpu` (lento, riferimento).
+
+## Docker
+
+Serve l'[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
+
+```bash
+MODELS_DIR=~/models MODEL_FILE=Qwen4-35B-A3B-…-00001-of-00002.gguf \
+  docker compose -f docker/compose.yaml up --build
+# con un llama.cpp di riserva come upstream del router:
+FALLBACK_MODEL=piccolo.gguf … docker compose -f docker/compose.yaml --profile router up --build
+```
+
+L'immagine ha utente non root, volumi `/models` (sola lettura) e `/cache` (KV su disco, statistiche),
+`HEALTHCHECK` su `/health`. Architetture dei kernel: `--build-arg CUDA_ARCHS=86,89` (default `86`).
+
+## Flag principali di `rustico serve`
+
+| Flag | Significato |
+|------|-------------|
+| `--model` | primo file `.gguf` (gli split si trovano da soli) |
+| `--host`, `--port`, `--api-key` | rete e chiave (`RUSTICO_API_KEY`) |
+| `--ctx`, `--parallel` | contesto totale e sequenze simultanee (si dividono il contesto) |
+| `--vram-budget` | VRAM che il piano può usare (default `5.8G`) |
+| `--expert-cache`, `--cpu-threads` | cache VRAM degli esperti e thread per quelli mancanti |
+| `--cache-type-k/-v` | tipo della KV: `f32`, `f16`, `q8_0` (default), `q4_0` |
+| `--kv-offload` | KV in `vram`, `ram` (pinned) o `auto` |
+| `--prefix-cache-ram`, `--kv-disk-cache` | prefix cache L1 (RAM) e L2 (disco) |
+| `--spec ngram\|mtp` | decoding speculativo (solo greedy; si spegne se non conviene) |
+| `--router router.toml` | instrada altri modelli verso altri motori ([esempio](docs/router.example.toml)) |
+| `--profile chat\|coding\|agent\|batch` | valori di partenza per l'uso previsto (`rustico profiles`) |
+| `--alias` | nome del modello nell'API |
+| `--mmproj FILE` | abilita le immagini (`image_url` con URL `data:`); encoder su GPU con ripiego CPU |
+| `--chat-template[-file]`, `--chat-template-kwargs` | sostituisce il template di chat / ne imposta le variabili |
+| `--reasoning on\|off`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget N` | controllo del pensiero; gli stessi campi si possono dare per richiesta ([guida §4.6](docs/GUIDA.it.md)) |
+
+Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, `tokenize`,
+`perplexity`, `ngram-build`, `router`, `describe` (immagine + prompt, sperimentale).
+
+## Endpoint
+
+`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`,
+`/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
+(SSE), `/` (dashboard + playground).
+
+## Router
+
+`rustico serve --router router.toml` (il modello locale è un target) o `rustico router --config
+router.toml` (nessun modello). Routing per `model`, alias con fallback ordinato, retry, health check e
+circuit breaker; SSE passato com'è. Solo upstream `http://`. Vedi [docs/router.example.toml](docs/router.example.toml).
+
+## Sviluppo
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --features golden -- --ignored   # richiede i modelli e llama.cpp
+```
+
+Regole per contributori e agenti: [AGENTS.md](AGENTS.md). Attribuzioni: [THIRD_PARTY.md](THIRD_PARTY.it.md)
+(il codice derivato da ggml/llama.cpp è MIT). Licenza: Apache-2.0 (come dichiarato in `Cargo.toml`).

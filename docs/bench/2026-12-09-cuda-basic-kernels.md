@@ -1,8 +1,10 @@
-# 2026-12-09 — Kernel CUDA di base (M3)
+# 2026-12-09 — Basic CUDA kernels (M3)
 
-Hardware: RTX 3060 Laptop 6 GB (sm_86, banda VRAM teorica ~336 GB/s), driver 595.104.02, fatbin
-nvcc 13.2 `-O3`. Tempo per lancio misurato con eventi CUDA (media di 200 lanci consecutivi sullo
-stesso stream); GB/s = byte letti + scritti / tempo. Dimensioni di qwen4exp.
+*[Italiano](2026-12-09-cuda-basic-kernels.it.md) · English*
+
+Hardware: RTX 3060 Laptop 6 GB (sm_86, theoretical VRAM bandwidth ~336 GB/s), driver 595.104.02, fatbin
+nvcc 13.2 `-O3`. Time per launch measured with CUDA events (average of 200 consecutive launches on the
+same stream); GB/s = bytes read + written / time. qwen4exp dimensions.
 
 ```
 cargo test --release -p rustico-cuda --test basic_kernels -- --ignored --nocapture
@@ -23,14 +25,14 @@ cargo test --release -p rustico-cuda --test basic_kernels -- --ignored --nocaptu
 | rope (32 heads × 256, 64 rotated) | 512 | 40.7 | 206 |
 | get_rows bf16 (2048) | 512 | 32.0 | 197 |
 
-Lettura:
-- Con 1 token ogni kernel costa 2.3–5.4 µs: è latenza di lancio, non banda. In decode conviene
-  fondere (voce M3 "kernel fusi hyper-connections + RMSNorm + residual") invece di ottimizzare i
-  singoli kernel.
-- Con 512 token i kernel elementwise e RMSNorm stanno a 260–300 GB/s (vicini al limite della VRAM);
-  softmax e RoPE sono più bassi perché il lavoro per byte è maggiore (exp, cos/sin, ricorrenza
-  dell'angolo) o le righe sono corte.
+Reading:
+- With 1 token every kernel costs 2.3–5.4 µs: it is launch latency, not bandwidth. In decode it is better to
+  fuse (M3 item "fused hyper-connection + RMSNorm + residual kernels") than to optimize the
+  individual kernels.
+- With 512 tokens the elementwise kernels and RMSNorm sit at 260–300 GB/s (close to the VRAM limit);
+  softmax and RoPE are lower because there is more work per byte (exp, cos/sin, angle recurrence)
+  or the rows are short.
 
-Precisione contro il riferimento CPU (`tests/basic_kernels.rs`, errore massimo relativo al massimo
-valore atteso): RMSNorm ≤ 1.9e-7, softmax ≤ 1.3e-7, SwiGLU 4e-8, RoPE ≤ 9.3e-8 (posizioni fino a
-32767), somma e gather f32/f16/bf16 esatti. Soglie dei test: 1e-6 (RoPE 2e-6).
+Precision against the CPU reference (`tests/basic_kernels.rs`, maximum error relative to the maximum
+expected value): RMSNorm ≤ 1.9e-7, softmax ≤ 1.3e-7, SwiGLU 4e-8, RoPE ≤ 9.3e-8 (positions up to
+32767), add and f32/f16/bf16 gather exact. Test thresholds: 1e-6 (RoPE 2e-6).

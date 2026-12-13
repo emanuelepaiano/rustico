@@ -1,89 +1,91 @@
-# Speculative decoding con drafter n-gram (M7, prima parte)
+# Speculative decoding with an n-gram drafter (M7, first part)
+
+*[Italiano](2026-12-11-speculative-ngram.it.md) · English*
 
 `rustico serve --ctx 8192 [--spec ngram [--spec-force]]`, GSQ-RCO-IQ3_XXS, RTX 3060 6 GB,
-`scripts/spec_check.py` (3 prompt greedy, 160 token: codice, lista, prosa). Verifica di un draft:
-un solo passaggio su `[last, draft…]` con i logit di ogni posizione; se il draft è in parte errato
-si torna indietro (copia degli stati DeltaNet in VRAM + `rewind` di KV ed Engram) e si rieseguono
-i token tenuti.
+`scripts/spec_check.py` (3 greedy prompts, 160 tokens: code, list, prose). Verifying a draft:
+a single pass over `[last, draft…]` with the logits of every position; if the draft is partly wrong
+we roll back (copy of the DeltaNet states in VRAM + `rewind` of KV and Engram) and re-run
+the kept tokens.
 
-| Configurazione | codice | lista | prosa |
-|----------------|--------|-------|-------|
-| senza speculazione                       | 25.5 tok/s | 38.1 | 23.5 |
-| `--spec ngram --spec-force` (sempre)     | 13.9 | 22.7 | 16.0 |
-| `--spec ngram` (modello di costo, default) | 26.7 | 36.0 | 21.1 |
+| Configuration | code | list | prose |
+|---------------|------|------|-------|
+| without speculation                       | 25.5 tok/s | 38.1 | 23.5 |
+| `--spec ngram --spec-force` (always)     | 13.9 | 22.7 | 16.0 |
+| `--spec ngram` (cost model, default) | 26.7 | 36.0 | 21.1 |
 
-Con `--spec-force`: 121 passaggi di verifica, 370 token proposti, 183 accettati (49%), 67
-rollback; **149 ms per passaggio di verifica** (media ~4 token) contro ~26 ms di un passo di
-decode, 56 ms per rollback.
+With `--spec-force`: 121 verification passes, 370 tokens proposed, 183 accepted (49%), 67
+rollbacks; **149 ms per verification pass** (average ~4 tokens) against ~26 ms for a decode
+step, 56 ms per rollback.
 
-## Perché non conviene su questa macchina
+## Why it does not pay off on this machine
 
-Con gli esperti in parte su CPU un passaggio di `n` token legge circa `n` volte gli esperti di un
-token solo (i token scelgono esperti diversi: nessun riuso): ~37 ms per token verificato contro
-26 ms per un token decodificato. Anche con accettazione del 100% il guadagno atteso è < 1.
-Il modello di costo (`SpecCosts`, misura online di decode / verifica / rollback / accettazione)
-lo rileva e tiene la speculazione spenta (una sonda ogni 128 occasioni): nessuna regressione
-(25.5 → 26.7, 38.1 → 36.0, 23.5 → 21.1: rumore di misura tra due avvii).
+With the experts partly on CPU, a pass of `n` tokens reads about `n` times the experts of a single
+token (the tokens pick different experts: no reuse): ~37 ms per verified token against
+26 ms for a decoded token. Even with 100% acceptance the expected gain is < 1.
+The cost model (`SpecCosts`, online measurement of decode / verification / rollback / acceptance)
+detects this and keeps speculation off (one probe every 128 opportunities): no regression
+(25.5 → 26.7, 38.1 → 36.0, 23.5 → 21.1: measurement noise between two starts).
 
-Uscita M7 (speedup ≥ 15%, O9) **non raggiunta** con il drafter n-gram su questo hardware.
-Leve: verifica più economica (batch di esperti vicini, esperti in cache per i token del draft),
-MTP (un solo token extra, riuso degli esperti condivisi), stati intermedi dal kernel DeltaNet
-per evitare la riesecuzione dopo un rollback.
+M7 exit criterion (speedup ≥ 15%, O9) **not reached** with the n-gram drafter on this hardware.
+Levers: cheaper verification (batch of nearby experts, cached experts for the draft tokens),
+MTP (only one extra token, reuse of shared experts), intermediate states from the DeltaNet kernel
+to avoid re-running after a rollback.
 
-## Correttezza
+## Correctness
 
-Test deterministico (modello finto): output greedy identico con e senza speculazione, anche con
-draft sbagliati, stop token nel mezzo di un draft, `max_tokens`, slot riutilizzabile dopo uno
+Deterministic test (fake model): greedy output identical with and without speculation, even with
+wrong drafts, stop tokens in the middle of a draft, `max_tokens`, slot reusable after a
 stop (`speculative_greedy_output_equals_sequential`, `speculation_respects_stops_…`).
-Modello reale con `--spec-force`: codice e lista identici ai testi senza speculazione; la prosa
-differisce dal carattere 69 (il percorso base non è deterministico bit a bit, vedi
-`2026-12-10-prefix-cache.md`: una verifica a batch usa kernel diversi dal decode singolo).
+Real model with `--spec-force`: code and list identical to the texts without speculation; prose
+differs from character 69 (the base path is not bit-for-bit deterministic, see
+`2026-12-10-prefix-cache.md`: a batched verification uses different kernels from single decode).
 
-## Costo di verifica per lunghezza del batch (limite superiore per MTP)
+## Verification cost by batch length (upper bound for MTP)
 
-`--spec ngram --spec-force --draft-max k`, stessi 3 prompt, `scripts/spec_check.py`:
+`--spec ngram --spec-force --draft-max k`, same 3 prompts, `scripts/spec_check.py`:
 
-| k | token/passaggio | ms/passaggio | ms/token | accettazione | rollback (ms) | tok/s codice / lista / prosa |
-|---|-----------------|--------------|----------|--------------|---------------|------------------------------|
+| k | tokens/pass | ms/pass | ms/token | acceptance | rollback (ms) | tok/s code / list / prose |
+|---|-------------|---------|----------|------------|---------------|---------------------------|
 | – (decode) | 1 | 26 | 26 | – | – | 25.5 / 38.1 / 23.5 |
 | 1 | 2 | 47.9 | 24 | 68% | 32.4 | 24.6 / 43.0 / 21.1 |
 | 2 | 3 | 115.4 | 38 | 63% | 49.7 | 13.9 / 20.0 / 12.7 |
 | 8 (max) | ~4 | 148.7 | 37 | 49% | 55.7 | 13.9 / 22.7 / 16.0 |
 
-Due token costano ~2× uno (48 vs 26 ms): i token di un batch scelgono esperti diversi e il
-lavoro CPU è proporzionale. Un drafter MTP con k=1 (costo di bozza trascurabile, accettazione `p`)
-rende `(1+p)` token in `48 + 3 + (1−p)·32` ms contro `26·(1+p)` del decode: pareggio a
-`p ≈ 0.98`, a `p = 1` il guadagno è +0%. Nemmeno con stati intermedi del kernel (rollback
-gratis) si scende sotto `p ≈ 0.96`. MTP **non può dare speedup** con questa ripartizione degli
-esperti, qualunque sia la qualità del drafter: non implementato (D-040).
+Two tokens cost ~2× one (48 vs 26 ms): the tokens of a batch pick different experts and the
+CPU work is proportional. An MTP drafter with k=1 (negligible drafting cost, acceptance `p`)
+yields `(1+p)` tokens in `48 + 3 + (1−p)·32` ms against `26·(1+p)` for decode: break-even at
+`p ≈ 0.98`, at `p = 1` the gain is +0%. Not even with intermediate kernel states (free
+rollback) does it drop below `p ≈ 0.96`. MTP **cannot give a speedup** with this expert
+distribution, whatever the drafter's quality: not implemented (D-040).
 
-## MTP implementato (`serve --spec mtp`)
+## MTP implemented (`serve --spec mtp`)
 
-Il blocco MTP (`blk.40`) è caricato da `Model::load_mtp`, ha una cache di attenzione propria per
-sequenza e segue ogni forward (`mtp_advance`: per ogni token coppia (token, `h` della posizione
-prima), `h` = residuo del tronco prima del mixer finale; i forward lunghi alimentano solo gli
-ultimi 16 token). Il drafter applica il blocco passo per passo (greedy, ogni passo sul proprio
-residuo precedente) e poi riporta indietro la sua cache. Nuova op backend `hc_concat` (CPU+CUDA,
-test di confronto). Parte solo se il n-gram non ha bozze; le bozze passano dallo stesso
-verifica/rollback del n-gram (output greedy identico: codice e lista sui testi reali).
+The MTP block (`blk.40`) is loaded by `Model::load_mtp`, has its own attention cache per
+sequence and follows every forward (`mtp_advance`: for each token the pair (token, `h` of the previous
+position), `h` = the trunk's residual before the final mixer; long forwards only feed the
+last 16 tokens). The drafter applies the block step by step (greedy, each step on its own previous
+residual) and then rewinds its cache. New backend op `hc_concat` (CPU+CUDA,
+comparison test). It only starts if the n-gram has no drafts; the drafts go through the same
+verification/rollback as the n-gram (identical greedy output: code and list on real texts).
 
-A/B alternato sulla stessa macchina (laptop caldo prima: i numeri assoluti oscillano molto con la
-temperatura, vedi sotto), tok/s codice / lista / prosa:
+Alternating A/B on the same machine (laptop hot beforehand: the absolute numbers fluctuate a lot with
+temperature, see below), tok/s code / list / prose:
 
-| Configurazione | round 1 | round 2 |
-|----------------|---------|---------|
-| senza speculazione | 31.0 / 37.7 / 25.7 | 25.9 / 38.5 / 29.0 |
+| Configuration | round 1 | round 2 |
+|---------------|---------|---------|
+| without speculation | 31.0 / 37.7 / 25.7 | 25.9 / 38.5 / 29.0 |
 | `--spec mtp --spec-force --draft-max 1` | 13.3 / 16.9 / 15.5 | 22.6 / 42.6 / 19.3 |
-| `--spec mtp` (modello di costo) | 28.8 / 35.2 / 26.7 | 26.1 / 36.7 / 24.6 |
+| `--spec mtp` (cost model) | 28.8 / 35.2 / 26.7 | 26.1 / 36.7 / 24.6 |
 
-Accettazione del drafter MTP a k=1: **71–74%** (n-gram a k=1: 67–68%): il grafo MTP è corretto.
-Un blocco MTP costa ~1.6 ms (mediana), quindi la bozza è quasi gratis; il costo è la verifica da
-2 token (55 ms nel round "buono", 110 ms nel round caldo) più il rollback (36–43 ms). Come
-previsto dal conto in D-040: nessuno speedup aggregato (lista +10%, codice −13%, prosa −33%
-forzato); col modello di costo (default con `--spec mtp`) resta sul decode normale, senza
-regressione misurabile (il costo di `mtp_advance` rientra nel rumore). Con k=2 la verifica
-da 3 token è 2–3× più lenta di quella da 2 (115–170 ms) e MTP peggiora ancora (7.2 / 14.1 /
-6.2 tok/s nel round caldo).
+MTP drafter acceptance at k=1: **71–74%** (n-gram at k=1: 67–68%): the MTP graph is correct.
+An MTP block costs ~1.6 ms (median), so the draft is almost free; the cost is the 2-token
+verification (55 ms in the "good" round, 110 ms in the hot round) plus the rollback (36–43 ms). As
+predicted by the calculation in D-040: no aggregate speedup (list +10%, code −13%, prose −33%
+forced); with the cost model (default with `--spec mtp`) it stays on normal decode, with no
+measurable regression (the cost of `mtp_advance` falls within noise). With k=2 the 3-token
+verification is 2–3× slower than the 2-token one (115–170 ms) and MTP gets even worse (7.2 / 14.1 /
+6.2 tok/s in the hot round).
 
-Nota: tra i round la stessa configurazione di base va da 17.6 a 31.0 tok/s per la temperatura
-del laptop (zone termiche a 85–92 °C): confrontare solo misure alternate (A/B) e ripetute.
+Note: between rounds the same base configuration goes from 17.6 to 31.0 tok/s because of the
+laptop's temperature (thermal zones at 85–92 °C): compare only alternating (A/B) and repeated measurements.
