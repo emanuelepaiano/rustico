@@ -11,7 +11,6 @@ It exposes an OpenAI-compatible API, a dashboard and a router towards other engi
 **Documentation**
 - [docs/GUIDA.md](docs/GUIDA.md) — installation, setup, starting the server, examples, tuning on different hardware, common problems
 - [docs/tecnica.html](docs/tecnica.html) — technical documentation (architecture, memory, flows, API, extending); Italian only
-- Books: [docs/libro/](docs/libro/) — a beginner's guide and a guide for developers moving into AI engineering (PDF, English and Italian)
 
 Specifications: [APP.md](APP.md) · plan: [MILESTONES.md](MILESTONES.md) · status: [PROGRESS.md](PROGRESS.md) (project documents, in Italian).
 
