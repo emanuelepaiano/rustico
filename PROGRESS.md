@@ -39,6 +39,13 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-16 — M5: workspace del decode misurato e chiuso (D-041)
+- Fatto: baseline del decode sulla macchina di oggi e costo del pool per token. `rustico bench` stampa ora i contatori del pool (`pool: N hits, M misses`); nuovo test `crates/rustico-cuda/tests/pool_cost.rs` (`--ignored`). Voce «workspace pre-allocati» di M5 chiusa senza modificare gli scratch.
+- File: `crates/rustico-cli/src/gpu.rs`, `crates/rustico-cuda/tests/pool_cost.rs`, `docs/bench/2026-12-16-decode-workspace{,.it}.md`, MILESTONES.md.
+- Test/bench: tg 26.7 / 25.8 / 28.4 tok/s (cache calda; 12.1 a cache fredda); 149 799 hit / 7 553 miss; pool alloc+drop 126 ns → 0.14 ms/token. clippy -D warnings ok sui crate toccati; test workspace completi non rieseguiti.
+- Problemi: la baseline è sotto i 33.4–34.2 del 2026-12-10 con lo stesso comando (causa non indagata, stato termico non registrato). Il binario in `target/` era vecchio e il bench si bloccava: risolto ricompilando. Lo shard 2 dell'IQ3_XXS è `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (symlink nella cartella modelli). Resta aperta solo la voce CUDA graphs (D-035/D-041).
+- Prossimo passo: decidere se chiudere M5 con i CUDA graphs rinviati; poi M7/M8.
+
 ### 2026-12-12 — Sito del progetto (`site/`)
 - Fatto: sito statico in italiano, HTML + Tailwind da CDN (nessuna build Node, coerente con AGENTS.md §10): home, installazione, documentazione, esempi per RTX 3060 da 6 e 12 GB. Header/footer/tab/copia-codice in `site/assets/site.js`. Licenza Apache-2.0 e autore Emanuele Paiano nel footer.
 - File: `site/{index,install,docs,examples}.html`, `site/assets/{site.js,site.css,logo.svg}`, `site/README.md`. `logo.svg` è **provvisorio**: va sostituito col logo definitivo.
@@ -1582,6 +1589,12 @@
   accettazione 71–74%, nessuno speedup, spento dal modello di costo di default. Resta aperta solo la
   leva (b) (batch di verifica economico), o il rinvio di O9.
 
+
+- **D-041 (2026-12-16)** — Workspace pre-allocati del decode: non si fanno. Misurato: ~1100
+  allocazioni dal pool per token, 126 ns ciascuna (tutte hit) = 0.14 ms su ~35 ms (0.4%), sotto il
+  rumore delle misure. L'unico motivo rimasto sarebbero gli indirizzi fissi per i CUDA graphs, il
+  cui tetto è la parte non sovrapposta dei 4.8 ms di API di lancio (D-035): da rivalutare solo con
+  una misura che mostri la GPU in attesa dell'host. Voce M5 chiusa. `docs/bench/2026-12-16-decode-workspace.md`.
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
