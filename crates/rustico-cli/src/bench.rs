@@ -42,6 +42,9 @@ pub struct Args {
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
     #[arg(long, value_name = "INDEX")]
     vulkan: Option<usize>,
+    /// Run on the SYCL device with this index (see `rustico hw`); needs the `sycl` feature.
+    #[arg(long, value_name = "INDEX")]
+    sycl: Option<usize>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -86,8 +89,31 @@ pub fn run(a: &Args) -> Result<()> {
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
     }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            check(a)?;
+            let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+            let model = rustico_model::qwen4exp::Model::load(
+                rustico_sycl::SyclBackend::new(idx)?,
+                &m,
+                &cfg,
+            )?;
+            return measure(
+                a,
+                &model,
+                |_| None,
+                Hooks {
+                    sync: |b| Ok(b.synchronize()?),
+                    profiler: |_, _| Ok(()),
+                },
+            );
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
     #[cfg(not(feature = "cuda"))]
-    bail!("rustico bench needs the CUDA or Vulkan build");
+    bail!("rustico bench needs the CUDA, Vulkan or SYCL build");
     #[cfg(feature = "cuda")]
     {
         check(a)?;

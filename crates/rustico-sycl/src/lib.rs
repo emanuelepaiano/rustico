@@ -10,6 +10,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Arc;
 
 mod backend;
+mod kernels;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
 
 #[repr(C)]
@@ -252,6 +253,36 @@ impl DeviceBuf {
         // SAFETY: bounds checked; `ptr` is a live allocation of this context.
         chk("upload", unsafe {
             rsycl_upload(self.ctx.0, self.ptr, data.as_ptr().cast(), data.len())
+        })
+    }
+    /// Writes `data` at byte offset `off`.
+    pub fn write_at(&self, off: usize, data: &[u8]) -> Result<()> {
+        if off + data.len() > self.bytes {
+            return Err(SyclError::Shape("write past the end".into()));
+        }
+        // SAFETY: bounds checked; `ptr` is a live allocation of this context.
+        chk("upload", unsafe {
+            rsycl_upload(
+                self.ctx.0,
+                self.ptr.cast::<u8>().add(off).cast(),
+                data.as_ptr().cast(),
+                data.len(),
+            )
+        })
+    }
+    /// Reads `out.len()` bytes from byte offset `off`.
+    pub fn read_at(&self, off: usize, out: &mut [u8]) -> Result<()> {
+        if off + out.len() > self.bytes {
+            return Err(SyclError::Shape("read past the end".into()));
+        }
+        // SAFETY: as in `write_at`.
+        chk("download", unsafe {
+            rsycl_download(
+                self.ctx.0,
+                out.as_mut_ptr().cast(),
+                self.ptr.cast::<u8>().add(off).cast(),
+                out.len(),
+            )
         })
     }
     pub fn read(&self, out: &mut [u8]) -> Result<()> {

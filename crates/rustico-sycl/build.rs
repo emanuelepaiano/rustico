@@ -65,6 +65,8 @@ fn oneapi_lib(icpx: &std::path::Path) -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=cpp/rsycl.cpp");
+    println!("cargo:rerun-if-changed=cpp/blocks.cpp");
+    println!("cargo:rerun-if-changed=cpp/ctx.h");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
     println!("cargo:rerun-if-changed=cpp/dequant.h");
     println!("cargo:rerun-if-env-changed=ICPX");
@@ -75,25 +77,23 @@ fn main() {
     let Some(icpx) = find_icpx() else {
         // Host stub: a plain static library of the same C interface.
         println!("cargo:warning=rustico-sycl: no oneAPI (icpx) found, building the host stub");
-        let obj = out.join("rsycl.o");
-        let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
-            .args([
-                "-O2",
-                "-fPIC",
-                "-std=c++17",
-                "-DRSYCL_STUB",
-                "-c",
-                "cpp/rsycl.cpp",
-                "-o",
-            ])
-            .arg(&obj)
-            .status()
-            .expect("C++ compiler");
-        assert!(st.success(), "compiling cpp/rsycl.cpp failed");
+        let mut objs = Vec::new();
+        for src in ["rsycl", "blocks"] {
+            let obj = out.join(format!("{src}.o"));
+            let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
+                .args(["-O2", "-fPIC", "-std=c++17", "-DRSYCL_STUB", "-c"])
+                .arg(format!("cpp/{src}.cpp"))
+                .arg("-o")
+                .arg(&obj)
+                .status()
+                .expect("C++ compiler");
+            assert!(st.success(), "compiling cpp/{src}.cpp failed");
+            objs.push(obj);
+        }
         let st = Command::new("ar")
             .arg("crs")
             .arg(out.join("librsycl.a"))
-            .arg(&obj)
+            .args(&objs)
             .status()
             .expect("ar");
         assert!(st.success(), "ar failed");
@@ -120,7 +120,7 @@ fn main() {
         cmd.arg(format!("-Wl,-rpath,{}", lib.display()));
     }
     let st = cmd
-        .args(["cpp/rsycl.cpp", "-o"])
+        .args(["cpp/rsycl.cpp", "cpp/blocks.cpp", "-o"])
         .arg(out.join("librsycl.so"))
         .status()
         .expect("icpx");

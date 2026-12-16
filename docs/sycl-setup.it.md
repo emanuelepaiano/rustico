@@ -39,4 +39,4 @@ cargo build --release -p rustico-cli --features sycl
 RUSTICO_SYCL_DEVICE=0 RUSTICO_MODELS=$HOME/Modelli cargo test --release -p rustico-sycl --features golden --test golden_sycl -- --ignored --nocapture
 ```
 
-Oggi solo i prodotti matrice-vettore densi girano su SYCL; il resto del modello sta sulla CPU, quindi la velocità sarà bassa: il test serve a verificare la correttezza (stesso output di CPU e Vulkan), non le prestazioni.
+Il modello intero gira sul dispositivo (attivazioni, cache KV e stati ricorrenti compresi; sull'host restano solo il gather dell'embedding e l'hashing di Engram). Per confrontare i backend usa `--temp 0`: altrimenti `run` campiona con un seed casuale. La velocità non è ancora ottimizzata (`docs/bench/2026-12-16-sycl-model-b60.it.md`: pp512 ≈ 26, tg ≈ 17 tok/s sulla B60, contro ≈ 183 / 26 di Vulkan). I kernel dei blocchi non hanno stub host (D-042): i golden test e `run --sycl` richiedono un dispositivo SYCL reale, senza i golden test saltano. I golden hanno un lock interno (due contesti SYCL insieme abortiscono).
