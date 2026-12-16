@@ -48,8 +48,11 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
                 const int cnt = perm ? (int)(offs[g + 1] - offs[g]) : count;
                 if (tbase >= cnt) return;  // uniform over the group: no barrier is skipped
                 const uint8_t* wg = w + (size_t)g * rows * row_bytes;
-                const int ty = (int)it.get_local_id(1), tx = (int)it.get_local_id(2);
-                const int tid = ty * 16 + tx;
+                const int tid = (int)(it.get_local_id(1) * 16 + it.get_local_id(2));
+                // lanes of a sub-group differ in `ty` (the row), sub-groups in `tx` (the 8 tokens): a sub-group
+                // whose tokens are all past the end of the expert's list skips the multiply-adds
+                const int ty = (int)it.get_local_id(2), tx = (int)it.get_local_id(1);
+                const bool active = tbase + tx * 8 < cnt;
                 const int lr = tid >> 2, seg = (tid & 3) * 8;  // loader: row/token and k segment
                 const int r = r0 + lr;
                 const uint8_t* wrow = wg + (size_t)(r < rows ? r : 0) * row_bytes;
@@ -90,11 +93,12 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
                         xs[(seg + 7) * XS + tt2] = v1.w();
                     }
                     sycl::group_barrier(it.get_group());
+                    if (active) {
 #pragma unroll
                     for (int kk = 0; kk < KC; kk++) {
                         float a[4], b[8];
 #pragma unroll
-                        for (int i = 0; i < 4; i++) a[i] = ws[kk * WS + ty * 4 + i];
+                        for (int i = 0; i < 4; i++) a[i] = ws[kk * WS + i * 16 + ty];
 #pragma unroll
                         for (int j = 0; j < 8; j++) b[j] = xs[kk * XS + tx * 8 + j];
 #pragma unroll
@@ -102,8 +106,10 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
 #pragma unroll
                             for (int j = 0; j < 8; j++) acc[i][j] += a[i] * b[j];
                     }
+                    }
                     sycl::group_barrier(it.get_group());
                 }
+                if (!active) return;
 #pragma unroll
                 for (int j = 0; j < 8; j++) {
                     const int t = tbase + tx * 8 + j;
@@ -111,7 +117,7 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
                     const size_t yr = perm ? perm[base + t] : (uint32_t)t;
 #pragma unroll
                     for (int i = 0; i < 4; i++) {
-                        const int rr = r0 + ty * 4 + i;
+                        const int rr = r0 + i * 16 + ty;
                         if (rr < rows) y[yr * rows + rr] = acc[i][j];
                     }
                 }
