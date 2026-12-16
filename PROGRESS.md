@@ -39,6 +39,14 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-16 — M13: primo codice SYCL verificato sulla B60
+- Fatto: oneAPI 2026.2 era già installato; il runtime Level Zero di Ubuntu (23.x) non supporta Battlemage → PPA `kobuk-team/intel-graphics` (installato dall'utente); `sycl-ls` abortiva finché non sono stati attivati ReBAR e Above 4G Decoding nel BIOS (BAR 256M → 32G). `rustico-sycl` compila per la prima volta con `icpx` e gira sulla B60: matvec 14 tipi × 3 forme (42 casi, errore relativo ≤ 2.78e-6), golden a 4 layer (2 test, 6.0e-7 / 6.2e-7), `rustico run --sycl 0` sul modello intero: «The capital of France is Paris», 0.56 tok/s (solo il matmul su dispositivo, copie x/y a ogni chiamata).
+- Correzioni a `build.rs`: `--gcc-install-dir` (GCC 14 senza header libstdc++), `libirc` per `_intel_fast_memcpy`, e soprattutto link della libreria con `icpx` in `librsycl.so`: linkato da rustc/lld il codice dei kernel non viene incorporato e il primo lancio dà SIGSEGV. Nuovo `rustico-cli/build.rs` + `links = "rsycl"` per propagare il RUNPATH (binario avviabile con ambiente vuoto).
+- File: `crates/rustico-sycl/{build.rs,Cargo.toml}`, `crates/rustico-cli/build.rs`, `docs/sycl-setup.md`, MILESTONES.md.
+- Test/bench: `cargo test -p rustico-sycl --release` (matvec) ok; `--features golden --test golden_sycl -- --ignored` (`RUSTICO_MODELS=/mnt/data/ai/models/llm/gguf`) 2 ok in 49 s; clippy -D warnings ok su rustico-sycl e rustico-cli con `--features sycl`. Nessun benchmark di velocità SYCL: 0.56 tok/s non è una misura da citare.
+- Problemi: `sycl-ls` e `rustico hw` elencano la B60 due volte (Level Zero e OpenCL), scelta del backend non fatta; libreria dipendente dal percorso di build (RUNPATH in `target/`), da risolvere per l'installazione; i blocchi (DeltaNet, attenzione, MoE, Engram, HC) non sono ancora su SYCL.
+- Prossimo passo: portare i blocchi su SYCL con le attivazioni sul dispositivo (modello di `VulkanBackend`), poi il confronto Vulkan vs SYCL vs llama.cpp SYCL.
+
 ### 2026-12-16 — M5: workspace del decode misurato e chiuso (D-041)
 - Fatto: baseline del decode sulla macchina di oggi e costo del pool per token. `rustico bench` stampa ora i contatori del pool (`pool: N hits, M misses`); nuovo test `crates/rustico-cuda/tests/pool_cost.rs` (`--ignored`). Voce «workspace pre-allocati» di M5 chiusa senza modificare gli scratch.
 - File: `crates/rustico-cli/src/gpu.rs`, `crates/rustico-cuda/tests/pool_cost.rs`, `docs/bench/2026-12-16-decode-workspace{,.it}.md`, MILESTONES.md.
