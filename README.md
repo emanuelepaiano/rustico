@@ -76,7 +76,9 @@ All flags: `rustico serve --help`. Other commands: `bench`, `run`, `inspect`, `t
 
 `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`,
 `/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
-(SSE), `/` (dashboard + playground).
+(SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`), `/api/config`,
+`/` (dashboard: Dashboard, Playground, Logs, Requests, Config; `serve --ui-dir web` to edit it live,
+`--capture-requests N` to keep prompts and answers in memory, `--log-lines N`).
 
 ## Router
 

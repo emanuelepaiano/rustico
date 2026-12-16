@@ -430,6 +430,24 @@ pub struct Telemetry {
     pub uptime_s: f64,
     pub n_slots: usize,
     pub n_ctx: usize,
+    /// One entry per slot.
+    pub slots: Vec<SlotStatus>,
+}
+
+/// What a slot holds right now (for `/slots` and the dashboard).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotStatus {
+    pub id: usize,
+    /// A request is running in it.
+    pub busy: bool,
+    /// Prefill (prompt not fully evaluated) rather than decode, when busy.
+    pub prefilling: bool,
+    /// Tokens evaluated into the slot's state.
+    pub n_past: usize,
+    /// The running request: id, prompt tokens, tokens generated, priority.
+    pub request: Option<(u64, usize, usize, i32)>,
+    /// Position of the slot's prompt checkpoint, if it has one.
+    pub checkpoint: Option<usize>,
 }
 
 /// Requests kept in [`Telemetry::recent`].
@@ -1026,6 +1044,29 @@ impl<F: Forward> Scheduler<F> {
             uptime_s: self.started.elapsed().as_secs_f64(),
             n_slots: self.cfg.n_slots,
             n_ctx: self.cfg.n_ctx,
+            slots: self
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(id, sl)| SlotStatus {
+                    id,
+                    busy: sl.active.is_some(),
+                    prefilling: sl
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| matches!(a.phase, Phase::Prefill { .. })),
+                    n_past: sl.tokens.len(),
+                    request: sl.active.as_ref().map(|a| {
+                        (
+                            a.job.id,
+                            a.job.req.prompt.len(),
+                            a.generated,
+                            a.job.req.priority,
+                        )
+                    }),
+                    checkpoint: sl.mark.as_ref().map(|m| m.pos),
+                })
+                .collect(),
         };
         *self
             .client

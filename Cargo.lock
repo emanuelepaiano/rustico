@@ -821,6 +821,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "rustico-engine",
  "rustico-gguf",
  "rustico-tokenizer",
