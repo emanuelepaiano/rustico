@@ -115,6 +115,7 @@ fn raw_snapshot(st: &AppState) -> Value {
         json!({
             "max_draft": c.max_draft, "force": c.force, "mtp": c.mtp,
             "decode_ms": k.decode_ms, "verify_ms_per_token": k.verify_ms_per_token,
+            "verify_extra_ms": k.verify_extra_ms,
             "rollback_ms": k.rollback_ms, "draft_ms": k.draft_ms, "accept": k.accept,
         })
     });
