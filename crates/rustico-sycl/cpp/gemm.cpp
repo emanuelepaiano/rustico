@@ -23,7 +23,9 @@ using sycl::range;
 
 namespace {
 
-constexpr int TM = 64, TN = 64, KC = 32;  // tile: rows x tokens, k per step
+constexpr int TM = 64, TN = 128, KC = 32;
+// local-memory row strides, padded by one so the transposed stores do not hit a single bank
+constexpr int WS = TM + 1, XS = TN + 1;  // tile: rows x tokens, k per step
 
 // Groups: `ngroups` weight matrices of rows x cols (consecutive in `w`); group g owns the tokens
 // perm[offs[g] .. offs[g+1]) (their x row is perm[i] / xdiv and they write y row perm[i]); without
@@ -36,8 +38,8 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
     const size_t tt = ((size_t)count + TN - 1) / TN, rt = ((size_t)rows + TM - 1) / TM;
     try {
         c->q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> ws(range<1>(KC * TM), h);
-            sycl::local_accessor<float, 1> xs(range<1>(KC * TN), h);
+            sycl::local_accessor<float, 1> ws(range<1>(KC * WS), h);
+            sycl::local_accessor<float, 1> xs(range<1>(KC * XS), h);
             h.parallel_for(nd_range<3>(range<3>((size_t)ngroups, tt * 16, rt * 16), range<3>(1, 16, 16)),
                            [=](nd_item<3> it) {
                 const int g = (int)it.get_group(0);
@@ -51,37 +53,60 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
                 const int lr = tid >> 2, seg = (tid & 3) * 8;  // loader: row/token and k segment
                 const int r = r0 + lr;
                 const uint8_t* wrow = wg + (size_t)(r < rows ? r : 0) * row_bytes;
-                const int tl = tbase + lr;
-                const float* xrow = nullptr;
-                if (tl < cnt) xrow = x + (size_t)(perm ? perm[base + tl] / (uint32_t)xdiv : (uint32_t)tl) * cols;
-                float acc[4][4] = {};
-                for (int k0 = 0; k0 < cols; k0 += KC) {
+                const float* xrow[2] = {nullptr, nullptr};
 #pragma unroll
-                    for (int i = 0; i < 8; i++) {
-                        const int kg = k0 + seg + i;
-                        float v = 0.f;
-                        if (r < rows) v = rd::val<T>(wrow + (size_t)(kg / BV) * BB, tab, (uint32_t)(kg % BV));
-                        ws[(seg + i) * TM + lr] = v;
-                        xs[(seg + i) * TN + lr] = xrow ? xrow[kg] : 0.f;
+                for (int h2 = 0; h2 < 2; h2++) {
+                    const int tl = tbase + lr + h2 * 64;
+                    if (tl < cnt) xrow[h2] = x + (size_t)(perm ? perm[base + tl] / (uint32_t)xdiv : (uint32_t)tl) * cols;
+                }
+                float acc[4][8] = {};
+                for (int k0 = 0; k0 < cols; k0 += KC) {
+                    float wv[8];
+#pragma unroll
+                    for (int i = 0; i < 8; i++) wv[i] = 0.f;
+                    if (r < rows) {
+                        const int kg = k0 + seg;
+                        if constexpr (BV >= 32) rd::val8<T>(wrow + (size_t)(kg / BV) * BB, tab, (uint32_t)(kg % BV), wv);
+                        else
+                            for (int i = 0; i < 8; i++) wv[i] = rd::val<T>(wrow + (size_t)((kg + i) / BV) * BB, tab, (uint32_t)((kg + i) % BV));
+                    }
+#pragma unroll
+                    for (int i = 0; i < 8; i++) ws[(seg + i) * WS + lr] = wv[i];
+#pragma unroll
+                    for (int h2 = 0; h2 < 2; h2++) {
+                        sycl::float4 v0(0.f), v1(0.f);
+                        if (xrow[h2]) {
+                            v0 = *reinterpret_cast<const sycl::float4*>(xrow[h2] + k0 + seg);
+                            v1 = *reinterpret_cast<const sycl::float4*>(xrow[h2] + k0 + seg + 4);
+                        }
+                        const int tt2 = lr + h2 * 64;
+                        xs[(seg + 0) * XS + tt2] = v0.x();
+                        xs[(seg + 1) * XS + tt2] = v0.y();
+                        xs[(seg + 2) * XS + tt2] = v0.z();
+                        xs[(seg + 3) * XS + tt2] = v0.w();
+                        xs[(seg + 4) * XS + tt2] = v1.x();
+                        xs[(seg + 5) * XS + tt2] = v1.y();
+                        xs[(seg + 6) * XS + tt2] = v1.z();
+                        xs[(seg + 7) * XS + tt2] = v1.w();
                     }
                     sycl::group_barrier(it.get_group());
 #pragma unroll
                     for (int kk = 0; kk < KC; kk++) {
-                        float a[4], b[4];
+                        float a[4], b[8];
 #pragma unroll
-                        for (int i = 0; i < 4; i++) a[i] = ws[kk * TM + ty * 4 + i];
+                        for (int i = 0; i < 4; i++) a[i] = ws[kk * WS + ty * 4 + i];
 #pragma unroll
-                        for (int j = 0; j < 4; j++) b[j] = xs[kk * TN + tx * 4 + j];
+                        for (int j = 0; j < 8; j++) b[j] = xs[kk * XS + tx * 8 + j];
 #pragma unroll
                         for (int i = 0; i < 4; i++)
 #pragma unroll
-                            for (int j = 0; j < 4; j++) acc[i][j] += a[i] * b[j];
+                            for (int j = 0; j < 8; j++) acc[i][j] += a[i] * b[j];
                     }
                     sycl::group_barrier(it.get_group());
                 }
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    const int t = tbase + tx * 4 + j;
+                for (int j = 0; j < 8; j++) {
+                    const int t = tbase + tx * 8 + j;
                     if (t >= cnt) continue;
                     const size_t yr = perm ? perm[base + t] : (uint32_t)t;
 #pragma unroll

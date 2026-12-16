@@ -947,7 +947,7 @@ impl SyclDevice {
         need(y, tokens * rows, "gemm y")?;
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
         // SAFETY: sizes checked above.
-        chk("gemm", unsafe {
+        chk(ty.kernel_names().2, unsafe {
             rsycl_gemm(
                 self.c(),
                 ty as c_int,
@@ -1023,7 +1023,7 @@ impl SyclDevice {
         need(offs, n_expert + 1, "gemm_ids offs")?;
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
         // SAFETY: sizes checked above; `perm`/`offs` come from `moe_sort` on ids < n_expert.
-        chk("gemm_ids", unsafe {
+        chk(ty.kernel_names().3, unsafe {
             rsycl_gemm_ids(
                 self.c(),
                 ty as c_int,

@@ -220,23 +220,43 @@ impl QuantType {
     }
 
     /// Names of the matvec and expert-matvec kernels of this type (for the profile).
-    pub(crate) fn kernel_names(self) -> (&'static str, &'static str) {
+    pub(crate) fn kernel_names(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
-            Self::F32 => ("matvec_f32", "ids_f32"),
-            Self::F16 => ("matvec_f16", "ids_f16"),
-            Self::Bf16 => ("matvec_bf16", "ids_bf16"),
-            Self::Q8_0 => ("matvec_q8_0", "ids_q8_0"),
-            Self::Q4K => ("matvec_q4_k", "ids_q4_k"),
-            Self::Q5K => ("matvec_q5_k", "ids_q5_k"),
-            Self::Q6K => ("matvec_q6_k", "ids_q6_k"),
-            Self::Iq4Xs => ("matvec_iq4_xs", "ids_iq4_xs"),
-            Self::Iq2Xxs => ("matvec_iq2_xxs", "ids_iq2_xxs"),
-            Self::Iq2Xs => ("matvec_iq2_xs", "ids_iq2_xs"),
-            Self::Iq2S => ("matvec_iq2_s", "ids_iq2_s"),
-            Self::Iq3Xxs => ("matvec_iq3_xxs", "ids_iq3_xxs"),
-            Self::Iq3S => ("matvec_iq3_s", "ids_iq3_s"),
-            Self::Iq1S => ("matvec_iq1_s", "ids_iq1_s"),
-            Self::Iq1M => ("matvec_iq1_m", "ids_iq1_m"),
+            Self::F32 => ("matvec_f32", "ids_f32", "gemm_f32", "gemm_ids_f32"),
+            Self::F16 => ("matvec_f16", "ids_f16", "gemm_f16", "gemm_ids_f16"),
+            Self::Bf16 => ("matvec_bf16", "ids_bf16", "gemm_bf16", "gemm_ids_bf16"),
+            Self::Q8_0 => ("matvec_q8_0", "ids_q8_0", "gemm_q8_0", "gemm_ids_q8_0"),
+            Self::Q4K => ("matvec_q4_k", "ids_q4_k", "gemm_q4_k", "gemm_ids_q4_k"),
+            Self::Q5K => ("matvec_q5_k", "ids_q5_k", "gemm_q5_k", "gemm_ids_q5_k"),
+            Self::Q6K => ("matvec_q6_k", "ids_q6_k", "gemm_q6_k", "gemm_ids_q6_k"),
+            Self::Iq4Xs => (
+                "matvec_iq4_xs",
+                "ids_iq4_xs",
+                "gemm_iq4_xs",
+                "gemm_ids_iq4_xs",
+            ),
+            Self::Iq2Xxs => (
+                "matvec_iq2_xxs",
+                "ids_iq2_xxs",
+                "gemm_iq2_xxs",
+                "gemm_ids_iq2_xxs",
+            ),
+            Self::Iq2Xs => (
+                "matvec_iq2_xs",
+                "ids_iq2_xs",
+                "gemm_iq2_xs",
+                "gemm_ids_iq2_xs",
+            ),
+            Self::Iq2S => ("matvec_iq2_s", "ids_iq2_s", "gemm_iq2_s", "gemm_ids_iq2_s"),
+            Self::Iq3Xxs => (
+                "matvec_iq3_xxs",
+                "ids_iq3_xxs",
+                "gemm_iq3_xxs",
+                "gemm_ids_iq3_xxs",
+            ),
+            Self::Iq3S => ("matvec_iq3_s", "ids_iq3_s", "gemm_iq3_s", "gemm_ids_iq3_s"),
+            Self::Iq1S => ("matvec_iq1_s", "ids_iq1_s", "gemm_iq1_s", "gemm_ids_iq1_s"),
+            Self::Iq1M => ("matvec_iq1_m", "ids_iq1_m", "gemm_iq1_m", "gemm_ids_iq1_m"),
         }
     }
 
