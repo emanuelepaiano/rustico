@@ -26,12 +26,20 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 468 / tg 39.7 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); mancano il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s); mancano split-K dei matvec, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13: profilo del decode SYCL con timestamp del dispositivo, upload asincroni
+- Fatto: branch `feature/sycl-decode-latency`. (1) Profilo `RUSTICO_SYCL_PROFILE=1` riscritto: coda con `enable_profiling`, ogni comando tiene evento e chiamata Rust (`rsycl_rec`, `rsycl_prof_tag`, `rsycl_prof_collect`), niente svuotamenti; per chiamata e per forma della matrice tempo occupato, pause fra i comandi, trasferimenti bloccanti/asincroni; il profilo vecchio resta come `=drain`; `bench` con `RUSTICO_PROFILE_TG=1` profila solo la generazione. (2) `rsycl_upload_async`: anello pinned da 8 MiB, copia accodata senza attesa (svuota la coda solo quando l'anello ricomincia); usato da `write_f32` e dai buffer delle posizioni RoPE.
+- Scoperto: la B60 è in un box **Thunderbolt 3** (JHL6340); `--sycl 0` è la B60 **via OpenCL** e `--sycl 2` via **Level Zero** (tutte le misure SYCL precedenti sono su OpenCL). Su Level Zero le `memcpy` bloccanti sincronizzavano il copy engine e dimezzavano il decode.
+- File: `crates/rustico-sycl/{cpp/{ctx.h,rsycl.h,rsycl.cpp,blocks.cpp,gemm.cpp},src/{lib.rs,backend.rs,kernels.rs}}`, `crates/rustico-cli/src/bench.rs`, `docs/bench/2026-12-17-sycl-decode-profile{,.it}.md`, MILESTONES.md.
+- Test/bench: `cargo test -p rustico-sycl --release` verde, golden SYCL (4, `--features golden -- --ignored`, `RUSTICO_MODELS=~/Modelli`) verdi, clippy `-D warnings` (rustico-sycl, rustico-cli con `sycl`) ok, fmt ok; `rustico run --sycl 0 --temp 0 -n 24` identico byte per byte alla build `7ff3765`. Bench pp512/tg128: OpenCL 464 / 38.9 → 464 / **39.6**; Level Zero 70.5 / 17.5 → **472 / 38.5**. Profilo: dispositivo occupato 24.3 ms/token su 25.2 di tempo reale; matvec Q8_0 260×8192 (hc down_inject) 4.3 ms/token a 42 GB/s, `output` Q6_K 2.4 ms a 175 GB/s, esperti IQ2_XXS a 31 GB/s. Micro-benchmark a parte: lancio diretto ~4 µs/kernel, grafo SYCL (solo Level Zero) 1.1 µs.
+- Problemi: il run con `enable_profiling` rallenta a 13.7 tok/s (le pause misurate in quel run non valgono per un run normale; i tempi dei kernel sì). Confronto con llama.cpp ancora assente: la build Vulkan in `../llama.cpp` richiede `spirv-headers`. Nessun confronto contro la 3060 fatto in questa sessione.
+- Prossimo passo: matvec split-K per le matrici con poche righe (stima −4/−5 ms per token), poi `output` Q6_K e tabelle IQ in memoria locale.
 
 ### 2026-12-16 — M16e: sensori della GPU Intel B60 e prova a 47k token (CUDA e SYCL)
 

@@ -246,6 +246,14 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 - [~] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`) — Vulkan contro SYCL fatto: SYCL 468 / 39.7 tok/s (pp512 / tg), Vulkan 267 / 29.5; **SYCL è il percorso Intel più veloce** per soglia ADR-005. Manca llama.cpp (SYCL e Vulkan): le build richiedono oneMKL, SPIRV-Headers e glslang, non installati
 - [~] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri` — `docker/Dockerfile.intel` (builder `intel/oneapi-basekit`, runtime Ubuntu con il PPA del compute-runtime, SYCL + Vulkan); **scritta, non costruita né provata**
 
+- Prestazioni del decode sulla B60 (aggiunte il 2026-12-17, `docs/bench/2026-12-17-sycl-decode-profile.md`). Nota: `--sycl 0` è la B60 via **OpenCL**, `--sycl 2` via **Level Zero**
+  - [x] Profilo con timestamp del dispositivo (`RUSTICO_SYCL_PROFILE=1`, per forma della matrice; il vecchio resta come `=drain`): la GPU è occupata ~95% del tempo (24.3 ms su 25.2 per token), il collo sono i kernel, non i lanci
+  - [x] Upload asincroni da un anello pinned (posizioni RoPE, Engram, embedding): OpenCL 38.9 → 39.6 tok/s, Level Zero 17.5 → 38.5 (pp512 70 → 472)
+  - [ ] Matvec split-K per le matrici con poche righe (Q8_0 260×8192 a 42 GB/s, 512×2048, F32 1×2048, BF16 64/128×2048): stima −4/−5 ms per token
+  - [ ] `output` Q6_K da 175 GB/s a ≥ 350
+  - [ ] Esperti IQ2_XXS / IQ3_XXS (31–46 GB/s): tabelle grid/segni in memoria locale
+  - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata
+
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
 ---
