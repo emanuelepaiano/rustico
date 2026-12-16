@@ -241,12 +241,12 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 - [x] Spike: matvec Q8_0 in SYCL su B60 corretto contro il riferimento CPU — **verificato su B60 reale il 2026-12-16** (level_zero, `stub: false`): 14 tipi × 3 forme = 42 casi, errore relativo massimo 2.78e-6 (`crates/rustico-sycl/tests/matvec.rs`). Servono ReBAR e Above 4G Decoding nel BIOS e il compute-runtime recente (PPA `kobuk-team/intel-graphics`), vedi `docs/sycl-setup.md`
 - [x] Crate `rustico-sycl`: libreria C++ (`cpp/rsycl.{h,cpp}`) linkata da `icpx` come `librsycl.so` (il link di rustc non incorpora i kernel: SIGSEGV), `build.rs` con fallback allo stub, FFI sicura, `is_stub()`, feature `sycl` del CLI (spenta di default) con rpath; nessun tipo SYCL fuori dal crate
 - [~] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo — matvec generico per 14 tipi (`cpp/dequant.h`, porting dei `val` degli shader Vulkan), corretto contro `rustico_quant` **sulla B60** (≤ 2.78e-6); nessun micro-benchmark, nessuna ottimizzazione
-- [ ] Matrici con `joint_matrix` (XMX) per prefill e MoE a batch; oneMKL per le matmul dense
+- [x] GEMM a tile per il prefill e GEMM per esperto sugli slot raggruppati (MoE), 15 tipi, f32 — pp512 25.8 → 468 tok/s su SYCL e 183 → 267 su Vulkan (`docs/bench/2026-12-16-sycl-vulkan-opt.md`). **`joint_matrix` (XMX, operandi f16) provato e scartato** (più lento e fuori tolleranza sul golden, D-043); oneMKL non provato (richiede il pacchetto oneMKL, assente)
 - [x] Blocchi del trait e golden test identici a quelli di Vulkan — `SyclBackend` interamente sul dispositivo (`cpp/blocks.cpp`: norm, RoPE, HC, DeltaNet, attenzione sparsa, MoE, Engram; sull'host restano solo l'embedding e l'hashing di Engram). **Verificato sulla B60 il 2026-12-16**: golden a 4 layer 1.1e-6 / 1.5e-6 (2 test), modello intero deterministico, 24 token greedy identici a CPU e Vulkan; pp512 25.8 / tg 17.2 tok/s (`docs/bench/2026-12-16-sycl-model-b60.md`). I kernel dei blocchi non hanno stub host (D-042)
-- [ ] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`); tenere come percorso Intel di riferimento quello chiaramente più veloce (soglia in ADR-005)
-- [ ] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri`
+- [~] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`) — Vulkan contro SYCL fatto: SYCL 468 / 39.7 tok/s (pp512 / tg), Vulkan 267 / 29.5; **SYCL è il percorso Intel più veloce** per soglia ADR-005. Manca llama.cpp (SYCL e Vulkan): le build richiedono oneMKL, SPIRV-Headers e glslang, non installati
+- [~] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri` — `docker/Dockerfile.intel` (builder `intel/oneapi-basekit`, runtime Ubuntu con il PPA del compute-runtime, SYCL + Vulkan); **scritta, non costruita né provata**
 
-**Uscita:** `rustico serve --backend sycl` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
+**Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
 ---
 

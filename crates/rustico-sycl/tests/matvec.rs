@@ -74,3 +74,128 @@ fn matvec_matches_the_reference_for_every_type() {
         }
     }
 }
+
+fn read_f32(b: &rustico_sycl::DeviceBuf, n: usize) -> Vec<f32> {
+    let mut out = vec![0u8; 4 * n];
+    b.read(&mut out).unwrap();
+    out.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn upload_f32(dev: &SyclDevice, v: &[f32]) -> rustico_sycl::DeviceBuf {
+    let b = dev.alloc(4 * v.len().max(1)).unwrap();
+    b.write(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+        .unwrap();
+    b
+}
+
+/// The tiled product (all types; odd row and token counts so the edge tiles are exercised) and its
+/// per-expert variant on grouped slots, against the dequantized f64 product.
+#[test]
+fn tiled_products_match_the_reference_for_every_type() {
+    if rustico_sycl::is_stub() {
+        eprintln!("host stub: the tiled kernels have no stub (D-042), skipped");
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let tabs_bytes = rustico_quant::iq_buffer::iq_tables();
+    let tabs = dev.alloc(tabs_bytes.len()).unwrap();
+    tabs.write(&tabs_bytes).unwrap();
+    let mut rng = Rng(0xfeed_beef_1234_5678);
+    for (name, q, g) in cases() {
+        let cols = q.block().1.max(32) * 3;
+        assert!(rustico_sycl::gemm_ok(q, cols));
+        // dense
+        let (rows, tokens) = (70usize, 75usize);
+        let (w, _, _) = random_weights(name, rows, cols, &mut rng);
+        let mut deq = vec![0f32; rows * cols];
+        rustico_quant::dequantize(g, &w, &mut deq).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.f32()).collect();
+        let (bw, bx, by) = (
+            dev.alloc(w.len() + 8).unwrap(),
+            upload_f32(&dev, &x),
+            dev.alloc(4 * tokens * rows).unwrap(),
+        );
+        bw.write(&w).unwrap();
+        dev.gemm(q, &bw, &bx, &by, rows, cols, tokens, Some(&tabs))
+            .unwrap();
+        dev.wait().unwrap();
+        let got = read_f32(&by, tokens * rows);
+        let (mut worst, mut scale) = (0f64, 1e-9f64);
+        for t in 0..tokens {
+            for r in 0..rows {
+                let want: f64 = (0..cols)
+                    .map(|c| deq[r * cols + c] as f64 * x[t * cols + c] as f64)
+                    .sum();
+                worst = worst.max((got[t * rows + r] as f64 - want).abs());
+                scale = scale.max(want.abs());
+            }
+        }
+        println!("gemm {name}: {:.2e}", worst / scale);
+        assert!(worst / scale < 1e-4, "gemm {name}: {}", worst / scale);
+
+        // experts: 5 matrices, 40 slots drawn at random, x row = slot / 2
+        let (n_exp, slots, xdiv) = (5usize, 40usize, 2usize);
+        let (w, _, _) = random_weights(name, n_exp * rows, cols, &mut rng);
+        let mut deq = vec![0f32; n_exp * rows * cols];
+        rustico_quant::dequantize(g, &w, &mut deq).unwrap();
+        let ids: Vec<u32> = (0..slots)
+            .map(|_| (rng.f32().abs() * 1e3) as u32 % 5)
+            .collect();
+        let x: Vec<f32> = (0..slots.div_ceil(xdiv) * cols)
+            .map(|_| rng.f32())
+            .collect();
+        let (bw, bx, by) = (
+            dev.alloc(w.len() + 8).unwrap(),
+            upload_f32(&dev, &x),
+            dev.alloc(4 * slots * rows).unwrap(),
+        );
+        bw.write(&w).unwrap();
+        let bids = dev.alloc(4 * slots).unwrap();
+        bids.write(
+            &ids.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let (perm, offs) = (
+            dev.alloc(4 * slots).unwrap(),
+            dev.alloc(4 * (n_exp + 1)).unwrap(),
+        );
+        dev.moe_sort(&bids, &perm, &offs, slots, n_exp).unwrap();
+        dev.gemm_ids(
+            q,
+            &bw,
+            &bx,
+            &by,
+            &perm,
+            &offs,
+            rows,
+            cols,
+            slots,
+            slots,
+            xdiv,
+            n_exp,
+            Some(&tabs),
+        )
+        .unwrap();
+        dev.wait().unwrap();
+        let got = read_f32(&by, slots * rows);
+        let (mut worst, mut scale) = (0f64, 1e-9f64);
+        for s in 0..slots {
+            let e = ids[s] as usize;
+            for r in 0..rows {
+                let want: f64 = (0..cols)
+                    .map(|c| {
+                        deq[(e * rows + r) * cols + c] as f64 * x[(s / xdiv) * cols + c] as f64
+                    })
+                    .sum();
+                worst = worst.max((got[s * rows + r] as f64 - want).abs());
+                scale = scale.max(want.abs());
+            }
+        }
+        println!("gemm_ids {name}: {:.2e}", worst / scale);
+        assert!(worst / scale < 1e-4, "gemm_ids {name}: {}", worst / scale);
+    }
+}

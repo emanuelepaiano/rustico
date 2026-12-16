@@ -184,6 +184,9 @@ fn quant_type(t: G) -> Option<QuantType> {
     })
 }
 
+/// Batches of at least this many tokens use the tiled product instead of one matvec per token.
+const GEMM_MIN_TOKENS: usize = 16;
+
 pub struct SyclBackend {
     dev: SyclDevice,
     cpu: CpuBackend,
@@ -352,9 +355,17 @@ impl SyclBackend {
                 ty,
                 rows,
                 cols,
-            } => Ok(self
-                .dev
-                .matvec(*ty, buf, x, y, *rows, *cols, n, Some(&self.tables))?),
+            } => {
+                if n >= GEMM_MIN_TOKENS && crate::kernels::gemm_ok(*ty, *cols) {
+                    Ok(self
+                        .dev
+                        .gemm(*ty, buf, x, y, *rows, *cols, n, Some(&self.tables))?)
+                } else {
+                    Ok(self
+                        .dev
+                        .matvec(*ty, buf, x, y, *rows, *cols, n, Some(&self.tables))?)
+                }
+            }
             SyclMatrix::Host(m) => {
                 let xh = self.read_f32(x, n * m.cols)?;
                 let mut yh = vec![0.0; n * m.rows];
@@ -484,6 +495,12 @@ impl SyclBackend {
             self.put(v, b)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for SyclBackend {
+    fn drop(&mut self) {
+        crate::print_profile();
     }
 }
 
@@ -1046,10 +1063,42 @@ impl Backend for SyclBackend {
         );
         self.matmul_raw(&g.router, &x.buf, &logits, n)?;
         self.dev.moe_route(&logits, &ids, &wts, ne_x, nu, n)?;
-        self.matvec_ids(&g.gate, &x.buf, &gt, &ids, slots, nu)?;
-        self.matvec_ids(&g.up, &x.buf, &up, &ids, slots, nu)?;
+        // a batch: group the slots by expert and run one tiled product per expert
+        let sorted = if n >= GEMM_MIN_TOKENS
+            && [&g.gate, &g.up, &g.down]
+                .iter()
+                .all(|e| crate::kernels::gemm_ok(e.ty, e.cols))
+        {
+            let (perm, offs) = (b(12, slots)?, b(13, ne_x + 1)?);
+            self.dev.moe_sort(&ids, &perm, &offs, slots, ne_x)?;
+            Some((perm, offs))
+        } else {
+            None
+        };
+        let run = |e: &SyclExperts, x: &DeviceBuf, y: &DeviceBuf, xdiv: usize| -> Result<()> {
+            match &sorted {
+                Some((perm, offs)) => Ok(self.dev.gemm_ids(
+                    e.ty,
+                    &e.buf,
+                    x,
+                    y,
+                    perm,
+                    offs,
+                    e.rows,
+                    e.cols,
+                    n,
+                    slots,
+                    xdiv,
+                    ne_x,
+                    Some(&self.tables),
+                )?),
+                None => self.matvec_ids(e, x, y, &ids, slots, xdiv),
+            }
+        };
+        run(&g.gate, &x.buf, &gt, nu)?;
+        run(&g.up, &x.buf, &up, nu)?;
         self.dev.swiglu(&gt, &up, &h, slots * ffn)?;
-        self.matvec_ids(&g.down, &h, &out, &ids, slots, 1)?;
+        run(&g.down, &h, &out, 1)?;
         let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
         if let Some(s) = &g.shared {
             let sffn = match &s.up {

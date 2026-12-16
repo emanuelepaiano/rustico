@@ -75,6 +75,21 @@ int rsycl_eg_mul(rsycl_ctx*, const float* value, const float* gate, float* o, in
 int rsycl_eg_conv(rsycl_ctx*, const float* x, const float* gated, const float* w, float* hist, float* res, int n,
                   int width, int k, int h, int dil);
 
+
+// ---- tiled products for the prefill (cpp/gemm.cpp) ------------------------------------------------
+// Same result as rsycl_matvec for many tokens, much faster: cols must be a multiple of 32 and of the
+// type's block values. Returns 0 on success.
+int rsycl_gemm(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols, int tokens,
+               const uint32_t* tables);
+// Expert-indexed product on tokens grouped by expert (rsycl_moe_sort): expert e owns the slots
+// perm[offs[e]..offs[e+1]); slot s reads x row s / xdiv and writes y row s. `max_count` bounds the slots of
+// one expert (the batch size).
+int rsycl_gemm_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* perm,
+                   const uint32_t* offs, int rows, int cols, int max_count, int xdiv, int n_expert,
+                   const uint32_t* tables);
+// Counting sort of `slots` expert ids (< n_expert <= 1024): perm = slots grouped by expert, offs[n_expert + 1].
+int rsycl_moe_sort(rsycl_ctx*, const uint32_t* ids, uint32_t* perm, uint32_t* offs, int slots, int n_expert);
+
 #ifdef __cplusplus
 }
 #endif

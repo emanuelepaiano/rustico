@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod backend;
 mod kernels;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
+pub use kernels::gemm_ok;
 
 #[repr(C)]
 struct RawCtx {
@@ -104,6 +105,7 @@ impl SyclDevice {
         if ctx.is_null() {
             return Err(SyclError::NoDevice(index));
         }
+        prof::CTX.store(ctx, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             ctx: Arc::new(Ctx(ctx)),
         })
@@ -159,7 +161,7 @@ impl SyclDevice {
         }
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
         // SAFETY: sizes checked above; all buffers belong to this context.
-        chk("matvec", unsafe {
+        chk(ty.kernel_names().0, unsafe {
             rsycl_matvec(
                 self.ctx.0,
                 ty as c_int,
@@ -214,6 +216,47 @@ impl QuantType {
             Self::Iq3S => (110, 256),
             Self::Iq1S => (50, 256),
             Self::Iq1M => (56, 256),
+        }
+    }
+
+    /// Names of the matvec and expert-matvec kernels of this type (for the profile).
+    pub(crate) fn kernel_names(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::F32 => ("matvec_f32", "ids_f32", "gemm_f32", "gemm_ids_f32"),
+            Self::F16 => ("matvec_f16", "ids_f16", "gemm_f16", "gemm_ids_f16"),
+            Self::Bf16 => ("matvec_bf16", "ids_bf16", "gemm_bf16", "gemm_ids_bf16"),
+            Self::Q8_0 => ("matvec_q8_0", "ids_q8_0", "gemm_q8_0", "gemm_ids_q8_0"),
+            Self::Q4K => ("matvec_q4_k", "ids_q4_k", "gemm_q4_k", "gemm_ids_q4_k"),
+            Self::Q5K => ("matvec_q5_k", "ids_q5_k", "gemm_q5_k", "gemm_ids_q5_k"),
+            Self::Q6K => ("matvec_q6_k", "ids_q6_k", "gemm_q6_k", "gemm_ids_q6_k"),
+            Self::Iq4Xs => (
+                "matvec_iq4_xs",
+                "ids_iq4_xs",
+                "gemm_iq4_xs",
+                "gemm_ids_iq4_xs",
+            ),
+            Self::Iq2Xxs => (
+                "matvec_iq2_xxs",
+                "ids_iq2_xxs",
+                "gemm_iq2_xxs",
+                "gemm_ids_iq2_xxs",
+            ),
+            Self::Iq2Xs => (
+                "matvec_iq2_xs",
+                "ids_iq2_xs",
+                "gemm_iq2_xs",
+                "gemm_ids_iq2_xs",
+            ),
+            Self::Iq2S => ("matvec_iq2_s", "ids_iq2_s", "gemm_iq2_s", "gemm_ids_iq2_s"),
+            Self::Iq3Xxs => (
+                "matvec_iq3_xxs",
+                "ids_iq3_xxs",
+                "gemm_iq3_xxs",
+                "gemm_ids_iq3_xxs",
+            ),
+            Self::Iq3S => ("matvec_iq3_s", "ids_iq3_s", "gemm_iq3_s", "gemm_ids_iq3_s"),
+            Self::Iq1S => ("matvec_iq1_s", "ids_iq1_s", "gemm_iq1_s", "gemm_ids_iq1_s"),
+            Self::Iq1M => ("matvec_iq1_m", "ids_iq1_m", "gemm_iq1_m", "gemm_ids_iq1_m"),
         }
     }
 
@@ -307,7 +350,68 @@ impl Drop for DeviceBuf {
     }
 }
 
+/// `RUSTICO_SYCL_PROFILE=1`: after every kernel call the queue is drained and the time since the
+/// previous call is charged to that kernel (host work in between included), so the numbers are
+/// serialized and slower than a normal run, but they show where the device time goes.
+mod prof {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    use super::RawCtx;
+
+    pub static CTX: AtomicPtr<RawCtx> = AtomicPtr::new(std::ptr::null_mut());
+    pub static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("RUSTICO_SYCL_PROFILE").is_some());
+    type Table = HashMap<&'static str, (u64, f64)>;
+    static STATE: LazyLock<Mutex<(Instant, Table)>> =
+        LazyLock::new(|| Mutex::new((Instant::now(), HashMap::new())));
+
+    pub fn mark(what: &'static str) {
+        let c = CTX.load(Ordering::Relaxed);
+        if c.is_null() || matches!(what, "upload" | "download" | "wait") {
+            // transfers drain the queue themselves: restart the clock after them
+            STATE.lock().expect("profile").0 = Instant::now();
+            return;
+        }
+        // SAFETY: the context outlives the profile (it is only set by a live `SyclDevice`).
+        unsafe { super::rsycl_wait(c) };
+        let mut g = STATE.lock().expect("profile");
+        let now = Instant::now();
+        let dt = now.duration_since(g.0).as_secs_f64();
+        let e = g.1.entry(what).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += dt;
+        g.0 = now;
+    }
+
+    pub fn report() {
+        let g = STATE.lock().expect("profile");
+        let mut v: Vec<_> = g.1.iter().collect();
+        v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+        let total: f64 = v.iter().map(|x| x.1.1).sum();
+        eprintln!("sycl profile: {total:.3} s in {} kernels", v.len());
+        for (n, (c, t)) in v {
+            eprintln!(
+                "  {n:<14} {c:>8} calls {t:>8.3} s {:>8.1} us each",
+                t / *c as f64 * 1e6
+            );
+        }
+    }
+}
+
+/// Prints the per-kernel profile (`RUSTICO_SYCL_PROFILE`); a no-op otherwise.
+pub fn print_profile() {
+    if *prof::ON {
+        prof::report();
+    }
+}
+
 fn chk(what: &'static str, code: c_int) -> Result<()> {
+    if *prof::ON {
+        prof::mark(what);
+    }
     if code == 0 {
         Ok(())
     } else {

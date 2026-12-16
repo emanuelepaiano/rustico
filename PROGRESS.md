@@ -26,7 +26,7 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo e corretto sulla B60 (golden 1.5e-6, greedy = CPU = Vulkan), ma lento: pp512 25.8 / tg 17.2 tok/s contro 183 / 25.9 di Vulkan; mancano XMX/oneMKL, confronto con llama.cpp SYCL, Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 468 / tg 39.7 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); mancano il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 
 ---
 
@@ -39,6 +39,14 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-16 — M13: ottimizzazione di SYCL e Vulkan sulla B60 (D-043)
+- Fatto: profilo per kernel (`RUSTICO_SYCL_PROFILE=1`, chiamata drenata dopo ogni kernel). SYCL: matvec con tutte le 32 lane su ogni blocco e layout a lane contigue per K-quant/IQ4_XS; GEMM a tile 64×128 per i batch ≥ 16 token (decodifica dei pesi una volta in memoria locale, padding, float4, decodifica IQ a gruppi di 8 `val8`); `moe_sort` (counting sort degli slot per esperto) + `gemm_ids` per esperto; salto dei sub-group senza token. Vulkan: `moe_sort.comp` + `gemm_<tipo>_ids`, salto dei subgroup inattivi, `decode8` per i tipi IQ. `rustico serve --sycl <i>` e `bench --sycl <i>` aggiunti. `docker/Dockerfile.intel` scritto.
+- File: `crates/rustico-sycl/{cpp/gemm.cpp,cpp/dequant.h,src/{kernels,backend,lib}.rs,tests/matvec.rs}`, `crates/rustico-vulkan/{build.rs,shaders/moe_sort.comp,src/backend.rs}`, `crates/rustico-cli/src/{serve,bench,run}.rs`, `docker/Dockerfile.intel`, `docs/bench/2026-12-16-sycl-vulkan-opt.{md,it.md}`.
+- Test/bench (B60, reali, 3 run ciascuno): **SYCL pp512 468 / tg 39.7 tok/s** (da 25.8 / 17.2), **Vulkan 267 / 29.5** (da 183 / 25.9); a 4096 di profondità SYCL 182 / 23.3, Vulkan 183 / 17.9. Golden SYCL 6.6e-6 / 8.1e-6, golden Vulkan ok, test `tiled_products_match_the_reference_for_every_type` (gemm e gemm_ids, 15 tipi, righe e token non multipli del tile) ≤ 1e-6; 24 token greedy e un prompt da 116 token identici su SYCL, Vulkan e CPU; `serve --sycl 0` risponde (37 tok/s). clippy -D warnings ok (anche con `golden`, `sycl`, `vulkan`).
+- Scartato (misurato): XMX `joint_matrix` f16 (più lento, 250 vs 281 tok/s, e top-1 diverso nel golden); `#pragma unroll 4` sul ciclo dei blocchi (decode 39.9 → 25.6); Q8_0 a 8 lane (39.9 → 34.1); `val8` nel matvec (→ 34.5).
+- Problemi: il decode è ancora limitato dalle ~280 matvec Q8_0 piccole (6.4 ms su 25) e dalle Q6_K/Q5_K/IQ4_XS; a 4096 di profondità attenzione e DeltaNet rallentano (decode 23 / 18 tok/s). Il golden Vulkan non copre `gemm_ids` per ogni tipo (solo quelli del modello a 4 layer: manca un test per tipo come quello SYCL). llama.cpp SYCL/Vulkan non confrontabili: servono oneMKL, SPIRV-Headers e glslang (pacchetti di sistema). Immagine Docker non costruita.
+- Prossimo passo: ottimizzare il decode (matvec piccole: più righe per work-group o fusione; dn_delta/qsa_attend a contesto lungo); test `gemm_ids` per tipo su Vulkan; confronto con llama.cpp dopo l'installazione dei pacchetti; costruire e provare l'immagine Docker Intel.
 
 ### 2026-12-16 — M13: modello intero sul dispositivo (SYCL, B60), D-042
 - Fatto: `cpp/blocks.cpp` porta in SYCL gli shader Vulkan dei blocchi (copy, zero, rms_norm, swiglu, rope, hc, dn_*, qsa_*, moe_route, matvec_ids, moe_combine, eg_*); `src/kernels.rs` li espone con controlli di dimensione; `src/backend.rs` riscritto sul modello di `VulkanBackend`: buffer di attivazione, slot di scratch, pesi, stati DeltaNet/attenzione/Engram e checkpoint (save/load/copy_delta_net, mark/rewind/export/import_attention, save/load_engram) tutti sul dispositivo; embedding e hashing Engram sull'host. I controlli di dimensione del kernel `hc` sono in `hc_op` del backend. Pesi che non entrano o di tipo senza kernel restano sull'host (come Vulkan). `rustico bench --sycl <i>` aggiunto.
@@ -1612,6 +1620,7 @@
   cui tetto è la parte non sovrapposta dei 4.8 ms di API di lancio (D-035): da rivalutare solo con
   una misura che mostri la GPU in attesa dell'host. Voce M5 chiusa. `docs/bench/2026-12-16-decode-workspace.md`.
 - **D-042 (2026-12-16)** — I kernel dei blocchi SYCL (`cpp/blocks.cpp`) non hanno uno stub host: con `RSYCL_STUB` ogni funzione restituisce 3 e il backend dà un errore, invece di eseguire una copia host dell'algoritmo. Motivo: lo stub del matvec provava la logica di decodifica condivisa (`dequant.h`), ma una seconda implementazione host di DeltaNet/attenzione/MoE/Engram sarebbe codice parallelo da mantenere che non prova nulla sul codice SYCL; la correttezza si verifica sulla B60 contro `CpuBackend`. Conseguenza: i golden test e `rustico run --sycl` richiedono un dispositivo SYCL reale (i test saltano se `devices()` è vuoto).
+- **D-043 (2026-12-16)** — Il prefill SYCL usa un GEMM f32 a tile, non XMX. `joint_matrix` con operandi f16 funziona sulla B60 ma, misurato con lo stesso tile, è più lento (250 contro 281 tok/s: il collo è la decodifica dei pesi in memoria locale) e sposta il top-1 nel golden del modello (errore di prodotto ~3e-4). Da riprovare solo se la decodifica diventa abbastanza economica da lasciare le moltiplicazioni come collo, e con una verifica del top-1 prima di adottarlo.
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
