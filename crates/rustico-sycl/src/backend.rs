@@ -243,6 +243,7 @@ impl SyclBackend {
             Some(b) if b.len() >= bytes => Ok(b.clone()),
             _ => {
                 let b = Arc::new(self.dev.alloc(bytes)?);
+                self.dev.zero(&b)?;
                 v[slot] = Some(b.clone());
                 Ok(b)
             }
@@ -372,6 +373,7 @@ impl SyclBackend {
         let nb = cap / st.kpool;
         let mk = |old: &DeviceBuf, used: usize, row: usize, new_rows: usize| -> Result<DeviceBuf> {
             let b = self.dev.alloc(4 * (new_rows * row).max(4))?;
+            self.dev.zero(&b)?;
             if used > 0 {
                 self.dev.copy(old, 0, &b, 0, 4 * used * row)?;
             }
@@ -841,8 +843,16 @@ impl Backend for SyclBackend {
         );
         self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
         self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
-        self.dev
-            .dn_conv(&qkvz, &w.conv1d, &state.conv, &conv, n, ch, stride, d.conv_kernel)?;
+        self.dev.dn_conv(
+            &qkvz,
+            &w.conv1d,
+            &state.conv,
+            &conv,
+            n,
+            ch,
+            stride,
+            d.conv_kernel,
+        )?;
         self.dev.dn_l2(&conv, 2 * d.n_k_heads, hd, ch, d.eps, n)?;
         self.dev.dn_delta(
             &conv,
@@ -897,10 +907,7 @@ impl Backend for SyclBackend {
         let pos: Vec<i32> = match st.pos.take() {
             Some(p) if p.len() == 4 * n => p,
             Some(p) => {
-                return Err(other(format!(
-                    "{} rope positions for {n} tokens",
-                    p.len()
-                )));
+                return Err(other(format!("{} rope positions for {n} tokens", p.len())));
             }
             None => (0..n)
                 .flat_map(|t| {
@@ -917,14 +924,8 @@ impl Backend for SyclBackend {
             .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
         self.rope(&d.rope, &q, &pos_buf, n, d.n_head, hd)?;
         self.matmul_raw(&w.k, &x.buf, &kr, n)?;
-        self.dev.rms_norm(
-            &kr,
-            Some((&w.k_norm, 1)),
-            &kr,
-            n * d.n_head_kv,
-            hd,
-            d.eps,
-        )?;
+        self.dev
+            .rms_norm(&kr, Some((&w.k_norm, 1)), &kr, n * d.n_head_kv, hd, d.eps)?;
         self.rope(&d.rope, &kr, &pos_buf, n, d.n_head_kv, hd)?;
         self.matmul_raw(&w.v, &x.buf, &vr, n)?;
         self.matmul_raw(&w.idx_k, &x.buf, &iraw, n)?;
@@ -939,8 +940,16 @@ impl Backend for SyclBackend {
         if nb_new > nb_old {
             let m = nb_new - nb_old;
             let pooled = b(9, m * ihd)?;
-            self.dev
-                .qsa_pool(&st.raw, &w.idx_k_norm, &pooled, nb_old, d.kpool, ihd, d.eps, m)?;
+            self.dev.qsa_pool(
+                &st.raw,
+                &w.idx_k_norm,
+                &pooled,
+                nb_old,
+                d.kpool,
+                ihd,
+                d.eps,
+                m,
+            )?;
             let bpos = b(10, 4 * m)?;
             let p: Vec<u8> = (nb_old..nb_new)
                 .flat_map(|bk| [(bk * d.kpool) as i32; 4])
@@ -989,7 +998,18 @@ impl Backend for SyclBackend {
             )?;
         }
         self.dev.qsa_attend(
-            &q, &st.k, &st.v, &cells, &count, &gate, &o, d.n_head, d.n_head_kv, hd, stride, n,
+            &q,
+            &st.k,
+            &st.v,
+            &cells,
+            &count,
+            &gate,
+            &o,
+            d.n_head,
+            d.n_head_kv,
+            hd,
+            stride,
+            n,
         )?;
         self.matmul_raw(&w.o, &o, &y.buf, n)
     }
@@ -1087,8 +1107,17 @@ impl Backend for SyclBackend {
         self.write_f32(&emb, &embb)?;
         self.matmul_raw(&w.key, &embb, &key, n)?;
         self.matmul_raw(&w.value, &embb, &value, n)?;
-        self.dev
-            .eg_gate(&key, &res.buf, &w.norm_key, &w.norm_query, &gate, ne, p.count, p.eps, n)?;
+        self.dev.eg_gate(
+            &key,
+            &res.buf,
+            &w.norm_key,
+            &w.norm_query,
+            &gate,
+            ne,
+            p.count,
+            p.eps,
+            n,
+        )?;
         self.dev.eg_mul(&value, &gate, &gated, n, ne, p.count)?;
         self.dev.rms_norm(
             &gated,
@@ -1135,7 +1164,8 @@ impl Backend for SyclBackend {
         if dst.conv_len != src.conv_len || dst.ssm_len != src.ssm_len {
             return Err(other("states of other dims"));
         }
-        self.dev.copy(&src.conv, 0, &dst.conv, 0, 4 * src.conv_len)?;
+        self.dev
+            .copy(&src.conv, 0, &dst.conv, 0, 4 * src.conv_len)?;
         self.dev.copy(&src.ssm, 0, &dst.ssm, 0, 4 * src.ssm_len)?;
         Ok(())
     }

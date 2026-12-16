@@ -16,6 +16,13 @@ use rustico_sycl::SyclBackend;
 
 const LAYERS: usize = 4;
 
+fn layers() -> usize {
+    std::env::var("RUSTICO_GOLDEN_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(LAYERS)
+}
+
 /// The tests share the process-wide CPU thread count and one GPU: run them one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -27,8 +34,8 @@ fn model() -> GgufModel {
 
 fn truncated<'m>(m: &'m GgufModel, cfg: &ModelConfig) -> ModelViews<'m> {
     let mut v = qwen4exp::load(m, cfg).unwrap();
-    v.layers.truncate(LAYERS);
-    v.dims.layers.truncate(LAYERS);
+    v.layers.truncate(layers());
+    v.dims.layers.truncate(layers());
     v
 }
 
@@ -140,4 +147,42 @@ fn check(sparse: bool) {
         got.len()
     );
     rustico_cpu::reference::set_threads(1);
+}
+
+/// Two runs of the same forced token sequence (no CPU reference) must give identical logits.
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a SYCL device"]
+fn sycl_is_deterministic() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let v = truncated(&m, &cfg);
+    let g = Model::new(SyclBackend::new(0).unwrap(), &v).unwrap();
+    let nv = g.dims.n_vocab;
+    let toks: Vec<u32> = (0..40u32).map(|i| 1000 + 37 * i).collect();
+    let go = || {
+        let mut st = g.new_state().unwrap();
+        let mut ws = g.workspace(16).unwrap();
+        let mut rows = Vec::new();
+        let mut out = vec![0.0f32; nv];
+        g.forward(&mut st, &mut ws, &toks[..9], Logits::Last, &mut out)
+            .unwrap();
+        rows.push(out.clone());
+        for t in &toks[9..] {
+            g.forward(&mut st, &mut ws, &[*t], Logits::Last, &mut out)
+                .unwrap();
+            rows.push(out.clone());
+        }
+        rows
+    };
+    let (a, b) = (go(), go());
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        let d = x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| (p - q).abs())
+            .fold(0f32, f32::max);
+        eprintln!("step {i}: max diff {d:e}");
+    }
+    assert!(a == b, "runs differ");
 }
