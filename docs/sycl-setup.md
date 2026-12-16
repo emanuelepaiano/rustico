@@ -40,3 +40,11 @@ RUSTICO_SYCL_DEVICE=0 RUSTICO_MODELS=$HOME/Models cargo test --release -p rustic
 ```
 
 Today only the dense matrix-vector products run on SYCL; the rest of the model stays on the CPU, so speed will be low: the test is there to verify correctness (same output as CPU and Vulkan), not performance.
+
+## 4. Notes from the first run on the B60 (2026-12-16)
+
+- **Resizable BAR and Above 4G Decoding must be on in the BIOS.** Without them the Level Zero runtime aborts (`Resizable BAR not detected` in `drm_neo.cpp`) and `sycl-ls` crashes, while Vulkan (Mesa) still works. Check: `lspci -vv -s <bus> | grep "Region 2"` must show a size close to the VRAM (32G), not 256M.
+- Ubuntu's own `libze-intel-gpu1` (23.x) is too old for Battlemage: use the PPA `ppa:kobuk-team/intel-graphics` (`libze-intel-gpu1`, `libze1`, `intel-opencl-icd`).
+- On Ubuntu 24.04 `icpx` picks GCC 14 even when only `libstdc++-13-dev` is installed ("C++ header location not resolved"): `build.rs` passes `--gcc-install-dir` for the newest GCC that has the headers (`RUSTICO_SYCL_GCC` overrides).
+- The SYCL library is linked by `icpx` into `librsycl.so` (device code is finalized only by `icpx -fsycl` at link time); the binaries find it and `libsycl` through RUNPATH, no `LD_LIBRARY_PATH` needed in the build tree.
+- `sycl-ls` lists the B60 twice (Level Zero and OpenCL); `rustico hw` shows the Level Zero ones first. Choosing the device by backend is not done yet.
