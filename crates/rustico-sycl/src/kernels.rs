@@ -7,6 +7,40 @@ use std::ffi::{c_int, c_void};
 use crate::{DeviceBuf, RawCtx, Result, SyclDevice, SyclError, chk};
 
 unsafe extern "C" {
+    fn rsycl_gemm(
+        c: *mut RawCtx,
+        ty: c_int,
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        tokens: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_gemm_ids(
+        c: *mut RawCtx,
+        ty: c_int,
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        perm: *const u32,
+        offs: *const u32,
+        rows: c_int,
+        cols: c_int,
+        max_count: c_int,
+        xdiv: c_int,
+        n_expert: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_moe_sort(
+        c: *mut RawCtx,
+        ids: *const u32,
+        perm: *mut u32,
+        offs: *mut u32,
+        slots: c_int,
+        n_expert: c_int,
+    ) -> c_int;
     fn rsycl_copy(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
     fn rsycl_zero(c: *mut RawCtx, dst: *mut c_void, n: usize) -> c_int;
     fn rsycl_rms_norm(
@@ -885,4 +919,131 @@ impl SyclDevice {
             )
         })
     }
+}
+
+impl SyclDevice {
+    /// Tiled product for the prefill: same result as [`SyclDevice::matvec`] for many tokens. `cols`
+    /// must be a multiple of 32 (and of the type's block); check [`gemm_ok`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm(
+        &self,
+        ty: crate::QuantType,
+        w: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        let (bytes, vals) = ty.block();
+        if !gemm_ok(ty, cols) || (ty.needs_tables() && tables.is_none()) {
+            return Err(SyclError::Shape(format!("gemm {ty:?} cols {cols}")));
+        }
+        if w.bytes < rows * cols / vals * bytes {
+            return Err(SyclError::Shape("gemm weights".into()));
+        }
+        need(x, tokens * cols, "gemm x")?;
+        need(y, tokens * rows, "gemm y")?;
+        let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above.
+        chk("gemm", unsafe {
+            rsycl_gemm(
+                self.c(),
+                ty as c_int,
+                w.ptr,
+                f(x),
+                fm(y),
+                ci(rows),
+                ci(cols),
+                ci(tokens),
+                tab,
+            )
+        })
+    }
+
+    /// Sorts `slots` expert ids (each `< n_expert`) into `perm` (slots grouped by expert) and
+    /// `offs` (`n_expert + 1` offsets).
+    pub fn moe_sort(
+        &self,
+        ids: &DeviceBuf,
+        perm: &DeviceBuf,
+        offs: &DeviceBuf,
+        slots: usize,
+        n_expert: usize,
+    ) -> Result<()> {
+        if n_expert == 0 || n_expert > 1024 {
+            return Err(SyclError::Shape(format!("moe_sort {n_expert} experts")));
+        }
+        need(ids, slots, "moe_sort ids")?;
+        need(perm, slots, "moe_sort perm")?;
+        need(offs, n_expert + 1, "moe_sort offs")?;
+        // SAFETY: sizes checked above.
+        chk("moe_sort", unsafe {
+            rsycl_moe_sort(
+                self.c(),
+                um(ids),
+                um(perm),
+                um(offs),
+                ci(slots),
+                ci(n_expert),
+            )
+        })
+    }
+
+    /// Expert-indexed tiled product on slots grouped by [`SyclDevice::moe_sort`]: slot `s` reads
+    /// row `s / xdiv` of `x` and writes row `s` of `y`. `batch` bounds the slots of one expert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_ids(
+        &self,
+        ty: crate::QuantType,
+        w: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        perm: &DeviceBuf,
+        offs: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        slots: usize,
+        xdiv: usize,
+        n_expert: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        let (bytes, vals) = ty.block();
+        if !gemm_ok(ty, cols) || xdiv == 0 || (ty.needs_tables() && tables.is_none()) {
+            return Err(SyclError::Shape(format!("gemm_ids {ty:?} cols {cols}")));
+        }
+        if w.bytes < n_expert * rows * cols / vals * bytes {
+            return Err(SyclError::Shape("gemm_ids weights".into()));
+        }
+        need(x, slots.div_ceil(xdiv) * cols, "gemm_ids x")?;
+        need(y, slots * rows, "gemm_ids y")?;
+        need(perm, slots, "gemm_ids perm")?;
+        need(offs, n_expert + 1, "gemm_ids offs")?;
+        let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above; `perm`/`offs` come from `moe_sort` on ids < n_expert.
+        chk("gemm_ids", unsafe {
+            rsycl_gemm_ids(
+                self.c(),
+                ty as c_int,
+                w.ptr,
+                f(x),
+                fm(y),
+                perm.ptr as *const u32,
+                offs.ptr as *const u32,
+                ci(rows),
+                ci(cols),
+                ci(batch),
+                ci(xdiv),
+                ci(n_expert),
+                tab,
+            )
+        })
+    }
+}
+
+/// Whether the tiled product can handle a matrix of `cols` columns of this type.
+pub fn gemm_ok(ty: crate::QuantType, cols: usize) -> bool {
+    cols % 32 == 0 && cols % ty.block().1 == 0
 }

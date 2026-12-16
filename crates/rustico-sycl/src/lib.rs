@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod backend;
 mod kernels;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
+pub use kernels::gemm_ok;
 
 #[repr(C)]
 struct RawCtx {
