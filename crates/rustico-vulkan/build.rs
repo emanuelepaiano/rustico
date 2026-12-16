@@ -29,13 +29,14 @@ fn main() {
     for (p, name, _) in &jobs {
         if let Some(ty) = name.strip_prefix("dequant_") {
             gemms.push((p.clone(), format!("gemm_{ty}"), false));
+            gemms.push((p.clone(), format!("gemm_{ty}_ids"), false));
         }
     }
     jobs.extend(gemms);
     for (p, name, ids) in jobs {
         let mut src = fs::read_to_string(&p).unwrap();
         if name.starts_with("gemm_") {
-            src = gemm_source(&src);
+            src = gemm_source(&src, name.ends_with("_ids"));
         }
         let mut o = shaderc::CompileOptions::new().unwrap();
         if ids {
@@ -79,7 +80,7 @@ fn main() {
 
 /// Builds the tiled GEMM of a type from its dequantization shader: same header and `val`, other
 /// buffers (x at 1, y at 2, tables at 3), push constants (rows, cols, n) and main.
-fn gemm_source(deq: &str) -> String {
+fn gemm_source(deq: &str, ids: bool) -> String {
     let body = &deq[..deq.find("void main()").expect("main")];
     let body = body
         .replace(
@@ -92,10 +93,13 @@ fn gemm_source(deq: &str) -> String {
         )
         .replace(
             "layout(push_constant) uniform P { uint n_pairs; uint first_pair; } p;",
-            "layout(push_constant) uniform P { uint rows; uint cols; uint n; } p;",
-        )
-        ;
-    body + GEMM_MAIN
+            if ids {
+                "layout(std430, binding = 4) readonly buffer PM { uint perm[]; };\nlayout(std430, binding = 5) readonly buffer OF { uint offs[]; };\nlayout(push_constant) uniform P { uint rows; uint cols; uint n; uint xdiv; } p;"
+            } else {
+                "layout(push_constant) uniform P { uint rows; uint cols; uint n; } p;"
+            },
+        );
+    body + if ids { GEMM_IDS_MAIN } else { GEMM_MAIN }
 }
 
 const GEMM_MAIN: &str = r#"
@@ -135,6 +139,52 @@ void main() {
         for (uint i = 0u; i < 4u; i++) {
             const uint row = r0 + ty * 4u + i;
             if (row < p.rows) ys[t * p.rows + row] = acc[i][j];
+        }
+    }
+}
+"#;
+
+/// The same tile per expert on slots grouped by `moe_sort`: workgroup (row tile, token tile, expert);
+/// slot `s` reads x row `s / xdiv` and writes y row `s`. `p.n` bounds the slots of one expert.
+const GEMM_IDS_MAIN: &str = r#"
+shared float sw[64][33];
+shared float sx[64][33];
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r0 = gl_WorkGroupID.x * 64u, t0 = gl_WorkGroupID.y * 64u, ex = gl_WorkGroupID.z;
+    const uint base = offs[ex], cnt = offs[ex + 1u] - base;
+    if (t0 >= cnt) return;
+    const uint tx = tid & 15u, ty = tid >> 4;
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; i++) for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        for (uint i = 0u; i < 8u; i++) {
+            const uint e = tid + i * 256u, r = e >> 5, k = e & 31u;
+            const uint row = r0 + r;
+            float v = 0.0;
+            if (row < p.rows) {
+                const uint idx = (ex * p.rows + row) * p.cols + k0 + k;
+                v = val((idx / BLOCK_VALS) * BLOCK_BYTES, idx % BLOCK_VALS);
+            }
+            sw[r][k] = v;
+            const uint t = t0 + r;
+            sx[r][k] = t < cnt ? xs[(perm[base + t] / p.xdiv) * p.cols + k0 + k] : 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < 32u; k++) {
+            float a[4], b[4];
+            for (uint i = 0u; i < 4u; i++) { a[i] = sw[ty * 4u + i][k]; b[i] = sx[tx * 4u + i][k]; }
+            for (uint i = 0u; i < 4u; i++) for (uint j = 0u; j < 4u; j++) acc[i][j] += a[i] * b[j];
+        }
+        barrier();
+    }
+    for (uint j = 0u; j < 4u; j++) {
+        const uint t = t0 + tx * 4u + j;
+        if (t >= cnt) continue;
+        const uint slot = perm[base + t];
+        for (uint i = 0u; i < 4u; i++) {
+            const uint row = r0 + ty * 4u + i;
+            if (row < p.rows) ys[slot * p.rows + row] = acc[i][j];
         }
     }
 }

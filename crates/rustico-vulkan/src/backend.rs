@@ -257,6 +257,28 @@ fn gemm_of(shader: &str) -> Option<&'static str> {
     })
 }
 
+/// The per-expert GEMM of a matvec shader (tokens grouped by expert, see `moe_sort`).
+fn gemm_ids_of(shader: &str) -> Option<&'static str> {
+    Some(match shader {
+        "matvec_f32" => "gemm_f32_ids",
+        "matvec_f16" => "gemm_f16_ids",
+        "matvec_bf16" => "gemm_bf16_ids",
+        "matvec_q8_0" => "gemm_q8_0_ids",
+        "matvec_q4_k" => "gemm_q4_k_ids",
+        "matvec_q5_k" => "gemm_q5_k_ids",
+        "matvec_q6_k" => "gemm_q6_k_ids",
+        "matvec_iq4_xs" => "gemm_iq4_xs_ids",
+        "matvec_iq2_xxs" => "gemm_iq2_xxs_ids",
+        "matvec_iq2_xs" => "gemm_iq2_xs_ids",
+        "matvec_iq2_s" => "gemm_iq2_s_ids",
+        "matvec_iq3_xxs" => "gemm_iq3_xxs_ids",
+        "matvec_iq3_s" => "gemm_iq3_s_ids",
+        "matvec_iq1_s" => "gemm_iq1_s_ids",
+        "matvec_iq1_m" => "gemm_iq1_m_ids",
+        _ => return None,
+    })
+}
+
 const STAGE_BYTES: usize = 8 << 20;
 
 impl VulkanBackend {
@@ -1321,10 +1343,47 @@ impl Backend for VulkanBackend {
         push.extend_from_slice(&(nu as u32).to_le_bytes());
         self.pipe("moe_route", 3, 8)?
             .dispatch(&[&logits, &ids, &wts], &push, [n as u32, 1, 1])?;
-        self.matvec_ids(&g.gate, &x.buf, &gt, &ids, slots, nu)?;
-        self.matvec_ids(&g.up, &x.buf, &up, &ids, slots, nu)?;
+        // a batch: group the slots by expert and run one tiled GEMM per expert
+        let sorted = if n >= GEMM_MIN_TOKENS
+            && ne_x <= 1024
+            && [&g.gate, &g.up, &g.down]
+                .iter()
+                .all(|e| gemm_ids_of(e.shader).is_some() && e.cols % 32 == 0)
+        {
+            let (perm, offs) = (b(12, slots)?, b(13, ne_x + 1)?);
+            let mut p = (slots as u32).to_le_bytes().to_vec();
+            p.extend_from_slice(&(ne_x as u32).to_le_bytes());
+            self.pipe("moe_sort", 3, 8)?
+                .dispatch(&[&ids, &perm, &offs], &p, [1, 1, 1])?;
+            Some((perm, offs))
+        } else {
+            None
+        };
+        let run = |e: &VkExperts, xb: &Buffer, yb: &Buffer, xdiv: usize| -> Result<()> {
+            let Some((perm, offs)) = &sorted else {
+                return self.matvec_ids(e, xb, yb, &ids, slots, xdiv);
+            };
+            let name = gemm_ids_of(e.shader).expect("checked above");
+            let mut push = (e.rows as u32).to_le_bytes().to_vec();
+            for v in [e.cols as u32, n as u32, xdiv as u32] {
+                push.extend_from_slice(&v.to_le_bytes());
+            }
+            let groups = [
+                (e.rows as u32).div_ceil(64),
+                (n as u32).div_ceil(64),
+                ne_x as u32,
+            ];
+            self.pipe(name, 6, 16)?.dispatch(
+                &[&e.buf, xb, yb, &self.tables, perm, offs],
+                &push,
+                groups,
+            )?;
+            Ok(())
+        };
+        run(&g.gate, &x.buf, &gt, nu)?;
+        run(&g.up, &x.buf, &up, nu)?;
         self.swiglu(&gt, &up, &h, slots * ffn)?;
-        self.matvec_ids(&g.down, &h, &out, &ids, slots, 1)?;
+        run(&g.down, &h, &out, 1)?;
         let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
         if let Some(s) = &g.shared {
             let sffn = match &s.up {
