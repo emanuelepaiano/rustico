@@ -47,6 +47,9 @@ size_t rsycl_prof_collect(rsycl_ctx*, uint64_t* out, size_t max);
 // 8 iq2_xxs, 9 iq2_xs, 10 iq2_s, 11 iq3_xxs, 12 iq3_s, 13 iq1_s, 14 iq1_m), W in the GGUF layout,
 // `tables` the device copy of rustico_quant::iq_buffer (8480 words; may be NULL for non-IQ types).
 // cols must be a multiple of the type's block values. Returns 0 on success.
+// One token on a matrix with few rows splits each row over several sub-groups (split-K) so that about
+// RSYCL_SPLITK_TARGET sub-groups run; env RUSTICO_SYCL_SPLITK overrides the target (0: off).
+#define RSYCL_SPLITK_TARGET 1024
 int rsycl_matvec(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols,
                  int tokens, const uint32_t* tables);
 

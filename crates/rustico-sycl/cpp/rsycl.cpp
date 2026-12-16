@@ -139,7 +139,22 @@ int rsycl_wait(rsycl_ctx* c) {
     }
 }
 
-// One work-group of one sub-group (32 lanes) per (token, row); lane l takes blocks l, l+32, ...
+// Sub-groups per row of the one-token matvec. One sub-group per row leaves most of the device idle
+// on matrices with few rows (260 x 8192, 512 x 2048, 1 x 2048): give each row enough sub-groups to
+// reach about RSYCL_SPLITK_TARGET in all (`RUSTICO_SYCL_SPLITK=<n>` overrides it, 0 turns split-K
+// off), a power of two up to 16, with at least 4 blocks per sub-group.
+static int splitk_ways(int rows, int nb) {
+    static const long target = [] {
+        const char* e = std::getenv("RUSTICO_SYCL_SPLITK");
+        return e ? std::atol(e) : (long)RSYCL_SPLITK_TARGET;
+    }();
+    if (target <= 0 || rows <= 0) return 1;
+    int s = 1;
+    while (s < 16 && (long)rows * s < target && nb / (2 * s) >= 4) s *= 2;
+    return s;
+}
+
+// One work-group of one sub-group (32 lanes) per (token, row), or of several per row (split-K, above); lane l takes blocks l, l+32, ...
 // and the sub-group reduces the partial sums (the same shape as the Vulkan matvec). The decoding
 // is rd::lane_sum_t, shared with the host stub.
 int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y, int rows, int cols,
@@ -149,6 +164,48 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
     const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
     const uint8_t* wb = static_cast<const uint8_t*>(w);
     try {
+        const int split = splitk_ways(rows, nb);
+        const int per = (nb + split - 1) / split;
+        if (tokens > 1 && split > 1) {
+            // Split-K with several tokens: the same runs of blocks and the same order of the partial
+            // sums as the one-token split-K below, so a token gets bit for bit the result it gets alone
+            // (the verification pass of speculative decoding must agree with the plain decode).
+            const bool wide = tokens > 4;
+            const int nt = wide ? 8 : 4;
+            const size_t groups = ((size_t)tokens + nt - 1) / nt;
+            rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> part(sycl::range<1>((size_t)split * 8), h);
+                h.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>(groups, (size_t)rows * split * 32),
+                                      sycl::range<2>(1, (size_t)split * 32)),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                        const size_t g = it.get_group(0), r = it.get_group(1);
+                        const int li = (int)it.get_local_id(1), sg = li / 32, lane = li % 32;
+                        const int t0 = (int)g * nt, tn = sycl::min(nt, tokens - t0);
+                        const int b0 = sg * per, bn = sycl::max(0, sycl::min(per, nb - b0));
+                        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                        if (bn > 0) {
+                            const uint8_t* wr = wb + r * row_bytes + (size_t)b0 * rd::block_bytes(type);
+                            const float* xr = x + (size_t)t0 * cols + (size_t)b0 * rd::block_vals(type);
+                            if (wide)
+                                rd::lane_sum_nt<8>(type, wr, tables, xr, (size_t)cols, tn, bn, lane, 32, acc);
+                            else
+                                rd::lane_sum_nt<4>(type, wr, tables, xr, (size_t)cols, tn, bn, lane, 32, acc);
+                        }
+                        for (int t = 0; t < tn; t++) {
+                            const float v = sycl::reduce_over_group(it.get_sub_group(), acc[t], sycl::plus<float>());
+                            if (lane == 0) part[sg * 8 + t] = v;
+                        }
+                        sycl::group_barrier(it.get_group());
+                        if (li < tn) {
+                            float v = 0.f;
+                            for (int i = 0; i < split; i++) v += part[i * 8 + li];
+                            y[(size_t)(t0 + li) * rows + r] = v;
+                        }
+                    });
+            }));
+            return 0;
+        }
         if (tokens > 1) {
             // Several tokens per sub-group: every weight is read and decoded once for up to 4 (or 8)
             // tokens (the verification pass of speculative decoding and small prefill chunks).
@@ -175,6 +232,34 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
             }));
             return 0;
         }
+        if (split > 1) {
+            // Split-K: `split` sub-groups per row, each on a contiguous run of blocks; the partial
+            // sums are added in sub-group order through local memory (deterministic).
+            rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> part(sycl::range<1>((size_t)split), h);
+                h.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>((size_t)rows * split * 32), sycl::range<1>((size_t)split * 32)),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                        const size_t r = it.get_group(0);
+                        const int sg = (int)it.get_local_id(0) / 32, lane = (int)it.get_local_id(0) % 32;
+                        const int b0 = sg * per, bn = sycl::max(0, sycl::min(per, nb - b0));
+                        // the decoding of the several-token kernel (NT = 1), so both round alike
+                        float acc = 0.f;
+                        if (bn > 0)
+                            rd::lane_sum_nt<1>(type, wb + r * row_bytes + (size_t)b0 * rd::block_bytes(type), tables,
+                                               x + (size_t)b0 * rd::block_vals(type), (size_t)cols, 1, bn, lane, 32, &acc);
+                        acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
+                        if (lane == 0) part[sg] = acc;
+                        sycl::group_barrier(it.get_group());
+                        if (it.get_local_id(0) == 0) {
+                            float v = 0.f;
+                            for (int i = 0; i < split; i++) v += part[i];
+                            y[r] = v;
+                        }
+                    });
+            }));
+            return 0;
+        }
         rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
             h.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>((size_t)tokens, (size_t)rows * 32),
@@ -182,7 +267,8 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
                 [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
                     const size_t t = it.get_group(0), r = it.get_group(1);
                     const int lane = (int)it.get_local_id(1);
-                    float acc = rd::lane_sum_t(type, wb + r * row_bytes, tables, x + t * (size_t)cols, nb, lane, 32);
+                    float acc = 0.f;
+                    rd::lane_sum_nt<1>(type, wb + r * row_bytes, tables, x + t * (size_t)cols, (size_t)cols, 1, nb, lane, 32, &acc);
                     acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
                     if (lane == 0) y[t * (size_t)rows + r] = acc;
                 });
