@@ -24,11 +24,21 @@
 | M8 Dashboard | — |
 | M9 Router | — |
 | M10 Docker e release | — |
-| M11 Multi-backend prep | — |
+| M11 Multi-backend prep | ✅ |
+| M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 468 / tg 39.7 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); mancano il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-16 — M16e: sensori della GPU Intel B60 e prova a 47k token (CUDA e SYCL)
+
+- Fatto: `hw.rs` ora produce `gpus: [...]` (prima `gpu`): NVIDIA da `nvidia-smi`, Intel da sysfs del driver `xe` (hwmon `pkg`/`vram`, ventola, `energy1_input` → W con la differenza tra campioni, `tile0/gt0/freq0` per `act_freq`/`rp0_freq` e `throttle/reason_*`, `gtidle/idle_residency_ms` → utilizzo; nome da `lspci -mm`). Lo snapshot di `/api/stats` ha il nuovo campo `backend` (nome del dispositivo del motore, `AppState::with_device`); la scheda Hardware marca la GPU in uso. Errore mio durante il lavoro: avevo chiamato il campo `device`, che esiste già (gauge + heatmap) e rompeva la Dashboard; ora c'è un test che fissa `device` oggetto e `backend` stringa.
+- Test: `cargo test -p rustico-server --release` 58 verdi, clippy `-D warnings` ok (workspace e `--features sycl`), fmt ok. Provato a mano sulla B60 (`serve --sycl 0`): la card mostra B60 «in use» (2400/2400 MHz, 39 °C, VRAM 36 °C, 101 W, 100%, 825 rpm) e RTX «idle (not used)».
+- Prova a contesto 64k, prompt da 47 054 token (APP+PROGRESS+MILESTONES troncati), greedy, `--spec mtp`, **una sola misura per backend, non benchmark**: CUDA (`--prefix-cache-ram 2G`): prefill 164 tok/s, decode 24.9; follow-up con `cache_n` 27 648, `prompt_n` 19 580 (105 s). SYCL B60 (`--prefix-cache-ram 6G`): prefill 214 tok/s, decode 18.5 (a 47k); follow-up `cache_n` 46 080, `prompt_n` 1 148 (9.3 s). Il K/V costa ~109 KB per token nella cache RAM: 2G tengono ~20k token, 6G ~58k; per 64k servono ~7G.
+- Aperto: il decode a 47k è sotto i 37.5 tok/s @64k di `docs/bench/2026-12-10-long-context.md` (MTP attivo, stato termico non controllato: CPU a 92 °C): da misurare con `rustico bench`. Lo slot torna a `n_past` ~26–45 a fine richiesta e il contesto vive nella cache RAM: l'indicatore «contesto in uso» dagli slot non lo vedrebbe, va letto dalla cache prefisso. Output della speculazione non confrontato con quello senza. Prossimo passo: barra del contesto globale nella sidebar (da `Telemetry::slots` + cache prefisso).
 <!-- Voce più recente in cima. Formato:
 ### AAAA-MM-GG — Mx: titolo
 - Fatto: …
@@ -37,6 +47,173 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+### 2026-12-16 — M16e: slot e throttling nella dashboard
+- Fatto: `Telemetry::slots` (`SlotStatus`: occupato, prefill/decode, `n_past`, richiesta, priorità, checkpoint) pubblicato dallo scheduler; `GET /slots` (forma llama.cpp + `n_past`, `prompt_tokens`, `generated`, `checkpoint`, `priority`); pagina Slot (barra di contesto, salva/ripristina/cancella). `hw.rs`: campionatore in un thread (2 s) di CPU (`/sys`: frequenza media/picco/limite, temperatura) e GPU (`nvidia-smi`: clock, temperatura, potenza, utilizzo, motivi di throttle); `GET /api/hardware` e `hw` nello snapshot; scheda Hardware con avviso. Scorciatoia `g s`.
+- File: `crates/rustico-engine/src/scheduler.rs`, `crates/rustico-server/src/{hw.rs,lib.rs,monitor.rs,ui.rs,tests.rs}`, `web/js/{slots,dashboard,app}.js`, `web/index.html`.
+- Test/bench: `cargo test --workspace --release` verde prima di M16e (tutti i crate; i test GPU 14 passati in 475 s); dopo M16e `cargo test -p rustico-server --release` 58 verdi (nuovo: `/slots` con due slot, `n_past` dopo una richiesta, `/api/hardware`, autenticazione) e clippy -D warnings ok; il workspace intero non è stato rilanciato dopo la modifica allo scheduler (aggiunta solo di un campo alla telemetria). Sul modello reale (CUDA): dopo una richiesta lo slot mostra `n_past` 87 e checkpoint 28, `save` ha scritto 87 token (67 MB) in 281 ms; la scheda Hardware ha segnalato davvero il throttling della CPU (1799 MHz a 95 °C) mentre girava `cargo test --workspace`.
+- Problemi: l'euristica del throttling CPU è una soglia fissa (60% del limite oltre 88 °C); sensori solo NVIDIA e `/sys`; `restore` e `erase` dalla UI non provati nel browser (solo `save` via API).
+- Prossimo passo: M16f (tooltip e intervallo sui grafici, prova su telefono, schermate in `docs/`); eventualmente l'id richiesta nelle righe di log (M16b).
+
+
+### 2026-12-16 — M16: dashboard v2 (web/, log, playground, richieste), ADR-006
+- Fatto: branch `feature/dashboard-v2`. La UI non è più `src/ui/index.html` ma `web/` (HTML + CSS + 8 moduli ES, ~60 KiB, nessun Node, nessuna richiesta esterna), incorporata da `ui.rs` con `include_str!` e sostituibile con `serve --ui-dir web`. Nuovi endpoint (tutti dietro `--api-key`): `GET /api/logs`, SSE `/api/logs/stream`, `GET /api/requests`, `GET /api/requests/{id}`, `POST /api/requests/{id}/cancel`, `GET /api/config`. Log: copia di stderr (pipe + thread, `logs.rs`) in un anello (`--log-lines`); registro delle richieste (`inflight.rs`) con cancellazione e cattura opzionale `--capture-requests N` (spenta, solo in memoria). Pagine: Dashboard (portata, più tabella "Running now" con Annulla), Playground (Invio invia, Stop, markdown, Thinking, modifica/rigenera/continua, storico IndexedDB, preset, conteggio token), Logs, Requests, Config.
+- Decisioni: ADR-006 — niente `rust-embed` (tabella di `include_str!`), cattura di stderr invece di un layer `tracing` (il codice usa 132 `eprintln!`, nessun subscriber), niente chiave negli URL (SSE via `fetch`).
+- File: `web/**`, `crates/rustico-server/src/{ui,logs,inflight}.rs`, `lib.rs`, `tests.rs`, `crates/rustico-cli/src/serve.rs` (`--log-lines`, `--capture-requests`, `--ui-dir`), `crates/rustico-server/Cargo.toml` (+`libc`, già nel lock), `docs/adr/ADR-006-*`, MILESTONES.md.
+- Test/bench: `cargo test -p rustico-server --release` 55 verdi (nuovi: anello, filtri, stderr→buffer, registro/cancellazione, file serviti, autenticazione, cattura end to end); clippy -D warnings ok. Prova a mano nel browser sul modello reale (GSQ-RCO-IQ3_XXS, CUDA, ctx 8192): invio con Invio, streaming con markdown e blocco Thinking, Stop, pagina Log con la storia del caricamento, annullamento di una richiesta in corso via API (stato `cancelled`, 112 token) e comparsa nella cattura; nessun errore in console. Nessun benchmark di prestazioni (la UI non tocca il percorso caldo).
+- Problemi: non provata su telefono né con `--api-key` nel browser (solo nei test Rust); il livello dei log è dedotto dal testo; le righe non hanno id richiesta; pagina Slot e indicatori di throttling mancano (lo scheduler non espone lo stato per slot); il tooltip dei grafici non c'è.
+- Prossimo passo: M16e (esporre lo stato degli slot dallo scheduler → `GET /slots` e pagina Slot; throttling GPU/CPU), poi M16f (tooltip e intervallo dei grafici, prova su telefono, schermate in `docs/`).
+
+### 2026-12-16 — M16: revisione della dashboard e piano (solo documentazione)
+- Fatto: letti APP.md §8.3, la UI attuale (`crates/rustico-server/src/ui/index.html`, 157 righe) e la UI di llama-swap (`../llama-swap/ui`: route Log/Activity/Playground, `LogPanel`, `ChatComposer`, `/api/events/logs`). Limiti trovati: nessun log nella UI (`tracing` solo su stderr), invio solo con Ctrl+Invio, niente markdown/think/storico/modifica/rigenera, nessuna vista né annullamento delle richieste, nessuna vista di slot e configurazione. Aggiunta la milestone **M16** (M16a base in `web/` senza Node, M16b log con buffer ad anello + SSE, M16c playground, M16d richieste, M16e slot/config/throttling, M16f rifinitura e prove).
+- File: `MILESTONES.md`, `PROGRESS.md`. Nessun codice toccato, nessun test eseguito.
+- Problemi: da decidere in ADR-006 come incorporare gli asset multi-file (`rust-embed`) e il formato del buffer dei log; la cattura di prompt/risposte resta spenta di default per riservatezza.
+- Prossimo passo: M16a (spostare la UI in `web/`) e M16b (log), poi M16c; quick win possibile subito: Invio per inviare nel playground attuale. Branch: staccare `feature/dashboard-v2` da `develop` (AGENTS.md §9).
+
+### 2026-12-16 — M13: speculative decoding (ngram, MTP) su SYCL, rollback con snapshot (D-044)
+- Fatto: `serve --sycl --spec ngram[,mtp]` funziona e l'output greedy è identico a quello senza speculazione (2 prompt × 160 token, md5 uguale per ngram e ngram+MTP). (1) matvec SYCL multi-token (`lane_sum_n`: 4 o 8 token per sub-group, ogni peso decodificato una volta) per 2–15 token. (2) **Rollback senza ri-esecuzione**: con la cattura attiva `dn_conv`, `dn_delta` ed `eg_conv` scrivono lo stato dopo ogni token (`snap`); `Model::spec_capture` / `spec_restore` tornano alla posizione `m` con una copia sul dispositivo (DeltaNet, Engram), `truncate_attention` accorcia la cache (SYCL tiene le chiavi raw per posizione assoluta) e il blocco MTP viene avanzato sui residui già in `ws.res`. Nuovi metodi opzionali nel trait `Backend` (`snapshots_supported`, `*_capture`, `*_restore`, `truncate_attention`; default: non supportato → vecchio percorso) e `Forward::spec_restore`. (3) Il modello di costo dello scheduler ora ha `verify_extra_ms` (una passata di n token costa ≈ `decode_ms + (n-1)·extra`) e prova una bozza corta ogni 16 occasioni scartate (prima 128): dopo la prima passata fredda (kernel compilati al primo uso) la speculazione automatica non ripartiva più. Il test `best_draft` è stato adattato a `PROBE_EVERY`.
+- File: `crates/rustico-sycl/{cpp/{dequant.h,rsycl.cpp,blocks.cpp,rsycl.h},src/{kernels,backend}.rs,tests/{matvec,golden_sycl}.rs}`, `crates/rustico-backend/src/backend.rs`, `crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-engine/src/{model,scheduler}.rs`, `crates/rustico-server/src/monitor.rs`.
+- Misure (B60, serve, temp 0): rollback **26 → 0.4 ms** (ngram) / 0.9 ms (MTP). Testo ripetitivo (300 token): decode semplice 35.2 → **ngram auto 42.0** tok/s (+19%, accettazione 93%), ngram+MTP 42.5; con `--spec-force` 45.6. Testo misto (accettazione 30–55%): 36–37 tok/s con o senza speculazione (la modalità automatica non perde nulla). Test `snapshot_restore_matches_a_rerun` (prefisso 9–12 token, passate di 4–5, 1–4 token tenuti, attraverso un confine di blocco di attenzione): differenza massima sui logit 1.3e-6. clippy -D warnings ok.
+- Problemi: la passata di verifica resta il limite (45–60 ms per 3–4 token contro 27 ms di un decode: ~8 ms per token in più, gli esperti MoE di token diversi non si condividono; le matvec Q8_0 multi-token costano 35 µs contro 28 a un token). Solo SYCL ha gli snapshot: CUDA e Vulkan usano ancora rollback + ri-esecuzione.
+- Prossimo passo: ridurre il costo per token della verifica (esperti per slot raggruppati con più token, Q8_0 multi-token); snapshot su Vulkan; contesto lungo (attenzione/DeltaNet a 4096 token).
+
+### 2026-12-16 — M13: ottimizzazione di SYCL e Vulkan sulla B60 (D-043)
+- Fatto: profilo per kernel (`RUSTICO_SYCL_PROFILE=1`, chiamata drenata dopo ogni kernel). SYCL: matvec con tutte le 32 lane su ogni blocco e layout a lane contigue per K-quant/IQ4_XS; GEMM a tile 64×128 per i batch ≥ 16 token (decodifica dei pesi una volta in memoria locale, padding, float4, decodifica IQ a gruppi di 8 `val8`); `moe_sort` (counting sort degli slot per esperto) + `gemm_ids` per esperto; salto dei sub-group senza token. Vulkan: `moe_sort.comp` + `gemm_<tipo>_ids`, salto dei subgroup inattivi, `decode8` per i tipi IQ. `rustico serve --sycl <i>` e `bench --sycl <i>` aggiunti. `docker/Dockerfile.intel` scritto.
+- File: `crates/rustico-sycl/{cpp/gemm.cpp,cpp/dequant.h,src/{kernels,backend,lib}.rs,tests/matvec.rs}`, `crates/rustico-vulkan/{build.rs,shaders/moe_sort.comp,src/backend.rs}`, `crates/rustico-cli/src/{serve,bench,run}.rs`, `docker/Dockerfile.intel`, `docs/bench/2026-12-16-sycl-vulkan-opt.{md,it.md}`.
+- Test/bench (B60, reali, 3 run ciascuno): **SYCL pp512 468 / tg 39.7 tok/s** (da 25.8 / 17.2), **Vulkan 267 / 29.5** (da 183 / 25.9); a 4096 di profondità SYCL 182 / 23.3, Vulkan 183 / 17.9. Golden SYCL 6.6e-6 / 8.1e-6, golden Vulkan ok, test `tiled_products_match_the_reference_for_every_type` (gemm e gemm_ids, 15 tipi, righe e token non multipli del tile) ≤ 1e-6; 24 token greedy e un prompt da 116 token identici su SYCL, Vulkan e CPU; `serve --sycl 0` risponde (37 tok/s). clippy -D warnings ok (anche con `golden`, `sycl`, `vulkan`).
+- Scartato (misurato): XMX `joint_matrix` f16 (più lento, 250 vs 281 tok/s, e top-1 diverso nel golden); `#pragma unroll 4` sul ciclo dei blocchi (decode 39.9 → 25.6); Q8_0 a 8 lane (39.9 → 34.1); `val8` nel matvec (→ 34.5).
+- Problemi: il decode è ancora limitato dalle ~280 matvec Q8_0 piccole (6.4 ms su 25) e dalle Q6_K/Q5_K/IQ4_XS; a 4096 di profondità attenzione e DeltaNet rallentano (decode 23 / 18 tok/s). Il golden Vulkan non copre `gemm_ids` per ogni tipo (solo quelli del modello a 4 layer: manca un test per tipo come quello SYCL). llama.cpp SYCL/Vulkan non confrontabili: servono oneMKL, SPIRV-Headers e glslang (pacchetti di sistema). Immagine Docker non costruita.
+- Prossimo passo: ottimizzare il decode (matvec piccole: più righe per work-group o fusione; dn_delta/qsa_attend a contesto lungo); test `gemm_ids` per tipo su Vulkan; confronto con llama.cpp dopo l'installazione dei pacchetti; costruire e provare l'immagine Docker Intel.
+
+### 2026-12-16 — M13: modello intero sul dispositivo (SYCL, B60), D-042
+- Fatto: `cpp/blocks.cpp` porta in SYCL gli shader Vulkan dei blocchi (copy, zero, rms_norm, swiglu, rope, hc, dn_*, qsa_*, moe_route, matvec_ids, moe_combine, eg_*); `src/kernels.rs` li espone con controlli di dimensione; `src/backend.rs` riscritto sul modello di `VulkanBackend`: buffer di attivazione, slot di scratch, pesi, stati DeltaNet/attenzione/Engram e checkpoint (save/load/copy_delta_net, mark/rewind/export/import_attention, save/load_engram) tutti sul dispositivo; embedding e hashing Engram sull'host. I controlli di dimensione del kernel `hc` sono in `hc_op` del backend. Pesi che non entrano o di tipo senza kernel restano sull'host (come Vulkan). `rustico bench --sycl <i>` aggiunto.
+- File: `crates/rustico-sycl/{cpp/blocks.cpp,cpp/ctx.h,cpp/rsycl.{h,cpp},src/{backend,kernels,lib}.rs,build.rs,tests/golden_sycl.rs}`, `crates/rustico-cli/src/{bench,run}.rs`, `docs/bench/2026-12-16-sycl-model-b60.{md,it.md}`, `docs/sycl-setup.{md,it.md}`, MILESTONES.md.
+- Test/bench (B60, reali): matvec 14 tipi ok; golden 4 layer 1.1e-6 e 1.5e-6, top-1 identico; `sycl_is_deterministic` a 40 layer bit-identico; `rustico run --temp 0 -n 24`: stessi 24 id di CPU e Vulkan; `bench --pp 512 --tg 128`: **SYCL 25.8 / 17.2 tok/s, Vulkan 183.0 / 25.9** nella stessa sessione. SYCL è corretto ma 0.14× (pp) e 0.66× (tg) di Vulkan: niente è ottimizzato.
+- Problemi: i due golden in parallelo abortivano («foreign exception») → serializzati con un mutex nel test (causa non indagata: due contesti SYCL o `set_threads` globale); un fix in `matvec_ids` (il controllo pretendeva multipli esatti della matrice, ma il buffer ha 8 byte di padding). `rustico run` campiona con seed casuale: per confrontare i backend serve `--temp 0` (all'inizio l'ho scambiato per non-determinismo del backend).
+- Prossimo passo: `joint_matrix` (XMX) o oneMKL per prefill e MoE a batch; fusione dei kernel/batch di submit nel decode; confronto Vulkan vs SYCL vs llama.cpp SYCL; immagine Docker. Merge in `develop` solo dopo conferma dell'utente.
+
+### 2026-12-16 — M13: primo codice SYCL verificato sulla B60
+- Fatto: oneAPI 2026.2 era già installato; il runtime Level Zero di Ubuntu (23.x) non supporta Battlemage → PPA `kobuk-team/intel-graphics` (installato dall'utente); `sycl-ls` abortiva finché non sono stati attivati ReBAR e Above 4G Decoding nel BIOS (BAR 256M → 32G). `rustico-sycl` compila per la prima volta con `icpx` e gira sulla B60: matvec 14 tipi × 3 forme (42 casi, errore relativo ≤ 2.78e-6), golden a 4 layer (2 test, 6.0e-7 / 6.2e-7), `rustico run --sycl 0` sul modello intero: «The capital of France is Paris», 0.56 tok/s (solo il matmul su dispositivo, copie x/y a ogni chiamata).
+- Correzioni a `build.rs`: `--gcc-install-dir` (GCC 14 senza header libstdc++), `libirc` per `_intel_fast_memcpy`, e soprattutto link della libreria con `icpx` in `librsycl.so`: linkato da rustc/lld il codice dei kernel non viene incorporato e il primo lancio dà SIGSEGV. Nuovo `rustico-cli/build.rs` + `links = "rsycl"` per propagare il RUNPATH (binario avviabile con ambiente vuoto).
+- File: `crates/rustico-sycl/{build.rs,Cargo.toml}`, `crates/rustico-cli/build.rs`, `docs/sycl-setup.md`, MILESTONES.md.
+- Test/bench: `cargo test -p rustico-sycl --release` (matvec) ok; `--features golden --test golden_sycl -- --ignored` (`RUSTICO_MODELS=/mnt/data/ai/models/llm/gguf`) 2 ok in 49 s; clippy -D warnings ok su rustico-sycl e rustico-cli con `--features sycl`. Nessun benchmark di velocità SYCL: 0.56 tok/s non è una misura da citare.
+- Problemi: `sycl-ls` e `rustico hw` elencano la B60 due volte (Level Zero e OpenCL), scelta del backend non fatta; libreria dipendente dal percorso di build (RUNPATH in `target/`), da risolvere per l'installazione; i blocchi (DeltaNet, attenzione, MoE, Engram, HC) non sono ancora su SYCL.
+- Prossimo passo: portare i blocchi su SYCL con le attivazioni sul dispositivo (modello di `VulkanBackend`), poi il confronto Vulkan vs SYCL vs llama.cpp SYCL.
+
+### 2026-12-16 — M5: workspace del decode misurato e chiuso (D-041)
+- Fatto: baseline del decode sulla macchina di oggi e costo del pool per token. `rustico bench` stampa ora i contatori del pool (`pool: N hits, M misses`); nuovo test `crates/rustico-cuda/tests/pool_cost.rs` (`--ignored`). Voce «workspace pre-allocati» di M5 chiusa senza modificare gli scratch.
+- File: `crates/rustico-cli/src/gpu.rs`, `crates/rustico-cuda/tests/pool_cost.rs`, `docs/bench/2026-12-16-decode-workspace{,.it}.md`, MILESTONES.md.
+- Test/bench: tg 26.7 / 25.8 / 28.4 tok/s (cache calda; 12.1 a cache fredda); 149 799 hit / 7 553 miss; pool alloc+drop 126 ns → 0.14 ms/token. clippy -D warnings ok sui crate toccati; test workspace completi non rieseguiti.
+- Problemi: la baseline è sotto i 33.4–34.2 del 2026-12-10 con lo stesso comando (causa non indagata, stato termico non registrato). Il binario in `target/` era vecchio e il bench si bloccava: risolto ricompilando. Lo shard 2 dell'IQ3_XXS è `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (symlink nella cartella modelli). Resta aperta solo la voce CUDA graphs (D-035/D-041).
+- Prossimo passo: decidere se chiudere M5 con i CUDA graphs rinviati; poi M7/M8.
+
+### 2026-12-12 — Sito del progetto (`site/`)
+- Fatto: sito statico in italiano, HTML + Tailwind da CDN (nessuna build Node, coerente con AGENTS.md §10): home, installazione, documentazione, esempi per RTX 3060 da 6 e 12 GB. Header/footer/tab/copia-codice in `site/assets/site.js`. Licenza Apache-2.0 e autore Emanuele Paiano nel footer.
+- File: `site/{index,install,docs,examples}.html`, `site/assets/{site.js,site.css,logo.svg}`, `site/README.md`. `logo.svg` è **provvisorio**: va sostituito col logo definitivo.
+- Numeri: i piani di memoria (6 e 12 GB, ctx 16k–128k, KV q8_0/q4_0, 1–2 sequenze) sono l'output di `rustico inspect --vram-budget … --ctx … --seqs …` sul GGUF reale; le velocità sono quelle di `docs/bench/2026-12-10-long-context.md`.
+- Problemi: **nessun benchmark su 12 GB**: la scheda «12 GB» dà solo il piano di memoria e lo dichiara. Nel repository manca il file `LICENSE` (il testo Apache 2.0): `Cargo.toml` dichiara già `Apache-2.0`, e il sito linka il testo su apache.org.
+- Prossimo passo: aggiungere `LICENSE`, il logo definitivo e, quando esiste una 3060 da 12 GB, un benchmark datato da citare nel sito.
+
+### 2026-12-11 — M13 avviata: crate `rustico-sycl`
+- Nuovo crate `crates/rustico-sycl`: `cpp/rsycl.h` (interfaccia C piatta), `cpp/rsycl.cpp` (implementazione SYCL con `reqd_sub_group_size(32)` e `reduce_over_group`, più uno stub host con la stessa interfaccia), `build.rs` (usa `icpx` da `ICPX`/`PATH`/`/opt/intel/oneapi`, altrimenti `c++ -DRSYCL_STUB`; `RUSTICO_SYCL_TARGETS` per l'AOT), FFI in `src/lib.rs`, test del matvec Q8_0.
+- **Verificato solo lo stub** (errore relativo 1.3e-7 contro il riferimento f64): il codice SYCL non è mai stato compilato, perché oneAPI non è installato. Non va considerato funzionante finché non gira su B60. Passi in `docs/sycl-setup.md`.
+- Seguito (stessa sessione): `cpp/dequant.h` porta in C++ le funzioni `val` dei 15 tipi (stessa logica dei dequant Vulkan) ed è condiviso da kernel SYCL e stub; il matvec generico `rsycl_matvec` è verificato contro `rustico_quant` su tutti i tipi (≤ 8e-7). Tabelle IQ spostate in `rustico_quant::iq_buffer` (Vulkan le riusa). `SyclBackend` (`src/backend.rs`): trait completo, `matmul` su dispositivo, il resto delegato al `CpuBackend`; golden 4 layer (2 test) 6.7e-7 / 5.7e-7 sullo stub; `rustico run --sycl 0` risponde "Paris" (0.3 tok/s: ogni matmul copia x e y sull'host). `rustico hw` elenca i dispositivi SYCL con la feature `sycl` del CLI.
+- **Tutto verificato solo sullo stub.** Prossimo passo: installare oneAPI (`docs/sycl-setup.md`), far passare i test sulla B60, poi portare i blocchi (DeltaNet, attenzione, MoE, Engram, HC) su SYCL con attivazioni sul dispositivo, sul modello di `VulkanBackend`; solo dopo ottimizzare (XMX, oneMKL).
+
+### 2026-12-11 — M12 (seguito): GEMM a tile, bench Vulkan, budget VRAM
+- Shader `dequant_*` (14 tipi, esatti contro `rustico_quant`) e `gemm_*` generati da `build.rs` a partire da essi (dequantizzazione fusa nel tile 64×64×32, f32); usati da `matmul_raw` con n ≥ 16 e ≥ 64 tile. Test `dequant_shaders_match_the_reference` e `gemm_shaders_match_the_reference` (errore ≤ 1.6e-6); golden 4 layer ≤ 7.5e-6.
+- `rustico bench --vulkan <i>` e `serve --vulkan <i>`; `run` usa chunk di 128 token su Vulkan. B60: pp512 188 tok/s (batch 512), tg 29 tok/s; iGPU 2.5 tok/s contro 0.6 della CPU di riferimento (`docs/bench/2026-12-11-vulkan-model-b60.md`).
+- Esperimento scartato: MoE raggruppato per esperto nel prefill (ordinamento + GEMM per esperto) non è più veloce (177–182 contro 188 tok/s); vedi il file bench.
+- Budget VRAM per i pesi con ricaduta su CPU (`RUSTICO_VK_BUDGET_MB`).
+- **Non fatto**: confronto con llama.cpp SYCL (manca oneAPI) e Vulkan (manca `glslc`); matrici cooperative XMX; esperti MoE in batch nel prefill; `plan.rs` condiviso; scelta automatica del dispositivo (resta l'indice); gather dell'embedding su GPU (resta sull'host). CI: la build di `--workspace` con la feature `vulkan` richiede cmake (shaderc).
+
+### 2026-12-11 — M12: modello completo su Vulkan (B60)
+- `VulkanBackend` (`crates/rustico-vulkan/src/backend.rs`) implementa tutto il trait: matmul su tutti i tipi del modello (anche IQ1–IQ3 con tabelle a runtime), MoE (router + matvec per esperto-indice + combine), DeltaNet (stato in registri), attenzione sparsa (KV, chiavi pooled, selezione top-k e attend su GPU), Engram, HC. Submission raggruppate (`flush` quando serve un risultato), upload piccoli via staging.
+- Golden contro `CpuBackend` (4 layer, anche con `top_k` ridotto): ≤ 1.9e-6. `rustico run/serve --vulkan <i>` genera risposte corrette sul modello intero.
+- Misure (`docs/bench/2026-12-11-vulkan-model-b60.md`): B60 decode 17–26 tok/s, prefill 98 tok/s; iGPU 2.4 tok/s. **Errore di metodo trovato**: le prime misure (0.8–2.6 tok/s) erano sull'iGPU (indice 0), non sulla B60 (indice 2).
+- Aperto: matmul a tile/XMX per il prefill, meno dispatch per token (fusione), `plan.rs`/`bench` per Vulkan, scelta automatica del dispositivo, confronto con llama.cpp SYCL, iGPU contro la CPU, ottimizzare Q4_K/Q5_K/IQ4_XS.
+
+### 2026-12-11 — M12: matvec per tipo e kernel base sulla B60
+- Ottimizzazione letture a 32 bit (`mv32_head.glsl`): Q8_0 412 GB/s (+16%), Q6_K +11%, IQ4_XS +6%, Q4_K/Q5_K peggioravano (225/221 GB/s) e sono stati riportati alla versione a byte (274/253 GB/s). Prodotto intero su Q8_0 provato: +1%, scartato. Dettagli in `docs/bench/2026-12-11-vulkan-b60-matvec-types.md`.
+- Shader `matvec_{q4_k,q5_k,q6_k,iq4_xs,bf16,f32}.comp` (header comune `mv_head.glsl`/`mv_main.glsl`) e `rms_norm`, `softmax`, `swiglu`, `add_assign`, `rope` (+ `red.glsl` per le riduzioni a workgroup). Tutti corretti al primo giro contro `rustico_quant::dequantize`/riferimenti f64; unico bug trovato e corretto: la riduzione di blocco dava il totale solo al primo subgroup (ora ogni lane legge i parziali: serve subgroup ≥ 16).
+- Misure (`docs/bench/2026-12-11-vulkan-b60-matvec-types.md`): tetto f32 430 GB/s; quantizzati 165–356 GB/s, limitati dalle istruzioni (letture a byte). Prossimo: letture a 32 bit, poi IQ3_*/IQ2_*/IQ1_M.
+- Aperto: gather degli embedding, allocatore/arena e upload dei pesi del modello, i ~40 metodi del trait `Backend`, `plan.rs`, `--backend vulkan`.
+
+### 2026-12-11 — M12 avvio: crate `rustico-vulkan` e primo kernel sulla Arc Pro B60
+- Hardware: B60 (BMG G21, 24 GB) visibile con driver kernel `xe`, Mesa 26.1.6 ANV, Vulkan 1.3; esposti fp16, int8, storage 8/16 bit, `shaderIntegerDotProduct`, push descriptor, subgroup 16..32 e 6 forme di cooperative matrix (fp16→fp16/fp32, sint8→sint32). Nessun `vulkaninfo`/`glslc`/oneAPI/Level Zero installati e niente sudo: GLSL compilato con la crate `shaderc` (build.rs, ~2 min la prima volta, richiede cmake).
+- `crates/rustico-vulkan`: `enumerate()`/`VkDevice::open` (feature supportate abilitate in blocco), buffer device-local/host con staging, `Pipeline` (push descriptor + push constants, subgroup fissabile, `time()` con timestamp GPU), shader `fill` e `matvec_q8_0` (layout GGUF originale). `rustico hw` elenca i dispositivi Vulkan con `--features vulkan` (feature spenta di default).
+- Test `#[ignore]` su GPU: matvec Q8_0 vs `rustico_quant::dequantize`, errore relativo ≤ 2.2e-7; banda 335–371 GB/s (bench in `docs/bench/2026-12-11-vulkan-b60-matvec-q8_0.md`).
+- Dipendenza nuova: `ash` 0.38 (MIT/Apache) e `shaderc` 0.8 (build-dep, compila glslang/shaderc da sorgente) — scelte per controllo di memoria/code (ADR-004) e per avere GLSL con subgroup, dot product e cooperative matrix senza `glslc` nel sistema.
+- Aperto (ordine proposto): altri tipi quantizzati (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_XXS…), kernel base (norm, rope, softmax, attivazioni), allocatore/arena + upload dei pesi, poi i ~40 metodi del trait `Backend` (DeltaNet, attenzione sparsa, MoE, Engram, HC) con golden test contro la CPU; `plan.rs` parametrizzato; `--backend vulkan` nella CLI. Il lavoro vero è l'ultimo punto: una milestone intera.
+- Nota CI: `cargo build --workspace` ora compila anche `rustico-vulkan` (shaderc, cmake): il job CPU-only va aggiornato se non c'è cmake.
+
+### 2026-12-11 — Chat template e reasoning (server e CLI)
+- `rustico-server/src/reasoning.rs`: `Splitter` (`<think>`/`</think>` anche spezzati tra chunk), `ThinkWatch`, `ChatDefaults`, alias degli sforzi OpenAI; `read_events` a stadi: a budget esaurito scrive `\n<messaggio>\n</think>\n\n`, annulla e riparte dal testo già generato (lo slot lo riusa). `<think>`/`</think>` ora sono resi nel testo (erano nascosti dal detokenizzatore).
+- Richiesta: `reasoning_format`, `reasoning_budget` (alias `thinking_budget_tokens`), `enable_thinking`, `reasoning_effort`, `chat_template_kwargs`; risposta/stream con `reasoning_content`. CLI: `crates/rustico-cli/src/chatopts.rs` (`ChatArgs`, flatten in `serve`, `run`, `tokenize`).
+- Provato sul modello vero (UD-Q4_K_M): budget 60 di default, budget 8 forzato (risposta corretta dopo la chiusura), `--reasoning off`/budget 0/effort off → 4 token di risposta, stream con `delta.reasoning_content`. 4 test unitari del modulo + 3 nel server (budget, spento, stream).
+- Aperto: il budget non vale in `run` (solo `serve`); con immagini il continuo dopo il budget rifà il prefill; nessun nome di template built-in oltre a `chatml`; `reasoning_format deepseek-legacy` non c'è; contare il pensiero in `usage` come campo a parte.
+
+### 2026-12-11 — M15 voce 3: encoder visivo su GPU
+- `rustico-cuda`: `VitGpu` (stream, cuBLAS e pool propri, tetto 1 GiB) + `kernels/vision.cu` (convert BF16/F16/F32, bias, GELU, LayerNorm, RoPE visivo, attenzione piena con punteggi in shared memory, ≤ 10 000 patch). SGEMM f32 pieno; i pesi vanno su un tensore alla volta e si rilasciano a fine blocco.
+- `rustico-vision`: `InputPrep`/`TowerInput` (patch, posizioni, tabella RoPE in ordine di token) con helper condivisi con l'encoder CPU; `rustico-cli/src/vision.rs`: `ImageTower` (GPU con ripiego CPU per immagine) usato da `describe` e `serve --mmproj`; con `--cpu` solo CPU.
+- Golden GPU vs CPU: diff max 1.3e-5 su 3 immagini sintetiche. Server vero: richiesta con immagine 20.0 s → 8.4 s (6.9 s la seconda); il collo di bottiglia ora è il prefill. Bench in `docs/bench/2026-12-11-vision-encoder-gpu.md`.
+- Aperto: foto grandi e VRAM di picco non misurate, caricamento pesi a ogni immagine (si può tenere BF16 residente se c'è VRAM), attenzione non tiled oltre 10 000 patch, cache del prefisso con hash immagine, logit contro `llama-mtmd-cli`.
+
+### 2026-12-11 — M15 voce 5: immagini nel server
+- `rustico-server/src/vision.rs`: trait `ImageEncoder`, base64 proprio, `extract_images` (solo URL `data:`, niente fetch), `expand_pads`; `chat_completions` codifica
+  (spawn_blocking), espande i `<|image_pad|>` e passa `Request.media`. `rustico serve --mmproj` (anche `RUSTICO_MMPROJ`) con `CpuImageEncoder` (un'immagine alla volta).
+- Scheduler: `Forward::media_supported/attach_media`; con immagini: stato nuovo, niente riuso di slot, niente cache del prefisso/disco, n-gram escluso, slot azzerato a fine richiesta.
+- Provato su server reale (UD-Q4_K_M, ctx 16384) con curl: immagine → «a yellow square and a red circle on a blue background, with the white text "RUSTICO"»;
+  230 token di prompt (4.1 s di prefill dopo ~12 s di encoder), decode 22.7 tok/s; URL http rifiutato con 400; una chat di solo testo subito dopo funziona, e una seconda richiesta con la stessa immagine pure.
+- Test: 2 nello scheduler (validazione, stato nuovo e slot vuoto dopo), 3 nel server su base64/estrazione/espansione, 1 sul rifiuto senza `--mmproj`.
+- Aperto: encoder su GPU (12 s per foto sono il collo di bottiglia), cache del prefisso con l'hash dell'immagine, più immagini per prompt non provate sul modello vero,
+  `docker/compose.yaml` senza `MMPROJ`, confronto dei logit con `llama-mtmd-cli`.
+
+### 2026-12-11 — M15 voce 4: l'immagine arriva al modello
+- `rustico-model`: `Media{start, gh, gw, embeds}` in `State` (`push_media`), `rope_positions` (t,h,w per i token immagine; il testo dopo riparte da `p + max(gh,gw)`),
+  iniezione degli embedding dopo `embed` in `forward` e `forward_multi`. 4 test sulle posizioni, anche a pezzi (chunk di prefill uguale al tutto).
+- `Backend::set_rope_positions` (nuovo metodo richiesto): CUDA tiene le posizioni nell'`AttentionState` e le consuma al prossimo `sparse_attention`; il backend CPU di riferimento le rifiuta.
+- `rustico describe --model … --mmproj … --image f.png -p "…"`: encoder CPU (14 s per 192 token) + modello su GPU, greedy. Provato su un'immagine 512×384 con
+  quadrato giallo, cerchio rosso e testo «RUSTICO» su blu (UD-Q4_K_M): descrizione corretta di forme, colori, posizione e testo; prefill 220 token in 6.7 s, decode 24.8 tok/s.
+- Limiti noti: una sola immagine per prompt nel CLI; i checkpoint su disco non salvano le immagini (il server dovrà escludere cache disco/prefix per le richieste con immagini,
+  o includere l'hash dell'immagine nelle chiavi); MTP dopo un'immagine usa posizioni di testo (bozze peggiori, mai output sbagliati). Non confrontato con `llama-mtmd-cli`
+  su logit (solo valutazione qualitativa).
+
+### 2026-12-11 — M15 voce 2: encoder CPU f32
+- `rustico-vision/src/encoder.rs`: patch embedding (due conv sommate), riordino a blocchi 2×2, position embedding 48×48 interpolato (bilineare, angoli allineati),
+  27 blocchi (LayerNorm, QKV, RoPE visione: metà dei 36 angoli dalla y, metà dalla x, base 10000; attenzione piena; FFN GELU tanh), post-LN, merge 4 token, mm.0 GELU mm.2.
+  Pesi BF16 convertiti in f32 (1.8 GB). `encode_traced` espone gli stadi.
+- Golden contro `llama-mtmd-debug -p encode` (llama.cpp, CPU, mmproj-BF16): grigio 128 (16 token) e arcobaleno 160 (25 token): `inp_pos_emb` e `layer_out-0/26` coincidono
+  alla 3ª-4ª cifra, uscita finale entro 4e-3 (somma uscita arcobaleno 12.55 contro 12.69: llama.cpp usa tabella f16 per la GELU). Test `#[ignore]` con `RUSTICO_MMPROJ`.
+- Non verificato: immagini grandi (1000+ patch) e rettangolari; velocità non ottimizzata (serve la GPU, voce 3).
+
+### 2026-12-11 — M15 voce 1: crate `rustico-vision` (config + preprocessing)
+- Nuovo crate: `VisionConfig::from_header` (mmproj, rifiuta deepstack e proiettori diversi da `qwen3vl_merger`; limiti pixel 8192..2116·1024 come mtmd),
+  `decode` (PNG/JPEG con la crate `image`, solo decoder; dipendenza nuova, permissiva MIT/Apache), `Preprocessor` (smart-resize half-even, resize bicubico
+  Pillow a punto fisso 22 bit, normalizzazione CHW). 4 test unitari + 1 `#[ignore]` sul vero mmproj (letto: 27 layer, 1152, patch 16, 48×48 posizioni).
+- Resize **identico byte per byte a Pillow** su 5 coppie di dimensioni (su/giù/una dimensione): `scripts/vision_resize_check.py`.
+- Non verificato: il confronto pixel a pixel con llama.cpp su una foto reale (`llama-mtmd-debug` lavora solo su immagini sintetiche): si farà confrontando
+  il numero di token e poi l'output dell'encoder nella voce 2.
+- Prossimo: voce 2, encoder CPU f32 con golden contro `llama-mtmd-debug -p encode`.
+
+### 2026-12-11 — Contesto 200k e piano della vision (M15)
+- Contesto: non serviva lavoro. `rustico serve` con UD-Q4_K_M e `--ctx 200000` parte (piano: K/V in RAM pinned, 2075 MiB; indexer 260 MiB
+  in VRAM, 20 slot esperti/layer) e risponde (`/props`: `n_ctx` 200000). Misure di velocità a 128k/256k già in `docs/bench/2026-12-10-kv-ram.md`
+  (GSQ-RCO: 32–35 tok/s a 128k, 31 a 256k). Misurato a 196k con UD-Q4_K_M: decode 24.5 tok/s, pp 140 tok/s, riempimento 22 min (`docs/bench/2026-12-11-ctx-196k-q4km.md`). Non misurata la qualità (needle) a quella profondità.
+- Vision: analizzato `mmproj` e il riferimento llama.cpp; piano a 6 voci in MILESTONES M15. Nessun codice ancora: la voce 1 (caricamento + preprocessing) è la prossima.
+
+### 2026-12-11 — M14b: kernel CPU IQ4_XS, Q5_K, Q6_K
+- `kernels/scalar.rs` (riferimento, porting di ggml), `kernels/avx2.rs` (bit-identici); test estesi a 10 tipi.
+- `UD-Q4_K_M` ora parte: decode 27.2–29.4 tok/s (cache calda), 72% della banda RAM nei kernel. Dettagli in `docs/bench/2026-12-11-cpu-experts-q4km.md`.
+- Prefetch software provato e scartato (rumore). Aperti: golden top-1/KL vs llama.cpp per questo quant; Q6_K non coperto da `bench-experts`.
+
+### 2026-12-11 — Panic con UD-Q4_K_M (segnalato dall'utente in Docker)
+- Sintomo: `serve --model …UD-Q4_K_M…` → `panicked at experts.rs:198: checked`. Non è Docker: l'host dà lo stesso.
+- Causa: i kernel CPU degli esperti implementano IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, Q4_K; `UD-Q4_K_M` ha esperti IQ4_XS
+  (gate/up), Q5_K e Q6_K (down). La calibrazione (`sample_layers`) usava i kernel senza `ExpertLayer::check()`.
+- Corretto: `check()` in `sample_layers` e messaggio che elenca i tipi supportati e suggerisce GSQ-RCO-IQ3_XXS.
+  Provato sul file reale: ora «the CPU expert kernels have no IQ4_XS dot product …».
+- Aperto: M14b (kernel CPU IQ4_XS, Q5_K, Q6_K). Nota: APP.md presentava UD-Q4_K_M come quant «di qualità» senza dire che
+  mancavano i kernel CPU.
 
 ### 2026-12-11 — M10: primo `docker build` (utente)
 - Errore: lo stage runtime falliva (`Held packages were changed`): `nvidia/cuda:*-runtime` ha già `libcublas-12-8`
@@ -1472,6 +1649,15 @@
   accettazione 71–74%, nessuno speedup, spento dal modello di costo di default. Resta aperta solo la
   leva (b) (batch di verifica economico), o il rinvio di O9.
 
+
+- **D-041 (2026-12-16)** — Workspace pre-allocati del decode: non si fanno. Misurato: ~1100
+  allocazioni dal pool per token, 126 ns ciascuna (tutte hit) = 0.14 ms su ~35 ms (0.4%), sotto il
+  rumore delle misure. L'unico motivo rimasto sarebbero gli indirizzi fissi per i CUDA graphs, il
+  cui tetto è la parte non sovrapposta dei 4.8 ms di API di lancio (D-035): da rivalutare solo con
+  una misura che mostri la GPU in attesa dell'host. Voce M5 chiusa. `docs/bench/2026-12-16-decode-workspace.md`.
+- **D-042 (2026-12-16)** — I kernel dei blocchi SYCL (`cpp/blocks.cpp`) non hanno uno stub host: con `RSYCL_STUB` ogni funzione restituisce 3 e il backend dà un errore, invece di eseguire una copia host dell'algoritmo. Motivo: lo stub del matvec provava la logica di decodifica condivisa (`dequant.h`), ma una seconda implementazione host di DeltaNet/attenzione/MoE/Engram sarebbe codice parallelo da mantenere che non prova nulla sul codice SYCL; la correttezza si verifica sulla B60 contro `CpuBackend`. Conseguenza: i golden test e `rustico run --sycl` richiedono un dispositivo SYCL reale (i test saltano se `devices()` è vuoto).
+- **D-043 (2026-12-16)** — Il prefill SYCL usa un GEMM f32 a tile, non XMX. `joint_matrix` con operandi f16 funziona sulla B60 ma, misurato con lo stesso tile, è più lento (250 contro 281 tok/s: il collo è la decodifica dei pesi in memoria locale) e sposta il top-1 nel golden del modello (errore di prodotto ~3e-4). Da riprovare solo se la decodifica diventa abbastanza economica da lasciare le moltiplicazioni come collo, e con una verifica del top-1 prima di adottarlo.
+- **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); solo SYCL lo implementa. L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.

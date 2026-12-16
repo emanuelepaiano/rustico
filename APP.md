@@ -70,7 +70,7 @@ la tabella serve per dimensionare il design.
 | MTP | 1 layer (full attention + MoE), addestrato multi-step; nel repo GGUF come file `mtp-*` separato (Q6_K 1.8 GB) |
 | Vocabolario | 248 320, `lm_head` non condivisa con l'embedding |
 | Contesto nativo | **1 048 576** token |
-| Vision | encoder 27 layer in `mmproj-*.gguf` separato → **fuori scope** iniziale |
+| Vision | encoder 27 layer in `mmproj-*.gguf` separato; **implementato in M15** (sperimentale): `rustico-vision`, encoder GPU con ripiego CPU, immagini `image_url` (data URL) nel server |
 
 ### 3.2 Conseguenze per il design
 - **Attention ibrida confermata**: 30 layer DeltaNet a stato fisso + 10 layer di sparse attention.
@@ -175,6 +175,7 @@ rustico/
 │  ├─ rustico-moe/            router top-k, expert placement, cache LRU/LFU in VRAM, prefetch
 │  ├─ rustico-model/          blocchi + grafo per architettura, caricamento pesi
 │  ├─ rustico-spec/           n-gram cache, MTP, verifica e rollback
+│  ├─ rustico-vision/         mmproj, preprocessing immagini, encoder CPU di riferimento (M15)
 │  ├─ rustico-engine/         scheduler, sampler, sessioni, metriche
 │  ├─ rustico-server/         HTTP API, router, dashboard
 │  └─ rustico-cli/            binario `rustico` (serve, run, bench, inspect, perplexity)

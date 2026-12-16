@@ -30,6 +30,9 @@ struct Fake {
     spec_rollbacks: usize,
     /// Per batched pass: (state id, tokens) of each sequence.
     batches: Vec<Vec<(usize, usize)>>,
+    /// Takes images; `attached`: (state id, images) of every `attach_media`.
+    media: bool,
+    attached: Vec<(usize, usize)>,
 }
 
 struct FakeState {
@@ -116,6 +119,13 @@ impl Forward for Fake {
     }
     fn checkpoint(&mut self, st: &FakeState) -> Result<(usize, Vec<u32>), FakeError> {
         Ok((st.id, st.hist.clone()))
+    }
+    fn media_supported(&self) -> bool {
+        self.media
+    }
+    fn attach_media(&mut self, st: &mut FakeState, media: &[Media]) -> Result<(), FakeError> {
+        self.attached.push((st.id, media.len()));
+        Ok(())
     }
     fn spec_supported(&self) -> bool {
         true
@@ -972,11 +982,19 @@ fn spec_costs_decide_whether_to_draft() {
         Some(2)
     );
     // The reference machine: a verified token costs more than a decoded one, never worth it
-    // (checked over 128 skipped steps: one probe of length 1 comes round).
+    // (checked over 128 skipped steps: a probe of length 1 comes round every PROBE_EVERY).
     let mut c = costs(Some(26.0), Some(37.0), Some(55.0), 0.9);
     let picks: Vec<_> = (0..128).map(|_| c.best_draft(8, 0.0)).collect();
-    assert_eq!(picks.iter().filter(|p| p.is_some()).count(), 1);
-    assert_eq!(picks[127], Some(1));
+    assert_eq!(
+        picks.iter().filter(|p| p.is_some()).count(),
+        128 / PROBE_EVERY as usize
+    );
+    assert_eq!(picks[PROBE_EVERY as usize - 1], Some(1));
+    // A pass whose extra tokens are cheap (weights read once) pays at a good acceptance, even
+    // when its per-token average would not.
+    let mut e = costs(Some(26.0), Some(37.0), Some(1.0), 0.8);
+    e.verify_extra_ms = Some(6.0);
+    assert!(e.best_draft(8, 0.0).is_some());
     // Cheap verification (experts on the GPU) and a good acceptance: draft. With a cost
     // proportional to the tokens a short draft wins (the measured MoE case); a pass with a
     // fixed part (here modelled by a low per-token cost for the same pass) favours longer ones.
@@ -1077,4 +1095,89 @@ fn logprobs_events_precede_their_tokens() {
         }
     }
     assert_eq!(probs, 4);
+}
+
+fn sched_media() -> Scheduler<Fake> {
+    let fake = Fake {
+        max_batch: 8,
+        media: true,
+        ..Fake::default()
+    };
+    Scheduler::new(
+        fake,
+        SchedulerConfig {
+            n_slots: 1,
+            n_ctx: 256,
+            prefill_chunk: 16,
+            prompt_checkpoints: true,
+            max_queue: 0,
+        },
+    )
+    .unwrap()
+}
+
+fn image(start: usize, gh: usize, gw: usize) -> Media {
+    Media {
+        start,
+        gh,
+        gw,
+        embeds: Arc::new(vec![0.0; gh * gw]),
+    }
+}
+
+#[test]
+fn images_need_a_model_that_takes_them_and_fit_the_prompt() {
+    // Not supported.
+    let mut s = sched(1, 256, 16);
+    let c = s.client();
+    let mut r = req((0..12).collect(), 3);
+    r.media = vec![image(2, 2, 2)];
+    let h = c.submit(r).unwrap();
+    drain(&mut s);
+    let ev: Vec<_> = h.events.try_iter().collect();
+    assert!(matches!(ev.last(), Some(Event::Error(e)) if e.contains("does not take images")));
+
+    // Supported, but the image runs past the prompt, or overlaps another.
+    let mut s = sched_media();
+    let c = s.client();
+    for media in [vec![image(10, 2, 2)], vec![image(2, 2, 2), image(4, 1, 2)]] {
+        let mut r = req((0..12).collect(), 3);
+        r.media = media;
+        let h = c.submit(r).unwrap();
+        drain(&mut s);
+        let ev: Vec<_> = h.events.try_iter().collect();
+        assert!(matches!(ev.last(), Some(Event::Error(e)) if e.contains("does not fit")));
+    }
+    assert_eq!(s.model().attached.len(), 0);
+}
+
+#[test]
+fn a_request_with_images_starts_fresh_and_leaves_no_state_behind() {
+    let mut s = sched_media();
+    let c = s.client();
+    // A plain request first: its state would be reused by a prompt that extends it.
+    let p1: Vec<u32> = (0..10).collect();
+    let h1 = c.submit(req(p1.clone(), 4)).unwrap();
+    drain(&mut s);
+    let (o1, _) = collect(&h1).unwrap();
+    let mut p2 = p1.clone();
+    p2.extend_from_slice(&o1);
+    p2.extend_from_slice(&[30, 31, 32]);
+    let mut r = req(p2.clone(), 3);
+    r.media = vec![image(11, 1, 2)];
+    let h2 = c.submit(r).unwrap();
+    drain(&mut s);
+    let (_, f) = collect(&h2).unwrap();
+    assert_eq!(f.cached_tokens, 0, "no reuse with images");
+    assert_eq!(
+        s.model().attached,
+        vec![(2, 1)],
+        "one fresh state got the image"
+    );
+    // The slot is empty afterwards: the same prompt without the image starts from nothing too.
+    let h3 = c.submit(req(p2.clone(), 3)).unwrap();
+    drain(&mut s);
+    let (_, f3) = collect(&h3).unwrap();
+    assert_eq!(f3.cached_tokens, 0);
+    assert_eq!(s.model().states, 3);
 }

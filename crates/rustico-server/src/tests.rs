@@ -126,6 +126,16 @@ fn with_server_routed<R>(
     routing: Option<&str>,
     f: impl AsyncFnOnce(Router) -> R,
 ) -> R {
+    with_server_chat(api_key, routing, None, Default::default(), f)
+}
+
+fn with_server_chat<R>(
+    api_key: Option<&str>,
+    routing: Option<&str>,
+    chat: Option<rustico_tokenizer::ChatTemplate>,
+    defaults: crate::reasoning::ChatDefaults,
+    f: impl AsyncFnOnce(Router) -> R,
+) -> R {
     let sched = Scheduler::new(
         Fake,
         SchedulerConfig {
@@ -143,7 +153,7 @@ fn with_server_routed<R>(
         let mut state = AppState::new(
             client,
             toy_tokenizer(),
-            None,
+            chat,
             ServerConfig {
                 model_name: "toy".into(),
                 n_ctx: 64,
@@ -151,7 +161,9 @@ fn with_server_routed<R>(
                 api_key: api_key.map(Into::into),
                 slot_save_path: None,
             },
-        );
+        )
+        .with_chat_defaults(defaults)
+        .with_capture(8);
         if let Some(t) = routing {
             let cfg = crate::router::RouterConfig::parse(t).unwrap();
             state = state.with_router(Arc::new(crate::router::Router::new(
@@ -406,6 +418,12 @@ fn monitoring_endpoints_report_requests() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(v["stats"]["requests_done"], 1, "{v}");
+        // The dashboard reads `device` as the gauges object and `backend` as the device name.
+        assert!(v["device"]["gauges"].is_object(), "{v}");
+        assert!(
+            v["backend"].is_string() && v["hw"]["gpus"].is_array(),
+            "{v}"
+        );
         assert_eq!(v["stats"]["generated_tokens"], 5);
         assert_eq!(v["n_slots"], 2);
         let r = &v["recent"][0];
@@ -444,13 +462,139 @@ fn monitoring_requires_the_api_key() {
 #[test]
 fn dashboard_is_public_and_self_contained() {
     with_server(Some("k"), async |app| {
-        for uri in ["/", "/ui"] {
+        for uri in ["/", "/ui", "/ui/"] {
             let (s, body) = call(&app, "GET", uri, json!(null)).await;
             assert_eq!(s, StatusCode::OK, "{uri}");
             assert!(body.contains("<title>rustico</title>"));
-            // No external resources: it must work offline.
-            assert!(!body.contains("src=\"http") && !body.contains("href=\"http"));
         }
+        // Every embedded file is served; none points at an external site (it must work offline).
+        for (name, src) in crate::ui::ASSETS {
+            let (s, body) = call(&app, "GET", &format!("/ui/{name}"), json!(null)).await;
+            assert_eq!(s, StatusCode::OK, "{name}");
+            assert_eq!(&body, src);
+            assert!(
+                !body.contains("src=\"http") && !body.contains("href=\"http"),
+                "{name}"
+            );
+        }
+        let (s, _) = call(&app, "GET", "/ui/js/missing.js", json!(null)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    });
+}
+
+#[test]
+fn dashboard_api_requires_the_key_and_unknown_cancels_are_404() {
+    with_server(Some("k"), async |app| {
+        for uri in [
+            "/api/logs",
+            "/api/logs/stream",
+            "/api/requests",
+            "/api/requests/1",
+            "/api/config",
+        ] {
+            let (s, _) = call(&app, "GET", uri, json!(null)).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let (s, _) = call(&app, "POST", "/api/requests/1/cancel", json!(null)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    });
+    with_server(None, async |app| {
+        let (s, _) = call(&app, "POST", "/api/requests/99/cancel", json!(null)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, body) = call(&app, "GET", "/api/config", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["model"], "toy");
+        assert_eq!(v["capture_requests"], true);
+        let (s, body) = call(&app, "GET", "/api/logs?tail=5", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["lines"].is_array());
+    });
+}
+
+#[test]
+fn finished_requests_are_captured_with_their_texts_and_nothing_stays_running() {
+    with_server(None, async |app| {
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 4, "temperature": 0}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // The reader thread ends just after the response: give it a moment.
+        let mut cap = Value::Null;
+        for _ in 0..50 {
+            let (_, body) = call(&app, "GET", "/api/requests", json!(null)).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            if v["running"].as_array().unwrap().is_empty()
+                && !v["captured"].as_array().unwrap().is_empty()
+            {
+                cap = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(cap["capture"], true);
+        let c = &cap["captured"][0];
+        assert_eq!(c["prompt_tokens"], 3);
+        assert!(c["answer"].is_null(), "the list carries no texts");
+        let (s, body) = call(
+            &app,
+            "GET",
+            &format!("/api/requests/{}", c["id"]),
+            json!(null),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let d: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(d["answer"], expected(3, 4));
+        assert_eq!(d["state"], "length");
+    });
+}
+
+#[test]
+fn slots_endpoint_lists_every_slot_and_keeps_the_last_sequence() {
+    with_server(None, async |app| {
+        let (s, body) = call(&app, "GET", "/slots", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["state"], "idle");
+        assert_eq!(v[0]["n_ctx"], 64);
+        let (_, _) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 4, "temperature": 0}),
+        )
+        .await;
+        let mut kept = 0;
+        for _ in 0..50 {
+            let (_, body) = call(&app, "GET", "/slots", json!(null)).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            kept = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["n_past"].as_u64().unwrap())
+                .max()
+                .unwrap();
+            if kept > 0 && v.as_array().unwrap().iter().all(|s| s["state"] == "idle") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(kept >= 3, "the slot keeps its tokens, got {kept}");
+        let (s, body) = call(&app, "GET", "/api/hardware", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            serde_json::from_str::<Value>(&body)
+                .unwrap()
+                .get("cpu")
+                .is_some()
+        );
     });
 }
 
@@ -571,4 +715,175 @@ fn advice_endpoint_and_snapshot_agree_and_start_empty() {
         let st: Value = serde_json::from_str(&body).unwrap();
         assert!(st["advice"].is_array());
     });
+}
+
+#[test]
+fn images_are_refused_without_a_vision_model_and_for_remote_urls() {
+    with_server(None, async |app| {
+        // The toy server has no chat template: the images are looked at first.
+        let img = json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]});
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            json!({"messages": [img]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("--mmproj"), "{body}");
+        let url = json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]});
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            json!({"messages": [url]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("data:"), "{body}");
+    });
+}
+
+/// A template that opens the thinking block when the generation prompt starts (like Qwen's).
+fn think_template() -> rustico_tokenizer::ChatTemplate {
+    rustico_tokenizer::ChatTemplate::new(
+        "{% for m in messages %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}\
+         {% if enable_thinking is defined and enable_thinking == false %}<think></think>\
+         {% else %}<think>{% endif %}{% endif %}",
+        "",
+        "",
+    )
+    .unwrap()
+}
+
+fn chat_body(extra: Value) -> Value {
+    let mut b = json!({"messages": [{"role": "user", "content": "q"}], "max_tokens": 24,
+                       "temperature": 0});
+    for (k, v) in extra.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    b
+}
+
+#[test]
+fn the_thinking_budget_closes_the_block_and_the_answer_goes_on() {
+    let defaults = crate::reasoning::ChatDefaults {
+        budget_message: "ENOUGH".into(),
+        ..Default::default()
+    };
+    with_server_chat(None, None, Some(think_template()), defaults, async |app| {
+        // The toy model never closes the block itself: 5 thinking tokens, then the server does.
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            chat_body(json!({"reasoning_budget": 5})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let m = &v["choices"][0]["message"];
+        let r = m["reasoning_content"].as_str().unwrap();
+        assert!(r.ends_with("ENOUGH"), "{r:?}");
+        assert!(r.len() > "ENOUGH".len() + 4, "{r:?}");
+        assert!(!m["content"].as_str().unwrap().is_empty(), "{m}");
+        assert!(!m["content"].as_str().unwrap().contains("think"), "{m}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        // The same with the thinking left in the content.
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/chat/completions",
+            chat_body(json!({"reasoning_budget": 5, "reasoning_format": "none"})),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let m = &v["choices"][0]["message"];
+        assert!(m.get("reasoning_content").is_none(), "{m}");
+        assert!(m["content"].as_str().unwrap().contains("</think>"), "{m}");
+    });
+}
+
+#[test]
+fn budget_zero_and_enable_thinking_close_the_block_in_the_prompt() {
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        Default::default(),
+        async |app| {
+            for extra in [
+                json!({"reasoning_budget": 0}),
+                json!({"enable_thinking": false}),
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            ] {
+                let (_, body) = call(
+                    &app,
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(extra.clone()),
+                )
+                .await;
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let m = &v["choices"][0]["message"];
+                // Prompt "q<think></think>" (16 bytes): the toy model answers from there, as plain
+                // content.
+                assert!(m.get("reasoning_content").is_none(), "{extra}: {m}");
+                assert_eq!(
+                    v["usage"]["prompt_tokens"],
+                    1 + "<think></think>".len(),
+                    "{extra}"
+                );
+            }
+            // Thinking on: the prompt ends with the open tag, the answer is all thinking.
+            let (_, body) = call(&app, "POST", "/v1/chat/completions", chat_body(json!({}))).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let m = &v["choices"][0]["message"];
+            assert_eq!(m["content"], "", "{m}");
+            assert!(!m["reasoning_content"].as_str().unwrap().is_empty(), "{m}");
+        },
+    );
+}
+
+#[test]
+fn streaming_sends_reasoning_deltas() {
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        crate::reasoning::ChatDefaults {
+            budget_message: "Considering".into(),
+            ..Default::default()
+        },
+        async |app| {
+            let (_, body) = call(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                chat_body(json!({"stream": true, "reasoning_budget": 4, "max_tokens": 30})),
+            )
+            .await;
+            let deltas: Vec<Value> = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                .map(|c| c["choices"][0]["delta"].clone())
+                .collect();
+            let reasoning: String = deltas
+                .iter()
+                .filter_map(|d| d["reasoning_content"].as_str())
+                .collect();
+            let content: String = deltas
+                .iter()
+                .filter_map(|d| d["content"].as_str())
+                .collect();
+            assert!(reasoning.contains("Considering"), "{reasoning:?}");
+            assert!(
+                !content.is_empty() && !content.contains("think>"),
+                "{content:?}"
+            );
+        },
+    );
 }

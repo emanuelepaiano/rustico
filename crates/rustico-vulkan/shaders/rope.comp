@@ -1,0 +1,42 @@
+#version 450
+// NeoX / multimodal RoPE in place on x (n_tokens x n_heads x head_dim), as rope_f32 of the CUDA
+// backend: pos holds 4 positions (t, h, w, e) per token; sections all zero = plain NeoX, else
+// M-RoPE (interleaved Qwen3-VL, or contiguous). One thread per (token, head, rotation pair).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Pos { int pos[]; };
+layout(push_constant) uniform P {
+    uint n_tokens, n_heads, head_dim, n_dims;
+    float theta_scale;
+    uint s0, s1, s2, s3, interleaved;
+} p;
+void main() {
+    const uint half_ = p.n_dims / 2u;
+    const uint total = p.n_tokens * p.n_heads * half_;
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    const uint i = idx % half_;
+    const uint th = idx / half_;
+    const uint t = th / p.n_heads;
+    const uint sect = p.s0 + p.s1 + p.s2 + p.s3;
+    uint k = 0u;
+    if (sect > 0u) {
+        const uint sector = i % sect;
+        if (p.interleaved != 0u) {
+            if (sector % 3u == 1u && sector < 3u * p.s1) k = 1u;
+            else if (sector % 3u == 2u && sector < 3u * p.s2) k = 2u;
+            else if (sector % 3u == 0u && sector < 3u * p.s0) k = 0u;
+            else k = 3u;
+        } else if (sector < p.s0) k = 0u;
+        else if (sector < p.s0 + p.s1) k = 1u;
+        else if (sector < p.s0 + p.s1 + p.s2) k = 2u;
+        else k = 3u;
+    }
+    float theta = float(pos[4u * t + k]);
+    for (uint j = 0u; j < i; ++j) theta *= p.theta_scale;
+    const float c = cos(theta), s = sin(theta);
+    const uint o = th * p.head_dim;
+    const float x0 = x[o + i], x1 = x[o + i + half_];
+    x[o + i] = x0 * c - x1 * s;
+    x[o + i + half_] = x0 * s + x1 * c;
+}

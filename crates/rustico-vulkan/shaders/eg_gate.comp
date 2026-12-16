@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// Engram gate per (stream, token): sigmoid(sgn(x) sqrt(max(|x|, 1e-6))), x = <norm(key), norm(res)> / sqrt(ne).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer K { float key[]; };
+layout(std430, binding = 1) readonly buffer R { float res[]; };
+layout(std430, binding = 2) readonly buffer WK { float wk[]; };
+layout(std430, binding = 3) readonly buffer WQ { float wq[]; };
+layout(std430, binding = 4) writeonly buffer G { float gate[]; };
+layout(push_constant) uniform P { uint ne; uint count; float eps; } p;
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x;
+    const uint base = (t * p.count + s) * p.ne, wb = s * p.ne;
+    float s1 = 0.0, s2 = 0.0;
+    for (uint c = lane; c < p.ne; c += 256u) {
+        s1 += key[base + c] * key[base + c];
+        s2 += res[base + c] * res[base + c];
+    }
+    s1 = block_sum(s1);
+    s2 = block_sum(s2);
+    const float sc1 = 1.0 / sqrt(s1 / float(p.ne) + p.eps), sc2 = 1.0 / sqrt(s2 / float(p.ne) + p.eps);
+    float d = 0.0;
+    for (uint c = lane; c < p.ne; c += 256u)
+        d += (key[base + c] * sc1 * wk[wb + c]) * (res[base + c] * sc2 * wq[wb + c]);
+    d = block_sum(d);
+    if (lane == 0u) {
+        const float x = d * (1.0 / sqrt(float(p.ne)));
+        const float mag = sqrt(max(abs(x), 1e-6));
+        const float sgn = x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0);
+        gate[t * p.count + s] = 1.0 / (1.0 + exp(-sgn * mag));
+    }
+}

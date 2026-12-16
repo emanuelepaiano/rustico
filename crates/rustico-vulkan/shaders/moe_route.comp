@@ -1,0 +1,71 @@
+#version 450
+// Router of the MoE: per token softmax over n_expert logits, the n_used most probable experts
+// (decreasing; ties: lower index first) and their probabilities divided by their sum (floored at
+// 2^-14), as rustico_backend::host::route. n_expert <= 1024.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer L { float logits[]; };
+layout(std430, binding = 1) writeonly buffer I { uint ids[]; };
+layout(std430, binding = 2) writeonly buffer W { float wts[]; };
+layout(push_constant) uniform P { uint n_expert; uint n_used; } p;
+shared float prob[1024];
+shared float sv[256];
+shared uint si[256];
+void main() {
+    const uint t = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    const uint base = t * p.n_expert;
+    float m = -1.0 / 0.0;
+    for (uint i = lane; i < p.n_expert; i += 256u) m = max(m, logits[base + i]);
+    sv[lane] = m;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (lane < s) sv[lane] = max(sv[lane], sv[lane + s]);
+        barrier();
+    }
+    m = sv[0];
+    barrier();
+    float sum = 0.0;
+    for (uint i = lane; i < p.n_expert; i += 256u) {
+        const float e = exp(logits[base + i] - m);
+        prob[i] = e;
+        sum += e;
+    }
+    sv[lane] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (lane < s) sv[lane] += sv[lane + s];
+        barrier();
+    }
+    const float inv = 1.0 / sv[0];
+    barrier();
+    for (uint i = lane; i < p.n_expert; i += 256u) prob[i] *= inv;
+    barrier();
+    float total = 0.0;
+    for (uint k = 0u; k < p.n_used; k++) {
+        float bv = -2.0;
+        uint bi = 0xFFFFFFFFu;
+        for (uint i = lane; i < p.n_expert; i += 256u) {
+            if (prob[i] > bv) { bv = prob[i]; bi = i; }
+        }
+        sv[lane] = bv;
+        si[lane] = bi;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (lane < s) {
+                const float ov = sv[lane + s];
+                const uint oi = si[lane + s];
+                if (ov > sv[lane] || (ov == sv[lane] && oi < si[lane])) { sv[lane] = ov; si[lane] = oi; }
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            ids[t * p.n_used + k] = si[0];
+            wts[t * p.n_used + k] = sv[0];
+            prob[si[0]] = -1.0;
+        }
+        total += sv[0];
+        barrier();
+    }
+    if (lane < p.n_used) {
+        wts[t * p.n_used + lane] /= max(total, 1.0 / 16384.0);
+    }
+}

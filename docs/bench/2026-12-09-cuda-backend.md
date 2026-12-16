@@ -1,30 +1,32 @@
-# 2026-12-09 — `CudaBackend`: blocchi su GPU e modello troncato full-GPU
+# 2026-12-09 — `CudaBackend`: blocks on the GPU and a truncated full-GPU model
 
-- Hardware: RTX 3060 Laptop 6 GB (sm_86), driver 595.104.02, CUDA 13.2; CPU 16 thread.
-- Modello: Qwen4-35B-A3B GSQ-RCO-IQ3_XXS troncato ai primi 4 layer (DeltaNet 0–2, Engram sul
-  layer 1, sparse attention sul layer 3) + mixer finale e testa di output (Q6_K, 248320 righe).
-  2.66 GB nel pool VRAM, caricamento 2.7 s.
-- Comando: `RUSTICO_MODELS=~/Modelli cargo test --release -p rustico-cuda --features golden --test golden_gpu -- --ignored --nocapture`
+*[Italiano](2026-12-09-cuda-backend.it.md) · English*
 
-## Correttezza (stesso comando)
+- Hardware: RTX 3060 Laptop 6 GB (sm_86), driver 595.104.02, CUDA 13.2; CPU 16 threads.
+- Model: Qwen4-35B-A3B GSQ-RCO-IQ3_XXS truncated to the first 4 layers (DeltaNet 0–2, Engram on
+  layer 1, sparse attention on layer 3) + final mixer and output head (Q6_K, 248320 rows).
+  2.66 GB in the VRAM pool, load time 2.7 s.
+- Command: `RUSTICO_MODELS=~/Models cargo test --release -p rustico-cuda --features golden --test golden_gpu -- --ignored --nocapture`
 
-Grafo di produzione su `CudaBackend` contro lo stesso grafo su `CpuBackend` (bit-identico al
-riferimento M2): prompt di 48 token in batch 3+3+2+40 (l'ultimo passa da dequant + SGEMM), poi 4
-passi greedy. 52 righe di logit: **top-1 identico su tutte**, errore massimo |Δ| / max|logit| =
+## Correctness (same command)
+
+Production graph on `CudaBackend` against the same graph on `CpuBackend` (bit-identical to the
+M2 reference): a 48-token prompt in batches 3+3+2+40 (the last goes through dequant + SGEMM), then 4
+greedy steps. 52 rows of logits: **top-1 identical on all of them**, maximum error |Δ| / max|logit| =
 **1.5e-6**.
 
-## Velocità del modello troncato (4 layer + testa)
+## Speed of the truncated model (4 layers + head)
 
-| fase | tempo | throughput |
+| phase | time | throughput |
 |---|---:|---:|
 | prefill 64 | 67.1 ms | 954 tok/s |
-| decode dopo 64 | 11.75 ms/token | 85 tok/s |
+| decode after 64 | 11.75 ms/token | 85 tok/s |
 | prefill 512 | 244.1 ms | 2098 tok/s |
-| decode dopo 512 | 11.95 ms/token | 84 tok/s |
+| decode after 512 | 11.95 ms/token | 84 tok/s |
 
-## Tempo per op sui pesi reali
+## Time per op on the real weights
 
-| op | token | µs | µs/token |
+| op | tokens | µs | µs/token |
 |---|---:|---:|---:|
 | hc_mix | 1 | 95 | 94.9 |
 | delta_net | 1 | 340 | 339.7 |
@@ -37,16 +39,16 @@ passi greedy. 52 righe di logit: **top-1 identico su tutte**, errore massimo |Δ
 | moe_ffn | 64 | 9240 | 144.4 |
 | engram | 64 | 2755 | 43.0 |
 
-## Osservazioni
+## Observations
 
-- È una prima versione corretta, non ottimizzata (vedi PROGRESS D-020…D-023). In decode pesano:
-  - il matvec a ~1/3 della banda (`2026-12-09-cuda-quant-matvec.md`);
-  - le sincronizzazioni host per layer (logit del router, score dei blocchi oltre top_k);
-  - la raccolta della tabella Engram sull'host (~0.4 ms);
-  - molti lanci piccoli (~10 µs ciascuno con pool e upload).
-- In prefill a 64 token il percorso SGEMM dequantizza a f32 i pesi a ogni chiamata, che domina
-  `delta_net`, `sparse_attention` e il MoE (gli esperti, raggruppati per esperto, finiscono quasi
-  tutti nel percorso matvec, e ognuno ha pochi token).
-- Per confronto: llama.cpp sul modello intero fa 37.4 tok/s in decode (baseline M0). I 4 layer
-  qui costano ~12 ms, di cui la testa di output (417 MB Q6_K) ~4 ms. Il target M4 richiede il port
-  di mmvq, i workspace pre-allocati e i CUDA graphs.
+- This is a first correct version, not an optimized one (see PROGRESS D-020…D-023). In decode the weight comes from:
+  - the matvec at ~1/3 of bandwidth (`2026-12-09-cuda-quant-matvec.md`);
+  - per-layer host synchronizations (router logits, block scores beyond top_k);
+  - gathering the Engram table on the host (~0.4 ms);
+  - many small launches (~10 µs each with pool and upload).
+- In prefill at 64 tokens the SGEMM path dequantizes the weights to f32 on every call, which dominates
+  `delta_net`, `sparse_attention` and the MoE (the experts, grouped by expert, almost all end up
+  in the matvec path, and each has few tokens).
+- For comparison: llama.cpp on the whole model does 37.4 tok/s in decode (M0 baseline). The 4 layers
+  here cost ~12 ms, of which the output head (417 MB Q6_K) is ~4 ms. The M4 target requires porting
+  mmvq, pre-allocated workspaces and CUDA graphs.

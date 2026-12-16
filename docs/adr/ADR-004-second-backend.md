@@ -1,58 +1,60 @@
-# ADR-004 — Secondo backend: Vulkan prima, ROCm dopo
+# ADR-004 — Second backend: Vulkan first, ROCm later
 
-- Stato: **accettata** (2026-12-11, confermata dall'utente)
-- Riferimenti: APP.md O3 e §4.2, MILESTONES M11, ADR-002
+*[Italiano](ADR-004-second-backend.it.md) · English*
 
-## Contesto
+- Status: **accepted** (2026-12-11, confirmed by the user)
+- References: APP.md O3 and §4.2, MILESTONES M11, ADR-002
 
-M11 chiede un audit del trait `Backend`, due spike (ROCm/HIP e Vulkan) e una decisione sul secondo
-backend. Strumenti disponibili in questa macchina: nvcc 13.2 e una GPU NVIDIA; **nessun** `hipcc`,
-`hipify`, ROCm né GPU AMD; Vulkan sì (loader + driver Mesa) ma `glslc` no. Quindi: il Vulkan è stato
-eseguito, il ROCm è solo analisi del codice.
+## Context
 
-## Audit del trait `Backend`
+M11 asks for an audit of the `Backend` trait, two spikes (ROCm/HIP and Vulkan) and a decision on the second
+backend. Tools available on this machine: nvcc 13.2 and an NVIDIA GPU; **no** `hipcc`,
+`hipify`, ROCm or AMD GPU; Vulkan yes (loader + Mesa driver) but no `glslc`. So: Vulkan was
+run, ROCm is only code analysis.
 
-- Le firme pubbliche **non contengono tipi CUDA**: buffer, pesi preparati e stati sono tipi
-  associati. `rustico-backend` e `rustico-model` non dipendono da `rustico-cuda`; solo
-  `rustico-cli` (dietro la feature `cuda`) e `rustico-moe/plan.rs` (nei commenti e nelle formule di
-  stima della memoria) nominano il backend CUDA.
-- Il trait è **a grana grossa** (op per blocco: `delta_net`, `sparse_attention`, `moe_ffn`, `engram`,
-  …, ≈ 40 metodi): un nuovo backend deve implementarle tutte, non solo matvec. Il lavoro vero è lì,
-  non nella traduzione dei kernel base.
-- Assunzioni nascoste nei kernel `.cu`, non nel trait: `RUSTICO_WARP = 32` e `__shfl_*_sync(0xffffffff…)`
-  (24 punti: su AMD CDNA la wave è 64); `mma.sync.m16n8k16` in PTX inline in `mmq.cu` (s8) e
-  `blocks.cu` (f16) — da riscrivere con MFMA/rocWMMA, o con `VK_KHR_cooperative_matrix`/dot-product;
-  `cvt.f32.f16` in asm (in HIP basta `__half`); cuBLAS per le matmul dense.
-- Il **planner di memoria** (`rustico-moe/plan.rs`) modella l'allocatore CUDA (pool, arena, riserva di
-  contesto): per un altro backend va parametrizzato, non riscritto.
-- Stream, eventi e memoria pinned non sono nel trait (ADR-002): il backend CUDA li gestisce da sé. Va
-  bene finché il secondo backend può fare lo stesso; l'overlap copia/calcolo degli esperti resta
-  specifico del backend.
+## Audit of the `Backend` trait
 
-## Spike
+- The public signatures **contain no CUDA types**: buffers, prepared weights and states are associated
+  types. `rustico-backend` and `rustico-model` do not depend on `rustico-cuda`; only
+  `rustico-cli` (behind the `cuda` feature) and `rustico-moe/plan.rs` (in comments and in the memory
+  estimation formulas) mention the CUDA backend.
+- The trait is **coarse-grained** (per-block ops: `delta_net`, `sparse_attention`, `moe_ffn`, `engram`,
+  …, ≈ 40 methods): a new backend must implement all of them, not just matvec. The real work is there,
+  not in translating the base kernels.
+- Hidden assumptions in the `.cu` kernels, not in the trait: `RUSTICO_WARP = 32` and `__shfl_*_sync(0xffffffff…)`
+  (24 places: on AMD CDNA the wave is 64); `mma.sync.m16n8k16` in inline PTX in `mmq.cu` (s8) and
+  `blocks.cu` (f16) — to be rewritten with MFMA/rocWMMA, or with `VK_KHR_cooperative_matrix`/dot-product;
+  `cvt.f32.f16` in asm (in HIP `__half` is enough); cuBLAS for the dense matmuls.
+- The **memory planner** (`rustico-moe/plan.rs`) models the CUDA allocator (pool, arena, context
+  reserve): for another backend it must be parametrized, not rewritten.
+- Streams, events and pinned memory are not in the trait (ADR-002): the CUDA backend manages them itself. That is
+  fine as long as the second backend can do the same; the expert copy/compute overlap remains
+  backend-specific.
 
-- **CPU-only**: `cargo build/test --workspace --no-default-features` verdi (nessun nvcc); aggiunto
-  `.github/workflows/ci.yml` che lo esegue (non ancora provato su GitHub).
-- **Vulkan** (`tools/vulkan-spike`, wgpu + shader WGSL): matvec `y = W x` con W nel layout GGUF Q8_0
-  (blocchi da 34 byte, senza repacking), 4096×2048, riduzione in memoria condivisa (niente subgroup).
-  Eseguito su Intel UHD (Vulkan): errore relativo max 1.7e-5 contro il riferimento f32. Prestazioni:
-  1.7 GB/s di pesi — **non rappresentative** (letture a byte, 32 thread per riga, iGPU): il kernel
-  dimostra la correttezza e la fattibilità, non la velocità.
-- **ROCm/HIP**: non eseguito (niente toolchain né GPU AMD). Dall'audit: la traduzione meccanica
-  (hipify) copre quasi tutto tranne i due punti `mma.sync` e l'assunzione warp = 32.
+## Spikes
 
-## Decisione
+- **CPU-only**: `cargo build/test --workspace --no-default-features` green (no nvcc); added
+  `.github/workflows/ci.yml` which runs it (not yet tried on GitHub).
+- **Vulkan** (`tools/vulkan-spike`, wgpu + WGSL shader): matvec `y = W x` with W in the GGUF Q8_0 layout
+  (34-byte blocks, no repacking), 4096×2048, reduction in shared memory (no subgroups).
+  Run on Intel UHD (Vulkan): max relative error 1.7e-5 against the f32 reference. Performance:
+  1.7 GB/s of weights — **not representative** (byte reads, 32 threads per row, iGPU): the kernel
+  demonstrates correctness and feasibility, not speed.
+- **ROCm/HIP**: not run (no toolchain or AMD GPU). From the audit: mechanical translation
+  (hipify) covers almost everything except the two `mma.sync` points and the warp = 32 assumption.
 
-1. **Secondo backend: Vulkan**, perché gira su AMD, Intel e NVIDIA con un solo codice, ed è
-   l'unico che ho potuto provare qui. Implementazione: shader scritti a mano (WGSL/GLSL→SPIR-V); `wgpu`
-   va bene per prototipare, `ash` se servono controllo di memoria, code asincrone e pinned come in CUDA.
-2. **ROCm/HIP** resta un'opzione per GPU AMD di fascia datacenter, quando ci sarà hardware su cui
-   misurarlo; richiede di parametrizzare la dimensione della warp e riscrivere i due kernel `mma`.
-3. Prima del secondo backend: parametrizzare `plan.rs` per backend e portare `RUSTICO_WARP` a
-   costante di compilazione per backend.
+## Decision
 
-## Conseguenze
+1. **Second backend: Vulkan**, because it runs on AMD, Intel and NVIDIA with a single codebase, and it is the
+   only one I could try here. Implementation: hand-written shaders (WGSL/GLSL→SPIR-V); `wgpu`
+   is fine for prototyping, `ash` if we need memory control, async queues and pinned memory as in CUDA.
+2. **ROCm/HIP** remains an option for datacenter-class AMD GPUs, when there is hardware to measure it on;
+   it requires parametrizing the warp size and rewriting the two `mma` kernels.
+3. Before the second backend: parametrize `plan.rs` per backend and turn `RUSTICO_WARP` into a
+   per-backend compile-time constant.
 
-- Un backend Vulkan completo è un progetto grande (≈ 40 op per blocco, kernel quantizzati per ~15
-  tipi GGUF, cache esperti, KV paginata); la stima onesta è di una milestone intera, non di una voce.
-- Il CPU-only in CI protegge il trait dalle derive CUDA-only nel resto del codice.
+## Consequences
+
+- A complete Vulkan backend is a big project (≈ 40 per-block ops, quantized kernels for ~15
+  GGUF types, expert cache, paged KV); the honest estimate is a whole milestone, not a single item.
+- CPU-only in CI protects the trait from CUDA-only drift in the rest of the code.

@@ -466,6 +466,20 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn set_rope_positions(
+        &self,
+        _st: &mut QsaCache,
+        pos: Option<Vec<i32>>,
+    ) -> Result<(), WeightError> {
+        match pos {
+            None => Ok(()),
+            Some(_) => Err(WeightError::Shape {
+                name: "rope positions".into(),
+                msg: "the CPU reference backend does not support image positions".into(),
+            }),
+        }
+    }
+
     fn sparse_attention(
         &self,
         d: &QsaDims,

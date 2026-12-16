@@ -14,6 +14,7 @@ pub mod ops;
 mod paged;
 mod pool;
 pub mod quant;
+mod vision;
 
 pub use backend::{
     AttentionState, AttentionWeights, CudaBackend, DeltaNetState, DeltaNetWeights, EngramState,
@@ -27,6 +28,7 @@ pub use pool::{DeviceBuf, MemPool, PoolStats, size_class};
 pub use quant::{ARENA_ALIGN, ARENA_CHUNK, ARENA_OWN_MIN, Blas, QMatrix, WeightArena};
 pub use rustico_cpu::kernels::experts::HostOptions;
 pub use rustico_moe::CacheStats;
+pub use vision::{VIT_MAX_TOKENS, VitDType, VitGpu, VitInput, VitSpec, VitWeights};
 
 /// Errors returned by the CUDA backend.
 #[derive(Debug, thiserror::Error)]

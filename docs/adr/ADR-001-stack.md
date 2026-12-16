@@ -1,37 +1,39 @@
-# ADR-001 — Stack: Rust + cudarc + kernel `.cu` propri, nessun framework ML nel percorso core
+# ADR-001 — Stack: Rust + cudarc + our own `.cu` kernels, no ML framework in the core path
 
-- Stato: accettata (2026-12-09)
-- Riferimenti: PROGRESS.md D-001, APP.md §4, §11
+*[Italiano](ADR-001-stack.it.md) · English*
 
-## Contesto
+- Status: accepted (2026-12-09)
+- References: PROGRESS.md D-001, APP.md §4, §11
 
-`rustico` deve eseguire un MoE da 35B parametri (+20B Engram) su 6 GB di VRAM, con esperti in RAM
-calcolati dalla CPU e una cache di esperti caldi in VRAM. Il guadagno rispetto a llama.cpp viene da
-un controllo fine di: layout dei blocchi quantizzati GGUF (letti via mmap senza conversioni), stream
-e eventi CUDA (sovrapposizione CPU/GPU per layer), allocazione VRAM pianificata, CUDA graphs.
+## Context
 
-## Decisione
+`rustico` must run a 35B-parameter MoE (+20B Engram) on 6 GB of VRAM, with experts in RAM
+computed by the CPU and a cache of hot experts in VRAM. The gain over llama.cpp comes from
+fine control of: the layout of GGUF quantized blocks (read via mmap with no conversions), CUDA
+streams and events (per-layer CPU/GPU overlap), planned VRAM allocation, CUDA graphs.
 
-1. **Rust stable**, workspace a crate separati (APP.md §4.1).
-2. **`cudarc`** (caricamento dinamico del driver) per contesto, memoria, stream, eventi e cuBLAS.
-   Tutti i tipi `cudarc` restano in `rustico-cuda`; il resto usa il trait `Backend`.
-3. **Kernel CUDA propri** in `kernels/*.cu`, compilati da `build.rs` con `nvcc` per `CUDA_ARCHS`
-   (fallback NVRTC opzionale). Porting da ggml consentito con attribuzione (MIT).
-4. **Kernel CPU propri** con dispatch runtime (AVX-512/AVX2/scalare) sui blocchi GGUF originali.
-5. **Parser GGUF proprio** (`rustico-gguf`) su `memmap2`: zero-copy, validazione completa dei
-   bound, nessuna dipendenza da ggml.
+## Decision
 
-## Alternative scartate
+1. **Stable Rust**, a workspace of separate crates (APP.md §4.1).
+2. **`cudarc`** (dynamic driver loading) for context, memory, streams, events and cuBLAS.
+   All `cudarc` types stay in `rustico-cuda`; the rest uses the `Backend` trait.
+3. **Our own CUDA kernels** in `kernels/*.cu`, compiled by `build.rs` with `nvcc` for `CUDA_ARCHS`
+   (optional NVRTC fallback). Porting from ggml is allowed with attribution (MIT).
+4. **Our own CPU kernels** with runtime dispatch (AVX-512/AVX2/scalar) on the original GGUF blocks.
+5. **Our own GGUF parser** (`rustico-gguf`) on `memmap2`: zero-copy, full bounds
+   validation, no dependency on ggml.
 
-- **candle / burn / tch** come dipendenza core: formati quantizzati e layout non allineati a GGUF
-  (richiederebbero repacking), controllo limitato su stream/memoria, dipendenze pesanti. Restano
-  ammessi come riferimento nei test, previa nota in PROGRESS.md.
-- **Binding a ggml/llama.cpp**: vanificherebbe lo scopo (scheduler MoE e placement propri) e
-  legherebbe il progetto all'API C di ggml che cambia spesso.
-- **`cust` / `rustacuda`**: meno mantenuti di `cudarc`.
+## Rejected alternatives
 
-## Conseguenze
+- **candle / burn / tch** as a core dependency: quantized formats and layouts not aligned with GGUF
+  (they would require repacking), limited control over streams/memory, heavy dependencies. They remain
+  allowed as a reference in tests, with a note in PROGRESS.md.
+- **Bindings to ggml/llama.cpp**: would defeat the purpose (our own MoE scheduler and placement) and
+  tie the project to ggml's C API, which changes often.
+- **`cust` / `rustacuda`**: less maintained than `cudarc`.
 
-- Più codice da scrivere e testare (ogni kernel con riferimento CPU e tolleranza documentata).
-- Serve `nvcc` per la build completa; la build `--no-default-features` resta CPU-only.
-- `THIRD_PARTY.md` deve tracciare ogni porting da ggml/llama.cpp.
+## Consequences
+
+- More code to write and test (every kernel with a CPU reference and a documented tolerance).
+- `nvcc` is needed for the full build; the `--no-default-features` build stays CPU-only.
+- `THIRD_PARTY.md` must track every port from ggml/llama.cpp.

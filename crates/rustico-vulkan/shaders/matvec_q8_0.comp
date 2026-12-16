@@ -1,0 +1,17 @@
+#version 450
+#include "mv32_head.glsl"
+#define BLOCK_BYTES 34u
+#define BLOCK_VALS 32u
+// f16 scale + 32 int8 per 34 bytes. Lane = 4j + part: block j of 8 per step, 8 int8 (two words) each.
+float partial(uint base, uint lane, uint nb) {
+    const uint part = lane & 3u;
+    float acc = 0.0;
+    for (uint b = lane >> 2; b < nb; b += 8u) {
+        const uint o = base + b * BLOCK_BYTES;
+        const float s = f16at(o);
+        const uint xi = (b * 32u + 8u * part) >> 2;
+        acc += s * (dot(sbytes4(ldw(o + 2u + 8u * part)), x4[XB4 + xi]) + dot(sbytes4(ldw(o + 6u + 8u * part)), x4[XB4 + xi + 1u]));
+    }
+    return acc;
+}
+#include "mv_main.glsl"

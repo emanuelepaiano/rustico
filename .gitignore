@@ -30,3 +30,5 @@ tools/logit-dump/logit_dump
 /graphify-out/.graphify_partition_cache.json
 /graphify-out/.graphify_labels.pending.json
 /tools/vulkan-spike/target
+
+.DS_Store

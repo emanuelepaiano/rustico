@@ -146,6 +146,13 @@ mod imp {
 
     /// Cache statistics and their persistence.
     pub fn finish(a: &GpuArgs, model: &Model<'_, CudaBackend>, _m: &GgufModel) -> Result<()> {
+        let ps = model.backend().pool_stats();
+        eprintln!(
+            "pool: {} hits, {} misses (driver allocations), peak {:.2} GB",
+            ps.hits,
+            ps.misses,
+            ps.peak_in_use as f64 / 1e9
+        );
         if let Some(st) = model.backend().expert_stats() {
             eprintln!(
                 "expert cache: byte hit rate {:.1}% ({} hits, {} misses), {} uploads ({:.0} MiB)",
@@ -212,11 +219,16 @@ mod imp {
                     data: m.tensor_data(&name).context("tensor data")?,
                 })
             };
-            layers.push(ExpertLayer {
+            let layer = ExpertLayer {
                 gate: t("gate")?,
                 up: t("up")?,
                 down: t("down")?,
-            });
+            };
+            // Without this the first run of the kernels panics on a type they lack.
+            layer
+                .check()
+                .with_context(|| format!("expert tensors of layer {l}"))?;
+            layers.push(layer);
         }
         // Fault the pages in first: decode reads experts from RAM, the timings must too.
         let mut sum = 0u8;

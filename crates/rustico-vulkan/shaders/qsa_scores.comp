@@ -1,0 +1,24 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Block scores of the indexer: sum_h relu(q_h . pooled_b) / sqrt(ihd), for the blocks visible to
+// each token (b < (p+1)/kpool). Workgroup = one subgroup per (block, token).
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float pooled[]; };
+layout(std430, binding = 2) writeonly buffer S { float scores[]; };
+layout(push_constant) uniform P { uint pos0; uint idx_heads; uint ihd; uint kpool; uint nbmax; } p;
+void main() {
+    const uint b = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint pos = p.pos0 + t;
+    if (b >= (pos + 1u) / p.kpool) return;
+    const float w = 1.0 / sqrt(float(p.ihd));
+    float score = 0.0;
+    for (uint h = 0u; h < p.idx_heads; h++) {
+        float d = 0.0;
+        for (uint i = gl_SubgroupInvocationID; i < p.ihd; i += 32u)
+            d += q[(t * p.idx_heads + h) * p.ihd + i] * pooled[b * p.ihd + i];
+        d = subgroupAdd(d);
+        score += max(d, 0.0) * w;
+    }
+    if (gl_SubgroupInvocationID == 0u) scores[t * p.nbmax + b] = score;
+}

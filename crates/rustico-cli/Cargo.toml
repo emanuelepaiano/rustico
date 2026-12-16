@@ -12,6 +12,9 @@ path = "src/main.rs"
 [features]
 default = ["cuda", "zstd"]
 cuda = ["dep:rustico-cuda"]
+# Vulkan backend (M12, in development): builds the shaders with shaderc (needs cmake).
+vulkan = ["dep:rustico-vulkan"]
+sycl = ["dep:rustico-sycl"]
 # zstd compression of the disk KV cache (`--kv-disk-zstd`).
 zstd = ["rustico-kv/zstd"]
 
@@ -28,5 +31,8 @@ rustico-moe = { path = "../rustico-moe" }
 rustico-server = { path = "../rustico-server" }
 rustico-spec = { path = "../rustico-spec" }
 rustico-tokenizer = { path = "../rustico-tokenizer" }
+rustico-vision = { path = "../rustico-vision" }
 rustico-cuda = { path = "../rustico-cuda", optional = true }
+rustico-vulkan = { path = "../rustico-vulkan", optional = true }
+rustico-sycl = { path = "../rustico-sycl", optional = true }
 serde_json = "1.0.157"

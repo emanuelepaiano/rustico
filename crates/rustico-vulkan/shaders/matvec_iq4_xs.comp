@@ -1,0 +1,33 @@
+#version 450
+#include "mv32_head.glsl"
+#define BLOCK_BYTES 136u
+#define BLOCK_VALS 256u
+// kvalues_iq4nl packed four int8 per word
+const uint KP[4] = uint[4](0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
+float kv(uint n) { return float(bitfieldExtract(int(KP[n >> 2]), int((n & 3u) * 8u), 8)); }
+vec4 kv4(vec4 n) { return vec4(kv(uint(n.x)), kv(uint(n.y)), kv(uint(n.z)), kv(uint(n.w))); }
+// d, scales_h (u16), scales_l[4], qs[128] (byte 8). Lane l: word l of qs = bytes 4(l%4).. of
+// sub-block ib = l/4: low nibbles are values 32ib+4(l%4)+i, high nibbles 16 further.
+float blk(uint base, uint lane, uint b) {
+    const uint ib = lane >> 2, j0 = 4u * (lane & 3u);
+    {
+        const uint wo = (base + b * BLOCK_BYTES) >> 2;
+        const uint w0 = w[wo], w1 = w[wo + 1u];
+        const float d = unpackHalf2x16(w0 & 0xFFFFu).x;
+        const uint ls = (((w1 >> (8u * (ib >> 1))) >> (4u * (ib & 1u))) & 15u) | (((w0 >> (16u + 2u * ib)) & 3u) << 4);
+        const float dl = d * float(int(ls) - 32);
+        const uint q = w[wo + 2u + lane];
+        const uint xi = (b * 256u + 32u * ib + j0) >> 2;
+        return dl * (dot(kv4(lo4(q)), x4[XB4 + xi]) + dot(kv4(hi4(q)), x4[XB4 + xi + 4u]));
+    }
+}
+
+float partial(uint base, uint lane, uint nb) {
+    float acc = 0.0;
+    uint b = 0u;
+    for (; b + 4u <= nb; b += 4u)
+        acc += (blk(base, lane, b) + blk(base, lane, b + 1u)) + (blk(base, lane, b + 2u) + blk(base, lane, b + 3u));
+    for (; b < nb; b++) acc += blk(base, lane, b);
+    return acc;
+}
+#include "mv_main.glsl"

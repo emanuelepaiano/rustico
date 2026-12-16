@@ -1,0 +1,14 @@
+#version 450
+#include "mv_head.glsl"
+#define BLOCK_BYTES 128u
+#define BLOCK_VALS 32u
+float partial(uint base, uint lane, uint nb) {
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        const uint o = base + b * 128u + 4u * lane;
+        const float v = uintBitsToFloat(u16(o) | (u16(o + 2u) << 16));
+        acc += v * x[XB + b * 32u + lane];
+    }
+    return acc;
+}
+#include "mv_main.glsl"

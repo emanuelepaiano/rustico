@@ -45,6 +45,9 @@ pub fn dot_fn(ty: GgmlType) -> Option<DotFn> {
         GgmlType::IQ3_S => x86::iq3_s,
         GgmlType::IQ1_M => x86::iq1_m,
         GgmlType::Q4_K => x86::q4_k,
+        GgmlType::Q5_K => x86::q5_k,
+        GgmlType::Q6_K => x86::q6_k,
+        GgmlType::IQ4_XS => x86::iq4_xs,
         _ => return None,
     })
 }
@@ -72,6 +75,9 @@ mod x86 {
     entry!(iq3_s, iq3_s_avx2);
     entry!(iq1_m, iq1_m_avx2);
     entry!(q4_k, q4_k_avx2);
+    entry!(q5_k, q5_k_avx2);
+    entry!(q6_k, q6_k_avx2);
+    entry!(iq4_xs, iq4_xs_avx2);
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -360,6 +366,130 @@ mod x86 {
             let d = scalar::f16(x, 0) * y.d;
             let dmin = scalar::f16(x, 2) * y.d;
             sumf += d * sumi as f32 - dmin * mins as f32;
+        }
+        sumf
+    }
+
+    /// Q5_K: Q4_K plus the fifth bit, `qh` bit `2j` (low nibbles) and `2j + 1` (high) of group `j`.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn q5_k_avx2(row: &[u8], y: &[BlockQ8K]) -> f32 {
+        let (m4, m16) = (_mm256_set1_epi8(0xf), _mm256_set1_epi8(0x10));
+        let mut sumf = 0f32;
+        for (x, y) in row.chunks_exact(scalar::B_Q5_K).zip(y) {
+            let (sc, mn) = scalar::q4k_scales(&x[4..16]);
+            let (qh, ql) = (&x[16..48], &x[48..176]);
+            // SAFETY: qh has 32 bytes.
+            let h = unsafe { _mm256_loadu_si256(qh.as_ptr() as *const __m256i) };
+            let mut acc = _mm256_setzero_si256();
+            for j in 0..4 {
+                // SAFETY: ql has 128 bytes, j < 4: bytes 32·j .. 32·j + 32 are in bounds.
+                let bits = unsafe { _mm256_loadu_si256(ql.as_ptr().add(32 * j) as *const __m256i) };
+                let h0 = _mm256_srl_epi16(h, _mm_cvtsi32_si128(2 * j as i32));
+                let h1 = _mm256_srl_epi16(h, _mm_cvtsi32_si128(2 * j as i32 + 1));
+                let lo = _mm256_or_si256(
+                    _mm256_and_si256(bits, m4),
+                    _mm256_and_si256(_mm256_slli_epi16(h0, 4), m16),
+                );
+                let hi = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4),
+                    _mm256_and_si256(_mm256_slli_epi16(h1, 4), m16),
+                );
+                let pl = _mm256_maddubs_epi16(lo, q8_at(y, 2 * j));
+                let ph = _mm256_maddubs_epi16(hi, q8_at(y, 2 * j + 1));
+                let pl = _mm256_madd_epi16(pl, _mm256_set1_epi16(sc[2 * j] as i16));
+                let ph = _mm256_madd_epi16(ph, _mm256_set1_epi16(sc[2 * j + 1] as i16));
+                acc = _mm256_add_epi32(acc, _mm256_add_epi32(pl, ph));
+            }
+            let sumi = hsum(acc);
+            let mins: i32 = (0..16).map(|k| y.bsums[k] as i32 * mn[k / 2] as i32).sum();
+            let d = scalar::f16(x, 0) * y.d;
+            let dmin = scalar::f16(x, 2) * y.d;
+            sumf += d * sumi as f32 - dmin * mins as f32;
+        }
+        sumf
+    }
+
+    /// Q6_K: `Σ sc·(q − 32)·y = Σ sc·q·y − 32·Σ sc·bsums` with `q` unsigned 6-bit.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn q6_k_avx2(row: &[u8], y: &[BlockQ8K]) -> f32 {
+        let (m4, m30) = (_mm256_set1_epi8(0xf), _mm256_set1_epi8(0x30));
+        let mut sumf = 0f32;
+        for (x, y) in row.chunks_exact(scalar::B_Q6_K).zip(y) {
+            let (ql, qh, sc) = (&x[0..128], &x[128..192], &x[192..208]);
+            let mut acc = _mm256_setzero_si256();
+            for half in 0..2 {
+                // SAFETY: ql has 128 bytes and qh 64; half < 2: the 64 + 32 bytes read are in bounds.
+                let (a, b, h) = unsafe {
+                    (
+                        _mm256_loadu_si256(ql.as_ptr().add(64 * half) as *const __m256i),
+                        _mm256_loadu_si256(ql.as_ptr().add(64 * half + 32) as *const __m256i),
+                        _mm256_loadu_si256(qh.as_ptr().add(32 * half) as *const __m256i),
+                    )
+                };
+                let q = [
+                    _mm256_or_si256(
+                        _mm256_and_si256(a, m4),
+                        _mm256_and_si256(_mm256_slli_epi16(h, 4), m30),
+                    ),
+                    _mm256_or_si256(
+                        _mm256_and_si256(b, m4),
+                        _mm256_and_si256(_mm256_slli_epi16(h, 2), m30),
+                    ),
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16(a, 4), m4),
+                        _mm256_and_si256(h, m30),
+                    ),
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16(b, 4), m4),
+                        _mm256_and_si256(_mm256_srli_epi16(h, 2), m30),
+                    ),
+                ];
+                for (m, q) in q.into_iter().enumerate() {
+                    let k = 8 * half + 2 * m;
+                    let p = _mm256_maddubs_epi16(q, q8_at(y, 4 * half + m));
+                    let p =
+                        _mm256_madd_epi16(p, scales2(sc[k] as i8 as i32, sc[k + 1] as i8 as i32));
+                    acc = _mm256_add_epi32(acc, p);
+                }
+            }
+            let off: i32 = (0..16)
+                .map(|k| y.bsums[k] as i32 * sc[k] as i8 as i32)
+                .sum();
+            let sumi = hsum(acc) - 32 * off;
+            sumf += scalar::f16(x, 208) * y.d * sumi as f32;
+        }
+        sumf
+    }
+
+    /// IQ4_XS: the 16-entry value table by `pshufb`, products with `|w|` and `sign(y, w)`.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn iq4_xs_avx2(row: &[u8], y: &[BlockQ8K]) -> f32 {
+        let m4 = _mm_set1_epi8(0xf);
+        // SAFETY: the table has 16 bytes.
+        let tab = unsafe {
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                rustico_quant::tables::KVALUES_IQ4NL.as_ptr() as *const __m128i,
+            ))
+        };
+        let mut sumf = 0f32;
+        for (x, y) in row.chunks_exact(scalar::B_IQ4_XS).zip(y) {
+            let sh = scalar::u16_at(x, 2) as i32;
+            let (sl, qs) = (&x[4..8], &x[8..136]);
+            let mut acc = _mm256_setzero_si256();
+            for ib in 0..8 {
+                let ls = (((sl[ib / 2] >> (4 * (ib % 2))) & 0xf) as i32
+                    | (((sh >> (2 * ib)) & 3) << 4))
+                    - 32;
+                // SAFETY: qs has 128 bytes, ib < 8: 16 bytes at 16·ib are in bounds.
+                let bits = unsafe { _mm_loadu_si128(qs.as_ptr().add(16 * ib) as *const __m128i) };
+                let lo = _mm_and_si128(bits, m4);
+                let hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4);
+                let w = _mm256_shuffle_epi8(tab, _mm256_set_m128i(hi, lo));
+                let p =
+                    _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q8_at(y, ib), w));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, _mm256_set1_epi16(ls as i16)));
+            }
+            sumf += scalar::f16(x, 0) * y.d * hsum(acc) as f32;
         }
         sumf
     }

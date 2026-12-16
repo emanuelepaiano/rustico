@@ -1,0 +1,32 @@
+#version 450
+// Dilated causal depthwise conv + SiLU of the Engram and the residual update, tokens in order:
+// res[t][c] += gated[t][c] + silu(sum_j w[c][j] * x_{t - (k-1-j)*dil}[c]).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer G { float gated[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) buffer H { float hist[]; };
+layout(std430, binding = 4) buffer R { float res[]; };
+layout(push_constant) uniform P { uint n; uint width; uint k; uint h; uint dil; } p;
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.width) return;
+    float hc[32], wt[8];
+    for (uint i = 0u; i < p.h; i++) hc[i] = hist[c * p.h + i];
+    for (uint j = 0u; j < p.k; j++) wt[j] = w[c * p.k + j];
+    for (uint t = 0u; t < p.n; t++) {
+        const float xv = x[t * p.width + c];
+        float acc = 0.0;
+        for (uint j = 0u; j < p.k; j++) {
+            const uint back = (p.k - 1u - j) * p.dil;
+            acc += wt[j] * (back == 0u ? xv : hc[p.h - back]);
+        }
+        const float conv = acc / (1.0 + exp(-acc));
+        res[t * p.width + c] += gated[t * p.width + c] + conv;
+        if (p.h > 0u) {
+            for (uint i = 0u; i + 1u < p.h; i++) hc[i] = hc[i + 1u];
+            hc[p.h - 1u] = xv;
+        }
+    }
+    for (uint i = 0u; i < p.h; i++) hist[c * p.h + i] = hc[i];
+}

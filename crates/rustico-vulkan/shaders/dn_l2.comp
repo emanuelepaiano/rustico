@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// In place L2 norm of every q and k head of n tokens: x / sqrt(mean(x^2) + eps/hd) / sqrt(hd)
+// (llama.cpp's rms_norm(eps/n) / sqrt(n)). Workgroup = (head, token); heads are contiguous.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(push_constant) uniform P { uint heads; uint hd; uint ch; float eps; } p;
+void main() {
+    const uint head = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint base = t * p.ch + head * p.hd;
+    float s = 0.0;
+    for (uint c = gl_LocalInvocationID.x; c < p.hd; c += 256u) s += x[base + c] * x[base + c];
+    s = block_sum(s);
+    const float scale = 1.0 / sqrt(s / float(p.hd) + p.eps / float(p.hd)) / sqrt(float(p.hd));
+    for (uint c = gl_LocalInvocationID.x; c < p.hd; c += 256u) x[base + c] *= scale;
+}

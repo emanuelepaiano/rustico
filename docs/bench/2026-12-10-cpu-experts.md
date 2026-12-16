@@ -1,35 +1,37 @@
-# 2026-12-10 — Kernel CPU degli esperti (AVX2, Q8_K)
+# 2026-12-10 — Expert CPU kernels (AVX2, Q8_K)
 
-Macchina: i7-11800H, DDR4 a canale singolo (~19–20 GB/s, `hw.md`). Profilo energetico Balanced,
-governor `powersave`; CPU a **83–96 °C** durante le misure (throttling: i numeri assoluti variano
-del ±15% tra run consecutivi).
+*[Italiano](2026-12-10-cpu-experts.it.md) · English*
 
-## Kernel su un thread, righe in cache (`cargo test -p rustico-cpu --release --lib kernel_throughput -- --ignored --nocapture`)
+Machine: i7-11800H, single-channel DDR4 (~19–20 GB/s, `hw.md`). Balanced power profile,
+`powersave` governor; CPU at **83–96 °C** during measurements (throttling: absolute numbers vary
+by ±15% between consecutive runs).
 
-Righe di 2048 valori (8 super-blocchi), 256 righe, 200 ripetizioni.
+## Kernels on one thread, rows in cache (`cargo test -p rustico-cpu --release --lib kernel_throughput -- --ignored --nocapture`)
 
-| tipo | scalare | AVX2 |
+Rows of 2048 values (8 super-blocks), 256 rows, 200 repetitions.
+
+| type | scalar | AVX2 |
 |---|---:|---:|
-| IQ2_XXS | 0.46 GB/s (1140 ns/riga) | 2.36 GB/s (224 ns/riga) |
-| IQ2_XS | 0.38 GB/s (1556 ns/riga) | 2.35 GB/s (252 ns/riga) |
-| IQ2_S | 0.47 GB/s (1382 ns/riga) | 3.54 GB/s (185 ns/riga) |
-| IQ3_XXS | 0.63 GB/s (1248 ns/riga) | 2.95 GB/s (266 ns/riga) |
-| IQ3_S | 0.61 GB/s (1432 ns/riga) | 4.30 GB/s (205 ns/riga) |
-| IQ1_M | 0.33 GB/s (1371 ns/riga) | 0.37 GB/s (1202 ns/riga) |
-| Q4_K | 1.85 GB/s (623 ns/riga) | 8.87 GB/s (130 ns/riga) |
+| IQ2_XXS | 0.46 GB/s (1140 ns/row) | 2.36 GB/s (224 ns/row) |
+| IQ2_XS | 0.38 GB/s (1556 ns/row) | 2.35 GB/s (252 ns/row) |
+| IQ2_S | 0.47 GB/s (1382 ns/row) | 3.54 GB/s (185 ns/row) |
+| IQ3_XXS | 0.63 GB/s (1248 ns/row) | 2.95 GB/s (266 ns/row) |
+| IQ3_S | 0.61 GB/s (1432 ns/row) | 4.30 GB/s (205 ns/row) |
+| IQ1_M | 0.33 GB/s (1371 ns/row) | 0.37 GB/s (1202 ns/row) |
+| Q4_K | 1.85 GB/s (623 ns/row) | 8.87 GB/s (130 ns/row) |
 
-AVX2 è bit-identico allo scalare (stesse somme intere, stesse operazioni float: test
-`avx2_is_bit_identical_to_scalar`). Il gather AVX2 delle righe di griglia (`vpgatherdd/dq`) al posto
-degli insert scalari ha portato IQ3_S da 2.3 a 4.3–5.9 GB/s.
+AVX2 is bit-identical to scalar (same integer sums, same float operations: test
+`avx2_is_bit_identical_to_scalar`). The AVX2 gather of grid rows (`vpgatherdd/dq`) in place of
+scalar inserts took IQ3_S from 2.3 to 4.3–5.9 GB/s.
 
-## Decode con tutti gli esperti mancati (`rustico bench-experts`)
+## Decode with all experts missed (`rustico bench-experts`)
 
-8 esperti casuali per layer su 12 layer (4–15), un token, 48 token per misura. GB/s = byte di
-esperti letti / tempo.
+8 random experts per layer over 12 layers (4–15), one token, 48 tokens per measurement. GB/s = expert
+bytes read / time.
 
-### Thread (pinnati, un core fisico ciascuno, mmap)
+### Threads (pinned, one physical core each, mmap)
 
-| thread | GB/s | ms/token (12 layer) |
+| threads | GB/s | ms/token (12 layers) |
 |---:|---:|---:|
 | 4 | 7.0 | 15.30 |
 | 6 | 9.3 | 11.51 |
@@ -37,15 +39,15 @@ esperti letti / tempo.
 | 8 | 9.4 | 11.40 |
 | 8 | 8.5 | 12.58 |
 
-Senza pinning (con gli hyperthread):
+Without pinning (with hyperthreads):
 
-| thread | GB/s | ms/token |
+| threads | GB/s | ms/token |
 |---:|---:|---:|
 | 8 | 7.0 | 15.23 |
 | 12 | 9.2 | 11.63 |
 | 16 | 6.4 | 16.76 |
 
-### Pagine: mmap del GGUF, copia con THP, copia con pagine da 4 KiB (run alternati)
+### Pages: GGUF mmap, copy with THP, copy with 4 KiB pages (alternating runs)
 
 | pages | threads | GB/s | ms/token (12 layers) |
 |---|---:|---:|---:|
@@ -65,30 +67,30 @@ Senza pinning (con gli hyperthread):
 | small | 6 | 7.1 | 14.94 |
 | small | 8 | 8.3 | 12.91 |
 
-### Esperti in cache (stessi 8 esperti, layer 20 IQ3_S; misura il calcolo, non la RAM)
+### Cached experts (the same 8 experts, layer 20 IQ3_S; measures compute, not RAM)
 
-| thread | GB/s |
+| threads | GB/s |
 |---:|---:|
 | 1 | 3.3 |
 | 4 | 7.9 |
 | 8 | 13.8 |
 
-## Conclusioni
+## Conclusions
 
-- **Calcolo, non banda:** con gli esperti in cache il kernel va come con gli esperti in RAM (layer 0
-  IQ1_M: 8.6 contro 8.2 GB/s a 8 thread). I tipi IQ di questo modello (griglie + segni) costano
-  ~25 cicli ogni 32 pesi; a 8 core la frequenza all-core del portatile caldo li tiene a 9–10 GB/s,
-  cioè il **~50% della banda RAM** misurata. L'obiettivo dell'80% non è raggiunto con AVX2.
-  Riferimento: llama.cpp con gli esperti tutti su CPU fa ~26–30 tok/s × 378 MB ≈ 10–11 GB/s
-  (CPU fredda, profilo Performance), quindi siamo allo stesso livello.
-- **Hugepages:** nessuna differenza misurabile (mmap 9.1–9.4, THP 8.8–9.4, 4 KiB 8.3–9.2 GB/s a 8
-  thread): con un kernel limitato dal calcolo i TLB miss non contano. Default: mmap (zero copie,
-  nessuna RAM in più); copia con THP disponibile come opzione (`HostOptions::hugepages`).
-- **Thread:** 7–8 core fisici pinnati sono il massimo; gli hyperthread peggiorano (16 thread: 6.4
-  GB/s). La calibrazione all'avvio (`calibrate_threads`) sceglie il minimo numero di thread entro il
-  5% del migliore.
-- **Prefetch software** della riga successiva (2 o 8 righe avanti): nessun guadagno (6.5–7.3 GB/s
-  contro 7.1–7.3 senza), coerente con il limite di calcolo; resta a 2 righe.
-- **Leve rimaste** (Problemi noti): AVX-512 VNNI + VBMI (presenti su questa CPU: `vpdpbusd` unisce
-  maddubs + madd, `vpermb` sostituisce i gather delle griglie, 64 pesi per istruzione); IQ1_M è
-  ancora lento (0.4 GB/s: indici calcolati in scalare), pesa solo sul layer 0.
+- **Compute, not bandwidth:** with the experts in cache the kernel runs as fast as with the experts in RAM (layer 0
+  IQ1_M: 8.6 versus 8.2 GB/s at 8 threads). The IQ types in this model (grids + signs) cost
+  ~25 cycles per 32 weights; at 8 cores the hot laptop's all-core frequency keeps them at 9–10 GB/s,
+  i.e. **~50% of the measured RAM bandwidth**. The 80% target is not reached with AVX2.
+  Reference: llama.cpp with all experts on CPU does ~26–30 tok/s × 378 MB ≈ 10–11 GB/s
+  (cold CPU, Performance profile), so we are at the same level.
+- **Hugepages:** no measurable difference (mmap 9.1–9.4, THP 8.8–9.4, 4 KiB 8.3–9.2 GB/s at 8
+  threads): with a compute-bound kernel TLB misses do not matter. Default: mmap (zero copies,
+  no extra RAM); copy with THP available as an option (`HostOptions::hugepages`).
+- **Threads:** 7–8 pinned physical cores are the maximum; hyperthreads make it worse (16 threads: 6.4
+  GB/s). The startup calibration (`calibrate_threads`) picks the minimum number of threads within
+  5% of the best.
+- **Software prefetch** of the next row (2 or 8 rows ahead): no gain (6.5–7.3 GB/s
+  against 7.1–7.3 without), consistent with the compute limit; it stays at 2 rows.
+- **Remaining levers** (Known issues): AVX-512 VNNI + VBMI (present on this CPU: `vpdpbusd` merges
+  maddubs + madd, `vpermb` replaces the grid gathers, 64 weights per instruction); IQ1_M is
+  still slow (0.4 GB/s: indices computed in scalar), it only weighs on layer 0.

@@ -1,0 +1,48 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Gated delta rule for n consecutive tokens. One subgroup (32 lanes) per state row (head h, row j):
+// the row stays in registers across the tokens (state layout of ggml: m[j*hd + i]); per token
+// S <- exp(g) S; delta = beta (v_j - S_j . k); S_j += k delta; out_j = S_j . q / sqrt(hd).
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer C { float conv[]; };
+layout(std430, binding = 1) readonly buffer B { float ba[]; };
+layout(std430, binding = 2) readonly buffer D { float dt_bias[]; };
+layout(std430, binding = 3) readonly buffer A { float a[]; };
+layout(std430, binding = 4) buffer S { float ssm[]; };
+layout(std430, binding = 5) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint n_v; uint n_k; uint hd; uint ch; uint qk; } p;
+float softplus(float x) { return x > 20.0 ? x : log(1.0 + exp(x)); }
+void main() {
+    const uint rows_per_group = 4u;
+    const uint groups_per_head = p.hd / rows_per_group;
+    const uint h = gl_WorkGroupID.x / groups_per_head;
+    const uint j = (gl_WorkGroupID.x % groups_per_head) * rows_per_group + gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint kh = h % p.n_k;
+    const uint reps = p.hd / 32u;
+    const uint row = (h * p.hd + j) * p.hd;
+    float m[8];
+    for (uint r = 0u; r < reps; r++) m[r] = ssm[row + lane + 32u * r];
+    const float scale = 1.0 / sqrt(float(p.hd));
+    for (uint t = 0u; t < p.n; t++) {
+        const uint cb = t * p.ch;
+        const float g = softplus(ba[t * 2u * p.n_v + p.n_v + h] + dt_bias[h]) * a[h];
+        const float beta = 1.0 / (1.0 + exp(-ba[t * 2u * p.n_v + h]));
+        const float decay = exp(g);
+        float dot_k = 0.0;
+        for (uint r = 0u; r < reps; r++) {
+            m[r] *= decay;
+            dot_k += m[r] * conv[cb + p.qk + kh * p.hd + lane + 32u * r];
+        }
+        dot_k = subgroupAdd(dot_k);
+        const float delta = (conv[cb + 2u * p.qk + h * p.hd + j] - dot_k) * beta;
+        float dot_q = 0.0;
+        for (uint r = 0u; r < reps; r++) {
+            m[r] += conv[cb + p.qk + kh * p.hd + lane + 32u * r] * delta;
+            dot_q += m[r] * conv[cb + kh * p.hd + lane + 32u * r];
+        }
+        dot_q = subgroupAdd(dot_q);
+        if (lane == 0u) o[(t * p.n_v + h) * p.hd + j] = dot_q * scale;
+    }
+    for (uint r = 0u; r < reps; r++) ssm[row + lane + 32u * r] = m[r];
+}

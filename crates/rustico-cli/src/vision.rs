@@ -1,0 +1,208 @@
+//! The image encoder of `describe` and the server: the vision tower on the GPU when there is one
+//! (streaming the weights from the file, ~1 s for a photo), else, or when the GPU runs out of
+//! memory, the CPU reference encoder (~12 s, 1.8 GB of RAM, loaded on first use).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use rustico_gguf::{GgmlType, GgufFile};
+use rustico_vision::{InputPrep, Preprocessor, VisionConfig, VisionEncoder};
+
+pub struct EncodedImage {
+    pub gh: usize,
+    pub gw: usize,
+    pub embeds: Vec<f32>,
+}
+
+#[cfg(feature = "cuda")]
+struct FileWeights(Arc<GgufFile>);
+
+#[cfg(feature = "cuda")]
+impl rustico_cuda::VitWeights for FileWeights {
+    fn tensor(&self, name: &str) -> Option<(rustico_cuda::VitDType, &[u8])> {
+        use rustico_cuda::VitDType;
+        let t = self.0.header.tensor(name)?;
+        let ty = match t.ty {
+            GgmlType::F32 => VitDType::F32,
+            GgmlType::F16 => VitDType::F16,
+            GgmlType::BF16 => VitDType::BF16,
+            _ => return None,
+        };
+        Some((ty, self.0.tensor_data(t)))
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct Gpu {
+    prep: InputPrep,
+    gpu: rustico_cuda::VitGpu,
+    weights: FileWeights,
+    spec: rustico_cuda::VitSpec,
+}
+
+pub struct ImageTower {
+    cfg: VisionConfig,
+    file: Arc<GgufFile>,
+    #[cfg(feature = "cuda")]
+    gpu: Option<Mutex<Gpu>>,
+    cpu: Mutex<Option<VisionEncoder>>,
+}
+
+/// Most device memory the tower may take (activations of a large photo plus weight tiles).
+#[cfg(feature = "cuda")]
+const VRAM_BUDGET: usize = 1 << 30;
+
+impl ImageTower {
+    /// `use_gpu`: try the GPU first.
+    pub fn load(mmproj: &Path, use_gpu: bool) -> Result<Self> {
+        let file = Arc::new(GgufFile::open(mmproj).context("open mmproj")?);
+        let cfg = VisionConfig::from_header(&file.header)?;
+        #[cfg(feature = "cuda")]
+        let gpu = if use_gpu {
+            match Self::open_gpu(&file, &cfg) {
+                Ok(g) => Some(Mutex::new(g)),
+                Err(e) => {
+                    eprintln!("vision: no GPU encoder ({e}); using the CPU");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = use_gpu;
+        Ok(Self {
+            cfg,
+            file,
+            #[cfg(feature = "cuda")]
+            gpu,
+            cpu: Mutex::new(None),
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn open_gpu(file: &Arc<GgufFile>, cfg: &VisionConfig) -> Result<Gpu> {
+        let spec = rustico_cuda::VitSpec {
+            n_embd: cfg.n_embd,
+            n_head: cfg.n_head,
+            n_ff: cfg.n_ff,
+            n_layer: cfg.n_layer,
+            patch_len: 3 * cfg.patch_size * cfg.patch_size,
+            merge_tokens: cfg.merge * cfg.merge,
+            proj_dim: cfg.proj_dim,
+            eps: cfg.eps,
+        };
+        Ok(Gpu {
+            prep: InputPrep::load(file, cfg)?,
+            gpu: rustico_cuda::VitGpu::new(0, VRAM_BUDGET)?,
+            weights: FileWeights(file.clone()),
+            spec,
+        })
+    }
+
+    pub fn on_gpu(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.gpu.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    /// PNG/JPEG bytes → embeddings.
+    pub fn encode(&self, bytes: &[u8]) -> Result<EncodedImage> {
+        let img = rustico_vision::decode(bytes)?;
+        let pre = Preprocessor::new(&self.cfg).run(&img)?;
+        let align = self.cfg.align();
+        let (gw, gh) = (pre.w / align, pre.h / align);
+        #[cfg(feature = "cuda")]
+        if let Some(g) = &self.gpu {
+            let g = g.lock().unwrap_or_else(|e| e.into_inner());
+            let input = g.prep.prepare(&pre)?;
+            let r = g.gpu.encode(
+                &g.spec,
+                &g.weights,
+                &rustico_cuda::VitInput {
+                    patches: &input.patches,
+                    pos: &input.pos,
+                    rope: &input.rope,
+                    n: input.n,
+                },
+            );
+            match r {
+                Ok(embeds) => return Ok(EncodedImage { gh, gw, embeds }),
+                Err(e) => {
+                    eprintln!("vision: GPU encoder failed ({e}); using the CPU for this image")
+                }
+            }
+        }
+        let mut cpu = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+        if cpu.is_none() {
+            *cpu = Some(VisionEncoder::load(&self.file, &self.cfg)?);
+        }
+        let embeds = cpu.as_ref().expect("just loaded").encode(&pre)?;
+        Ok(EncodedImage { gh, gw, embeds })
+    }
+}
+
+impl rustico_server::vision::ImageEncoder for ImageTower {
+    fn encode(&self, bytes: &[u8]) -> Result<rustico_server::vision::EncodedImage, String> {
+        let e = ImageTower::encode(self, bytes).map_err(|e| format!("{e:#}"))?;
+        Ok(rustico_server::vision::EncodedImage {
+            gh: e.gh,
+            gw: e.gw,
+            embeds: e.embeds,
+        })
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+
+    /// The GPU tower against the CPU reference on a synthetic image.
+    /// `RUSTICO_MMPROJ=… cargo test --release -p rustico-cli gpu_matches_cpu -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gpu_matches_cpu() {
+        let f = Arc::new(GgufFile::open(std::env::var("RUSTICO_MMPROJ").unwrap()).unwrap());
+        let cfg = VisionConfig::from_header(&f.header).unwrap();
+        let cpu = VisionEncoder::load(&f, &cfg).unwrap();
+        let gpu = ImageTower::open_gpu(&f, &cfg).unwrap();
+        for (kind, n) in [("gray", 128), ("rainbow", 320), ("cb", 480)] {
+            let pre = rustico_vision::synthetic(kind, n);
+            let want = cpu.encode(&pre).unwrap();
+            let t = std::time::Instant::now();
+            let inp = gpu.prep.prepare(&pre).unwrap();
+            let got = gpu
+                .gpu
+                .encode(
+                    &gpu.spec,
+                    &gpu.weights,
+                    &rustico_cuda::VitInput {
+                        patches: &inp.patches,
+                        pos: &inp.pos,
+                        rope: &inp.rope,
+                        n: inp.n,
+                    },
+                )
+                .unwrap();
+            eprintln!(
+                "{kind} {n}: {} tokens in {:?}",
+                got.len() / cfg.proj_dim,
+                t.elapsed()
+            );
+            assert_eq!(got.len(), want.len());
+            let max = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            eprintln!("max |gpu - cpu| = {max}");
+            assert!(max < 2e-3, "{kind}: {max}");
+        }
+    }
+}

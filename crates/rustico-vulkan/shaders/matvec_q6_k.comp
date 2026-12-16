@@ -1,0 +1,37 @@
+#version 450
+#include "mv32_head.glsl"
+#define BLOCK_BYTES 210u
+#define BLOCK_VALS 256u
+vec4 bits4(uint v, uint s) {
+    return vec4(float((v >> s) & 3u), float((v >> (8u + s)) & 3u), float((v >> (16u + s)) & 3u), float((v >> (24u + s)) & 3u));
+}
+// ql[128], qh[64] (byte 128), scales int8[16] (byte 192), d (byte 208); two halves of 128 values.
+// Lane = 16h + w: word w of the half's ql. w < 8: low nibbles are values 4w+i (scale is, qh bits 0-1)
+// and high nibbles 64+4w+i (scale is+4, bits 4-5); w >= 8: values 32+.. (is+2, bits 2-3) and 96+..
+// (is+6, bits 6-7). Blocks of odd index are 2 bytes off a word boundary: `ldw` handles it.
+float blk(uint base, uint lane, uint b) {
+    const uint h = lane >> 4, w16 = lane & 15u, k = w16 >> 3, wi = w16 & 7u, is = wi >> 2;
+    {
+        const uint o = base + b * BLOCK_BYTES;
+        const float d = f16at(o + 208u);
+        const uint ql = ldw(o + 64u * h + 4u * w16);
+        const uint qh = ldw(o + 128u + 32u * h + 4u * wi);
+        const uint so = o + 192u + 8u * h + is;
+        const float s_lo = float(bitfieldExtract(int(ldw(so + 2u * k)), 0, 8));
+        const float s_hi = float(bitfieldExtract(int(ldw(so + 4u + 2u * k)), 0, 8));
+        const vec4 q_lo = lo4(ql) + 16.0 * bits4(qh, 2u * k) - 32.0;
+        const vec4 q_hi = hi4(ql) + 16.0 * bits4(qh, 4u + 2u * k) - 32.0;
+        const uint xi = (b * 256u + 128u * h + 32u * k + 4u * wi) >> 2;
+        return d * (s_lo * dot(q_lo, x4[XB4 + xi]) + s_hi * dot(q_hi, x4[XB4 + xi + 16u]));
+    }
+}
+
+float partial(uint base, uint lane, uint nb) {
+    float acc = 0.0;
+    uint b = 0u;
+    for (; b + 4u <= nb; b += 4u)
+        acc += (blk(base, lane, b) + blk(base, lane, b + 1u)) + (blk(base, lane, b + 2u) + blk(base, lane, b + 3u));
+    for (; b < nb; b++) acc += blk(base, lane, b);
+    return acc;
+}
+#include "mv_main.glsl"

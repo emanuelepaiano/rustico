@@ -1,0 +1,1461 @@
+//! `SyclBackend`: the `Backend` trait over a SYCL device (M13, ADR-005), ported from
+//! `rustico-vulkan`. Activations, scratch, recurrent state and the KV cache live on the device and
+//! every block of the model (hyper-connections, DeltaNet, sparse attention, MoE, Engram) runs as
+//! SYCL kernels (`cpp/blocks.cpp`). Only the embedding gather and the Engram hashing/table lookup
+//! stay on the host, as in Vulkan. Weights that do not fit on the device (or whose type has no
+//! kernel) stay on the host and run through the CPU backend.
+//!
+//! The block kernels have no host stub (decision D-042): with the stub they return an error.
+
+use std::sync::{Arc, Mutex};
+
+use rustico_backend::blocks::{
+    DeltaNetDims, DeltaNetViews, EngramParams, EngramViews, HcDims, HcMixViews, MoeDims, MoeViews,
+    QsaDims, QsaViews, Rope,
+};
+use rustico_backend::{AttentionMark, Backend, EngramMark, QTensor};
+use rustico_cpu::CpuBackend;
+use rustico_cpu::reference::engram::{self, EngramWeights};
+use rustico_cpu::reference::moe::MoeWeights;
+use rustico_cpu::reference::{Matrix, WeightError};
+use rustico_gguf::GgmlType as G;
+
+use crate::{DeviceBuf, QuantType, SyclDevice, SyclError};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyclBackendError {
+    #[error(transparent)]
+    Sycl(#[from] SyclError),
+    #[error(transparent)]
+    Cpu(#[from] WeightError),
+    #[error("{0}")]
+    Other(String),
+}
+
+type Result<T> = std::result::Result<T, SyclBackendError>;
+
+fn other(s: impl Into<String>) -> SyclBackendError {
+    SyclBackendError::Other(s.into())
+}
+
+/// An f32 activation buffer on the device.
+pub struct SyclBuf {
+    buf: DeviceBuf,
+    len: usize,
+}
+
+/// A norm scale: on the host (for fallbacks and sizes) and on the device.
+pub struct SyclVector {
+    host: Vec<f32>,
+    gpu: DeviceBuf,
+}
+
+/// A weight matrix on the device in its GGUF layout, or on the host when no kernel handles its
+/// type or it did not fit.
+pub enum SyclMatrix<'m> {
+    Device {
+        buf: DeviceBuf,
+        ty: QuantType,
+        rows: usize,
+        cols: usize,
+    },
+    Host(Matrix<'m>),
+}
+
+pub struct SyclAttention<'m> {
+    q: SyclMatrix<'m>,
+    k: SyclMatrix<'m>,
+    v: SyclMatrix<'m>,
+    o: SyclMatrix<'m>,
+    idx_q: SyclMatrix<'m>,
+    idx_k: SyclMatrix<'m>,
+    q_norm: DeviceBuf,
+    k_norm: DeviceBuf,
+    idx_q_norm: DeviceBuf,
+    idx_k_norm: DeviceBuf,
+}
+
+/// KV cache and indexer keys of one sparse-attention layer of one sequence (capacity grows by
+/// doubling).
+pub struct SyclAttnState {
+    k: DeviceBuf,
+    v: DeviceBuf,
+    raw: DeviceBuf,
+    pooled: DeviceBuf,
+    len: usize,
+    cap: usize,
+    kv_dim: usize,
+    ihd: usize,
+    kpool: usize,
+    /// RoPE positions for the next call (see `set_rope_positions`).
+    pos: Option<Vec<i32>>,
+}
+
+/// Engram weights: the table stays on the host (one row gathered per head and token).
+pub struct SyclEngram<'m> {
+    host: EngramWeights<'m>,
+    key: SyclMatrix<'m>,
+    value: SyclMatrix<'m>,
+    norm_key: DeviceBuf,
+    norm_query: DeviceBuf,
+    norm_conv: DeviceBuf,
+    conv1d: DeviceBuf,
+}
+
+/// Engram state: the previous tokens (host) and the conv history (device).
+pub struct SyclEngramState {
+    prev: Vec<Option<u32>>,
+    conv: DeviceBuf,
+    conv_len: usize,
+    capture: bool,
+    snap: Option<EngramSnaps>,
+}
+
+/// The Engram state after each token of the last captured pass.
+struct EngramSnaps {
+    conv: DeviceBuf,
+    cap: usize,
+    prev: Vec<Vec<Option<u32>>>,
+}
+
+pub struct SyclHcMix<'m> {
+    norm: DeviceBuf,
+    down: SyclMatrix<'m>,
+    up: SyclMatrix<'m>,
+    down_rows: usize,
+}
+
+pub struct SyclDeltaNet<'m> {
+    qkvz: SyclMatrix<'m>,
+    beta_alpha: SyclMatrix<'m>,
+    out: SyclMatrix<'m>,
+    conv1d: DeviceBuf,
+    dt_bias: DeviceBuf,
+    a: DeviceBuf,
+    norm: DeviceBuf,
+}
+
+pub struct SyclDeltaState {
+    conv: DeviceBuf,
+    ssm: DeviceBuf,
+    conv_len: usize,
+    ssm_len: usize,
+    capture: bool,
+    snap: Option<DeltaSnaps>,
+}
+
+/// The DeltaNet state after each token of the last captured pass (`n` positions kept).
+struct DeltaSnaps {
+    conv: DeviceBuf,
+    ssm: DeviceBuf,
+    cap: usize,
+    n: usize,
+}
+
+/// Stacked expert matrices on the device (`n` matrices of `rows × cols`, one tensor).
+pub struct SyclExperts {
+    buf: DeviceBuf,
+    ty: QuantType,
+    rows: usize,
+    cols: usize,
+}
+
+struct SyclShared<'m> {
+    up: SyclMatrix<'m>,
+    gate: SyclMatrix<'m>,
+    down: SyclMatrix<'m>,
+    gate_inp: SyclMatrix<'m>,
+}
+
+struct DevMoe<'m> {
+    router: SyclMatrix<'m>,
+    up: SyclExperts,
+    gate: SyclExperts,
+    down: SyclExperts,
+    shared: Option<SyclShared<'m>>,
+}
+
+/// The MoE of a layer: on the device when every weight made it there, always with the host weights
+/// as the fallback.
+pub struct SyclMoe<'m> {
+    dev: Option<DevMoe<'m>>,
+    host: MoeWeights<'m>,
+}
+
+fn quant_type(t: G) -> Option<QuantType> {
+    Some(match t {
+        G::F32 => QuantType::F32,
+        G::F16 => QuantType::F16,
+        G::BF16 => QuantType::Bf16,
+        G::Q8_0 => QuantType::Q8_0,
+        G::Q4_K => QuantType::Q4K,
+        G::Q5_K => QuantType::Q5K,
+        G::Q6_K => QuantType::Q6K,
+        G::IQ4_XS => QuantType::Iq4Xs,
+        G::IQ2_XXS => QuantType::Iq2Xxs,
+        G::IQ2_XS => QuantType::Iq2Xs,
+        G::IQ2_S => QuantType::Iq2S,
+        G::IQ3_XXS => QuantType::Iq3Xxs,
+        G::IQ3_S => QuantType::Iq3S,
+        G::IQ1_S => QuantType::Iq1S,
+        G::IQ1_M => QuantType::Iq1M,
+        _ => return None,
+    })
+}
+
+/// Batches of at least this many tokens use the tiled product instead of one matvec per token.
+const GEMM_MIN_TOKENS: usize = 16;
+/// Positions the per-token state snapshots of a verification pass are sized for (at least).
+const SNAP_POSITIONS: usize = 9;
+
+pub struct SyclBackend {
+    dev: SyclDevice,
+    cpu: CpuBackend,
+    tables: DeviceBuf,
+    /// Scratch buffers by slot, grown on demand (the queue is in order: no hazards).
+    scratch: Mutex<Vec<Option<Arc<DeviceBuf>>>>,
+    name: String,
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn bytes_f32(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+impl SyclBackend {
+    pub fn new(device: usize) -> Result<Self> {
+        let dev = SyclDevice::new(device)?;
+        let t = rustico_quant::iq_buffer::iq_tables();
+        let tables = dev.alloc(t.len())?;
+        tables.write(&t)?;
+        let name = format!(
+            "sycl:{}{}",
+            crate::devices().get(device).cloned().unwrap_or_default(),
+            if crate::is_stub() { " (stub)" } else { "" }
+        );
+        Ok(Self {
+            dev,
+            cpu: CpuBackend::new(),
+            tables,
+            scratch: Mutex::new(Vec::new()),
+            name,
+        })
+    }
+
+    pub fn device(&self) -> &SyclDevice {
+        &self.dev
+    }
+
+    /// Waits for the queued work.
+    pub fn synchronize(&self) -> Result<()> {
+        Ok(self.dev.wait()?)
+    }
+
+    /// Scratch buffer `slot` of at least `floats` f32.
+    fn scratch(&self, slot: usize, floats: usize) -> Result<Arc<DeviceBuf>> {
+        let mut v = self.scratch.lock().expect("scratch");
+        if v.len() <= slot {
+            v.resize(slot + 1, None);
+        }
+        let bytes = (4 * floats).max(16);
+        match &v[slot] {
+            Some(b) if b.len() >= bytes => Ok(b.clone()),
+            _ => {
+                let b = Arc::new(self.dev.alloc(bytes)?);
+                self.dev.zero(&b)?;
+                v[slot] = Some(b.clone());
+                Ok(b)
+            }
+        }
+    }
+
+    fn write_f32(&self, v: &[f32], b: &DeviceBuf) -> Result<()> {
+        if v.is_empty() {
+            return Ok(());
+        }
+        Ok(b.write(&f32_bytes(v))?)
+    }
+
+    fn vec_buf(&self, v: &[f32]) -> Result<DeviceBuf> {
+        let b = self.dev.alloc(4 * v.len().max(1))?;
+        self.dev.zero(&b)?;
+        self.write_f32(v, &b)?;
+        Ok(b)
+    }
+
+    fn read_f32(&self, b: &DeviceBuf, n: usize) -> Result<Vec<f32>> {
+        let mut bytes = vec![0u8; 4 * n];
+        if n > 0 {
+            b.read(&mut bytes)?;
+        }
+        Ok(bytes_f32(&bytes))
+    }
+
+    /// Rows `from..to` (`width` f32 each) of a device buffer.
+    fn rows(&self, b: &DeviceBuf, from: usize, to: usize, width: usize) -> Result<Vec<f32>> {
+        if to <= from {
+            return Ok(Vec::new());
+        }
+        let mut bytes = vec![0u8; 4 * (to - from) * width];
+        b.read_at(4 * from * width, &mut bytes)?;
+        Ok(bytes_f32(&bytes))
+    }
+
+    /// The first `n` f32 of `b` on the host (zero padded when the buffer is shorter).
+    fn host(&self, b: &SyclBuf, n: usize) -> Result<Vec<f32>> {
+        let mut v = self.read_f32(&b.buf, n.min(b.len))?;
+        v.resize(n, 0.0);
+        Ok(v)
+    }
+
+    fn put(&self, v: &[f32], b: &SyclBuf) -> Result<()> {
+        if v.len() > b.len {
+            return Err(other(format!("{} f32 into a buffer of {}", v.len(), b.len)));
+        }
+        self.write_f32(v, &b.buf)
+    }
+
+    /// Weight bytes to the device, or `None` when the allocation fails (it then stays on the host).
+    fn upload_weights(&self, data: &[u8]) -> Result<Option<DeviceBuf>> {
+        // a little padding: the kernels may read a few bytes past the last block
+        let Ok(buf) = self.dev.alloc(data.len() + 8) else {
+            return Ok(None);
+        };
+        buf.write(data)?;
+        Ok(Some(buf))
+    }
+
+    fn experts(&self, t: &QTensor<'_>) -> Result<Option<SyclExperts>> {
+        let Some(ty) = quant_type(t.ty) else {
+            return Ok(None);
+        };
+        if t.cols % ty.block().1 != 0 {
+            return Ok(None);
+        }
+        Ok(self.upload_weights(t.data())?.map(|buf| SyclExperts {
+            buf,
+            ty,
+            rows: t.rows,
+            cols: t.cols,
+        }))
+    }
+
+    fn matvec_ids(
+        &self,
+        w: &SyclExperts,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        ids: &DeviceBuf,
+        slots: usize,
+        xdiv: usize,
+    ) -> Result<()> {
+        Ok(self.dev.matvec_ids(
+            w.ty,
+            &w.buf,
+            x,
+            y,
+            ids,
+            w.rows,
+            w.cols,
+            slots,
+            xdiv,
+            Some(&self.tables),
+        )?)
+    }
+
+    /// `y = W x` for `n` tokens on raw buffers.
+    fn matmul_raw(&self, w: &SyclMatrix<'_>, x: &DeviceBuf, y: &DeviceBuf, n: usize) -> Result<()> {
+        match w {
+            SyclMatrix::Device {
+                buf,
+                ty,
+                rows,
+                cols,
+            } => {
+                if n >= GEMM_MIN_TOKENS && crate::kernels::gemm_ok(*ty, *cols) {
+                    Ok(self
+                        .dev
+                        .gemm(*ty, buf, x, y, *rows, *cols, n, Some(&self.tables))?)
+                } else {
+                    Ok(self
+                        .dev
+                        .matvec(*ty, buf, x, y, *rows, *cols, n, Some(&self.tables))?)
+                }
+            }
+            SyclMatrix::Host(m) => {
+                let xh = self.read_f32(x, n * m.cols)?;
+                let mut yh = vec![0.0; n * m.rows];
+                self.cpu.matmul(m, &xh, &mut yh, n)?;
+                self.write_f32(&yh, y)
+            }
+        }
+    }
+
+    /// Makes room for `rows` positions in the cache.
+    fn grow(&self, st: &mut SyclAttnState, rows: usize) -> Result<()> {
+        if rows <= st.cap {
+            return Ok(());
+        }
+        let cap = rows.max(st.cap * 2).div_ceil(st.kpool) * st.kpool;
+        let nb = cap / st.kpool;
+        let mk = |old: &DeviceBuf, used: usize, row: usize, new_rows: usize| -> Result<DeviceBuf> {
+            let b = self.dev.alloc(4 * (new_rows * row).max(4))?;
+            self.dev.zero(&b)?;
+            if used > 0 {
+                self.dev.copy(old, 0, &b, 0, 4 * used * row)?;
+            }
+            Ok(b)
+        };
+        let nbl = st.len / st.kpool;
+        st.k = mk(&st.k, st.len, st.kv_dim, cap)?;
+        st.v = mk(&st.v, st.len, st.kv_dim, cap)?;
+        st.raw = mk(&st.raw, st.len, st.ihd, cap)?;
+        st.pooled = mk(&st.pooled, nbl, st.ihd, nb)?;
+        st.cap = cap;
+        Ok(())
+    }
+
+    fn rope(
+        &self,
+        r: &Rope,
+        x: &DeviceBuf,
+        pos: &DeviceBuf,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let theta_scale = r.freq_base.powf(-2.0 / r.n_dims as f32);
+        let s = r.sections.map(|v| v as i32);
+        Ok(self.dev.rope(
+            x,
+            pos,
+            tokens,
+            heads,
+            head_dim,
+            r.n_dims,
+            theta_scale,
+            s,
+            r.interleaved,
+        )?)
+    }
+
+    /// One elementwise step of the hyper-connections, with the buffer sizes checked here (the
+    /// kernel does not): the extents are those of `hc.comp`.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_op(
+        &self,
+        mode: i32,
+        d: &HcDims,
+        n: usize,
+        down_rows: usize,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        o: &DeviceBuf,
+        o2: &DeviceBuf,
+    ) -> Result<()> {
+        let (ne, count, lr) = (d.n_embd, d.count, d.low_rank);
+        let width = d.width();
+        // (buffer, floats) the kernel touches in each mode
+        let need: Vec<(&DeviceBuf, usize, &str)> = match mode {
+            0 => vec![(x, n * ne, "x"), (o, n * width, "o")],
+            1 => vec![
+                (x, n * ne, "x"),
+                (y, n * width, "y"),
+                (o, n * count * 2 * ne, "o"),
+            ],
+            2 => {
+                let mut v = vec![(x, n * down_rows, "x"), (o, n * lr, "o")];
+                if down_rows > lr {
+                    v.push((o2, n * count, "o2"));
+                }
+                v
+            }
+            3 => vec![(x, n * width, "x"), (y, n * width, "y"), (o, n * ne, "o")],
+            4 => vec![(x, n * ne, "x"), (y, n * count, "y"), (o, n * width, "o")],
+            _ => return Err(other(format!("hc mode {mode}"))),
+        };
+        for (b, floats, what) in need {
+            if b.len() < 4 * floats {
+                return Err(other(format!(
+                    "hc mode {mode}: {what} has {} bytes, {} needed",
+                    b.len(),
+                    4 * floats
+                )));
+            }
+        }
+        Ok(self
+            .dev
+            .hc(mode, n, ne, count, lr, down_rows, x, y, o, o2)?)
+    }
+
+    /// Runs a host op over `ins` (downloaded) and `outs` (downloaded, written back after).
+    fn on_host<F>(
+        &self,
+        ins: &[(&SyclBuf, usize)],
+        outs: &mut [(&mut SyclBuf, usize)],
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&[Vec<f32>], &mut [Vec<f32>]) -> std::result::Result<(), WeightError>,
+    {
+        let hin = ins
+            .iter()
+            .map(|(b, n)| self.host(b, *n))
+            .collect::<Result<Vec<_>>>()?;
+        let mut hout = outs
+            .iter()
+            .map(|(b, n)| self.host(b, *n))
+            .collect::<Result<Vec<_>>>()?;
+        f(&hin, &mut hout)?;
+        for ((b, _), v) in outs.iter().zip(&hout) {
+            self.put(v, b)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SyclBackend {
+    fn drop(&mut self) {
+        crate::print_profile();
+    }
+}
+
+impl Backend for SyclBackend {
+    type Error = SyclBackendError;
+    type Buffer = SyclBuf;
+    type Vector<'m> = SyclVector;
+    type Matrix<'m> = SyclMatrix<'m>;
+    type Embedding<'m> = Matrix<'m>;
+    type HcMix<'m> = SyclHcMix<'m>;
+    type DeltaNet<'m> = SyclDeltaNet<'m>;
+    type Attention<'m> = SyclAttention<'m>;
+    type Moe<'m> = SyclMoe<'m>;
+    type Engram<'m> = SyclEngram<'m>;
+    type DeltaNetState = SyclDeltaState;
+    type AttentionState = SyclAttnState;
+    type EngramState = SyclEngramState;
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn alloc(&self, len: usize) -> Result<SyclBuf> {
+        let buf = self.dev.alloc(4 * len.max(1))?;
+        self.dev.zero(&buf)?;
+        Ok(SyclBuf { buf, len })
+    }
+
+    fn upload(&self, src: &[f32], dst: &mut SyclBuf) -> Result<()> {
+        self.put(src, dst)
+    }
+
+    fn download(&self, src: &SyclBuf, dst: &mut [f32]) -> Result<()> {
+        dst.copy_from_slice(&self.host(src, dst.len())?);
+        Ok(())
+    }
+
+    fn copy_rows(
+        &self,
+        src: &SyclBuf,
+        src_row: usize,
+        dst: &mut SyclBuf,
+        dst_row: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        if (src_row + rows) * width > src.len || (dst_row + rows) * width > dst.len {
+            return Err(other("copy_rows out of range"));
+        }
+        Ok(self.dev.copy(
+            &src.buf,
+            4 * src_row * width,
+            &dst.buf,
+            4 * dst_row * width,
+            4 * rows * width,
+        )?)
+    }
+
+    fn prepare_vector<'m>(&self, t: &QTensor<'m>) -> Result<SyclVector> {
+        let host = self.cpu.prepare_vector(t)?;
+        let gpu = self.vec_buf(&host)?;
+        Ok(SyclVector { host, gpu })
+    }
+
+    fn prepare_matrix<'m>(&self, t: &QTensor<'m>) -> Result<SyclMatrix<'m>> {
+        if let Some(ty) = quant_type(t.ty)
+            && t.n == 1
+            && t.cols % ty.block().1 == 0
+            && let Some(buf) = self.upload_weights(t.data())?
+        {
+            return Ok(SyclMatrix::Device {
+                buf,
+                ty,
+                rows: t.rows,
+                cols: t.cols,
+            });
+        }
+        Ok(SyclMatrix::Host(self.cpu.prepare_matrix(t)?))
+    }
+
+    fn prepare_embedding<'m>(&self, t: &QTensor<'m>) -> Result<Matrix<'m>> {
+        Ok(self.cpu.prepare_embedding(t)?)
+    }
+
+    fn prepare_hc_mix<'m>(&self, d: &HcDims, v: &HcMixViews<'m>) -> Result<SyclHcMix<'m>> {
+        let h = self.cpu.prepare_hc_mix(d, v)?;
+        Ok(SyclHcMix {
+            norm: self.vec_buf(&h.norm)?,
+            down: self.prepare_matrix(&v.down)?,
+            up: self.prepare_matrix(&v.up)?,
+            down_rows: v.down.rows,
+        })
+    }
+
+    fn prepare_delta_net<'m>(
+        &self,
+        d: &DeltaNetDims,
+        v: &DeltaNetViews<'m>,
+    ) -> Result<SyclDeltaNet<'m>> {
+        let h = self.cpu.prepare_delta_net(d, v)?;
+        Ok(SyclDeltaNet {
+            qkvz: self.prepare_matrix(&v.qkvz)?,
+            beta_alpha: self.prepare_matrix(&v.beta_alpha)?,
+            out: self.prepare_matrix(&v.out)?,
+            conv1d: self.vec_buf(&h.conv1d)?,
+            dt_bias: self.vec_buf(&h.dt_bias)?,
+            a: self.vec_buf(&h.a)?,
+            norm: self.vec_buf(&h.norm)?,
+        })
+    }
+
+    fn prepare_attention<'m>(&self, d: &QsaDims, v: &QsaViews<'m>) -> Result<SyclAttention<'m>> {
+        let h = self.cpu.prepare_attention(d, v)?;
+        Ok(SyclAttention {
+            q: self.prepare_matrix(&v.q)?,
+            k: self.prepare_matrix(&v.k)?,
+            v: self.prepare_matrix(&v.v)?,
+            o: self.prepare_matrix(&v.o)?,
+            idx_q: self.prepare_matrix(&v.idx_q)?,
+            idx_k: self.prepare_matrix(&v.idx_k)?,
+            q_norm: self.vec_buf(&h.q_norm)?,
+            k_norm: self.vec_buf(&h.k_norm)?,
+            idx_q_norm: self.vec_buf(&h.idx_q_norm)?,
+            idx_k_norm: self.vec_buf(&h.idx_k_norm)?,
+        })
+    }
+
+    fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<SyclMoe<'m>> {
+        let host = self.cpu.prepare_moe(d, v)?;
+        let dev = match (
+            self.experts(&v.up)?,
+            self.experts(&v.gate)?,
+            self.experts(&v.down)?,
+        ) {
+            (Some(up), Some(gate), Some(down)) => {
+                let router = self.prepare_matrix(&v.router)?;
+                let shared = match &v.shared {
+                    Some(s) => Some(SyclShared {
+                        up: self.prepare_matrix(&s.up)?,
+                        gate: self.prepare_matrix(&s.gate)?,
+                        down: self.prepare_matrix(&s.down)?,
+                        gate_inp: self.prepare_matrix(&s.gate_inp)?,
+                    }),
+                    None => None,
+                };
+                let on_dev = |m: &SyclMatrix<'_>| matches!(m, SyclMatrix::Device { .. });
+                let ok = on_dev(&router)
+                    && d.n_expert <= 1024
+                    && shared.as_ref().is_none_or(|s| {
+                        on_dev(&s.up) && on_dev(&s.gate) && on_dev(&s.down) && on_dev(&s.gate_inp)
+                    });
+                ok.then_some(DevMoe {
+                    router,
+                    up,
+                    gate,
+                    down,
+                    shared,
+                })
+            }
+            _ => None,
+        };
+        Ok(SyclMoe { dev, host })
+    }
+
+    fn prepare_engram<'m>(&self, p: &EngramParams, v: &EngramViews<'m>) -> Result<SyclEngram<'m>> {
+        let host = self.cpu.prepare_engram(p, v)?;
+        Ok(SyclEngram {
+            key: self.prepare_matrix(&v.key)?,
+            value: self.prepare_matrix(&v.value)?,
+            norm_key: self.vec_buf(&host.norm_key)?,
+            norm_query: self.vec_buf(&host.norm_query)?,
+            norm_conv: self.vec_buf(&host.norm_conv)?,
+            conv1d: self.vec_buf(&host.conv1d)?,
+            host,
+        })
+    }
+
+    fn new_delta_net_state(&self, d: &DeltaNetDims) -> Result<SyclDeltaState> {
+        let conv_len = d.conv_channels() * (d.conv_kernel - 1);
+        let ssm_len = d.n_v_heads * d.head_dim * d.head_dim;
+        Ok(SyclDeltaState {
+            conv: self.vec_buf(&vec![0.0; conv_len])?,
+            ssm: self.vec_buf(&vec![0.0; ssm_len])?,
+            conv_len,
+            ssm_len,
+            capture: false,
+            snap: None,
+        })
+    }
+
+    fn new_attention_state(&self, d: &QsaDims) -> Result<SyclAttnState> {
+        let mut st = SyclAttnState {
+            k: self.dev.alloc(16)?,
+            v: self.dev.alloc(16)?,
+            raw: self.dev.alloc(16)?,
+            pooled: self.dev.alloc(16)?,
+            len: 0,
+            cap: 0,
+            kv_dim: d.kv_dim(),
+            ihd: d.idx_head_dim,
+            kpool: d.kpool,
+            pos: None,
+        };
+        self.grow(&mut st, 256)?;
+        Ok(st)
+    }
+
+    fn new_engram_state(&self, p: &EngramParams) -> Result<SyclEngramState> {
+        let conv_len = p.width() * p.history();
+        Ok(SyclEngramState {
+            prev: vec![None; p.ngram_size - 1],
+            conv: self.vec_buf(&vec![0.0; conv_len])?,
+            conv_len,
+            capture: false,
+            snap: None,
+        })
+    }
+
+    fn set_rope_positions(&self, st: &mut SyclAttnState, pos: Option<Vec<i32>>) -> Result<()> {
+        st.pos = pos;
+        Ok(())
+    }
+
+    fn embed(&self, w: &Matrix<'_>, tokens: &[u32], out: &mut SyclBuf) -> Result<()> {
+        let mut rows = vec![0.0; tokens.len() * w.cols];
+        self.cpu.embed(w, tokens, &mut rows)?;
+        self.put(&rows, out)
+    }
+
+    fn matmul(&self, w: &SyclMatrix<'_>, x: &SyclBuf, y: &mut SyclBuf, n: usize) -> Result<()> {
+        match w {
+            SyclMatrix::Device { rows, cols, .. } => {
+                if x.len < n * cols || y.len < n * rows {
+                    return Err(other(format!(
+                        "matmul {n} × {cols} → {rows}: buffers of {} and {}",
+                        x.len, y.len
+                    )));
+                }
+                self.matmul_raw(w, &x.buf, &y.buf, n)
+            }
+            SyclMatrix::Host(m) => {
+                let xh = self.host(x, n * m.cols)?;
+                let mut yh = vec![0.0; n * m.rows];
+                self.cpu.matmul(m, &xh, &mut yh, n)?;
+                self.put(&yh, y)
+            }
+        }
+    }
+
+    fn rms_norm(
+        &self,
+        w: &SyclVector,
+        eps: f32,
+        x: &SyclBuf,
+        y: &mut SyclBuf,
+        rows: usize,
+    ) -> Result<()> {
+        let k = w.host.len();
+        if x.len < rows * k || y.len < rows * k {
+            return Err(other("rms_norm buffers too small"));
+        }
+        Ok(self
+            .dev
+            .rms_norm(&x.buf, Some((&w.gpu, 1)), &y.buf, rows, k, eps)?)
+    }
+
+    fn hc_init(&self, d: &HcDims, x: &SyclBuf, res: &mut SyclBuf, n: usize) -> Result<()> {
+        self.hc_op(0, d, n, 0, &x.buf, &x.buf, &res.buf, &res.buf)
+    }
+
+    fn hc_concat(
+        &self,
+        d: &HcDims,
+        e: &SyclBuf,
+        h: &SyclBuf,
+        out: &mut SyclBuf,
+        n: usize,
+    ) -> Result<()> {
+        self.hc_op(1, d, n, 0, &e.buf, &h.buf, &out.buf, &out.buf)
+    }
+
+    fn hc_mix(
+        &self,
+        d: &HcDims,
+        w: &SyclHcMix<'_>,
+        res: &SyclBuf,
+        y: &mut SyclBuf,
+        inject: Option<&mut SyclBuf>,
+        n: usize,
+    ) -> Result<()> {
+        let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
+        let (xn, lo, lo2, inj, gate) = (
+            b(0, n * d.width())?,
+            b(1, n * w.down_rows)?,
+            b(2, n * d.low_rank)?,
+            b(3, n * d.count)?,
+            b(4, n * d.width())?,
+        );
+        // rows of `ne` per stream; the weight is `count` rows: row % count = stream
+        if res.len < n * d.width() || y.len < n * d.n_embd {
+            return Err(other("hc_mix buffers too small"));
+        }
+        self.dev.rms_norm(
+            &res.buf,
+            Some((&w.norm, d.count)),
+            &xn,
+            n * d.count,
+            d.n_embd,
+            d.eps,
+        )?;
+        self.matmul_raw(&w.down, &xn, &lo, n)?;
+        self.hc_op(2, d, n, w.down_rows, &lo, &lo, &lo2, &inj)?;
+        self.matmul_raw(&w.up, &lo2, &gate, n)?;
+        self.hc_op(3, d, n, 0, &xn, &gate, &y.buf, &y.buf)?;
+        if let Some(inject) = inject
+            && w.down_rows == d.low_rank + d.count
+        {
+            if inject.len < n * d.count {
+                return Err(other("hc_mix inject buffer too small"));
+            }
+            self.dev.copy(&inj, 0, &inject.buf, 0, 4 * n * d.count)?;
+        }
+        Ok(())
+    }
+
+    fn hc_combine(
+        &self,
+        d: &HcDims,
+        res: &mut SyclBuf,
+        out: &SyclBuf,
+        inject: &SyclBuf,
+        n: usize,
+    ) -> Result<()> {
+        self.hc_op(4, d, n, 0, &out.buf, &inject.buf, &res.buf, &res.buf)
+    }
+
+    fn delta_net(
+        &self,
+        d: &DeltaNetDims,
+        w: &SyclDeltaNet<'_>,
+        x: &SyclBuf,
+        state: &mut SyclDeltaState,
+        y: &mut SyclBuf,
+        n: usize,
+    ) -> Result<()> {
+        let (ch, vd, nv, hd) = (d.conv_channels(), d.v_dim(), d.n_v_heads, d.head_dim);
+        let stride = ch + vd;
+        if hd % 32 != 0 || hd > 256 || d.conv_kernel > 8 {
+            return Err(other(format!(
+                "DeltaNet head_dim {hd} / kernel {} unsupported",
+                d.conv_kernel
+            )));
+        }
+        let b = |slot: usize, floats: usize| self.scratch(20 + slot, floats);
+        let (qkvz, ba, conv, o, normed) = (
+            b(0, n * stride)?,
+            b(1, n * 2 * nv)?,
+            b(2, n * ch)?,
+            b(3, n * vd)?,
+            b(4, n * vd)?,
+        );
+        self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
+        self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
+        if state.capture {
+            let fresh = state.snap.as_ref().is_none_or(|s| s.cap < n);
+            if fresh {
+                let cap = n.max(SNAP_POSITIONS);
+                state.snap = Some(DeltaSnaps {
+                    conv: self.dev.alloc(4 * cap * state.conv_len)?,
+                    ssm: self.dev.alloc(4 * cap * state.ssm_len)?,
+                    cap,
+                    n: 0,
+                });
+            }
+            if let Some(sn) = state.snap.as_mut() {
+                sn.n = n;
+            }
+        }
+        let snaps = if state.capture {
+            state.snap.as_ref()
+        } else {
+            None
+        };
+        self.dev.dn_conv(
+            &qkvz,
+            &w.conv1d,
+            &state.conv,
+            &conv,
+            n,
+            ch,
+            stride,
+            d.conv_kernel,
+            snaps.map(|s| &s.conv),
+        )?;
+        self.dev.dn_l2(&conv, 2 * d.n_k_heads, hd, ch, d.eps, n)?;
+        self.dev.dn_delta(
+            &conv,
+            &ba,
+            &w.dt_bias,
+            &w.a,
+            &state.ssm,
+            &o,
+            n,
+            nv,
+            d.n_k_heads,
+            hd,
+            ch,
+            d.qk_dim(),
+            snaps.map(|s| &s.ssm),
+        )?;
+        self.dev
+            .rms_norm(&o, Some((&w.norm, 1)), &normed, n * nv, hd, d.eps)?;
+        self.dev.dn_gate(&normed, &qkvz, n, vd, stride, ch)?;
+        self.matmul_raw(&w.out, &normed, &y.buf, n)
+    }
+
+    fn sparse_attention(
+        &self,
+        d: &QsaDims,
+        w: &SyclAttention<'_>,
+        x: &SyclBuf,
+        st: &mut SyclAttnState,
+        y: &mut SyclBuf,
+        n: usize,
+    ) -> Result<()> {
+        let (hd, ihd, kvd, qd) = (d.head_dim, d.idx_head_dim, d.kv_dim(), d.q_dim());
+        let pos0 = st.len;
+        if d.top_k + d.kpool > 4096 || hd > 256 || ihd > 256 || d.kpool > 256 {
+            return Err(other("sparse attention dims unsupported"));
+        }
+        self.grow(st, pos0 + n)?;
+        let b = |slot: usize, floats: usize| self.scratch(60 + slot, floats);
+        let (qg, q, gate, kr, vr) = (
+            b(0, n * d.n_head * 2 * hd)?,
+            b(1, n * qd)?,
+            b(2, n * qd)?,
+            b(3, n * kvd)?,
+            b(4, n * kvd)?,
+        );
+        let (iraw, iq, pos_buf, o) = (
+            b(5, n * ihd)?,
+            b(6, n * d.idx_n_head * ihd)?,
+            b(7, 4 * n)?,
+            b(8, n * qd)?,
+        );
+        // RoPE positions of the tokens: [p, p, p, 0] unless the caller gave them.
+        let pos: Vec<i32> = match st.pos.take() {
+            Some(p) if p.len() == 4 * n => p,
+            Some(p) => {
+                return Err(other(format!("{} rope positions for {n} tokens", p.len())));
+            }
+            None => (0..n)
+                .flat_map(|t| {
+                    let p = (pos0 + t) as i32;
+                    [p, p, p, 0]
+                })
+                .collect(),
+        };
+        let pb: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
+        pos_buf.write(&pb)?;
+        // projections
+        self.matmul_raw(&w.q, &x.buf, &qg, n)?;
+        self.dev
+            .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
+        self.rope(&d.rope, &q, &pos_buf, n, d.n_head, hd)?;
+        self.matmul_raw(&w.k, &x.buf, &kr, n)?;
+        self.dev
+            .rms_norm(&kr, Some((&w.k_norm, 1)), &kr, n * d.n_head_kv, hd, d.eps)?;
+        self.rope(&d.rope, &kr, &pos_buf, n, d.n_head_kv, hd)?;
+        self.matmul_raw(&w.v, &x.buf, &vr, n)?;
+        self.matmul_raw(&w.idx_k, &x.buf, &iraw, n)?;
+        let row = |r: usize, f: usize| 4 * r * f;
+        self.dev.copy(&kr, 0, &st.k, row(pos0, kvd), row(n, kvd))?;
+        self.dev.copy(&vr, 0, &st.v, row(pos0, kvd), row(n, kvd))?;
+        self.dev
+            .copy(&iraw, 0, &st.raw, row(pos0, ihd), row(n, ihd))?;
+        st.len += n;
+        // pooled keys of the blocks completed by these tokens
+        let (nb_old, nb_new) = (pos0 / d.kpool, st.len / d.kpool);
+        if nb_new > nb_old {
+            let m = nb_new - nb_old;
+            let pooled = b(9, m * ihd)?;
+            self.dev.qsa_pool(
+                &st.raw,
+                &w.idx_k_norm,
+                &pooled,
+                nb_old,
+                d.kpool,
+                ihd,
+                d.eps,
+                m,
+            )?;
+            let bpos = b(10, 4 * m)?;
+            let p: Vec<u8> = (nb_old..nb_new)
+                .flat_map(|bk| [(bk * d.kpool) as i32; 4])
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            bpos.write(&p)?;
+            self.rope(&d.rope, &pooled, &bpos, m, 1, ihd)?;
+            self.dev
+                .copy(&pooled, 0, &st.pooled, row(nb_old, ihd), row(m, ihd))?;
+        }
+        // indexer query and block scores
+        self.matmul_raw(&w.idx_q, &x.buf, &iq, n)?;
+        self.dev.rms_norm(
+            &iq,
+            Some((&w.idx_q_norm, 1)),
+            &iq,
+            n * d.idx_n_head,
+            ihd,
+            d.eps,
+        )?;
+        self.rope(&d.rope, &iq, &pos_buf, n, d.idx_n_head, ihd)?;
+        let nbmax = (pos0 + n) / d.kpool;
+        let stride = d.top_k + d.kpool;
+        let (cells, count) = (b(11, n * stride)?, b(12, n)?);
+        if nbmax > 0 {
+            let scores = b(13, n * nbmax)?;
+            self.dev.qsa_scores(
+                &iq,
+                &st.pooled,
+                &scores,
+                pos0,
+                d.idx_n_head,
+                ihd,
+                d.kpool,
+                nbmax,
+                n,
+            )?;
+            self.dev.qsa_select(
+                &scores, &cells, &count, pos0, d.kpool, d.top_k, nbmax, stride, n,
+            )?;
+        } else {
+            // no complete block yet: every token attends its own incomplete block (the tail)
+            let scores = b(13, n)?;
+            self.dev.qsa_select(
+                &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
+            )?;
+        }
+        self.dev.qsa_attend(
+            &q,
+            &st.k,
+            &st.v,
+            &cells,
+            &count,
+            &gate,
+            &o,
+            d.n_head,
+            d.n_head_kv,
+            hd,
+            stride,
+            n,
+        )?;
+        self.matmul_raw(&w.o, &o, &y.buf, n)
+    }
+
+    fn moe_ffn(
+        &self,
+        d: &MoeDims,
+        w: &SyclMoe<'_>,
+        x: &SyclBuf,
+        y: &mut SyclBuf,
+        n: usize,
+    ) -> Result<()> {
+        let Some(g) = &w.dev else {
+            let ne = w.host.router.cols;
+            return self.on_host(&[(x, n * ne)], &mut [(y, n * ne)], |i, o| {
+                self.cpu.moe_ffn(d, &w.host, &i[0], &mut o[0], n)
+            });
+        };
+        let (SyclMatrix::Device { cols: ne, .. }, nu) = (&g.router, d.n_used) else {
+            unreachable!("checked in prepare_moe")
+        };
+        let (ne, ne_x) = (*ne, d.n_expert);
+        if x.len < n * ne || y.len < n * ne {
+            return Err(other("moe_ffn buffers too small"));
+        }
+        let (ffn, slots) = (g.up.rows, n * nu);
+        let b = |slot: usize, floats: usize| self.scratch(slot, floats);
+        let (logits, ids, wts) = (b(0, n * ne_x)?, b(1, slots)?, b(2, slots)?);
+        let (gt, up, h, out) = (
+            b(3, slots * ffn)?,
+            b(4, slots * ffn)?,
+            b(5, slots * ffn)?,
+            b(6, slots * ne)?,
+        );
+        self.matmul_raw(&g.router, &x.buf, &logits, n)?;
+        self.dev.moe_route(&logits, &ids, &wts, ne_x, nu, n)?;
+        // a batch: group the slots by expert and run one tiled product per expert
+        let sorted = if n >= GEMM_MIN_TOKENS
+            && [&g.gate, &g.up, &g.down]
+                .iter()
+                .all(|e| crate::kernels::gemm_ok(e.ty, e.cols))
+        {
+            let (perm, offs) = (b(12, slots)?, b(13, ne_x + 1)?);
+            self.dev.moe_sort(&ids, &perm, &offs, slots, ne_x)?;
+            Some((perm, offs))
+        } else {
+            None
+        };
+        let run = |e: &SyclExperts, x: &DeviceBuf, y: &DeviceBuf, xdiv: usize| -> Result<()> {
+            match &sorted {
+                Some((perm, offs)) => Ok(self.dev.gemm_ids(
+                    e.ty,
+                    &e.buf,
+                    x,
+                    y,
+                    perm,
+                    offs,
+                    e.rows,
+                    e.cols,
+                    n,
+                    slots,
+                    xdiv,
+                    ne_x,
+                    Some(&self.tables),
+                )?),
+                None => self.matvec_ids(e, x, y, &ids, slots, xdiv),
+            }
+        };
+        run(&g.gate, &x.buf, &gt, nu)?;
+        run(&g.up, &x.buf, &up, nu)?;
+        self.dev.swiglu(&gt, &up, &h, slots * ffn)?;
+        run(&g.down, &h, &out, 1)?;
+        let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
+        if let Some(s) = &g.shared {
+            let sffn = match &s.up {
+                SyclMatrix::Device { rows, .. } => *rows,
+                SyclMatrix::Host(m) => m.rows,
+            };
+            let (sg, su, shh) = (b(9, n * sffn)?, b(10, n * sffn)?, b(11, n * sffn)?);
+            self.matmul_raw(&s.gate, &x.buf, &sg, n)?;
+            self.matmul_raw(&s.up, &x.buf, &su, n)?;
+            self.dev.swiglu(&sg, &su, &shh, n * sffn)?;
+            self.matmul_raw(&s.down, &shh, &sh, n)?;
+            self.matmul_raw(&s.gate_inp, &x.buf, &gl, n)?;
+        }
+        self.dev
+            .moe_combine(&out, &wts, &sh, &gl, &y.buf, ne, nu, g.shared.is_some(), n)?;
+        Ok(())
+    }
+
+    fn engram(
+        &self,
+        p: &EngramParams,
+        w: &SyclEngram<'_>,
+        tokens: &[u32],
+        st: &mut SyclEngramState,
+        res: &mut SyclBuf,
+    ) -> Result<()> {
+        let n = tokens.len();
+        let (ne, width, hist) = (p.n_embd, p.width(), p.history());
+        if st.capture {
+            if st.snap.as_ref().is_none_or(|s| s.cap < n) {
+                let cap = n.max(SNAP_POSITIONS);
+                st.snap = Some(EngramSnaps {
+                    conv: self.dev.alloc(4 * cap * st.conv_len.max(1))?,
+                    cap,
+                    prev: Vec::new(),
+                });
+            }
+            if let Some(sn) = st.snap.as_mut() {
+                sn.prev.clear();
+            }
+        }
+        if hist > 32 || p.conv_kernel > 8 {
+            return Err(other("Engram conv dims unsupported"));
+        }
+        if res.len < n * width {
+            return Err(other("engram residual buffer too small"));
+        }
+        // hashing and the table rows on the host
+        let emb_w = p.n_heads() * p.head_dim;
+        let mut emb = vec![0.0; n * emb_w];
+        for (&tok, out) in tokens.iter().zip(emb.chunks_mut(emb_w)) {
+            let rows = rustico_backend::host::hash_rows(p, tok, &st.prev);
+            st.prev.rotate_right(1);
+            if let Some(first) = st.prev.first_mut() {
+                *first = Some(tok);
+            }
+            if st.capture
+                && let Some(sn) = st.snap.as_mut()
+            {
+                sn.prev.push(st.prev.clone());
+            }
+            engram::gather(&w.host, &rows, out)?;
+        }
+        let b = |slot: usize, floats: usize| self.scratch(80 + slot, floats);
+        let (embb, key, value, gate, gated, normed) = (
+            b(0, n * emb_w)?,
+            b(1, n * width)?,
+            b(2, n * ne)?,
+            b(3, n * p.count)?,
+            b(4, n * width)?,
+            b(5, n * width)?,
+        );
+        self.write_f32(&emb, &embb)?;
+        self.matmul_raw(&w.key, &embb, &key, n)?;
+        self.matmul_raw(&w.value, &embb, &value, n)?;
+        self.dev.eg_gate(
+            &key,
+            &res.buf,
+            &w.norm_key,
+            &w.norm_query,
+            &gate,
+            ne,
+            p.count,
+            p.eps,
+            n,
+        )?;
+        self.dev.eg_mul(&value, &gate, &gated, n, ne, p.count)?;
+        self.dev.rms_norm(
+            &gated,
+            Some((&w.norm_conv, p.count)),
+            &normed,
+            n * p.count,
+            ne,
+            p.eps,
+        )?;
+        self.dev.eg_conv(
+            &normed,
+            &gated,
+            &w.conv1d,
+            &st.conv,
+            &res.buf,
+            n,
+            width,
+            p.conv_kernel,
+            hist,
+            p.ngram_size,
+            if st.capture {
+                st.snap.as_ref().map(|s| &s.conv)
+            } else {
+                None
+            },
+        )?;
+        Ok(())
+    }
+
+    fn save_delta_net(&self, s: &SyclDeltaState) -> Result<Vec<f32>> {
+        let mut v = self.read_f32(&s.conv, s.conv_len)?;
+        v.extend(self.read_f32(&s.ssm, s.ssm_len)?);
+        Ok(v)
+    }
+
+    fn load_delta_net(&self, s: &mut SyclDeltaState, data: &[f32]) -> Result<()> {
+        if data.len() != s.conv_len + s.ssm_len {
+            return Err(other(format!(
+                "{} f32 for a DeltaNet state of {}",
+                data.len(),
+                s.conv_len + s.ssm_len
+            )));
+        }
+        self.write_f32(&data[..s.conv_len], &s.conv)?;
+        self.write_f32(&data[s.conv_len..], &s.ssm)
+    }
+
+    fn copy_delta_net(&self, dst: &mut SyclDeltaState, src: &SyclDeltaState) -> Result<()> {
+        if dst.conv_len != src.conv_len || dst.ssm_len != src.ssm_len {
+            return Err(other("states of other dims"));
+        }
+        self.dev
+            .copy(&src.conv, 0, &dst.conv, 0, 4 * src.conv_len)?;
+        self.dev.copy(&src.ssm, 0, &dst.ssm, 0, 4 * src.ssm_len)?;
+        Ok(())
+    }
+
+    fn snapshots_supported(&self) -> bool {
+        true
+    }
+
+    fn delta_net_capture(&self, s: &mut SyclDeltaState, on: bool) -> Result<()> {
+        s.capture = on;
+        Ok(())
+    }
+
+    fn delta_net_restore(&self, s: &mut SyclDeltaState, j: usize) -> Result<bool> {
+        let Some(sn) = s.snap.as_ref().filter(|sn| j < sn.n) else {
+            return Ok(false);
+        };
+        self.dev
+            .copy(&sn.conv, 4 * j * s.conv_len, &s.conv, 0, 4 * s.conv_len)?;
+        self.dev
+            .copy(&sn.ssm, 4 * j * s.ssm_len, &s.ssm, 0, 4 * s.ssm_len)?;
+        Ok(true)
+    }
+
+    fn engram_capture(&self, s: &mut SyclEngramState, on: bool) -> Result<()> {
+        s.capture = on;
+        Ok(())
+    }
+
+    fn engram_restore(&self, s: &mut SyclEngramState, j: usize) -> Result<bool> {
+        let Some(sn) = s.snap.as_ref().filter(|sn| j < sn.prev.len()) else {
+            return Ok(false);
+        };
+        if s.conv_len > 0 {
+            self.dev
+                .copy(&sn.conv, 4 * j * s.conv_len, &s.conv, 0, 4 * s.conv_len)?;
+        }
+        s.prev.clone_from(&sn.prev[j]);
+        Ok(true)
+    }
+
+    fn truncate_attention(&self, _d: &QsaDims, s: &mut SyclAttnState, len: usize) -> Result<bool> {
+        if len > s.len {
+            return Ok(false);
+        }
+        s.len = len;
+        Ok(true)
+    }
+
+    fn mark_attention(&self, d: &QsaDims, s: &SyclAttnState) -> Result<AttentionMark> {
+        let ihd = d.idx_head_dim;
+        let start = s.len - s.len % d.kpool;
+        Ok(AttentionMark {
+            len: s.len,
+            raw: self.rows(&s.raw, start, s.len, ihd)?,
+        })
+    }
+
+    fn rewind_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut SyclAttnState,
+        m: &AttentionMark,
+    ) -> Result<()> {
+        let ihd = d.idx_head_dim;
+        let start = m.len - m.len % d.kpool;
+        if m.len > s.len || m.raw.len() != (m.len - start) * ihd {
+            return Err(other(format!(
+                "rewind to {} ({} raw f32) in a cache of {}",
+                m.len,
+                m.raw.len(),
+                s.len
+            )));
+        }
+        if !m.raw.is_empty() {
+            s.raw.write_at(4 * start * ihd, &f32_bytes(&m.raw))?;
+        }
+        s.len = m.len;
+        Ok(())
+    }
+
+    fn export_attention(
+        &self,
+        d: &QsaDims,
+        s: &SyclAttnState,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<u8>> {
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        let aligned = to % kp == 0;
+        if from > to || from % kp != 0 || to > s.len || !(aligned || to == s.len) {
+            return Err(other(format!(
+                "export rows {from}..{to} (kpool {kp}) of a cache of {}",
+                s.len
+            )));
+        }
+        let tail = to % kp;
+        let parts = [
+            self.rows(&s.k, from, to, kvd)?,
+            self.rows(&s.v, from, to, kvd)?,
+            self.rows(&s.pooled, from / kp, to / kp, ihd)?,
+            self.rows(&s.raw, to - tail, to, ihd)?,
+        ];
+        let mut out = Vec::new();
+        for p in parts {
+            out.extend(p.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        out.extend((tail as u32).to_le_bytes());
+        Ok(out)
+    }
+
+    fn import_attention(
+        &self,
+        d: &QsaDims,
+        s: &mut SyclAttnState,
+        from: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        let (kvd, ihd, kp) = (d.kv_dim(), d.idx_head_dim, d.kpool);
+        let bad = || {
+            other(format!(
+                "import of {} bytes at {from} into a cache of {}",
+                data.len(),
+                s.len
+            ))
+        };
+        let (body, t) = data.split_last_chunk::<4>().ok_or_else(bad)?;
+        let tail = u32::from_le_bytes(*t) as usize;
+        let block_bytes = 4 * (2 * kp * kvd + ihd);
+        let tail_bytes = 4 * (2 * tail * kvd + ihd * tail);
+        if from != s.len
+            || from % kp != 0
+            || tail >= kp
+            || body.len() < tail_bytes
+            || (body.len() - tail_bytes) % block_bytes != 0
+        {
+            return Err(bad());
+        }
+        let blocks = (body.len() - tail_bytes) / block_bytes;
+        let rows = blocks * kp + tail;
+        self.grow(s, from + rows)?;
+        let (kb, rest) = body.split_at(4 * rows * kvd);
+        let (vb, rest) = rest.split_at(4 * rows * kvd);
+        let (pb, rb) = rest.split_at(4 * blocks * ihd);
+        if !kb.is_empty() {
+            s.k.write_at(4 * from * kvd, kb)?;
+            s.v.write_at(4 * from * kvd, vb)?;
+        }
+        if !pb.is_empty() {
+            s.pooled.write_at(4 * (from / kp * ihd), pb)?;
+        }
+        // raw keys of the complete blocks are never read again; the tail's are real
+        if !rb.is_empty() {
+            s.raw.write_at(4 * ((from + blocks * kp) * ihd), rb)?;
+        }
+        s.len = from + rows;
+        Ok(())
+    }
+
+    fn save_engram(&self, s: &SyclEngramState) -> Result<EngramMark> {
+        Ok(EngramMark {
+            prev: s.prev.clone(),
+            conv: self.read_f32(&s.conv, s.conv_len)?,
+        })
+    }
+
+    fn load_engram(&self, s: &mut SyclEngramState, m: &EngramMark) -> Result<()> {
+        if m.prev.len() != s.prev.len() || m.conv.len() != s.conv_len {
+            return Err(other("mark of another Engram shape"));
+        }
+        s.prev.clone_from(&m.prev);
+        self.write_f32(&m.conv, &s.conv)
+    }
+}

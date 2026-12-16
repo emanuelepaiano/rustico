@@ -12,7 +12,7 @@ use rustico_cpu::CpuBackend;
 use rustico_engine::scheduler::{Event, Finish, Request, Scheduler, SchedulerConfig};
 use rustico_engine::{ModelRunner, Sampler, SamplerParams, sampler::SEED_RANDOM};
 use rustico_model::qwen4exp::Model;
-use rustico_tokenizer::{ChatTemplate, Tokenizer};
+use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
 
@@ -33,9 +33,8 @@ pub struct Args {
     /// Wrap the prompt as a user message with the model's chat template.
     #[arg(long)]
     chat: bool,
-    /// Reasoning effort passed to the chat template (with --chat).
-    #[arg(long)]
-    reasoning_effort: Option<String>,
+    #[command(flatten)]
+    chat_opts: crate::chatopts::ChatArgs,
     /// Temperature; 0 = greedy.
     #[arg(long, default_value_t = 0.8)]
     temp: f32,
@@ -60,12 +59,21 @@ pub struct Args {
     /// Run on the CPU reference backend (slow) instead of the GPU.
     #[arg(long)]
     cpu: bool,
+    /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
+    #[arg(long, value_name = "INDEX")]
+    vulkan: Option<usize>,
+    /// Run on the SYCL device with this index (`rustico hw`); needs the `sycl` feature (M13: the whole
+    /// model on the device).
+    #[arg(long, value_name = "INDEX")]
+    sycl: Option<usize>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
 
 /// Prompt tokens per forward pass.
 const PROMPT_BATCH: usize = 32;
+/// Prompt chunk on Vulkan: the tiled GEMM needs wide batches to pay off.
+const PROMPT_BATCH_VULKAN: usize = 128;
 
 pub fn run(a: &Args) -> Result<()> {
     let threads = match a.threads {
@@ -79,6 +87,24 @@ pub fn run(a: &Args) -> Result<()> {
     if a.cpu {
         let model = Model::load(CpuBackend::new(), &m, &cfg)?;
         return generate(a, &m, &model, t_load);
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
+            return generate(a, &m, &model, t_load);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
+            return generate(a, &m, &model, t_load);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
@@ -102,7 +128,11 @@ where
 {
     let tok = Tokenizer::from_gguf(m.header())?;
     let ct = if a.chat {
-        Some(ChatTemplate::from_gguf(m.header(), &tok)?.context("model has no chat template")?)
+        Some(
+            a.chat_opts
+                .template(m.header(), &tok)?
+                .context("model has no chat template")?,
+        )
     } else {
         None
     };
@@ -111,13 +141,9 @@ where
     for p in &a.prompt {
         let text = match &ct {
             Some(ct) => {
-                let mut vars = serde_json::json!({
-                    "messages": [{"role": "user", "content": p}],
-                    "add_generation_prompt": true,
-                });
-                if let Some(e) = &a.reasoning_effort {
-                    vars["reasoning_effort"] = e.as_str().into();
-                }
+                let vars = a
+                    .chat_opts
+                    .render_vars(serde_json::json!([{"role": "user", "content": p}]))?;
                 ct.render(&vars)?
             }
             None => p.clone(),
@@ -142,14 +168,19 @@ where
         ..SamplerParams::default()
     };
     let n_slots = a.gpu.parallel.max(1);
+    let chunk = if a.vulkan.is_some() {
+        PROMPT_BATCH_VULKAN
+    } else {
+        PROMPT_BATCH
+    };
     let cfg = SchedulerConfig {
         n_slots,
         n_ctx: a.gpu.slot_ctx(),
-        prefill_chunk: PROMPT_BATCH,
+        prefill_chunk: chunk,
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(ModelRunner::new(model, PROMPT_BATCH)?, cfg)?;
+    let mut sched = Scheduler::new(ModelRunner::new(model, chunk)?, cfg)?;
     let stop_tokens: Vec<u32> = (0..model.dims.n_vocab as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();

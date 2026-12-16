@@ -1,0 +1,12 @@
+#version 450
+// y[t][i] *= sigmoid(qkvz[t*stride + off + i]) (the z gate of the DeltaNet output).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Y { float y[]; };
+layout(std430, binding = 1) readonly buffer Z { float z[]; };
+layout(push_constant) uniform P { uint n; uint vd; uint stride; uint off; } p;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n * p.vd) return;
+    const uint t = i / p.vd, c = i % p.vd;
+    y[i] *= 1.0 / (1.0 + exp(-z[t * p.stride + p.off + c]));
+}

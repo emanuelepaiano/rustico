@@ -1,0 +1,24 @@
+[package]
+name = "rustico-sycl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# lets dependents find librsycl.so (`DEP_RSYCL_RPATH`, see rustico-cli/build.rs)
+links = "rsycl"
+
+[dependencies]
+thiserror.workspace = true
+rustico-backend = { path = "../rustico-backend" }
+rustico-cpu = { path = "../rustico-cpu" }
+rustico-gguf = { path = "../rustico-gguf" }
+rustico-quant = { path = "../rustico-quant" }
+
+[features]
+default = []
+golden = []
+
+[dev-dependencies]
+rustico-model = { path = "../rustico-model" }
+# only for `testutil::random_weights` (valid random blocks of every type)
+rustico-vulkan = { path = "../rustico-vulkan" }

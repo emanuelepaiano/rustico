@@ -11,8 +11,14 @@
 
 mod advice;
 pub mod api;
+mod hw;
+mod inflight;
+pub mod logs;
 mod monitor;
+pub mod reasoning;
 pub mod router;
+mod ui;
+pub mod vision;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -66,6 +72,19 @@ pub struct AppState {
     next_id: AtomicU64,
     /// Routes requests to other engines too (see [`router`]).
     pub router: Option<Arc<router::Router>>,
+    /// Turns the images of chat requests into embeddings (`--mmproj`); `None`: no vision.
+    pub vision: Option<Arc<dyn vision::ImageEncoder>>,
+    /// Template variables and reasoning settings of chat requests that do not give their own.
+    pub chat_defaults: reasoning::ChatDefaults,
+    /// The captured log (see [`logs::install`]); `None`: the log page is empty.
+    pub logs: Option<Arc<logs::LogBuffer>>,
+    /// Running and captured requests (dashboard).
+    pub requests: Arc<inflight::Registry>,
+    /// Serve the dashboard files from this directory instead of the embedded ones.
+    pub ui_dir: Option<std::path::PathBuf>,
+    /// Name of the compute device the engine runs on (e.g. `cuda`, `sycl:Intel(R) Arc(TM) …`),
+    /// so the dashboard can mark that GPU.
+    pub device: String,
 }
 
 impl AppState {
@@ -87,7 +106,43 @@ impl AppState {
             created: unix_now(),
             next_id: AtomicU64::new(0),
             router: None,
+            vision: None,
+            chat_defaults: reasoning::ChatDefaults::default(),
+            logs: logs::global(),
+            requests: Arc::new(inflight::Registry::new(0)),
+            ui_dir: None,
+            device: String::new(),
         }
+    }
+
+    /// Keeps the prompt, parameters and answer of the last `n` finished requests, for the
+    /// dashboard (`--capture-requests`; 0: off, the default).
+    pub fn with_capture(mut self, n: usize) -> Self {
+        self.requests = Arc::new(inflight::Registry::new(n));
+        self
+    }
+
+    /// Serves the dashboard from `dir` (for working on it without rebuilding).
+    pub fn with_device(mut self, name: &str) -> Self {
+        self.device = name.to_string();
+        self
+    }
+
+    pub fn with_ui_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.ui_dir = Some(dir);
+        self
+    }
+
+    /// Sets the chat defaults (`--chat-template-kwargs`, `--reasoning-*`).
+    pub fn with_chat_defaults(mut self, d: reasoning::ChatDefaults) -> Self {
+        self.chat_defaults = d;
+        self
+    }
+
+    /// Accepts images in chat requests, encoded by `v`.
+    pub fn with_vision(mut self, v: Arc<dyn vision::ImageEncoder>) -> Self {
+        self.vision = Some(v);
+        self
     }
 
     /// Serves requests for other models from the upstreams of `r` (built with this server's
@@ -155,12 +210,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/props", get(props))
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
+        .route("/slots", get(slots))
         .route("/slots/{id}", post(slot_action))
+        .route("/api/hardware", get(hardware))
         .route("/cache/stats", get(cache_stats))
         .route("/metrics", get(monitor::metrics))
         .route("/api/stats", get(monitor::stats))
         .route("/api/advice", get(monitor::advice))
         .route("/api/stats/stream", get(monitor::stream))
+        .route("/api/logs", get(logs::logs))
+        .route("/api/logs/stream", get(logs::stream))
+        .route("/api/requests", get(inflight::list))
+        .route("/api/requests/{id}", get(inflight::detail))
+        .route("/api/requests/{id}/cancel", post(inflight::cancel))
+        .route("/api/config", get(config))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     let api = if state.router.is_some() {
         api.route("/v1/completions", post(routed_completions))
@@ -173,8 +236,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/health", get(health))
-        .route("/", get(dashboard))
-        .route("/ui", get(dashboard))
+        .route("/", get(ui::index))
+        .route("/ui", get(ui::index))
+        .route("/ui/", get(ui::index))
+        .route("/ui/{*file}", get(ui::file))
         .merge(api)
         .with_state(state)
 }
@@ -219,12 +284,57 @@ async fn auth(
     Ok(next.run(req).await)
 }
 
-/// The dashboard and playground: one page, embedded in the binary (no build step). It is public;
-/// its API calls carry the key the user types in.
-async fn dashboard() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        include_str!("ui/index.html"),
+/// `GET /api/config`: what the server runs with, for the dashboard's Config page.
+async fn config(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "model": st.cfg.model_name,
+        "n_ctx": st.cfg.n_ctx,
+        "n_slots": st.cfg.n_slots,
+        "n_vocab": st.tokenizer.n_vocab(),
+        "api_key": st.cfg.api_key.is_some(),
+        "chat_template": st.chat.is_some(),
+        "vision": st.vision.is_some(),
+        "router": st.router.is_some(),
+        "slot_save_path": st.cfg.slot_save_path.as_ref().map(|p| p.display().to_string()),
+        "capture_requests": st.requests.capturing(),
+        "logs": st.logs.is_some(),
+        "ui_dir": st.ui_dir.as_ref().map(|p| p.display().to_string()),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// `GET /slots` (llama.cpp shape, plus `n_past`, `prompt_tokens`, `generated`, `checkpoint`,
+/// `priority`): what every slot holds.
+async fn slots(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let t = st.client.telemetry();
+    Json(Value::Array(
+        t.slots
+            .iter()
+            .map(|s| {
+                let r = s.request;
+                json!({
+                    "id": s.id,
+                    "n_ctx": t.n_ctx,
+                    "is_processing": s.busy,
+                    "state": if !s.busy { "idle" } else if s.prefilling { "prefill" } else { "decode" },
+                    "n_past": s.n_past,
+                    "id_task": r.map(|r| r.0),
+                    "prompt_tokens": r.map(|r| r.1),
+                    "generated": r.map(|r| r.2),
+                    "priority": r.map(|r| r.3),
+                    "checkpoint": s.checkpoint,
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// `GET /api/hardware`: CPU/GPU clocks, temperatures and throttling reasons.
+async fn hardware() -> Json<Value> {
+    Json(
+        tokio::task::spawn_blocking(hw::sample)
+            .await
+            .unwrap_or(Value::Null),
     )
 }
 
@@ -445,11 +555,37 @@ enum Piece {
     Error(String),
 }
 
+/// How a chat request treats the thinking of the answer.
+#[derive(Clone, Debug)]
+pub(crate) struct Think {
+    /// The prompt ended inside a `<think>` block.
+    open: bool,
+    /// Move the thinking to `reasoning_content`.
+    split: bool,
+    /// Most thinking tokens before the server closes the block.
+    budget: Option<usize>,
+    message: String,
+}
+
+impl Think {
+    fn off() -> Self {
+        Self {
+            open: false,
+            split: false,
+            budget: None,
+            message: String::new(),
+        }
+    }
+}
+
 /// Submits the request and starts the reader that turns its events into [`Piece`]s.
 fn start(
     st: &Arc<AppState>,
     prompt: Vec<u32>,
+    media: Vec<rustico_engine::scheduler::Media>,
+    think: &Think,
     p: &GenParams,
+    kind: &'static str,
 ) -> Result<UnboundedReceiver<Piece>, ApiError> {
     let n_vocab = st.tokenizer.n_vocab();
     if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab) {
@@ -471,123 +607,241 @@ fn start(
         logit_bias: p.logit_bias.clone(),
         priority: p.priority,
         top_logprobs: if p.stream { p.top_logprobs } else { 0 },
+        media,
         ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
     };
-    let h = st.client.submit(req).map_err(|e| match e {
+    let h = st.client.submit(req.clone()).map_err(|e| match e {
         SubmitError::QueueFull(_) => ApiError(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
         SubmitError::Stopped => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     })?;
     let (tx, rx) = unbounded_channel();
+    let capture = st.requests.capturing();
+    let guard = st.requests.begin(
+        h.id,
+        kind,
+        p.stream,
+        n_prompt,
+        h.cancel_flag(),
+        capture.then(|| json!({"sampler": format!("{:?}", p.sampler), "max_tokens": p.max_tokens, "stream": p.stream, "stop": p.stop, "priority": p.priority})),
+        capture.then(|| st.tokenizer.decode(&req.prompt, true)),
+    );
     let st = st.clone();
     let stops = p.stop.clone();
-    tokio::task::spawn_blocking(move || read_events(&st, h, n_prompt, stops, tx));
+    let watch = think.budget.map(|b| (b, think.message.clone()));
+    tokio::task::spawn_blocking(move || {
+        read_events(&st, h, req, n_prompt, stops, watch, tx, guard)
+    });
     Ok(rx)
 }
 
 /// Runs on a blocking thread until the request ends or the handler goes away (dropping `h`
 /// cancels the request).
+#[allow(clippy::too_many_arguments)] // one request's whole context; a struct would only rename them
 fn read_events(
     st: &AppState,
     h: rustico_engine::RequestHandle,
+    tmpl: Request,
     n_prompt: usize,
     stops: Vec<String>,
+    budget: Option<(usize, String)>,
     tx: UnboundedSender<Piece>,
+    guard: inflight::Guard,
 ) {
     let tok = &st.tokenizer;
     let mut stop = StopMatcher::new(stops);
     let mut pending: Vec<u8> = Vec::new();
     let mut generated = 0usize;
+    // Tokens the server wrote itself when the thinking budget ran out.
+    let mut forced_n = 0usize;
     let mut cached = 0usize;
     let started = std::time::Instant::now();
     let mut first: Option<std::time::Instant> = None;
-    for ev in h.events.iter() {
-        match ev {
-            Event::Started { cached: c, .. } => cached = c,
-            Event::Logprobs { id, token, top } => {
-                let text =
-                    |t: u32| String::from_utf8_lossy(&tok.token_bytes(t, false)).into_owned();
-                let piece = Piece::Probs {
-                    token: text(id),
-                    logprob: token,
-                    top: top.iter().map(|&(t, l)| (text(t), l)).collect(),
-                };
-                if tx.send(piece).is_err() {
-                    return;
+    let mut staged = false;
+    // The thinking budget: tokens so far, whether the block is still open, the ids to continue from.
+    let mut watch = reasoning::ThinkWatch::new(budget.is_some());
+    let mut think_tokens = 0usize;
+    let mut ids: Vec<u32> = Vec::new();
+    let mut h = h;
+    // `<think>` and `</think>` are tokens the detokenizer would hide: the split needs their text.
+    let think_ids: Vec<u32> = ["<think>", "</think>"]
+        .iter()
+        .filter_map(|t| tok.token_id(t))
+        .collect();
+    'stage: loop {
+        let mut force: Option<String> = None;
+        for ev in h.events.iter() {
+            match ev {
+                Event::Started { cached: c, .. } => {
+                    if !staged {
+                        cached = c;
+                    }
                 }
-            }
-            Event::Token(t) => {
-                generated += 1;
-                first.get_or_insert_with(std::time::Instant::now);
-                if st.eog.binary_search(&t).is_ok() {
-                    continue;
+                Event::Logprobs { id, token, top } => {
+                    let text =
+                        |t: u32| String::from_utf8_lossy(&tok.token_bytes(t, false)).into_owned();
+                    let piece = Piece::Probs {
+                        token: text(id),
+                        logprob: token,
+                        top: top.iter().map(|&(t, l)| (text(t), l)).collect(),
+                    };
+                    if tx.send(piece).is_err() {
+                        return;
+                    }
                 }
-                pending.extend(tok.token_bytes(t, false));
-                let valid = utf8_prefix(&pending);
-                if valid == 0 {
-                    continue;
+                Event::Token(t) => {
+                    generated += 1;
+                    guard.live.set_generated(generated);
+                    ids.push(t);
+                    first.get_or_insert_with(std::time::Instant::now);
+                    if st.eog.binary_search(&t).is_ok() {
+                        continue;
+                    }
+                    if watch.open {
+                        think_tokens += 1;
+                    }
+                    pending.extend(tok.token_bytes(t, think_ids.contains(&t)));
+                    let valid = utf8_prefix(&pending);
+                    if valid > 0 {
+                        let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
+                        pending.drain(..valid);
+                        let r = stop.push(&text);
+                        watch.push(&r.text);
+                        guard.live.push_text(&r.text);
+                        if !r.text.is_empty() && tx.send(Piece::Text(r.text)).is_err() {
+                            return;
+                        }
+                        if r.stop.is_some() {
+                            // The stop string ended the request: report it ourselves;
+                            // dropping `h` cancels it in the scheduler.
+                            let now = std::time::Instant::now();
+                            let f = first.unwrap_or(now);
+                            let timings =
+                                timings(cached, n_prompt, f - started, now - f, generated);
+                            guard.live.finish_with("stop");
+                            let _ = tx.send(Piece::Done {
+                                reason: "stop",
+                                usage: Usage {
+                                    prompt_tokens: n_prompt,
+                                    completion_tokens: generated + forced_n,
+                                    total_tokens: n_prompt + generated + forced_n,
+                                },
+                                timings,
+                            });
+                            return;
+                        }
+                    }
+                    if let Some((b, msg)) = &budget
+                        && watch.open
+                        && pending.is_empty()
+                        && think_tokens >= *b
+                    {
+                        force = Some(format!("\n{msg}\n</think>\n\n"));
+                        break;
+                    }
                 }
-                let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
-                pending.drain(..valid);
-                let r = stop.push(&text);
-                if !r.text.is_empty() && tx.send(Piece::Text(r.text)).is_err() {
-                    return;
-                }
-                if r.stop.is_some() {
-                    // The stop string ended the request: report it ourselves; dropping `h`
-                    // cancels it in the scheduler.
-                    let now = std::time::Instant::now();
-                    let f = first.unwrap_or(now);
-                    let timings = timings(cached, n_prompt, f - started, now - f, generated);
+                Event::Done(f) => {
+                    let mut rest = String::from_utf8_lossy(&pending).into_owned();
+                    let r = stop.push(&rest);
+                    rest = r.text;
+                    if r.stop.is_none() {
+                        rest.push_str(&stop.finish());
+                    }
+                    guard.live.push_text(&rest);
+                    if !rest.is_empty() && tx.send(Piece::Text(rest)).is_err() {
+                        return;
+                    }
+                    let reason = match (r.stop, f.reason) {
+                        (Some(_), _) | (None, FinishReason::Stop) => "stop",
+                        (None, _) => "length",
+                    };
+                    guard.live.finish_with(reason);
+                    let (usage, timings) = if staged {
+                        let now = std::time::Instant::now();
+                        let fi = first.unwrap_or(now);
+                        (
+                            Usage {
+                                prompt_tokens: n_prompt,
+                                completion_tokens: generated + forced_n,
+                                total_tokens: n_prompt + generated + forced_n,
+                            },
+                            timings(cached, n_prompt, fi - started, now - fi, generated),
+                        )
+                    } else {
+                        (
+                            Usage {
+                                prompt_tokens: f.prompt_tokens,
+                                completion_tokens: f.generated,
+                                total_tokens: f.prompt_tokens + f.generated,
+                            },
+                            timings(
+                                f.cached_tokens,
+                                f.prompt_tokens,
+                                f.prefill,
+                                f.decode,
+                                f.generated,
+                            ),
+                        )
+                    };
                     let _ = tx.send(Piece::Done {
-                        reason: "stop",
-                        usage: Usage {
-                            prompt_tokens: n_prompt,
-                            completion_tokens: generated,
-                            total_tokens: n_prompt + generated,
-                        },
+                        reason,
+                        usage,
                         timings,
                     });
                     return;
                 }
-            }
-            Event::Done(f) => {
-                let mut rest = String::from_utf8_lossy(&pending).into_owned();
-                let r = stop.push(&rest);
-                rest = r.text;
-                if r.stop.is_none() {
-                    rest.push_str(&stop.finish());
-                }
-                if !rest.is_empty() && tx.send(Piece::Text(rest)).is_err() {
+                Event::Error(e) => {
+                    let _ = tx.send(Piece::Error(e));
                     return;
                 }
-                let reason = match (r.stop, f.reason) {
-                    (Some(_), _) | (None, FinishReason::Stop) => "stop",
-                    (None, _) => "length",
-                };
-                let usage = Usage {
-                    prompt_tokens: f.prompt_tokens,
-                    completion_tokens: f.generated,
-                    total_tokens: f.prompt_tokens + f.generated,
-                };
-                let timings = timings(
-                    f.cached_tokens,
-                    f.prompt_tokens,
-                    f.prefill,
-                    f.decode,
-                    f.generated,
-                );
-                let _ = tx.send(Piece::Done {
-                    reason,
-                    usage,
-                    timings,
-                });
-                return;
             }
-            Event::Error(e) => {
-                let _ = tx.send(Piece::Error(e));
+        }
+        // The loop ended: either the budget ran out (continue from the text so far with the
+        // block closed) or the scheduler stopped.
+        let Some(forced) = force else { break };
+        guard.live.push_text(&forced);
+        if tx.send(Piece::Text(forced.clone())).is_err() {
+            return;
+        }
+        watch.open = false;
+        let forced_ids = tok.encode(&forced, false, true);
+        forced_n += forced_ids.len();
+        let mut prompt = tmpl.prompt.clone();
+        prompt.extend_from_slice(&ids);
+        prompt.extend_from_slice(&forced_ids);
+        let used = generated + forced_n;
+        let req = Request {
+            prompt,
+            max_tokens: tmpl.max_tokens.saturating_sub(used),
+            ..tmpl.clone()
+        };
+        if tmpl.max_tokens <= used {
+            let now = std::time::Instant::now();
+            let f = first.unwrap_or(now);
+            let _ = tx.send(Piece::Done {
+                reason: "length",
+                usage: Usage {
+                    prompt_tokens: n_prompt,
+                    completion_tokens: used,
+                    total_tokens: n_prompt + used,
+                },
+                timings: timings(cached, n_prompt, f - started, now - f, generated),
+            });
+            return;
+        }
+        // Dropping the old handle cancels it; the new request extends its slot's tokens.
+        match st.client.submit(req) {
+            Ok(nh) => {
+                guard.live.set_flag(nh.cancel_flag());
+                h = nh
+            }
+            Err(e) => {
+                let _ = tx.send(Piece::Error(e.to_string()));
                 return;
             }
         }
+        pending.clear();
+        staged = true;
+        continue 'stage;
     }
     let _ = tx.send(Piece::Error("the scheduler has stopped".into()));
 }
@@ -632,6 +886,13 @@ enum Kind {
 }
 
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Completion => "completion",
+            Kind::Chat => "chat",
+        }
+    }
+
     fn id(self, st: &AppState) -> String {
         let n = st.next_id.fetch_add(1, Ordering::Relaxed);
         match self {
@@ -800,7 +1061,7 @@ async fn completions(
         Prompt::Texts(v) if v.len() == 1 => st.tokenizer.encode(&v[0], true, true),
         Prompt::Texts(_) => return Err(ApiError::bad("only one prompt per request")),
     };
-    respond(st, Kind::Completion, prompt, p).await
+    respond(st, Kind::Completion, prompt, Vec::new(), Think::off(), p).await
 }
 
 async fn chat_completions(
@@ -811,15 +1072,54 @@ async fn chat_completions(
         .fields
         .params(st.tokenizer.n_vocab())
         .map_err(ApiError::bad)?;
+    let mut messages = r.messages;
+    let images = vision::extract_images(&mut messages).map_err(ApiError::bad)?;
+    let encoded = if images.is_empty() {
+        Vec::new()
+    } else {
+        let Some(enc) = st.vision.clone() else {
+            return Err(ApiError::bad(
+                "this server has no vision model (start it with --mmproj)",
+            ));
+        };
+        // One at a time: the encoder uses every core.
+        tokio::task::spawn_blocking(move || {
+            images
+                .iter()
+                .map(|b| enc.encode(b))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::bad(format!("image: {e}")))?
+    };
     let Some(ct) = &st.chat else {
         return Err(ApiError::bad("the model has no chat template"));
     };
-    let mut vars = json!({"messages": r.messages, "add_generation_prompt": true});
+    let d = &st.chat_defaults;
+    let format = match r.reasoning_format.as_deref() {
+        Some(f) => f.parse().map_err(ApiError::bad)?,
+        None => d.format,
+    };
+    let budget = match r.reasoning_budget {
+        Some(b) => reasoning::budget_from(b),
+        None => d.budget,
+    };
+    let mut vars = json!({"messages": messages, "add_generation_prompt": true});
     if let Some(t) = r.tools {
         vars["tools"] = t;
     }
+    for (k, v) in &d.kwargs {
+        vars[k] = v.clone();
+    }
+    if budget == Some(0) {
+        vars["enable_thinking"] = false.into();
+    }
     if let Some(e) = r.reasoning_effort {
-        vars["reasoning_effort"] = e.into();
+        vars["reasoning_effort"] = reasoning::effort_alias(&e).into();
+    }
+    if let Some(b) = r.enable_thinking {
+        vars["enable_thinking"] = b.into();
     }
     for (k, v) in r.chat_template_kwargs.into_iter().flatten() {
         vars[k] = v;
@@ -827,33 +1127,74 @@ async fn chat_completions(
     let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-    let prompt = st.tokenizer.encode(&text, true, true);
-    respond(st, Kind::Chat, prompt, p).await
+    let open = reasoning::prompt_opens_thinking(&text);
+    let think = Think {
+        open,
+        split: format == reasoning::ReasoningFormat::Deepseek,
+        // A budget only bounds a block that is open; with 0 the template closed it.
+        budget: budget.filter(|&b| b > 0 && open),
+        message: d.budget_message.clone(),
+    };
+    let mut prompt = st.tokenizer.encode(&text, true, true);
+    let mut media = Vec::new();
+    if !encoded.is_empty() {
+        let pad = st
+            .tokenizer
+            .token_id("<|image_pad|>")
+            .ok_or_else(|| ApiError::bad("the model has no <|image_pad|> token"))?;
+        let counts: Vec<usize> = encoded.iter().map(|e| e.gh * e.gw).collect();
+        let (tokens, starts) = vision::expand_pads(&prompt, pad, &counts).map_err(ApiError::bad)?;
+        prompt = tokens;
+        media = encoded
+            .into_iter()
+            .zip(starts)
+            .map(|(e, start)| rustico_engine::scheduler::Media {
+                start,
+                gh: e.gh,
+                gw: e.gw,
+                embeds: Arc::new(e.embeds),
+            })
+            .collect();
+    }
+    respond(st, Kind::Chat, prompt, media, think, p).await
 }
 
 async fn respond(
     st: Arc<AppState>,
     kind: Kind,
     prompt: Vec<u32>,
+    media: Vec<rustico_engine::scheduler::Media>,
+    think: Think,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, &p)?;
+    let mut rx = start(&st, prompt, media, &think, &p, kind.name())?;
+    let mut splitter =
+        (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
     if !p.stream {
         let mut text = String::new();
+        let mut thinking = String::new();
         while let Some(piece) = rx.recv().await {
             match piece {
-                Piece::Text(t) => text.push_str(&t),
+                Piece::Text(t) => match &mut splitter {
+                    Some(sp) => collect(sp.push(&t), &mut thinking, &mut text),
+                    None => text.push_str(&t),
+                },
                 Piece::Probs { .. } => {}
                 Piece::Done {
                     reason,
                     usage,
                     timings,
                 } => {
-                    return Ok(
-                        Json(kind.full(&id, &model, text, reason, usage, timings)).into_response()
-                    );
+                    if let Some(sp) = &mut splitter {
+                        collect(sp.finish(), &mut thinking, &mut text);
+                    }
+                    let mut v = kind.full(&id, &model, text, reason, usage, timings);
+                    if splitter.is_some() && !thinking.is_empty() {
+                        v["choices"][0]["message"]["reasoning_content"] = thinking.trim().into();
+                    }
+                    return Ok(Json(v).into_response());
                 }
                 Piece::Error(e) => {
                     return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e));
@@ -881,8 +1222,18 @@ async fn respond(
         while let Some(piece) = rx.recv().await {
             match piece {
                 Piece::Text(t) => {
-                    if !send(kind.chunk(&id, &model, Some(&t), None)) {
-                        return;
+                    let parts = match &mut splitter {
+                        Some(sp) => sp.push(&t),
+                        None => vec![(reasoning::Part::Content, t)],
+                    };
+                    for (part, t) in parts {
+                        let mut c = kind.chunk(&id, &model, Some(&t), None);
+                        if part == reasoning::Part::Reasoning {
+                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
+                        }
+                        if !send(c) {
+                            return;
+                        }
                     }
                 }
                 Piece::Probs {
@@ -904,6 +1255,15 @@ async fn respond(
                     usage,
                     timings,
                 } => {
+                    for (part, t) in splitter.as_mut().map(|s| s.finish()).unwrap_or_default() {
+                        let mut c = kind.chunk(&id, &model, Some(&t), None);
+                        if part == reasoning::Part::Reasoning {
+                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
+                        }
+                        if !send(c) {
+                            return;
+                        }
+                    }
                     let mut last = kind.chunk(&id, &model, None, Some(reason));
                     last["timings"] = json!(timings);
                     if !send(last) {
@@ -930,6 +1290,15 @@ async fn respond(
     Ok(Sse::new(UnboundedReceiverStream::new(events))
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+fn collect(parts: Vec<(reasoning::Part, String)>, thinking: &mut String, text: &mut String) {
+    for (p, t) in parts {
+        match p {
+            reasoning::Part::Reasoning => thinking.push_str(&t),
+            reasoning::Part::Content => text.push_str(&t),
+        }
+    }
 }
 
 #[cfg(test)]

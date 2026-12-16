@@ -1,0 +1,618 @@
+// Kernels of the model blocks for SYCL: ports of crates/rustico-vulkan/shaders/*.comp (same maths,
+// same summation order where it matters). Every function enqueues on the in-order queue of the
+// context and returns at once; the host waits through rsycl_wait. Without oneAPI (RSYCL_STUB) each
+// one returns 3: the block kernels have no host stub (D-042).
+#include "dequant.h"
+#include "rsycl.h"
+
+#ifdef RSYCL_STUB
+
+#define STUB(...) { return 3; }
+int rsycl_copy(rsycl_ctx*, void*, const void*, size_t) STUB()
+int rsycl_zero(rsycl_ctx*, void*, size_t) STUB()
+int rsycl_rms_norm(rsycl_ctx*, const float*, const float*, float*, int, int, int, float) STUB()
+int rsycl_swiglu(rsycl_ctx*, const float*, const float*, float*, int) STUB()
+int rsycl_rope(rsycl_ctx*, float*, const int32_t*, int, int, int, int, float, int, int, int, int, int) STUB()
+int rsycl_hc(rsycl_ctx*, int, int, int, int, int, int, const float*, const float*, float*, float*) STUB()
+int rsycl_dn_conv(rsycl_ctx*, const float*, const float*, float*, float*, int, int, int, int, float*) STUB()
+int rsycl_dn_l2(rsycl_ctx*, float*, int, int, int, float, int) STUB()
+int rsycl_dn_delta(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, float*, int, int, int,
+                   int, int, int, float*) STUB()
+int rsycl_dn_gate(rsycl_ctx*, float*, const float*, int, int, int, int) STUB()
+int rsycl_qsa_split(rsycl_ctx*, const float*, const float*, float*, float*, int, int, float, int) STUB()
+int rsycl_qsa_pool(rsycl_ctx*, const float*, const float*, float*, int, int, int, float, int) STUB()
+int rsycl_qsa_scores(rsycl_ctx*, const float*, const float*, float*, int, int, int, int, int, int) STUB()
+int rsycl_qsa_select(rsycl_ctx*, float*, uint32_t*, uint32_t*, int, int, int, int, int, int) STUB()
+int rsycl_qsa_attend(rsycl_ctx*, const float*, const float*, const float*, const uint32_t*, const uint32_t*,
+                     const float*, float*, int, int, int, int, int) STUB()
+int rsycl_moe_route(rsycl_ctx*, const float*, uint32_t*, float*, int, int, int) STUB()
+int rsycl_matvec_ids(rsycl_ctx*, int, const void*, const float*, float*, const uint32_t*, int, int, int, int,
+                     const uint32_t*) STUB()
+int rsycl_moe_combine(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, int, int, int,
+                      int) STUB()
+int rsycl_eg_gate(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, int, int, float, int)
+    STUB()
+int rsycl_eg_mul(rsycl_ctx*, const float*, const float*, float*, int, int, int) STUB()
+int rsycl_eg_conv(rsycl_ctx*, const float*, const float*, const float*, float*, float*, int, int, int, int, int, float*) STUB()
+
+#else  // ---- SYCL ----------------------------------------------------------------------------------
+
+#include "ctx.h"
+
+using sycl::nd_item;
+using sycl::nd_range;
+using sycl::range;
+
+namespace {
+
+constexpr size_t WG = 256;
+
+inline size_t up(size_t n, size_t m) { return (n + m - 1) / m * m; }
+inline float sigm(float v) { return 1.f / (1.f + sycl::exp(-v)); }
+inline float silu(float v) { return v / (1.f + sycl::exp(-v)); }
+
+template <int D>
+inline float wg_sum(nd_item<D> it, float v) {
+    return sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>());
+}
+template <int D>
+inline float wg_max(nd_item<D> it, float v) {
+    return sycl::reduce_over_group(it.get_group(), v, sycl::maximum<float>());
+}
+
+// Enqueue `f` (a command-group function); 0 on success, 1 on a SYCL exception.
+template <class F>
+int run(rsycl_ctx* c, F&& f) {
+    try {
+        c->q.submit(f);
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+// One work-group of 256 per index of a 1-D grid of `groups`.
+template <class F>
+int wg1(rsycl_ctx* c, size_t groups, F kernel) {
+    if (groups == 0) return 0;
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>(groups * WG), range<1>(WG)), kernel);
+    });
+}
+
+// One thread per item of `n`.
+template <class F>
+int items(rsycl_ctx* c, size_t n, F kernel) {
+    if (n == 0) return 0;
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>(up(n, WG)), range<1>(WG)), kernel);
+    });
+}
+
+}  // namespace
+
+int rsycl_copy(rsycl_ctx* c, void* dst, const void* src, size_t bytes) {
+    if (bytes == 0) return 0;
+    try {
+        c->q.memcpy(dst, src, bytes);
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int rsycl_zero(rsycl_ctx* c, void* dst, size_t bytes) {
+    if (bytes == 0) return 0;
+    try {
+        c->q.memset(dst, 0, bytes);
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int rsycl_rms_norm(rsycl_ctx* c, const float* x, const float* w, float* y, int rows, int ncols, int w_rows, float eps) {
+    return wg1(c, (size_t)rows, [=](nd_item<1> it) {
+        const size_t row = it.get_group(0), base = row * (size_t)ncols;
+        const int lane = (int)it.get_local_id(0);
+        float s = 0.f;
+        for (int k = lane; k < ncols; k += (int)WG) s += x[base + k] * x[base + k];
+        s = wg_sum(it, s);
+        const float scale = 1.f / sycl::sqrt(s / (float)ncols + eps);
+        const size_t wb = w_rows == 0 ? 0 : (row % (size_t)w_rows) * (size_t)ncols;
+        for (int k = lane; k < ncols; k += (int)WG) y[base + k] = x[base + k] * scale * (w_rows == 0 ? 1.f : w[wb + k]);
+    });
+}
+
+int rsycl_swiglu(rsycl_ctx* c, const float* g, const float* u, float* o, int n) {
+    return items(c, (size_t)n, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i < (size_t)n) o[i] = g[i] / (1.f + sycl::exp(-g[i])) * u[i];
+    });
+}
+
+int rsycl_rope(rsycl_ctx* c, float* x, const int32_t* pos, int tokens, int heads, int head_dim, int n_dims,
+               float theta_scale, int s0, int s1, int s2, int s3, int interleaved) {
+    const uint32_t half_ = (uint32_t)n_dims / 2u;
+    const size_t total = (size_t)tokens * heads * half_;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const uint32_t i = (uint32_t)(idx % half_);
+        const size_t th = idx / half_;
+        const size_t t = th / (size_t)heads;
+        const uint32_t sect = (uint32_t)(s0 + s1 + s2 + s3);
+        uint32_t k = 0;
+        if (sect > 0) {
+            const uint32_t sector = i % sect;
+            if (interleaved) {
+                if (sector % 3 == 1 && sector < 3u * (uint32_t)s1) k = 1;
+                else if (sector % 3 == 2 && sector < 3u * (uint32_t)s2) k = 2;
+                else if (sector % 3 == 0 && sector < 3u * (uint32_t)s0) k = 0;
+                else k = 3;
+            } else if (sector < (uint32_t)s0) k = 0;
+            else if (sector < (uint32_t)(s0 + s1)) k = 1;
+            else if (sector < (uint32_t)(s0 + s1 + s2)) k = 2;
+            else k = 3;
+        }
+        float theta = (float)pos[4 * t + k];
+        for (uint32_t j = 0; j < i; ++j) theta *= theta_scale;
+        const float cs = sycl::cos(theta), sn = sycl::sin(theta);
+        const size_t o = th * (size_t)head_dim;
+        const float x0 = x[o + i], x1 = x[o + i + half_];
+        x[o + i] = x0 * cs - x1 * sn;
+        x[o + i + half_] = x0 * sn + x1 * cs;
+    });
+}
+
+int rsycl_hc(rsycl_ctx* c, int mode, int n, int ne, int count, int low_rank, int down_rows, const float* x,
+             const float* y, float* o, float* o2) {
+    const size_t width = (size_t)ne * count;
+    size_t total;
+    switch (mode) {
+        case 0:
+        case 4: total = (size_t)n * width; break;
+        case 1: total = (size_t)n * count * 2 * ne; break;
+        case 2: total = (size_t)n * down_rows; break;
+        default: total = (size_t)n * ne; break;
+    }
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        if (mode == 0) {
+            const size_t t = i / width, cc = (i % width) % (size_t)ne;
+            o[i] = x[t * ne + cc];
+        } else if (mode == 1) {
+            const size_t row = i / (2 * (size_t)ne), cc = i % (2 * (size_t)ne);
+            const size_t t = row / count, s = row % count;
+            o[i] = cc < (size_t)ne ? x[t * ne + cc] : y[t * width + s * ne + (cc - ne)];
+        } else if (mode == 2) {
+            const size_t t = i / down_rows, r = i % down_rows;
+            const float v = x[i] / (float)count;
+            if (r < (size_t)low_rank) o[t * low_rank + r] = silu(v);
+            else o2[t * count + (r - low_rank)] = v;
+        } else if (mode == 3) {
+            const size_t t = i / ne, cc = i % ne;
+            float acc = 0.f;
+            for (int s = 0; s < count; s++) {
+                const float v = x[t * width + (size_t)s * ne + cc] * sigm(y[t * width + (size_t)s * ne + cc]);
+                acc = s == 0 ? v : acc + v;
+            }
+            o[i] = acc * (1.f / (float)count);
+        } else {
+            const size_t t = i / width, s = (i % width) / ne, cc = i % ne;
+            o[i] += x[t * ne + cc] * (2.f * sigm(y[t * count + s]));
+        }
+    });
+}
+
+int rsycl_dn_conv(rsycl_ctx* c, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k,
+                  float* snap) {
+    return items(c, (size_t)ch, [=](nd_item<1> it) {
+        const size_t cc = it.get_global_id(0);
+        if (cc >= (size_t)ch) return;
+        const int k1 = k - 1;
+        float s[8], wt[8];
+        for (int i = 0; i < k1; i++) s[i] = st[cc * k1 + i];
+        for (int i = 0; i < k; i++) wt[i] = w[cc * k + i];
+        for (int t = 0; t < n; t++) {
+            const float xv = qkvz[(size_t)t * stride + cc];
+            float sum = 0.f;
+            for (int i = 0; i < k1; i++) sum += s[i] * wt[i];
+            sum += xv * wt[k1];
+            o[(size_t)t * ch + cc] = sum / (1.f + sycl::exp(-sum));
+            for (int i = 0; i + 1 < k1; i++) s[i] = s[i + 1];
+            s[k1 - 1] = xv;
+            if (snap)
+                for (int i = 0; i < k1; i++) snap[((size_t)t * ch + cc) * k1 + i] = s[i];
+        }
+        for (int i = 0; i < k1; i++) st[cc * k1 + i] = s[i];
+    });
+}
+
+int rsycl_dn_l2(rsycl_ctx* c, float* x, int heads, int hd, int ch, float eps, int n) {
+    return wg1(c, (size_t)heads * n, [=](nd_item<1> it) {
+        const size_t g = it.get_group(0);
+        const size_t head = g % heads, t = g / heads;
+        const size_t base = t * (size_t)ch + head * (size_t)hd;
+        const int lane = (int)it.get_local_id(0);
+        float s = 0.f;
+        for (int k = lane; k < hd; k += (int)WG) s += x[base + k] * x[base + k];
+        s = wg_sum(it, s);
+        const float scale = 1.f / sycl::sqrt(s / (float)hd + eps / (float)hd) / sycl::sqrt((float)hd);
+        for (int k = lane; k < hd; k += (int)WG) x[base + k] *= scale;
+    });
+}
+
+int rsycl_dn_delta(rsycl_ctx* c, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, float* snap) {
+    const size_t groups = (size_t)n_v * hd / 4;
+    if (groups == 0) return 0;
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>(groups * 128), range<1>(128)),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            auto sg = it.get_sub_group();
+            const uint32_t groups_per_head = (uint32_t)hd / 4;
+            const size_t gid = it.get_group(0);
+            const uint32_t hh = (uint32_t)(gid / groups_per_head);
+            const uint32_t j = (uint32_t)(gid % groups_per_head) * 4 + (uint32_t)sg.get_group_id()[0];
+            const uint32_t lane = (uint32_t)sg.get_local_id()[0];
+            const uint32_t kh = hh % (uint32_t)n_k;
+            const uint32_t reps = (uint32_t)hd / 32;
+            const size_t row = ((size_t)hh * hd + j) * (size_t)hd;
+            float m[8];
+            for (uint32_t r = 0; r < reps; r++) m[r] = ssm[row + lane + 32 * r];
+            const float scale = 1.f / sycl::sqrt((float)hd);
+            for (int t = 0; t < n; t++) {
+                const size_t cb = (size_t)t * ch;
+                const float sp = ba[(size_t)t * 2 * n_v + n_v + hh] + dt_bias[hh];
+                const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a[hh];
+                const float beta = 1.f / (1.f + sycl::exp(-ba[(size_t)t * 2 * n_v + hh]));
+                const float decay = sycl::exp(g);
+                float dot_k = 0.f;
+                for (uint32_t r = 0; r < reps; r++) {
+                    m[r] *= decay;
+                    dot_k += m[r] * conv[cb + qk + (size_t)kh * hd + lane + 32 * r];
+                }
+                dot_k = sycl::reduce_over_group(sg, dot_k, sycl::plus<float>());
+                const float delta = (conv[cb + 2 * (size_t)qk + (size_t)hh * hd + j] - dot_k) * beta;
+                float dot_q = 0.f;
+                for (uint32_t r = 0; r < reps; r++) {
+                    m[r] += conv[cb + qk + (size_t)kh * hd + lane + 32 * r] * delta;
+                    dot_q += m[r] * conv[cb + (size_t)kh * hd + lane + 32 * r];
+                }
+                dot_q = sycl::reduce_over_group(sg, dot_q, sycl::plus<float>());
+                if (lane == 0) o[((size_t)t * n_v + hh) * hd + j] = dot_q * scale;
+                if (snap)
+                    for (uint32_t r = 0; r < reps; r++) snap[(size_t)t * n_v * hd * hd + row + lane + 32 * r] = m[r];
+            }
+            for (uint32_t r = 0; r < reps; r++) ssm[row + lane + 32 * r] = m[r];
+        });
+    });
+}
+
+int rsycl_dn_gate(rsycl_ctx* c, float* y, const float* z, int n, int vd, int stride, int off) {
+    const size_t total = (size_t)n * vd;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        const size_t t = i / vd, cc = i % vd;
+        y[i] *= 1.f / (1.f + sycl::exp(-z[t * stride + off + cc]));
+    });
+}
+
+int rsycl_qsa_split(rsycl_ctx* c, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n) {
+    return wg1(c, (size_t)n_head * n, [=](nd_item<1> it) {
+        const size_t g = it.get_group(0);
+        const size_t hh = g % n_head, t = g / n_head;
+        const size_t src = (t * n_head + hh) * 2 * (size_t)hd, dst = (t * n_head + hh) * (size_t)hd;
+        const int lane = (int)it.get_local_id(0);
+        float s = 0.f;
+        for (int k = lane; k < hd; k += (int)WG) s += qg[src + k] * qg[src + k];
+        s = wg_sum(it, s);
+        const float scale = 1.f / sycl::sqrt(s / (float)hd + eps);
+        for (int k = lane; k < hd; k += (int)WG) {
+            q[dst + k] = qg[src + k] * scale * w[k];
+            gate[dst + k] = qg[src + hd + k];
+        }
+    });
+}
+
+int rsycl_qsa_pool(rsycl_ctx* c, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks) {
+    return wg1(c, (size_t)blocks, [=](nd_item<1> it) {
+        const size_t b = it.get_group(0);
+        const int d = (int)it.get_local_id(0);
+        const size_t row0 = (first + b) * (size_t)kpool;
+        float v = 0.f;
+        if (d < ihd) {
+            v = raw[row0 * ihd + d];
+            for (int m = 1; m < kpool; m++) v += raw[(row0 + m) * ihd + d];
+            v *= 1.f / (float)kpool;
+        }
+        const float s = wg_sum(it, v * v);
+        const float scale = 1.f / sycl::sqrt(s / (float)ihd + eps);
+        if (d < ihd) o[b * ihd + d] = v * scale * w[d];
+    });
+}
+
+int rsycl_qsa_scores(rsycl_ctx* c, const float* q, const float* pooled, float* scores, int pos0, int idx_heads, int ihd,
+                     int kpool, int nbmax, int n) {
+    if (nbmax <= 0 || n <= 0) return 0;
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<2>(range<2>((size_t)nbmax * 32, (size_t)n), range<2>(32, 1)),
+                       [=](nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+            auto sg = it.get_sub_group();
+            const size_t b = it.get_group(0), t = it.get_group(1);
+            const size_t pos = (size_t)pos0 + t;
+            if (b >= (pos + 1) / (size_t)kpool) return;
+            const uint32_t lane = (uint32_t)sg.get_local_id()[0];
+            const float wgt = 1.f / sycl::sqrt((float)ihd);
+            float score = 0.f;
+            for (int hh = 0; hh < idx_heads; hh++) {
+                float d = 0.f;
+                for (int i = (int)lane; i < ihd; i += 32) d += q[(t * idx_heads + hh) * (size_t)ihd + i] * pooled[b * ihd + i];
+                d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
+                score += sycl::fmax(d, 0.f) * wgt;
+            }
+            if (lane == 0) scores[t * (size_t)nbmax + b] = score;
+        });
+    });
+}
+
+int rsycl_qsa_select(rsycl_ctx* c, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
+                     int nbmax, int stride, int n) {
+    if (n <= 0) return 0;
+    return run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sv(range<1>(WG), h);
+        sycl::local_accessor<uint32_t, 1> si(range<1>(WG), h);
+        h.parallel_for(nd_range<1>(range<1>((size_t)n * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const size_t t = it.get_group(0);
+            const uint32_t lane = (uint32_t)it.get_local_id(0);
+            const uint32_t pos = (uint32_t)pos0 + (uint32_t)t;
+            const uint32_t nvis = (pos + 1) / (uint32_t)kpool;
+            const uint32_t ntop = sycl::min((uint32_t)top_k / (uint32_t)kpool, nvis);
+            for (uint32_t r = 0; r < ntop; r++) {
+                float bv = -2.f;
+                uint32_t bi = 0xFFFFFFFFu;
+                for (uint32_t i = lane; i < nvis; i += (uint32_t)WG) {
+                    const float v = scores[t * nbmax + i];
+                    if (v > bv) { bv = v; bi = i; }
+                }
+                sv[lane] = bv;
+                si[lane] = bi;
+                sycl::group_barrier(it.get_group());
+                for (uint32_t s = 128; s > 0; s >>= 1) {
+                    if (lane < s) {
+                        const float ov = sv[lane + s];
+                        const uint32_t oi = si[lane + s];
+                        if (ov > sv[lane] || (ov == sv[lane] && oi < si[lane])) { sv[lane] = ov; si[lane] = oi; }
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+                const uint32_t best = si[0];
+                sycl::group_barrier(it.get_group());
+                if (lane < (uint32_t)kpool) cells[t * stride + r * kpool + lane] = best * kpool + lane;
+                if (lane == 0) scores[t * nbmax + best] = -1.f;
+                sycl::group_barrier(it.get_group());
+            }
+            const uint32_t ntail = (pos + 1) % (uint32_t)kpool;
+            if (lane < ntail) cells[t * stride + ntop * kpool + lane] = pos - lane;
+            if (lane == 0) count[t] = ntop * kpool + ntail;
+        });
+    });
+}
+
+int rsycl_qsa_attend(rsycl_ctx* c, const float* q, const float* kc, const float* vc, const uint32_t* cells,
+                     const uint32_t* count, const float* gate, float* o, int n_head, int n_kv, int hd, int stride, int n) {
+    if (n <= 0) return 0;
+    return run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lg(range<1>(4096), h);
+        sycl::local_accessor<float, 1> qh(range<1>(256), h);
+        h.parallel_for(nd_range<2>(range<2>((size_t)n_head * WG, (size_t)n), range<2>(WG, 1)), [=](nd_item<2> it) {
+            const size_t hh = it.get_group(0), t = it.get_group(1);
+            const uint32_t lane = (uint32_t)it.get_local_id(0);
+            const size_t kvh = hh / (size_t)(n_head / n_kv), kvd = (size_t)n_kv * hd;
+            const uint32_t nc = count[t];
+            const float scale = 1.f / sycl::sqrt((float)hd);
+            if (lane < (uint32_t)hd) qh[lane] = q[(t * n_head + hh) * (size_t)hd + lane];
+            sycl::group_barrier(it.get_group());
+            float m = -3.4e38f;
+            for (uint32_t cc = lane; cc < nc; cc += (uint32_t)WG) {
+                const size_t row = cells[t * stride + cc];
+                float d = 0.f;
+                for (int i = 0; i < hd; i++) d += qh[i] * kc[row * kvd + kvh * hd + i];
+                d *= scale;
+                lg[cc] = d;
+                m = sycl::fmax(m, d);
+            }
+            m = wg_max(it, m);
+            float s = 0.f;
+            for (uint32_t cc = lane; cc < nc; cc += (uint32_t)WG) {
+                const float e = sycl::exp(lg[cc] - m);
+                lg[cc] = e;
+                s += e;
+            }
+            s = wg_sum(it, s);
+            sycl::group_barrier(it.get_group());
+            if (lane < (uint32_t)hd) {
+                float acc = 0.f;
+                for (uint32_t cc = 0; cc < nc; cc++) acc += lg[cc] * vc[(size_t)cells[t * stride + cc] * kvd + kvh * hd + lane];
+                const size_t oi = (t * n_head + hh) * (size_t)hd + lane;
+                o[oi] = acc * (1.f / s) * (1.f / (1.f + sycl::exp(-gate[oi])));
+            }
+        });
+    });
+}
+
+int rsycl_moe_route(rsycl_ctx* c, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n) {
+    if (n <= 0 || n_expert > 1024) return n <= 0 ? 0 : 2;
+    return run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> prob(range<1>(1024), h);
+        sycl::local_accessor<float, 1> sv(range<1>(WG), h);
+        sycl::local_accessor<uint32_t, 1> si(range<1>(WG), h);
+        h.parallel_for(nd_range<1>(range<1>((size_t)n * WG), range<1>(WG)), [=](nd_item<1> it) {
+            auto grp = it.get_group();
+            const size_t t = it.get_group(0);
+            const uint32_t lane = (uint32_t)it.get_local_id(0);
+            const size_t base = t * (size_t)n_expert;
+            float m = -3.4e38f;
+            for (uint32_t i = lane; i < (uint32_t)n_expert; i += (uint32_t)WG) m = sycl::fmax(m, logits[base + i]);
+            sv[lane] = m;
+            sycl::group_barrier(grp);
+            for (uint32_t s = 128; s > 0; s >>= 1) {
+                if (lane < s) sv[lane] = sycl::fmax(sv[lane], sv[lane + s]);
+                sycl::group_barrier(grp);
+            }
+            m = sv[0];
+            sycl::group_barrier(grp);
+            float sum = 0.f;
+            for (uint32_t i = lane; i < (uint32_t)n_expert; i += (uint32_t)WG) {
+                const float e = sycl::exp(logits[base + i] - m);
+                prob[i] = e;
+                sum += e;
+            }
+            sv[lane] = sum;
+            sycl::group_barrier(grp);
+            for (uint32_t s = 128; s > 0; s >>= 1) {
+                if (lane < s) sv[lane] += sv[lane + s];
+                sycl::group_barrier(grp);
+            }
+            const float inv = 1.f / sv[0];
+            sycl::group_barrier(grp);
+            for (uint32_t i = lane; i < (uint32_t)n_expert; i += (uint32_t)WG) prob[i] *= inv;
+            sycl::group_barrier(grp);
+            float total = 0.f;
+            for (int k = 0; k < n_used; k++) {
+                float bv = -2.f;
+                uint32_t bi = 0xFFFFFFFFu;
+                for (uint32_t i = lane; i < (uint32_t)n_expert; i += (uint32_t)WG) {
+                    if (prob[i] > bv) { bv = prob[i]; bi = i; }
+                }
+                sv[lane] = bv;
+                si[lane] = bi;
+                sycl::group_barrier(grp);
+                for (uint32_t s = 128; s > 0; s >>= 1) {
+                    if (lane < s) {
+                        const float ov = sv[lane + s];
+                        const uint32_t oi = si[lane + s];
+                        if (ov > sv[lane] || (ov == sv[lane] && oi < si[lane])) { sv[lane] = ov; si[lane] = oi; }
+                    }
+                    sycl::group_barrier(grp);
+                }
+                if (lane == 0) {
+                    ids[t * n_used + k] = si[0];
+                    wts[t * n_used + k] = sv[0];
+                    prob[si[0]] = -1.f;
+                }
+                total += sv[0];
+                sycl::group_barrier(grp);
+            }
+            if (lane < (uint32_t)n_used) wts[t * n_used + lane] /= sycl::fmax(total, 1.f / 16384.f);
+        });
+    });
+}
+
+int rsycl_matvec_ids(rsycl_ctx* c, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
+                     int cols, int slots, int xdiv, const uint32_t* tables) {
+    if (type < 0 || type >= rd::N_TYPES || cols % rd::block_vals(type) != 0) return 2;
+    if (slots <= 0) return 0;
+    const int nb = cols / rd::block_vals(type);
+    const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
+    const uint8_t* wb = static_cast<const uint8_t*>(w);
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<2>(range<2>((size_t)slots, (size_t)rows * 32), range<2>(1, 32)),
+                       [=](nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+            const size_t s = it.get_group(0), r = it.get_group(1);
+            const int lane = (int)it.get_local_id(1);
+            const size_t e = ids[s];
+            float acc = rd::lane_sum_t(type, wb + (e * rows + r) * row_bytes, tables, x + (s / xdiv) * (size_t)cols, nb,
+                                       lane, 32);
+            acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
+            if (lane == 0) y[s * rows + r] = acc;
+        });
+    });
+}
+
+int rsycl_moe_combine(rsycl_ctx* c, const float* o, const float* wts, const float* sh, const float* gl, float* y,
+                      int n_embd, int n_used, int has_shared, int n) {
+    const size_t total = (size_t)n * n_embd;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        const size_t t = i / n_embd, cc = i % n_embd;
+        float acc = 0.f;
+        for (int k = 0; k < n_used; k++) {
+            const float v = o[(t * n_used + k) * n_embd + cc] * wts[t * n_used + k];
+            acc = k == 0 ? v : acc + v;
+        }
+        if (has_shared) acc += sh[i] * (1.f / (1.f + sycl::exp(-gl[t])));
+        y[i] = acc;
+    });
+}
+
+int rsycl_eg_gate(rsycl_ctx* c, const float* key, const float* res, const float* wk, const float* wq, float* gate,
+                  int ne, int count, float eps, int n) {
+    return wg1(c, (size_t)count * n, [=](nd_item<1> it) {
+        const size_t g = it.get_group(0);
+        const size_t s = g % count, t = g / count;
+        const int lane = (int)it.get_local_id(0);
+        const size_t base = (t * count + s) * (size_t)ne, wb = s * (size_t)ne;
+        float s1 = 0.f, s2 = 0.f;
+        for (int k = lane; k < ne; k += (int)WG) {
+            s1 += key[base + k] * key[base + k];
+            s2 += res[base + k] * res[base + k];
+        }
+        s1 = wg_sum(it, s1);
+        s2 = wg_sum(it, s2);
+        const float sc1 = 1.f / sycl::sqrt(s1 / (float)ne + eps), sc2 = 1.f / sycl::sqrt(s2 / (float)ne + eps);
+        float d = 0.f;
+        for (int k = lane; k < ne; k += (int)WG) d += (key[base + k] * sc1 * wk[wb + k]) * (res[base + k] * sc2 * wq[wb + k]);
+        d = wg_sum(it, d);
+        if (lane == 0) {
+            const float xv = d * (1.f / sycl::sqrt((float)ne));
+            const float mag = sycl::sqrt(sycl::fmax(sycl::fabs(xv), 1e-6f));
+            const float sgn = xv > 0.f ? 1.f : (xv < 0.f ? -1.f : 0.f);
+            gate[t * count + s] = 1.f / (1.f + sycl::exp(-sgn * mag));
+        }
+    });
+}
+
+int rsycl_eg_mul(rsycl_ctx* c, const float* value, const float* gate, float* o, int n, int ne, int count) {
+    const size_t width = (size_t)ne * count, total = (size_t)n * width;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        const size_t t = i / width, s = (i % width) / ne, cc = i % ne;
+        o[i] = value[t * ne + cc] * gate[t * count + s];
+    });
+}
+
+int rsycl_eg_conv(rsycl_ctx* c, const float* x, const float* gated, const float* w, float* hist, float* res, int n,
+                  int width, int k, int h, int dil, float* snap) {
+    return items(c, (size_t)width, [=](nd_item<1> it) {
+        const size_t cc = it.get_global_id(0);
+        if (cc >= (size_t)width) return;
+        float hc[32], wt[8];
+        for (int i = 0; i < h; i++) hc[i] = hist[cc * h + i];
+        for (int j = 0; j < k; j++) wt[j] = w[cc * k + j];
+        for (int t = 0; t < n; t++) {
+            const float xv = x[(size_t)t * width + cc];
+            float acc = 0.f;
+            for (int j = 0; j < k; j++) {
+                const int back = (k - 1 - j) * dil;
+                acc += wt[j] * (back == 0 ? xv : hc[h - back]);
+            }
+            const float cv = acc / (1.f + sycl::exp(-acc));
+            res[(size_t)t * width + cc] += gated[(size_t)t * width + cc] + cv;
+            if (h > 0) {
+                for (int i = 0; i + 1 < h; i++) hc[i] = hc[i + 1];
+                hc[h - 1] = xv;
+            }
+            if (snap)
+                for (int i = 0; i < h; i++) snap[((size_t)t * width + cc) * h + i] = hc[i];
+        }
+        for (int i = 0; i < h; i++) hist[cc * h + i] = hc[i];
+    });
+}
+
+#endif

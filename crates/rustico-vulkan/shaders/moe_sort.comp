@@ -1,0 +1,29 @@
+#version 450
+// Counting sort of the MoE slots by expert (prefill): perm lists the slots grouped by expert and
+// offs[e]..offs[e+1] is the range of expert e. One workgroup; n_expert <= 1024.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer I { uint ids[]; };
+layout(std430, binding = 1) writeonly buffer PM { uint perm[]; };
+layout(std430, binding = 2) writeonly buffer OF { uint offs[]; };
+layout(push_constant) uniform P { uint slots; uint n_expert; } p;
+shared uint cnt[1025];
+shared uint cur[1024];
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    for (uint e = lane; e <= p.n_expert; e += 256u) cnt[e] = 0u;
+    barrier();
+    for (uint s = lane; s < p.slots; s += 256u) atomicAdd(cnt[ids[s]], 1u);
+    barrier();
+    if (lane == 0u) {
+        uint run = 0u;
+        for (uint e = 0u; e < p.n_expert; e++) {
+            const uint k = cnt[e];
+            offs[e] = run;
+            cur[e] = run;
+            run += k;
+        }
+        offs[p.n_expert] = run;
+    }
+    barrier();
+    for (uint s = lane; s < p.slots; s += 256u) perm[atomicAdd(cur[ids[s]], 1u)] = s;
+}

@@ -152,7 +152,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [x] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda — VNNI + segni in registri maschera (vpermb non serve), IQ1_M 0.45 → 2.7 GB/s, esperti a 8 thread 11.6 → 12.7 GB/s (~65% della banda; `docs/bench/2026-12-10-cpu-avx512.md`)
 - [x] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — `kernels/mmq.cu`, 1.3–10× sul prodotto (`docs/bench/2026-12-10-mmq.md`); pp512 @4k 185.7 → 275.5 tok/s con DeltaNet chunked e flash attention
 - [~] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer — sync misurata: 9.5 µs con copia bloccante, 21.6 µs con spin su memoria mappata (resta la copia); CUDA graphs non fatti, D-035 (`docs/bench/2026-12-10-decode-sync.md`)
-- [~] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto per i logit (`LOGIT_ROWS`) e per gli upload piccoli (ring pinned, nessuna differenza misurabile); restano gli scratch dal pool (prerequisito dei CUDA graphs, D-035)
+- [x] Workspace pre-allocati per il decode GPU (D-020) — fatto per i logit (`LOGIT_ROWS`) e per gli upload piccoli; **gli scratch dal pool non si cambiano** (D-041): ~1100 allocazioni/token a 126 ns = 0.14 ms su ~35 ms (0.4%, `docs/bench/2026-12-16-decode-workspace.md`)
 
 ## M6 — Cache in RAM e su disco
 - [~] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico — fatto l'indice (`rustico-kv::prefix`: hash chain, lookup al checkpoint più lungo, 10 test); fatto anche `Backend::export/import_attention` (CPU+CUDA, test bit-exact); mancano `Model::export_kv/import_kv` e l'integrazione nello scheduler
@@ -170,7 +170,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 ## M7 — Speculative decoding (n-gram + MTP)
 - [x] Forward di verifica batch (k token draft) con logit per ogni posizione — `Forward::verify` (`Logits::All`)
 - [~] Accept/reject greedy e speculative sampling per temperature > 0 — greedy fatto (solo richieste a temperatura 0); **sampling con temperatura non fatto**
-- [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **gli stati intermedi dal kernel verify non sono fatti**
+- [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **stati intermedi per posizione dal kernel verify: fatti su SYCL** (rollback 26 → 0.4 ms, D-044), non su CUDA/Vulkan
 - [x] Drafter n-gram (usa cache M6) — cache per richiesta + dinamica + statica (`Scheduler::enable_speculative`, `serve --spec ngram`)
 - [x] Drafter MTP: blocco `blk.40` con cache propria, bozze multi-step, esperti nello schema di offload comune — `serve --spec mtp` (accettazione 71–74% a k=1); **nessuno speedup** (verifica da 2 token ≈ 2× un decode, D-040), il modello di costo lo tiene spento di default
 - [x] Draft adattivo (lunghezza in base all'acceptance rate e al costo MoE del batch) — `SpecCosts`: misura online; spegne la speculazione quando non conviene
@@ -220,31 +220,33 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 
 ---
 
-## M12 — Backend Vulkan e stack Intel (pianificata, ADR-004/ADR-005)
+## M12 — Backend Vulkan e stack Intel (✅ chiusa 2026-12-11 con residui rinviati, ADR-004/ADR-005)
 Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/Xe2, 24 GB), non nel computer di sviluppo attuale: le voci Arc richiedono di montarla o di lavorare sulla macchina che la ospita. Ordine voluto: Intel prima di ROCm.
-- [ ] Parametrizzare `plan.rs` per backend (allocatore, riserva di contesto, memoria unificata) e portare `RUSTICO_WARP` a costante per backend
-- [ ] Crate `rustico-vulkan`: istanza/dispositivo/code, allocatore, upload dei pesi GGUF, selezione dell'adattatore per capacità
-- [ ] Kernel base (norm, rope, softmax, attivazioni) con riferimento CPU e tolleranza documentata
-- [ ] Matvec quantizzati per i tipi GGUF del modello (Q8_0, IQ3_XXS, …) leggendo il layout originale; micro-benchmark per tipo
-- [ ] Blocchi del trait: DeltaNet, attenzione sparsa, MoE (esperti CPU/GPU), Engram, HC; golden test contro il riferimento CPU
-- [ ] Variante `dp4a` (`VK_KHR_shader_integer_dot_product`) e variante matrici cooperative (XMX) scelte a runtime
-- [ ] iGPU Intel: memoria unificata senza cache VRAM; **misura contro la sola CPU** prima di ottimizzare (D: la banda è condivisa)
-- [ ] Arc Pro B60: Vulkan contro il backend SYCL di llama.cpp sullo stesso modello e la stessa scheda, salvato in `docs/bench/`
+- [~] Parametrizzare `plan.rs` per backend — per Vulkan fatto un budget di VRAM per i pesi (heap − 1.5 GiB, `RUSTICO_VK_BUDGET_MB`): le matrici che non entrano vanno sul backend CPU, i layer MoE interi su CPU (verificato con 8 GB: output identico); `plan.rs` stesso non è stato toccato
+- [x] Crate `rustico-vulkan`: istanza/dispositivo/code, upload dei pesi GGUF, `VulkanBackend` (trait `Backend` completo), submission raggruppate, profilo GPU (ash 0.38, shaderc, push descriptor, `rustico hw`); l'allocatore è per-tensore (niente arena) e la scelta del dispositivo è per indice (`--vulkan <i>`)
+- [x] Kernel base (norm, rope, softmax, attivazioni) con riferimento CPU e tolleranza documentata — rms_norm, softmax, swiglu, add_assign, rope (NeoX + M-RoPE) verificati sulla B60 contro riferimenti f64 (`docs/bench/2026-12-11-vulkan-b60-matvec-types.md`); l'embedding resta sull'host (una riga per token)
+- [~] Matvec quantizzati per i tipi GGUF del modello (Q8_0, IQ3_XXS, …) leggendo il layout originale; micro-benchmark per tipo — Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, BF16, F32 fatti e verificati sulla B60 (165–430 GB/s, `docs/bench/2026-12-11-vulkan-b60-matvec-types.md`); IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M fatti con tabelle a runtime (`tables.rs`) e varianti per esperto-indice; letture a 32 bit solo su alcuni tipi
+- [x] Blocchi del trait: DeltaNet, attenzione sparsa, MoE, Engram, HC su shader; golden test contro il riferimento CPU (4 layer, ≤ 1.9e-6, anche selezione sparsa) — `docs/bench/2026-12-11-vulkan-model-b60.md`
+- [~] Matmul a tile per il prefill: fatto in f32 con dequantizzazione fusa (pp512 188 tok/s a batch 512); mancano le matrici cooperative (XMX), il batching degli esperti MoE e la variante `dp4a`. Variante `dp4a` (`VK_KHR_shader_integer_dot_product`) e variante matrici cooperative (XMX) scelte a runtime
+- [x] iGPU Intel: 2.5 tok/s in decode contro 0.6 del backend CPU di riferimento (misurato; il confronto con la CPU ottimizzata non è stato fatto)
+- [ ] Arc Pro B60: **non fatto, manca oneAPI/`glslc` sulla macchina** — Vulkan contro il backend SYCL di llama.cpp sullo stesso modello e la stessa scheda, salvato in `docs/bench/`
 - [ ] Planner per la B60 (24 GB): quanti esperti e che KV tenere in VRAM; la strategia di offload cambia, non solo i numeri
 
-**Uscita:** `rustico serve --backend vulkan` genera lo stesso output greedy del riferimento CPU su una GPU Intel; numeri di confronto con llama.cpp salvati.
+**Chiusura (2026-12-11):** il backend è completo e verificato (golden ≤ 2.6e-6, B60: pp512 189 tok/s, tg 29.7 tok/s, `docs/bench/2026-12-11-vulkan-model-b60.md`). Rinviati, non bloccanti: confronto con llama.cpp SYCL/Vulkan (mancano oneAPI e `glslc` sulla macchina), `plan.rs` condiviso e planner per 24 GB, matrici cooperative XMX / `dp4a`, kernel IQ a 8 valori per elemento (il collo del prefill MoE, vedi l'esperimento scartato nel file bench), scelta automatica del dispositivo.
+
+**Uscita:** `rustico serve --vulkan <i>` genera lo stesso output greedy del riferimento CPU su una GPU Intel; numeri di confronto con llama.cpp salvati.
 
 ## M13 — Backend SYCL per Intel Xe2 (pianificata, ADR-005)
 Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Richiede oneAPI (`icpx`) e la B60.
-- [ ] Spike: toolchain oneAPI installata, matvec Q8_0 in SYCL su B60 corretto contro il riferimento CPU
-- [ ] Crate `rustico-sycl`: libreria C++ (`icpx`) con interfaccia C piatta + FFI Rust, `build.rs`, feature `sycl` spenta di default; nessun tipo SYCL fuori dal crate
-- [ ] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo
-- [ ] Matrici con `joint_matrix` (XMX) per prefill e MoE a batch; oneMKL per le matmul dense
-- [ ] Blocchi del trait e golden test identici a quelli di Vulkan
-- [ ] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`); tenere come percorso Intel di riferimento quello chiaramente più veloce (soglia in ADR-005)
-- [ ] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri`
+- [x] Spike: matvec Q8_0 in SYCL su B60 corretto contro il riferimento CPU — **verificato su B60 reale il 2026-12-16** (level_zero, `stub: false`): 14 tipi × 3 forme = 42 casi, errore relativo massimo 2.78e-6 (`crates/rustico-sycl/tests/matvec.rs`). Servono ReBAR e Above 4G Decoding nel BIOS e il compute-runtime recente (PPA `kobuk-team/intel-graphics`), vedi `docs/sycl-setup.md`
+- [x] Crate `rustico-sycl`: libreria C++ (`cpp/rsycl.{h,cpp}`) linkata da `icpx` come `librsycl.so` (il link di rustc non incorpora i kernel: SIGSEGV), `build.rs` con fallback allo stub, FFI sicura, `is_stub()`, feature `sycl` del CLI (spenta di default) con rpath; nessun tipo SYCL fuori dal crate
+- [~] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo — matvec generico per 14 tipi (`cpp/dequant.h`, porting dei `val` degli shader Vulkan), corretto contro `rustico_quant` **sulla B60** (≤ 2.78e-6); nessun micro-benchmark, nessuna ottimizzazione
+- [x] GEMM a tile per il prefill e GEMM per esperto sugli slot raggruppati (MoE), 15 tipi, f32 — pp512 25.8 → 468 tok/s su SYCL e 183 → 267 su Vulkan (`docs/bench/2026-12-16-sycl-vulkan-opt.md`). **`joint_matrix` (XMX, operandi f16) provato e scartato** (più lento e fuori tolleranza sul golden, D-043); oneMKL non provato (richiede il pacchetto oneMKL, assente)
+- [x] Blocchi del trait e golden test identici a quelli di Vulkan — `SyclBackend` interamente sul dispositivo (`cpp/blocks.cpp`: norm, RoPE, HC, DeltaNet, attenzione sparsa, MoE, Engram; sull'host restano solo l'embedding e l'hashing di Engram). **Verificato sulla B60 il 2026-12-16**: golden a 4 layer 1.1e-6 / 1.5e-6 (2 test), modello intero deterministico, 24 token greedy identici a CPU e Vulkan; pp512 25.8 / tg 17.2 tok/s (`docs/bench/2026-12-16-sycl-model-b60.md`). I kernel dei blocchi non hanno stub host (D-042)
+- [~] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`) — Vulkan contro SYCL fatto: SYCL 468 / 39.7 tok/s (pp512 / tg), Vulkan 267 / 29.5; **SYCL è il percorso Intel più veloce** per soglia ADR-005. Manca llama.cpp (SYCL e Vulkan): le build richiedono oneMKL, SPIRV-Headers e glslang, non installati
+- [~] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri` — `docker/Dockerfile.intel` (builder `intel/oneapi-basekit`, runtime Ubuntu con il PPA del compute-runtime, SYCL + Vulkan); **scritta, non costruita né provata**
 
-**Uscita:** `rustico serve --backend sycl` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
+**Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
 ---
 
@@ -259,6 +261,55 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 
 ---
 
+## M14b — Kernel CPU per gli esperti di UD-Q4_K_M
+Trovato provando il Docker con `UD-Q4_K_M`: i kernel CPU degli esperti coprono solo IQ1_M, IQ2_*, IQ3_*, Q4_K; il quant ha esperti IQ4_XS, Q5_K e Q6_K e finora il server andava in panic (ora dà un errore chiaro).
+- [x] Prodotto scalare CPU di riferimento per IQ4_XS, Q5_K, Q6_K (porting di ggml), con test contro la dequantizzazione di riferimento
+- [x] Versioni AVX2 con test di bit-identità con lo scalare (AVX-512 non fatta: memory-bound, come Q4_K)
+- [x] Micro-benchmark e corsa del modello con `UD-Q4_K_M`: 27–29 tok/s decode (`docs/bench/2026-12-11-cpu-experts-q4km.md`)
+- [ ] Golden: top-1/KL di `UD-Q4_K_M` contro llama.cpp
+
+**Uscita:** `rustico serve` con `UD-Q4_K_M` genera lo stesso testo greedy del riferimento CPU e il bench è salvato.
+
+---
+
+## M15 — Vision (Qwen4 `mmproj`, proiettore `qwen3vl_merger`)
+Trovato: `mmproj-BF16.gguf` (0.9 GB) in `/mnt/data/ai/models/llm/strata/Strata-data/models/qwen4-35b-a3b/`. ViT da 27 layer, hidden 1152,
+16 teste, FFN 4304, patch 16, merge spaziale 2×2, proiezione a 2048; **nessun layer deepstack** (`is_deepstack_layers` tutti falsi).
+Riferimento: `llama.cpp/tools/mtmd` (`models/qwen3vl.cpp`, `mtmd-image.cpp`, `mtmd-graph.cpp`) e il binario `llama-mtmd-debug` per il golden.
+Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embedding (due conv 16×16, somma, + bias) → riordino a blocchi 2×2
+→ + position embedding 48×48 interpolato bilineare (align-corners) → 27 blocchi (LN, QKV+bias, RoPE 2D visione, attenzione piena, FFN GELU)
+→ `post_ln` → merge 4 patch (4608) → `mm.0` GELU `mm.2` → N token da 2048, tra `<|vision_start|>` e `<|vision_end|>`.
+- [x] Caricamento config mmproj e preprocessing immagine (`rustico-vision`: decodifica PNG/JPEG, smart-resize, bicubico Pillow bit-identico, normalizzazione); il caricamento dei tensori arriva con l'encoder
+- [x] Encoder di riferimento CPU f32 (`VisionEncoder`), golden contro `llama-mtmd-debug` su grigio 128 e arcobaleno 160 (tolleranza 4e-3; 1.2 s per 100 patch su 16 core)
+- [x] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento — fatto: `rustico-cuda/src/vision.rs` + `kernels/vision.cu`, differenza dalla CPU ≤ 1.3e-5, 0.9 s per 225 token (docs/bench/2026-12-11-vision-encoder-gpu.md)
+- [x] Lato LLM: `Media` nello stato (embedding al posto dei token, posizioni mRoPE t/h/w dalla griglia, il testo dopo l'immagine riparte da `p + max(gh, gw)`), `Backend::set_rope_positions` (CUDA; il riferimento CPU rifiuta); `rustico describe` per provarlo end to end. Non fatti: checkpoint su disco e prefix cache con immagini, MTP dopo un'immagine, immagini multiple per prompt nel CLI
+- [x] Server: `--mmproj`, parti `image_url` (solo URL `data:`) nelle chat, espansione di `<|image_pad|>`, `Request.media`; le richieste con immagini non usano né alimentano le cache (nessun riuso tra turni: da fare con l'hash dell'immagine nelle chiavi)
+- [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti (caricarlo a richiesta o girare sulla CPU)
+
+**Uscita:** una foto nella richiesta chat produce una descrizione corretta e il numero di token d'immagine coincide con llama.cpp.
+
+---
+
+## M16 — Dashboard v2: log, playground interattivo, ispezione richieste (🔄 M16a–e in gran parte fatte, 2026-12-16)
+Punto di partenza (rivisto il 2026-12-16 confrontando `crates/rustico-server/src/ui/index.html` con la UI di llama-swap, `../llama-swap/ui`):
+la dashboard di M8 è una pagina sola da 157 righe con JS minificato a mano. Mancano: **nessun log** (`tracing` va solo su stderr), il playground
+invia solo con Ctrl+Enter, niente markdown / blocchi `<think>` / storico / modifica e rigenera, nessuna vista delle richieste (prompt e risposta),
+nessuna cancellazione dalla UI, nessuna vista degli slot né della configurazione effettiva. Da llama-swap si riprende l'organizzazione
+(pagine con route, log in streaming con storia, composer con invio/stop, attività, ispezione), **non lo stack**: AGENTS.md §10 vieta un build step Node
+obbligatorio, quindi JS vanilla a moduli ES nativi, nessun bundler, asset in `web/` incorporati nel binario (APP.md §4.1, §8.3).
+Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; le altre sono incrementali e indipendenti.
+
+- [x] **M16a — Base:** UI in `web/` (HTML + CSS + moduli ES: `app.js`, `util.js`, `md.js`, `dashboard.js`, `logs.js`, `playground.js`, `requests.js`, `config.js`), incorporata con `include_str!` da un'unica tabella (`ui.rs`; `rust-embed` non serve, ADR-006); `serve --ui-dir <path>` serve da disco; routing a hash (`#/dashboard`, `#/playground`, `#/logs`, `#/requests`, `#/config`) con ultima pagina ricordata; tema chiaro/scuro; chiave API in un solo modulo (mai nell'URL, SSE via `fetch`); layout a barra laterale con regole per lo schermo stretto (non provato su un telefono vero); test: ogni file è servito, nessun import mancante, totale < 300 KiB (ora ~60 KiB)
+- [~] **M16b — Log:** fatti: buffer ad anello alimentato da una copia di **stderr** (non un layer `tracing`: il codice stampa con `eprintln!`, ADR-006) — `--log-lines`, `GET /api/logs?since=&level=&q=&tail=`, SSE `GET /api/logs/stream` (storia, poi live, riprendibile), protetti dalla API key; pagina Log con autoscroll che si ferma se si scorre in alto + "Jump to latest", pausa, livello, filtro testo/regex, a capo sì/no, colori per livello, copia, scarica, svuota. **Non fatti:** id richiesta nelle righe e filtro per richiesta; contatore delle righe perse; colori ANSI
+- [~] **M16c — Playground interattivo:** fatti: **Invio invia, Maiusc+Invio va a capo** (impostazione per Ctrl+Invio; non durante la composizione IME), textarea che cresce, pulsante invia ⇄ **Stop** (anche Esc; la risposta parziale resta), ↑ richiama l'ultimo messaggio; markdown sicuro (HTML sempre escapato) con copia per blocco di codice; `reasoning_content` e `<think>` in sezione comprimibile; per messaggio copia / modifica (e reinvia) / rigenera / reinvia / elimina da qui / continua (solo in modalità completion); storico in IndexedDB (rinomina, elimina, esporta/importa JSON); preset con nome (parametri + system prompt); parametri completi (min_p, penalità, stop, priority, top probabilities con tooltip); **indicatore di contesto** (barra «usato / massimo», esatto dopo ogni risposta da `prompt_n + cache_n + predicted_n`, stimato con `/tokenize` mentre si scrive, cresce in streaming; arancione > 80%, rosso > 95%); statistiche per messaggio (tok/s, token in cache, upstream, finish reason). **Non fatti:** continua in modalità chat, ramifica, vista del prompt dopo il template, completion modificabile in-place, allegati immagine, confronto A/B, tool call come schede, barra di avanzamento del prefill
+- [~] **M16d — Richieste:** fatti: tabella delle richieste **in corso** (stato, token, TTFT) con **Annulla** (`POST /api/requests/{id}/cancel`, anche dalla Dashboard), storico filtrabile/ordinabile con export CSV, cattura opzionale (`--capture-requests N`, **spenta di default**, solo in memoria, 256 KiB per testo) con vista di dettaglio (parametri, prompt come lo vede il modello, risposta, copia). **Non fatti:** "riapri nel playground", collegamento alle righe di log
+- [x] **M16e — Config, slot, hardware:** Config (`GET /api/config`, motore, gauge, `/props`); **stato degli slot esposto dallo scheduler** (`Telemetry::slots`: occupato/prefill/decode, `n_past`, richiesta, priorità, checkpoint) → `GET /slots` (forma llama.cpp + campi extra) e pagina **Slot** con barra di contesto e salva/ripristina/cancella; **throttling**: `hw.rs` campiona ogni 2 s frequenze e temperature CPU (`/sys`) e GPU NVIDIA (`nvidia-smi`: clock, potenza, motivi di throttle) e **Intel Arc/Battlemage** (driver `xe`: hwmon per temperature pkg/VRAM e ventola, energia della scheda → potenza, `freq0` per clock e motivi di throttle, `gtidle` → utilizzo); la scheda elenca tutte le GPU e marca quella su cui gira il motore (`backend` nello snapshot) → `GET /api/hardware` e scheda Hardware nella Dashboard con avviso (CPU: frequenza media < 60% del limite oltre 88 °C; GPU: motivi di `clocks_throttle_reasons`). Non fatti: `rustico hw`/piano di memoria nella pagina Config; sensori AMD; gauge di memoria dispositivo per SYCL (la scheda Memoria dice «no memory report from this backend»)
+- [~] **M16f — Rifinitura e prove:** fatti: scorciatoie (`g d|p|l|r|c`, `/` filtro, Esc), test Rust (anello, SSE/filtri, stderr→buffer, registro e cancellazione, file serviti, autenticazione, cattura end to end), prova a mano nel browser sul modello reale (GSQ-RCO-IQ3_XXS, CUDA): invio con Invio, streaming, blocco Thinking, Stop, Log, annullamento e cattura. **Non fatti:** tooltip/intervallo di tempo/pausa sui grafici, soglie evidenziate, `aria-live` curato, prova su telefono, schermate salvate in `docs/`
+
+**Uscita:** da `rustico serve` si vedono i log in diretta e filtrabili dalla dashboard, si conversa nel playground premendo Invio (con stop, rigenera, modifica, storico e markdown), si vedono e si annullano le richieste in corso, tutto servito dal binario senza Node e senza richieste a siti esterni; `cargo test --workspace` e clippy verdi.
+
+---
+
 ## Backlog (non pianificato)
 - [ ] Grammar / JSON schema constrained decoding
 - [ ] Embeddings / reranking endpoint
@@ -267,5 +318,5 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 - [ ] Quantizzazione on-the-fly degli esperti (es. ricompressione per la cache VRAM)
 - [ ] Placement "channel-aware": misurare la banda di ogni hugepage da 2 MB e mettere gli esperti più usati nelle pagine in zona dual channel (utile solo con DIMM asimmetriche)
 - [ ] LoRA a runtime
-- [ ] Multimodale: vision encoder di Qwen4 da `mmproj-*.gguf` (27 layer, posizioni mRoPE 3D)
+- [~] Multimodale: vedi M15
 - [ ] Livelli di reasoning effort (xhigh/high/low/off) via chat template

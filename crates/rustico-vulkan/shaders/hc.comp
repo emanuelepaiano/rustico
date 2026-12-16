@@ -1,0 +1,48 @@
+#version 450
+// Elementwise parts of the hyper-connections; `mode` selects the operation.
+//  0 init:    res[t][s][c] = x[t][c]
+//  1 concat:  out[(t*count+s)][0..ne] = e[t], out[..][ne..2ne] = h[t][s]         (x = e, y = h)
+//  2 prep:    lo2[t][i] = silu(lo[t][i]/count) (i < low_rank); inject[t][s] = lo[t][low_rank+s]/count
+//  3 mean:    y[t][c] = (sum_s xn[t][s][c] * sigmoid(gate[t][s][c])) / count             (x = xn, y = gate, o = out)
+//  4 combine: res[t][s][c] += out[t][c] * 2 sigmoid(inject[t][s])                       (x = out, y = inject, o = res)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Y { float y[]; };
+layout(std430, binding = 2) buffer O { float o[]; };
+layout(std430, binding = 3) writeonly buffer O2 { float o2[]; };
+layout(push_constant) uniform P { uint mode; uint n; uint ne; uint count; uint low_rank; uint down_rows; } p;
+float silu(float v) { return v / (1.0 + exp(-v)); }
+float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint width = p.ne * p.count;
+    if (p.mode == 0u) {
+        if (i >= p.n * width) return;
+        const uint t = i / width, c = (i % width) % p.ne;
+        o[i] = x[t * p.ne + c];
+    } else if (p.mode == 1u) {
+        if (i >= p.n * p.count * 2u * p.ne) return;
+        const uint row = i / (2u * p.ne), c = i % (2u * p.ne);
+        const uint t = row / p.count, s = row % p.count;
+        o[i] = c < p.ne ? x[t * p.ne + c] : y[t * width + s * p.ne + (c - p.ne)];
+    } else if (p.mode == 2u) {
+        if (i >= p.n * p.down_rows) return;
+        const uint t = i / p.down_rows, r = i % p.down_rows;
+        const float v = x[i] / float(p.count);
+        if (r < p.low_rank) o[t * p.low_rank + r] = silu(v);
+        else o2[t * p.count + (r - p.low_rank)] = v;
+    } else if (p.mode == 3u) {
+        if (i >= p.n * p.ne) return;
+        const uint t = i / p.ne, c = i % p.ne;
+        float acc = 0.0;
+        for (uint s = 0u; s < p.count; s++) {
+            const float v = x[t * width + s * p.ne + c] * sigm(y[t * width + s * p.ne + c]);
+            acc = s == 0u ? v : acc + v;
+        }
+        o[i] = acc * (1.0 / float(p.count));
+    } else {
+        if (i >= p.n * width) return;
+        const uint t = i / width, s = (i % width) / p.ne, c = i % p.ne;
+        o[i] += x[t * p.ne + c] * (2.0 * sigm(y[t * p.count + s]));
+    }
+}

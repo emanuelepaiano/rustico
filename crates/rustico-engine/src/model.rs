@@ -76,6 +76,21 @@ where
         Ok(())
     }
 
+    fn media_supported(&self) -> bool {
+        true
+    }
+
+    fn attach_media(
+        &mut self,
+        st: &mut State<B>,
+        media: &[rustico_model::qwen4exp::Media],
+    ) -> Result<(), Self::Error> {
+        for m in media {
+            st.push_media(m.clone()).map_err(GraphError::Usage)?;
+        }
+        Ok(())
+    }
+
     fn mtp_supported(&self) -> bool {
         self.model.has_mtp()
     }
@@ -128,8 +143,28 @@ where
         tokens: &[u32],
         logits: &mut [f32],
     ) -> Result<(), Self::Error> {
-        self.model
-            .forward(st, &mut self.ws, tokens, Logits::All, logits)
+        let captured = self.model.spec_capture(st, tokens.len(), true)?;
+        let r = self
+            .model
+            .forward(st, &mut self.ws, tokens, Logits::All, logits);
+        if captured {
+            self.model.spec_capture(st, tokens.len(), false)?;
+        }
+        r
+    }
+
+    fn spec_restore(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        m: usize,
+    ) -> Result<bool, Self::Error> {
+        if !self.model.spec_restore(st, m)? {
+            return Ok(false);
+        }
+        // The MTP block follows the kept tokens (their residuals are still in the workspace).
+        self.model.mtp_advance(st, &mut self.ws, &tokens[..=m])?;
+        Ok(true)
     }
 
     fn prefix_cache_supported(&self) -> bool {

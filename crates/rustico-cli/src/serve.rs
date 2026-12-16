@@ -15,7 +15,7 @@ use rustico_engine::ModelRunner;
 use rustico_engine::scheduler::{Scheduler, SchedulerConfig};
 use rustico_model::qwen4exp::Model;
 use rustico_server::{AppState, ServerConfig};
-use rustico_tokenizer::{ChatTemplate, Tokenizer};
+use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
 use crate::profile::{self, Profile};
@@ -33,6 +33,12 @@ pub struct Args {
         value_delimiter = ','
     )]
     splits: Vec<PathBuf>,
+    #[command(flatten)]
+    chat_opts: crate::chatopts::ChatArgs,
+    /// Multimodal projector (`mmproj-*.gguf`): accept `image_url` parts in chat requests (also
+    /// `RUSTICO_MMPROJ`). The vision tower runs on the GPU (streaming its weights; falls back to the CPU, ~12 s per image and 2 GB of RAM, with `--cpu` or when VRAM is short).
+    #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
+    mmproj: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -74,6 +80,17 @@ pub struct Args {
     /// actions answer 501. `erase` always works.
     #[arg(long)]
     slot_save_path: Option<PathBuf>,
+    /// Lines of the log kept for the dashboard's Logs page (a copy of stderr); 0: off.
+    #[arg(long, default_value_t = 5000)]
+    log_lines: usize,
+    /// Keep the prompt, parameters and answer of the last N finished requests for the dashboard
+    /// (private data, in memory only; 0: off, the default).
+    #[arg(long, default_value_t = 0)]
+    capture_requests: usize,
+    /// Serve the dashboard from this directory (the repository's `web/`) instead of the embedded
+    /// files, to edit it without rebuilding.
+    #[arg(long, value_name = "DIR")]
+    ui_dir: Option<PathBuf>,
     /// File of the persisted Engram access statistics: the hottest rows are loaded into the RAM
     /// row cache at start-up and the file is rewritten at shutdown (default with
     /// `--kv-disk-cache`: `engram.stats` in that directory's model subfolder).
@@ -128,6 +145,12 @@ pub struct Args {
     /// Run on the CPU reference backend (slow) instead of the GPU.
     #[arg(long)]
     cpu: bool,
+    /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
+    #[arg(long, value_name = "INDEX")]
+    vulkan: Option<usize>,
+    /// Run on the SYCL device with this index (see `rustico hw`); needs the `sycl` feature.
+    #[arg(long, value_name = "INDEX")]
+    sycl: Option<usize>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -166,6 +189,10 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<()> {
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     apply_profile(&mut args, matches)?;
     let a = &args;
+    if a.log_lines > 0 {
+        // Before anything is printed: the Logs page shows the loading messages too.
+        rustico_server::logs::install(a.log_lines)?;
+    }
     let threads = match a.threads {
         Some(n) => n,
         None => std::thread::available_parallelism()?.get(),
@@ -179,6 +206,30 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
             model.load_mtp(&m)?;
         }
         return serve(a, &m, &model, t_load);
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let mut model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
+            if a.spec.iter().any(|s| s == "mtp") {
+                model.load_mtp(&m)?;
+            }
+            return serve(a, &m, &model, t_load);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let mut model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
+            if a.spec.iter().any(|s| s == "mtp") {
+                model.load_mtp(&m)?;
+            }
+            return serve(a, &m, &model, t_load);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
@@ -210,7 +261,8 @@ where
         bail!("--batch must be at least 1");
     }
     let tok = Tokenizer::from_gguf(m.header())?;
-    let chat = ChatTemplate::from_gguf(m.header(), &tok)?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
     let cfg = SchedulerConfig {
         n_slots: a.gpu.parallel.max(1),
         n_ctx: a.gpu.slot_ctx(),
@@ -304,6 +356,28 @@ where
             slot_save_path: a.slot_save_path.clone(),
         },
     );
+    let state = state
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(model.backend().name());
+    let state = match &a.ui_dir {
+        Some(d) => state.with_ui_dir(d.clone()),
+        None => state,
+    };
+    let state = match &a.mmproj {
+        Some(p) => {
+            let t = std::time::Instant::now();
+            let enc = crate::vision::ImageTower::load(p, !a.cpu)?;
+            eprintln!(
+                "vision: {} on the {}, loaded in {:.1} s",
+                p.display(),
+                if enc.on_gpu() { "GPU" } else { "CPU" },
+                t.elapsed().as_secs_f64()
+            );
+            state.with_vision(std::sync::Arc::new(enc))
+        }
+        None => state,
+    };
     let state = match &a.router {
         Some(p) => {
             let text =

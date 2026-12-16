@@ -1,0 +1,23 @@
+[package]
+name = "rustico-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ash = "0.38"
+thiserror.workspace = true
+rustico-quant = { path = "../rustico-quant" }
+rustico-gguf = { path = "../rustico-gguf" }
+rustico-backend = { path = "../rustico-backend" }
+rustico-cpu = { path = "../rustico-cpu" }
+
+[build-dependencies]
+shaderc = "0.8"
+
+[features]
+golden = []
+
+[dev-dependencies]
+rustico-model = { path = "../rustico-model" }

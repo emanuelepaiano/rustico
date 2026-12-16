@@ -1,0 +1,20 @@
+#version 450
+#include "mvt_head.glsl"
+#define BLOCK_BYTES 66u
+#define BLOCK_VALS 256u
+// Lane = (sub-block ib = lane/4, group sl = lane%4): 8 values 32*ib + 8*sl + j of every block.
+float partial(uint base, uint lane, uint nb) {
+    const uint ib = lane >> 2, sl = lane & 3u;
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        const uint o = base + b * BLOCK_BYTES;
+        const uint xi = b * 256u + 32u * ib + 8u * sl;
+        const float d = f16(o);
+        const uint aux1 = u32(o + 2u + 8u * ib + 4u);
+        const uint g = T_IQ2XXS + 2u * u8(o + 2u + 8u * ib + sl);
+        const float db = d * (0.5 + float(aux1 >> 28)) * 0.25;
+        acc += db * dot8(tab[g], tab[g + 1u], ksigns((aux1 >> (7u * sl)) & 127u), xi);
+    }
+    return acc;
+}
+#include "mvt_main.glsl"

@@ -1,5 +1,7 @@
 mod bench;
 mod bench_experts;
+mod chatopts;
+mod describe;
 mod gpu;
 mod inspect;
 mod load;
@@ -9,6 +11,7 @@ mod profile;
 mod run;
 mod serve;
 mod tune;
+mod vision;
 
 use std::path::PathBuf;
 
@@ -67,14 +70,15 @@ enum Cmd {
         /// Wrap the text as a user message with the model's chat template (implies --special).
         #[arg(long)]
         chat: bool,
-        /// Reasoning effort passed to the chat template (with --chat).
-        #[arg(long)]
-        reasoning_effort: Option<String>,
+        #[command(flatten)]
+        chat_opts: chatopts::ChatArgs,
         /// Text to tokenize; `@path` reads a file.
         text: String,
     },
     /// Generate text from one or more prompts (GPU with the hybrid MoE; --cpu: reference).
     Run(run::Args),
+    /// Describe an image with the vision tower and the model (M15, experimental).
+    Describe(describe::Args),
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
     /// and /health, /props, /tokenize, /detokenize.
     Serve(Box<serve::Args>),
@@ -181,7 +185,7 @@ fn main() -> Result<()> {
             special,
             ids,
             chat,
-            reasoning_effort,
+            chat_opts,
             text,
         } => tokenize(
             &model,
@@ -189,9 +193,10 @@ fn main() -> Result<()> {
             special,
             ids,
             chat,
-            reasoning_effort,
+            &chat_opts,
         ),
         Cmd::Run(a) => run::run(&a),
+        Cmd::Describe(a) => describe::run(&a),
         Cmd::Serve(a) => serve::run(
             *a,
             matches.subcommand_matches("serve").expect("serve matches"),
@@ -307,6 +312,44 @@ fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()>
     }
     drop((small, huge));
 
+    #[cfg(feature = "sycl")]
+    if !no_gpu {
+        println!("\n## SYCL devices\n");
+        if rustico_sycl::is_stub() {
+            println!("(host stub: built without oneAPI, nothing runs on a GPU)");
+        }
+        for (i, n) in rustico_sycl::devices().iter().enumerate() {
+            println!("- [{i}] {n}");
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    if !no_gpu {
+        println!("\n## Vulkan devices\n");
+        for d in rustico_vulkan::enumerate()? {
+            println!(
+                "- [{}] {} ({}), {:.1} GiB, subgroup {}{}, fp16 {} int8 {} dot {}, coop matrix: {}",
+                d.index,
+                d.name,
+                if d.discrete {
+                    "discrete"
+                } else {
+                    "integrated/other"
+                },
+                d.vram_bytes as f64 / (1u64 << 30) as f64,
+                d.subgroup_size,
+                d.subgroup_size_range
+                    .map_or(String::new(), |(a, b)| format!(" ({a}..{b})")),
+                d.fp16,
+                d.int8,
+                d.int_dot,
+                if d.coop_matrix.is_empty() {
+                    "none".to_owned()
+                } else {
+                    format!("{} shapes", d.coop_matrix.len())
+                }
+            );
+        }
+    }
     #[cfg(feature = "cuda")]
     if !no_gpu {
         use rustico_cuda::hwbench::{device_summary, transfer_bandwidth};
@@ -336,20 +379,15 @@ fn tokenize(
     special: bool,
     ids_only: bool,
     chat: bool,
-    reasoning_effort: Option<String>,
+    chat_opts: &chatopts::ChatArgs,
 ) -> Result<()> {
     let f = rustico_gguf::GgufFile::open(model)?;
     let t = rustico_tokenizer::Tokenizer::from_gguf(&f.header)?;
     let ids = if chat {
-        let ct = rustico_tokenizer::ChatTemplate::from_gguf(&f.header, &t)?
+        let ct = chat_opts
+            .template(&f.header, &t)?
             .ok_or_else(|| anyhow::anyhow!("model has no chat template"))?;
-        let mut vars = serde_json::json!({
-            "messages": [{"role": "user", "content": text}],
-            "add_generation_prompt": true,
-        });
-        if let Some(e) = reasoning_effort {
-            vars["reasoning_effort"] = e.into();
-        }
+        let vars = chat_opts.render_vars(serde_json::json!([{"role": "user", "content": text}]))?;
         let prompt = ct.render(&vars)?;
         if !ids_only {
             println!("{prompt}\n---");
