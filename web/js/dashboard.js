@@ -58,19 +58,25 @@ const pc = v => fmt(100 * v, 1) + ' %';
 
 // CPU/GPU clocks and temperatures, with the reasons when the machine is slowing down: a
 // throttled run says nothing about the engine (M4, D-029).
-export function hardware(box, warn, hw) {
+export function hardware(box, warn, hw, device) {
   if (!hw) { box.innerHTML = ''; return; }
   const rows = [], w = [];
-  const c = hw.cpu, g = hw.gpu;
+  const c = hw.cpu, gpus = hw.gpus || [];
   if (c && c.mhz_mean != null) {
     rows.push(['CPU clock (mean / peak / limit)', `${fmt(c.mhz_mean, 0)} / ${fmt(c.mhz_peak, 0)} / ${fmt(c.mhz_limit, 0)} MHz`]);
     if (c.mhz_mean < 0.6 * c.mhz_limit && c.temp_c > 88) w.push(`CPU throttling: ${fmt(c.mhz_mean, 0)} MHz at ${fmt(c.temp_c, 0)} °C`);
   }
   if (c && c.temp_c != null) rows.push(['CPU temperature', fmt(c.temp_c, 0) + ' °C']);
-  if (g) {
-    rows.push([g.name, '']);
-    rows.push(['GPU clock', `${fmt(g.mhz, 0)} / ${fmt(g.mhz_max, 0)} MHz`], ['GPU temperature', fmt(g.temp_c, 0) + ' °C'], ['GPU power', fmt(g.power_w, 0) + ' W'], ['GPU utilization', fmt(g.util_pct, 0) + ' %']);
-    if (g.throttle && g.throttle.length) w.push('GPU throttling: ' + g.throttle.join(', '));
+  // The GPU the engine runs on comes from the backend name ("cuda", "sycl:Intel(R) …", "vulkan:…").
+  const d = (device || '').toLowerCase();
+  const inUse = g => g.vendor === 'nvidia' ? d.startsWith('cuda') || d.includes('nvidia') : g.vendor === 'intel' ? d.includes('intel') : false;
+  const num = (v, unit) => v == null ? '–' : fmt(v, 0) + unit;
+  for (const g of gpus) {
+    const use = inUse(g);
+    rows.push([`<b>${esc(g.name)}</b>`, use ? '<b class="ok">in use</b>' : '<span class="mut">idle (not used)</span>']);
+    rows.push(['GPU clock', `${num(g.mhz, '')} / ${num(g.mhz_max, '')} MHz`], ['GPU temperature', num(g.temp_c, ' °C') + (g.vram_temp_c != null ? ` · VRAM ${num(g.vram_temp_c, ' °C')}` : '')], ['GPU power', num(g.power_w, ' W')], ['GPU utilization', num(g.util_pct, ' %')]);
+    if (g.fan_rpm != null) rows.push(['Fan', num(g.fan_rpm, ' rpm')]);
+    if (g.throttle && g.throttle.length) w.push(`${g.name} throttling: ${g.throttle.join(', ')}`);
   }
   if (!rows.length) rows.push(['', 'no sensors available']);
   warn.innerHTML = w.map(t => `<p class="err" style="margin:0 0 6px"><b>⚠ ${esc(t)}</b></p>`).join('');
@@ -127,7 +133,7 @@ export function mount(root) {
     const g = s.device.gauges, c0 = s.cache;
     const bar = (l, v, m) => `<div>${l}: ${mb(v)}${m ? ' / ' + mb(m) : ''}</div><div class="bar"><i style="width:${m ? Math.min(100, 100 * v / m) : 0}%"></i></div>`;
     const hs = s.host, pin = g.host_pinned_bytes;
-    q('#mem').innerHTML = (g.vram_pool_in_use_bytes == null ? '<div class="mut">no device report (CPU backend)</div>'
+    q('#mem').innerHTML = (g.vram_pool_in_use_bytes == null ? '<div class="mut">no memory report from this backend</div>'
       : '<div class="mut" style="font-size:12px">GPU</div>' + bar('VRAM pool in use', g.vram_pool_in_use_bytes, g.vram_pool_budget_bytes) + bar('VRAM pool peak', g.vram_pool_peak_bytes, g.vram_pool_budget_bytes)
       + (g.kv_paged_used_bytes != null ? bar('K/V rows (paged)', g.kv_paged_used_bytes, g.kv_paged_mapped_bytes) : '')
       + `<div class="kv"><span>experts uploaded to VRAM</span><span>${fmt(g.expert_cache_uploads, 0)} (${mb(g.expert_cache_upload_bytes)})</span></div>`)
@@ -140,7 +146,7 @@ export function mount(root) {
       ...(ng ? [['n-gram contexts', fmt(ng.contexts, 0)], ['n-gram hit rate', pc(ng.hit_rate)]] : [])]);
     const sp = s.spec;
     kv(q('#spec'), sp ? [['mode', (sp.mtp ? 'mtp + ' : '') + 'n-gram' + (sp.force ? ' (forced)' : ' (cost-gated)')], ['acceptance (drafted tokens)', pc(st.spec_drafted ? st.spec_accepted / st.spec_drafted : 0)], ['verification passes', fmt(st.spec_verifies, 0)], ['rollbacks', fmt(st.spec_rollbacks, 0)], ['decode step', fmt(sp.decode_ms) + ' ms'], ['verify per token', fmt(sp.verify_ms_per_token) + ' ms'], ['rollback', fmt(sp.rollback_ms) + ' ms'], ...(sp.draft_ms != null ? [['MTP draft step', fmt(sp.draft_ms) + ' ms']] : [])] : [['speculation', 'off (--spec ngram|mtp)']]);
-    hardware(q('#hw'), q('#hwwarn'), s.hw);
+    hardware(q('#hw'), q('#hwwarn'), s.hw, s.backend);
     heat(q('#c-heat'), s);
     q('#advice-card').classList.toggle('hide', !(s.advice && s.advice.length));
     if (s.advice) q('#advice').innerHTML = s.advice.map(a => `<p style="margin:6px 0"><b style="color:${a.level == 'warn' ? 'var(--bad)' : 'var(--a)'}">${a.level == 'warn' ? '⚠' : 'ℹ'} ${esc(a.title)}</b><br><span class="mut">${esc(a.detail)}</span></p>`).join('');
