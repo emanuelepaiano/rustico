@@ -418,6 +418,12 @@ fn monitoring_endpoints_report_requests() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(v["stats"]["requests_done"], 1, "{v}");
+        // The dashboard reads `device` as the gauges object and `backend` as the device name.
+        assert!(v["device"]["gauges"].is_object(), "{v}");
+        assert!(
+            v["backend"].is_string() && v["hw"]["gpus"].is_array(),
+            "{v}"
+        );
         assert_eq!(v["stats"]["generated_tokens"], 5);
         assert_eq!(v["n_slots"], 2);
         let r = &v["recent"][0];

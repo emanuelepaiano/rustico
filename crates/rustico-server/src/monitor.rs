@@ -159,6 +159,7 @@ fn raw_snapshot(st: &AppState) -> Value {
             "rss_anon": h.rss_anon, "rss_file": h.rss_file,
         })),
         "hw": crate::hw::sample(),
+        "backend": st.device,
         "recent": t.recent.iter().rev().map(record_json).collect::<Vec<_>>(),
     })
 }

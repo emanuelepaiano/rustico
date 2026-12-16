@@ -82,6 +82,9 @@ pub struct AppState {
     pub requests: Arc<inflight::Registry>,
     /// Serve the dashboard files from this directory instead of the embedded ones.
     pub ui_dir: Option<std::path::PathBuf>,
+    /// Name of the compute device the engine runs on (e.g. `cuda`, `sycl:Intel(R) Arc(TM) …`),
+    /// so the dashboard can mark that GPU.
+    pub device: String,
 }
 
 impl AppState {
@@ -108,6 +111,7 @@ impl AppState {
             logs: logs::global(),
             requests: Arc::new(inflight::Registry::new(0)),
             ui_dir: None,
+            device: String::new(),
         }
     }
 
@@ -119,6 +123,11 @@ impl AppState {
     }
 
     /// Serves the dashboard from `dir` (for working on it without rebuilding).
+    pub fn with_device(mut self, name: &str) -> Self {
+        self.device = name.to_string();
+        self
+    }
+
     pub fn with_ui_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.ui_dir = Some(dir);
         self

@@ -358,7 +358,8 @@ where
     );
     let state = state
         .with_chat_defaults(chat_defaults)
-        .with_capture(a.capture_requests);
+        .with_capture(a.capture_requests)
+        .with_device(model.backend().name());
     let state = match &a.ui_dir {
         Some(d) => state.with_ui_dir(d.clone()),
         None => state,

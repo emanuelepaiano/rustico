@@ -32,6 +32,13 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-16 — M16e: sensori della GPU Intel B60 e prova a 47k token (CUDA e SYCL)
+
+- Fatto: `hw.rs` ora produce `gpus: [...]` (prima `gpu`): NVIDIA da `nvidia-smi`, Intel da sysfs del driver `xe` (hwmon `pkg`/`vram`, ventola, `energy1_input` → W con la differenza tra campioni, `tile0/gt0/freq0` per `act_freq`/`rp0_freq` e `throttle/reason_*`, `gtidle/idle_residency_ms` → utilizzo; nome da `lspci -mm`). Lo snapshot di `/api/stats` ha il nuovo campo `backend` (nome del dispositivo del motore, `AppState::with_device`); la scheda Hardware marca la GPU in uso. Errore mio durante il lavoro: avevo chiamato il campo `device`, che esiste già (gauge + heatmap) e rompeva la Dashboard; ora c'è un test che fissa `device` oggetto e `backend` stringa.
+- Test: `cargo test -p rustico-server --release` 58 verdi, clippy `-D warnings` ok (workspace e `--features sycl`), fmt ok. Provato a mano sulla B60 (`serve --sycl 0`): la card mostra B60 «in use» (2400/2400 MHz, 39 °C, VRAM 36 °C, 101 W, 100%, 825 rpm) e RTX «idle (not used)».
+- Prova a contesto 64k, prompt da 47 054 token (APP+PROGRESS+MILESTONES troncati), greedy, `--spec mtp`, **una sola misura per backend, non benchmark**: CUDA (`--prefix-cache-ram 2G`): prefill 164 tok/s, decode 24.9; follow-up con `cache_n` 27 648, `prompt_n` 19 580 (105 s). SYCL B60 (`--prefix-cache-ram 6G`): prefill 214 tok/s, decode 18.5 (a 47k); follow-up `cache_n` 46 080, `prompt_n` 1 148 (9.3 s). Il K/V costa ~109 KB per token nella cache RAM: 2G tengono ~20k token, 6G ~58k; per 64k servono ~7G.
+- Aperto: il decode a 47k è sotto i 37.5 tok/s @64k di `docs/bench/2026-12-10-long-context.md` (MTP attivo, stato termico non controllato: CPU a 92 °C): da misurare con `rustico bench`. Lo slot torna a `n_past` ~26–45 a fine richiesta e il contesto vive nella cache RAM: l'indicatore «contesto in uso» dagli slot non lo vedrebbe, va letto dalla cache prefisso. Output della speculazione non confrontato con quello senza. Prossimo passo: barra del contesto globale nella sidebar (da `Telemetry::slots` + cache prefisso).
 <!-- Voce più recente in cima. Formato:
 ### AAAA-MM-GG — Mx: titolo
 - Fatto: …
