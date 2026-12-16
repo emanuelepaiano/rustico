@@ -37,7 +37,7 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
     const size_t row_bytes = (size_t)(cols / BV) * BB;
     const size_t tt = ((size_t)count + TN - 1) / TN, rt = ((size_t)rows + TM - 1) / TM;
     try {
-        c->q.submit([&](sycl::handler& h) {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ws(range<1>(KC * WS), h);
             sycl::local_accessor<float, 1> xs(range<1>(KC * XS), h);
             h.parallel_for(nd_range<3>(range<3>((size_t)ngroups, tt * 16, rt * 16), range<3>(1, 16, 16)),
@@ -122,7 +122,7 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
                     }
                 }
             });
-        });
+        }));
         return 0;
     } catch (...) {
         return 1;
@@ -162,7 +162,7 @@ int rsycl_gemm_ids(rsycl_ctx* c, int type, const void* w, const float* x, float*
 int rsycl_moe_sort(rsycl_ctx* c, const uint32_t* ids, uint32_t* perm, uint32_t* offs, int slots, int n_expert) {
     if (n_expert <= 0 || n_expert > 1024) return 2;
     try {
-        c->q.submit([&](sycl::handler& h) {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
             constexpr int WGS = 256;
             sycl::local_accessor<uint32_t, 1> cnt(range<1>(1025), h);
             sycl::local_accessor<uint32_t, 1> cur(range<1>(1024), h);
@@ -195,7 +195,7 @@ int rsycl_moe_sort(rsycl_ctx* c, const uint32_t* ids, uint32_t* perm, uint32_t* 
                     perm[p] = (uint32_t)s;
                 }
             });
-        });
+        }));
         return 0;
     } catch (...) {
         return 1;

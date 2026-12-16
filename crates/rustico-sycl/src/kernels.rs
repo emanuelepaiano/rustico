@@ -786,21 +786,24 @@ impl SyclDevice {
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
         // SAFETY: sizes checked above; the expert ids come from the router (< n_expert), whose
         // matrices are all in `w`.
-        chk(ty.kernel_names().1, unsafe {
-            rsycl_matvec_ids(
-                self.c(),
-                ty as c_int,
-                w.ptr,
-                f(x),
-                fm(y),
-                um(ids),
-                ci(rows),
-                ci(cols),
-                ci(slots),
-                ci(xdiv),
-                tab,
-            )
-        })
+        chk(
+            crate::prof::shaped(ty.kernel_names().1, rows, cols),
+            unsafe {
+                rsycl_matvec_ids(
+                    self.c(),
+                    ty as c_int,
+                    w.ptr,
+                    f(x),
+                    fm(y),
+                    um(ids),
+                    ci(rows),
+                    ci(cols),
+                    ci(slots),
+                    ci(xdiv),
+                    tab,
+                )
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

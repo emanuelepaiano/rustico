@@ -64,7 +64,7 @@ inline float wg_max(nd_item<D> it, float v) {
 template <class F>
 int run(rsycl_ctx* c, F&& f) {
     try {
-        c->q.submit(f);
+        rsycl_rec(c, c->q.submit(f));
         return 0;
     } catch (...) {
         return 1;
@@ -94,7 +94,7 @@ int items(rsycl_ctx* c, size_t n, F kernel) {
 int rsycl_copy(rsycl_ctx* c, void* dst, const void* src, size_t bytes) {
     if (bytes == 0) return 0;
     try {
-        c->q.memcpy(dst, src, bytes);
+        rsycl_rec(c, c->q.memcpy(dst, src, bytes));
         return 0;
     } catch (...) {
         return 1;
@@ -104,7 +104,7 @@ int rsycl_copy(rsycl_ctx* c, void* dst, const void* src, size_t bytes) {
 int rsycl_zero(rsycl_ctx* c, void* dst, size_t bytes) {
     if (bytes == 0) return 0;
     try {
-        c->q.memset(dst, 0, bytes);
+        rsycl_rec(c, c->q.memset(dst, 0, bytes));
         return 0;
     } catch (...) {
         return 1;

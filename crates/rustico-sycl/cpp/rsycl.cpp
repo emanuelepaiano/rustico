@@ -2,6 +2,7 @@
 #include "dequant.h"
 #include "rsycl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -23,16 +24,30 @@ const char* rsycl_device_name(int i) {
         for (auto& d : gpus()) names.push_back(d.get_info<sycl::info::device::name>());
     return i >= 0 && i < (int)names.size() ? names[i].c_str() : nullptr;
 }
-rsycl_ctx* rsycl_ctx_new(int device) {
+rsycl_ctx* rsycl_ctx_new(int device, int flags) {
     auto g = gpus();
     if (device < 0 || device >= (int)g.size()) return nullptr;
     try {
-        return new rsycl_ctx{sycl::queue(g[device], sycl::property::queue::in_order())};
+        const bool prof = flags & RSYCL_PROFILE;
+        sycl::property_list props = prof ? sycl::property_list{sycl::property::queue::in_order(),
+                                                               sycl::property::queue::enable_profiling()}
+                                         : sycl::property_list{sycl::property::queue::in_order()};
+        auto* c = new rsycl_ctx{sycl::queue(g[device], props)};
+        c->prof = prof;
+        return c;
     } catch (...) {
         return nullptr;
     }
 }
-void rsycl_ctx_free(rsycl_ctx* c) { delete c; }
+void rsycl_ctx_free(rsycl_ctx* c) {
+    if (!c) return;
+    try {
+        c->q.wait();
+        if (c->stage) sycl::free(c->stage, c->q);
+    } catch (...) {
+    }
+    delete c;
+}
 void* rsycl_alloc(rsycl_ctx* c, size_t n) {
     try {
         return sycl::malloc_device(n ? n : 1, c->q);
@@ -50,7 +65,9 @@ void rsycl_free(rsycl_ctx* c, void* p) {
 }
 int rsycl_upload(rsycl_ctx* c, void* dst, const void* src, size_t n) {
     try {
-        c->q.memcpy(dst, src, n).wait();
+        auto e = c->q.memcpy(dst, src, n);
+        rsycl_rec(c, e);
+        e.wait();
         return 0;
     } catch (...) {
         return 1;
@@ -58,6 +75,60 @@ int rsycl_upload(rsycl_ctx* c, void* dst, const void* src, size_t n) {
 }
 int rsycl_download(rsycl_ctx* c, void* dst, const void* src, size_t n) {
     return rsycl_upload(c, dst, src, n);
+}
+int rsycl_upload_async(rsycl_ctx* c, void* dst, const void* src, size_t n) {
+    if (n == 0) return 0;
+    try {
+        if (!c->stage) {
+            c->stage_len = RSYCL_STAGE_BYTES;
+            c->stage = static_cast<uint8_t*>(sycl::malloc_host(c->stage_len, c->q));
+            if (!c->stage) return 1;
+        }
+        // too large for the ring: a plain (blocking) copy
+        if (n > c->stage_len / 4) return rsycl_upload(c, dst, src, n);
+        const size_t at = (c->stage_head + 63) & ~(size_t)63;
+        if (at + n > c->stage_len) {
+            // every queued copy out of the ring must be done before its bytes are overwritten
+            c->q.wait();
+            c->stage_head = 0;
+            c->stage_wraps++;
+            return rsycl_upload_async(c, dst, src, n);
+        }
+        std::memcpy(c->stage + at, src, n);
+        c->stage_head = at + n;
+        rsycl_rec(c, c->q.memcpy(dst, c->stage + at, n));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+uint64_t rsycl_stage_wraps(rsycl_ctx* c) { return c->stage_wraps; }
+
+// ---- device-timestamp profile -------------------------------------------------------------------
+size_t rsycl_prof_tag(rsycl_ctx* c, int32_t tag) {
+    if (!c->prof) return 0;
+    for (size_t i = c->tag.size(); i > 0 && c->tag[i - 1] < 0; i--) c->tag[i - 1] = tag;
+    return c->ev.size();
+}
+size_t rsycl_prof_collect(rsycl_ctx* c, uint64_t* out, size_t max) {
+    if (!c->prof) return 0;
+    try {
+        c->q.wait();
+        const size_t n = std::min(max, c->ev.size());
+        namespace event_profiling = sycl::info::event_profiling;
+        for (size_t i = 0; i < n; i++) {
+            auto& e = c->ev[i];
+            out[4 * i] = (uint64_t)(int64_t)c->tag[i];
+            out[4 * i + 1] = e.get_profiling_info<event_profiling::command_submit>();
+            out[4 * i + 2] = e.get_profiling_info<event_profiling::command_start>();
+            out[4 * i + 3] = e.get_profiling_info<event_profiling::command_end>();
+        }
+        c->ev.erase(c->ev.begin(), c->ev.begin() + n);
+        c->tag.erase(c->tag.begin(), c->tag.begin() + n);
+        return n;
+    } catch (...) {
+        return 0;
+    }
 }
 int rsycl_wait(rsycl_ctx* c) {
     try {
@@ -84,7 +155,7 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
             const bool wide = tokens > 4;
             const int nt = wide ? 8 : 4;
             const size_t groups = ((size_t)tokens + nt - 1) / nt;
-            c->q.submit([&](sycl::handler& h) {
+            rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
                 h.parallel_for(
                     sycl::nd_range<2>(sycl::range<2>(groups, (size_t)rows * 32), sycl::range<2>(1, 32)),
                     [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -101,10 +172,10 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
                             if (lane == 0) y[(size_t)(t0 + t) * rows + r] = v;
                         }
                     });
-            });
+            }));
             return 0;
         }
-        c->q.submit([&](sycl::handler& h) {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
             h.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>((size_t)tokens, (size_t)rows * 32),
                                   sycl::range<2>(1, 32)),
@@ -115,7 +186,7 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
                     acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
                     if (lane == 0) y[t * (size_t)rows + r] = acc;
                 });
-        });
+        }));
         return 0;
     } catch (...) {
         return 1;
@@ -129,7 +200,7 @@ struct rsycl_ctx {};
 int rsycl_is_stub(void) { return 1; }
 int rsycl_device_count(void) { return 0; }
 const char* rsycl_device_name(int i) { return i == 0 ? "host stub (no oneAPI)" : nullptr; }
-rsycl_ctx* rsycl_ctx_new(int device) { return device == 0 ? new rsycl_ctx{} : nullptr; }
+rsycl_ctx* rsycl_ctx_new(int device, int) { return device == 0 ? new rsycl_ctx{} : nullptr; }
 void rsycl_ctx_free(rsycl_ctx* c) { delete c; }
 void* rsycl_alloc(rsycl_ctx*, size_t n) { return std::malloc(n ? n : 1); }
 void rsycl_free(rsycl_ctx*, void* p) { std::free(p); }
@@ -140,6 +211,12 @@ int rsycl_upload(rsycl_ctx*, void* dst, const void* src, size_t n) {
 int rsycl_download(rsycl_ctx* c, void* dst, const void* src, size_t n) {
     return rsycl_upload(c, dst, src, n);
 }
+int rsycl_upload_async(rsycl_ctx* c, void* dst, const void* src, size_t n) {
+    return rsycl_upload(c, dst, src, n);
+}
+uint64_t rsycl_stage_wraps(rsycl_ctx*) { return 0; }
+size_t rsycl_prof_tag(rsycl_ctx*, int32_t) { return 0; }
+size_t rsycl_prof_collect(rsycl_ctx*, uint64_t*, size_t) { return 0; }
 int rsycl_wait(rsycl_ctx*) { return 0; }
 int rsycl_matvec(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols,
                  int tokens, const uint32_t* tables) {
