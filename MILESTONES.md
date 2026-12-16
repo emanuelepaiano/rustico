@@ -249,7 +249,8 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 - Prestazioni del decode sulla B60 (aggiunte il 2026-12-17, `docs/bench/2026-12-17-sycl-decode-profile.md`). Nota: `--sycl 0` è la B60 via **OpenCL**, `--sycl 2` via **Level Zero**
   - [x] Profilo con timestamp del dispositivo (`RUSTICO_SYCL_PROFILE=1`, per forma della matrice; il vecchio resta come `=drain`): la GPU è occupata ~95% del tempo (24.3 ms su 25.2 per token), il collo sono i kernel, non i lanci
   - [x] Upload asincroni da un anello pinned (posizioni RoPE, Engram, embedding): OpenCL 38.9 → 39.6 tok/s, Level Zero 17.5 → 38.5 (pp512 70 → 472)
-  - [ ] Matvec split-K per le matrici con poche righe (Q8_0 260×8192 a 42 GB/s, 512×2048, F32 1×2048, BF16 64/128×2048): stima −4/−5 ms per token
+  - [x] Matvec split-K per le matrici con poche righe (soglia 1024 sub-group): decode OpenCL 39.6 → **47.2** tok/s, Level Zero 38.5 → 45.4; Q8_0 260×8192 da 53.7 a 16.4 µs; matvec multi-token con gli stessi tratti e lo stesso decodificatore → identico bit per bit al token singolo, output greedy uguale con e senza speculazione (`docs/bench/2026-12-17-sycl-splitk.md`)
+  - [ ] Righe corte (Q8_0 8192×256, 19.8 µs): più righe per sub-group
   - [ ] `output` Q6_K da 175 GB/s a ≥ 350
   - [ ] Esperti IQ2_XXS / IQ3_XXS (31–46 GB/s): tabelle grid/segni in memoria locale
   - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata

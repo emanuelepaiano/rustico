@@ -26,12 +26,20 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s); mancano split-K dei matvec, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); mancano `output` Q6_K e tabelle IQ veloci, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13: matvec split-K su SYCL, decode B60 39.6 → 47.2 tok/s
+- Fatto: matvec a un token con `split` sub-group per riga (potenza di due ≤ 16, ≥ 4 blocchi ciascuno) scelto perché righe × split arrivi a 1024 (`RSYCL_SPLITK_TARGET`, env `RUSTICO_SYCL_SPLITK`, 0 = spento); somme parziali in memoria locale in ordine fisso. Il matvec multi-token (2–15 token) usa gli stessi tratti e lo stesso ordine, e il token singolo usa lo stesso decodificatore (`lane_sum_nt<1>`): i due percorsi coincidono bit per bit.
+- Scoperto: già prima dello split-K il matvec a un token e quello multi-token differivano nell'ultimo bit su Q8_0 (FMA fuse diversamente dal compilatore): l'identità greedy con la speculazione del 2026-12-16 reggeva per fortuna; un prompt di codice dava 443 o 446 caratteri secondo la configurazione e la cache prefisso.
+- File: `crates/rustico-sycl/cpp/{rsycl.cpp,rsycl.h}`, `crates/rustico-sycl/tests/matvec.rs` (forme split-K nel test di riferimento, nuovo test bit per bit), `docs/bench/2026-12-17-sycl-splitk{,.it}.md`, MILESTONES.md.
+- Test/bench: `cargo test -p rustico-sycl --release` 3 verdi (il nuovo test fallisce sul codice vecchio), golden SYCL 4 verdi, clippy `-D warnings` e fmt ok; `run --temp 0 -n 24` identico (md5). Server, 2 prompt × 160 token × 2 richieste: senza speculazione, ngram, ngram forzato, ngram+MTP forzato → stesso md5. Bench tg128: OpenCL 46.8–47.3 (5 run), Level Zero 45.2–45.6 (4 run); pp512 invariato (460–476). Soglia: 512 → 44.0, 1024 → 47.1–47.6, 2048 → 45.8–46.8, 4096 → 43.7–44.7, spento 39.4–39.7. Dispositivo occupato 20.2 ms/token (era 24.3).
+- Problemi: il primo run Level Zero dopo ogni ricompilazione è lento (24.3 e 18.4 tok/s, 2 su 2), probabilmente JIT dei kernel al primo uso, non verificato; Q8_0 8192×256 non diviso peggiora da 16.4 a 19.8 µs col decodificatore condiviso (compensato).
+- Prossimo passo: `output` Q6_K (2.4 ms/token a 175 GB/s), righe da 256 colonne (più righe per sub-group), tabelle IQ2_XXS/IQ3_XXS in memoria locale.
 
 ### 2026-12-17 — M13: profilo del decode SYCL con timestamp del dispositivo, upload asincroni
 - Fatto: branch `feature/sycl-decode-latency`. (1) Profilo `RUSTICO_SYCL_PROFILE=1` riscritto: coda con `enable_profiling`, ogni comando tiene evento e chiamata Rust (`rsycl_rec`, `rsycl_prof_tag`, `rsycl_prof_collect`), niente svuotamenti; per chiamata e per forma della matrice tempo occupato, pause fra i comandi, trasferimenti bloccanti/asincroni; il profilo vecchio resta come `=drain`; `bench` con `RUSTICO_PROFILE_TG=1` profila solo la generazione. (2) `rsycl_upload_async`: anello pinned da 8 MiB, copia accodata senza attesa (svuota la coda solo quando l'anello ricomincia); usato da `write_f32` e dai buffer delle posizioni RoPE.
