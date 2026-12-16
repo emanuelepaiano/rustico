@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustico</title>
+<link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+<div id="shell">
+ <aside id="side">
+  <div class="brand">rustico <small id="ver"></small></div>
+  <nav id="nav">
+   <a href="#/dashboard" data-r="dashboard">Dashboard</a>
+   <a href="#/playground" data-r="playground">Playground</a>
+   <a href="#/slots" data-r="slots">Slots</a>
+   <a href="#/logs" data-r="logs">Logs</a>
+   <a href="#/requests" data-r="requests">Requests</a>
+   <a href="#/config" data-r="config">Config</a>
+  </nav>
+  <div class="grow"></div>
+  <div id="conn" class="conn">connecting…</div>
+  <input id="key" type="password" placeholder="API key" autocomplete="off" aria-label="API key">
+  <button id="theme" class="s" title="Toggle light/dark">Theme</button>
+ </aside>
+ <main id="page" tabindex="-1"></main>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script type="module" src="/ui/js/app.js"></script>
+</body>
+</html>
