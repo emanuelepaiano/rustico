@@ -92,6 +92,7 @@ unsafe extern "C" {
         ch: c_int,
         stride: c_int,
         k: c_int,
+        snap: *mut f32,
     ) -> c_int;
     fn rsycl_dn_l2(
         c: *mut RawCtx,
@@ -116,6 +117,7 @@ unsafe extern "C" {
         hd: c_int,
         ch: c_int,
         qk: c_int,
+        snap: *mut f32,
     ) -> c_int;
     fn rsycl_dn_gate(
         c: *mut RawCtx,
@@ -254,6 +256,7 @@ unsafe extern "C" {
         k: c_int,
         h: c_int,
         dil: c_int,
+        snap: *mut f32,
     ) -> c_int;
 }
 
@@ -433,6 +436,7 @@ impl SyclDevice {
         ch: usize,
         stride: usize,
         k: usize,
+        snap: Option<&DeviceBuf>,
     ) -> Result<()> {
         if k == 0 || k > 8 {
             return Err(SyclError::Shape(format!("DeltaNet conv kernel {k}")));
@@ -441,6 +445,9 @@ impl SyclDevice {
         need(w, ch * k, "dn_conv w")?;
         need(st, ch * (k - 1), "dn_conv state")?;
         need(o, n * ch, "dn_conv o")?;
+        if let Some(sn) = snap {
+            need(sn, n * ch * (k - 1), "dn_conv snapshots")?;
+        }
         // SAFETY: sizes checked above.
         chk("dn_conv", unsafe {
             rsycl_dn_conv(
@@ -453,6 +460,7 @@ impl SyclDevice {
                 ci(ch),
                 ci(stride),
                 ci(k),
+                snap.map_or(std::ptr::null_mut(), fm),
             )
         })
     }
@@ -488,6 +496,7 @@ impl SyclDevice {
         hd: usize,
         ch: usize,
         qk: usize,
+        snap: Option<&DeviceBuf>,
     ) -> Result<()> {
         if hd % 32 != 0 || hd > 256 {
             return Err(SyclError::Shape(format!("DeltaNet head_dim {hd}")));
@@ -496,6 +505,9 @@ impl SyclDevice {
         need(ba, n * 2 * n_v, "dn_delta ba")?;
         need(ssm, n_v * hd * hd, "dn_delta ssm")?;
         need(o, n * n_v * hd, "dn_delta o")?;
+        if let Some(sn) = snap {
+            need(sn, n * n_v * hd * hd, "dn_delta snapshots")?;
+        }
         // SAFETY: sizes checked above; `dt_bias` and `a` hold `n_v` values (set by the backend).
         chk("dn_delta", unsafe {
             rsycl_dn_delta(
@@ -512,6 +524,7 @@ impl SyclDevice {
                 ci(hd),
                 ci(ch),
                 ci(qk),
+                snap.map_or(std::ptr::null_mut(), fm),
             )
         })
     }
@@ -893,6 +906,7 @@ impl SyclDevice {
         k: usize,
         h: usize,
         dil: usize,
+        snap: Option<&DeviceBuf>,
     ) -> Result<()> {
         if h > 32 || k > 8 {
             return Err(SyclError::Shape(format!("Engram conv {k} / {h}")));
@@ -902,6 +916,9 @@ impl SyclDevice {
         need(w, width * k, "eg_conv w")?;
         need(hist, width * h, "eg_conv hist")?;
         need(res, n * width, "eg_conv res")?;
+        if let Some(sn) = snap {
+            need(sn, n * width * h, "eg_conv snapshots")?;
+        }
         // SAFETY: sizes checked above.
         chk("eg_conv", unsafe {
             rsycl_eg_conv(
@@ -916,6 +933,7 @@ impl SyclDevice {
                 ci(k),
                 ci(h),
                 ci(dil),
+                snap.map_or(std::ptr::null_mut(), fm),
             )
         })
     }
