@@ -982,11 +982,19 @@ fn spec_costs_decide_whether_to_draft() {
         Some(2)
     );
     // The reference machine: a verified token costs more than a decoded one, never worth it
-    // (checked over 128 skipped steps: one probe of length 1 comes round).
+    // (checked over 128 skipped steps: a probe of length 1 comes round every PROBE_EVERY).
     let mut c = costs(Some(26.0), Some(37.0), Some(55.0), 0.9);
     let picks: Vec<_> = (0..128).map(|_| c.best_draft(8, 0.0)).collect();
-    assert_eq!(picks.iter().filter(|p| p.is_some()).count(), 1);
-    assert_eq!(picks[127], Some(1));
+    assert_eq!(
+        picks.iter().filter(|p| p.is_some()).count(),
+        128 / PROBE_EVERY as usize
+    );
+    assert_eq!(picks[PROBE_EVERY as usize - 1], Some(1));
+    // A pass whose extra tokens are cheap (weights read once) pays at a good acceptance, even
+    // when its per-token average would not.
+    let mut e = costs(Some(26.0), Some(37.0), Some(1.0), 0.8);
+    e.verify_extra_ms = Some(6.0);
+    assert!(e.best_draft(8, 0.0).is_some());
     // Cheap verification (experts on the GPU) and a good acceptance: draft. With a cost
     // proportional to the tokens a short draft wins (the measured MoE case); a pass with a
     // fixed part (here modelled by a low per-token cost for the same pass) favours longer ones.

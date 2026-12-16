@@ -158,6 +158,8 @@ struct Spec<B: Backend> {
     pos: usize,
     /// Whether the copy is current (a begin without a commit or rollback since).
     armed: bool,
+    /// Tokens of the last verification pass whose per-position states were kept (0: none).
+    snap_n: usize,
 }
 
 enum LayerMark {
@@ -523,6 +525,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 engram: None,
                 pos: 0,
                 armed: false,
+                snap_n: 0,
             });
         }
         let spec = st.spec.as_mut().expect("made above");
@@ -583,6 +586,81 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         st.pos = spec.pos;
         spec.armed = false;
         Ok(())
+    }
+
+    /// Turns the per-token state capture of the recurrent layers (DeltaNet, Engram) on or off for
+    /// a verification pass over `n` tokens that follows [`Self::spec_begin`]. Returns whether it
+    /// is on (not when the backend cannot). Switching off keeps what was captured for
+    /// [`Self::spec_restore`].
+    pub fn spec_capture(
+        &self,
+        st: &mut State<B>,
+        n: usize,
+        on: bool,
+    ) -> Result<bool, GraphError<B::Error>> {
+        let b = &self.backend;
+        let Some(spec) = st.spec.as_mut().filter(|s| s.armed) else {
+            return Ok(false);
+        };
+        if on {
+            spec.snap_n = 0;
+            if !b.snapshots_supported() || n == 0 {
+                return Ok(false);
+            }
+        }
+        for (l, ls) in self.layers.iter().zip(&mut st.layers) {
+            if let (Mixer::Recurrent(_), LayerState::Recurrent(s)) = (&l.mixer, ls) {
+                b.delta_net_capture(s, on).map_err(GraphError::Backend)?;
+            }
+        }
+        if let Some(es) = st.engram.as_mut() {
+            b.engram_capture(es, on).map_err(GraphError::Backend)?;
+        }
+        if on && let Some(spec) = st.spec.as_mut() {
+            spec.snap_n = n;
+        }
+        Ok(on)
+    }
+
+    /// Goes to the state after the first `m + 1` tokens of the last verification pass without
+    /// running them again (needs [`Self::spec_capture`] to have been on for that pass). `false`
+    /// (nothing changed): not captured; the caller does [`Self::spec_rollback`] and re-runs.
+    pub fn spec_restore(&self, st: &mut State<B>, m: usize) -> Result<bool, GraphError<B::Error>> {
+        let b = &self.backend;
+        let Some(spec) = st.spec.as_mut().filter(|s| s.armed && m < s.snap_n) else {
+            return Ok(false);
+        };
+        let new_pos = spec.pos + m + 1;
+        let bad = || GraphError::Usage("snapshot missing for a captured pass".into());
+        for (l, ls) in self.layers.iter().zip(&mut st.layers) {
+            match (&l.mixer, ls) {
+                (Mixer::Recurrent(_), LayerState::Recurrent(s)) => {
+                    if !b.delta_net_restore(s, m).map_err(GraphError::Backend)? {
+                        return Err(bad());
+                    }
+                }
+                (Mixer::Sparse(ad, _), LayerState::Sparse(s)) => {
+                    if !b
+                        .truncate_attention(ad, s, new_pos)
+                        .map_err(GraphError::Backend)?
+                    {
+                        return Err(bad());
+                    }
+                }
+                _ => unreachable!("state built by new_state"),
+            }
+        }
+        if let Some(es) = st.engram.as_mut()
+            && !b.engram_restore(es, m).map_err(GraphError::Backend)?
+        {
+            return Err(bad());
+        }
+        st.pos = new_pos;
+        if let Some(spec) = st.spec.as_mut() {
+            spec.armed = false;
+            spec.snap_n = 0;
+        }
+        Ok(true)
     }
 
     /// Keeps the state as it is after a verification pass: the begin is spent.

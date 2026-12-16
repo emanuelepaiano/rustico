@@ -50,10 +50,12 @@ int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, 
 // Elementwise parts of the hyper-connections (see hc.comp for the modes).
 int rsycl_hc(rsycl_ctx*, int mode, int n, int ne, int count, int low_rank, int down_rows, const float* x,
              const float* y, float* o, float* o2);
-int rsycl_dn_conv(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k);
+// `snap` (or null): the state after every token (n x state size), for the speculative rollback.
+int rsycl_dn_conv(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k,
+                  float* snap);
 int rsycl_dn_l2(rsycl_ctx*, float* x, int heads, int hd, int ch, float eps, int n);
 int rsycl_dn_delta(rsycl_ctx*, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
-                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk);
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, float* snap);
 int rsycl_dn_gate(rsycl_ctx*, float* y, const float* z, int n, int vd, int stride, int off);
 int rsycl_qsa_split(rsycl_ctx*, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n);
 int rsycl_qsa_pool(rsycl_ctx*, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks);
@@ -73,7 +75,7 @@ int rsycl_eg_gate(rsycl_ctx*, const float* key, const float* res, const float* w
                   int ne, int count, float eps, int n);
 int rsycl_eg_mul(rsycl_ctx*, const float* value, const float* gate, float* o, int n, int ne, int count);
 int rsycl_eg_conv(rsycl_ctx*, const float* x, const float* gated, const float* w, float* hist, float* res, int n,
-                  int width, int k, int h, int dil);
+                  int width, int k, int h, int dil, float* snap);
 
 
 // ---- tiled products for the prefill (cpp/gemm.cpp) ------------------------------------------------

@@ -186,3 +186,68 @@ fn sycl_is_deterministic() {
     }
     assert!(a == b, "runs differ");
 }
+
+/// A verification pass whose first tokens are kept: going back to the state after them with the
+/// per-token snapshots must continue exactly like running only those tokens (the pass crosses
+/// an attention block boundary on the way).
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a SYCL device"]
+fn snapshot_restore_matches_a_rerun() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let v = truncated(&m, &cfg);
+    let g = Model::new(SyclBackend::new(0).unwrap(), &v).unwrap();
+    let nv = g.dims.n_vocab;
+    let toks: Vec<u32> = (0..32u32).map(|i| 2000 + 41 * i).collect();
+    let mut ws = g.workspace(16).unwrap();
+    for prefix in [9usize, 10, 11, 12] {
+        for (n, m_kept) in [(4usize, 0usize), (4, 1), (4, 2), (5, 3)] {
+            let next = toks[30];
+            // A: verify n tokens, keep m_kept + 1, restore, continue.
+            let mut sa = g.new_state().unwrap();
+            let mut out = vec![0.0f32; nv];
+            g.forward(&mut sa, &mut ws, &toks[..prefix], Logits::Last, &mut out)
+                .unwrap();
+            g.spec_begin(&mut sa).unwrap();
+            assert!(g.spec_capture(&mut sa, n, true).unwrap());
+            let mut all = vec![0.0f32; n * nv];
+            g.forward(
+                &mut sa,
+                &mut ws,
+                &toks[prefix..prefix + n],
+                Logits::All,
+                &mut all,
+            )
+            .unwrap();
+            g.spec_capture(&mut sa, n, false).unwrap();
+            assert!(g.spec_restore(&mut sa, m_kept).unwrap());
+            assert_eq!(sa.pos, prefix + m_kept + 1);
+            let mut a = vec![0.0f32; nv];
+            g.forward(&mut sa, &mut ws, &[next], Logits::Last, &mut a)
+                .unwrap();
+            // B: only the kept tokens, then the same continuation.
+            let mut sb = g.new_state().unwrap();
+            g.forward(&mut sb, &mut ws, &toks[..prefix], Logits::Last, &mut out)
+                .unwrap();
+            g.forward(
+                &mut sb,
+                &mut ws,
+                &toks[prefix..prefix + m_kept + 1],
+                Logits::Last,
+                &mut out,
+            )
+            .unwrap();
+            let mut b = vec![0.0f32; nv];
+            g.forward(&mut sb, &mut ws, &[next], Logits::Last, &mut b)
+                .unwrap();
+            let d = a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0f32, f32::max);
+            eprintln!("prefix {prefix} n {n} kept {}: max diff {d:e}", m_kept + 1);
+            assert!(d < 1e-3, "restored state differs by {d}");
+        }
+    }
+}

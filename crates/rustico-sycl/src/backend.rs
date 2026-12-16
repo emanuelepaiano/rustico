@@ -107,6 +107,15 @@ pub struct SyclEngramState {
     prev: Vec<Option<u32>>,
     conv: DeviceBuf,
     conv_len: usize,
+    capture: bool,
+    snap: Option<EngramSnaps>,
+}
+
+/// The Engram state after each token of the last captured pass.
+struct EngramSnaps {
+    conv: DeviceBuf,
+    cap: usize,
+    prev: Vec<Vec<Option<u32>>>,
 }
 
 pub struct SyclHcMix<'m> {
@@ -131,6 +140,16 @@ pub struct SyclDeltaState {
     ssm: DeviceBuf,
     conv_len: usize,
     ssm_len: usize,
+    capture: bool,
+    snap: Option<DeltaSnaps>,
+}
+
+/// The DeltaNet state after each token of the last captured pass (`n` positions kept).
+struct DeltaSnaps {
+    conv: DeviceBuf,
+    ssm: DeviceBuf,
+    cap: usize,
+    n: usize,
 }
 
 /// Stacked expert matrices on the device (`n` matrices of `rows × cols`, one tensor).
@@ -186,6 +205,8 @@ fn quant_type(t: G) -> Option<QuantType> {
 
 /// Batches of at least this many tokens use the tiled product instead of one matvec per token.
 const GEMM_MIN_TOKENS: usize = 16;
+/// Positions the per-token state snapshots of a verification pass are sized for (at least).
+const SNAP_POSITIONS: usize = 9;
 
 pub struct SyclBackend {
     dev: SyclDevice,
@@ -686,6 +707,8 @@ impl Backend for SyclBackend {
             ssm: self.vec_buf(&vec![0.0; ssm_len])?,
             conv_len,
             ssm_len,
+            capture: false,
+            snap: None,
         })
     }
 
@@ -712,6 +735,8 @@ impl Backend for SyclBackend {
             prev: vec![None; p.ngram_size - 1],
             conv: self.vec_buf(&vec![0.0; conv_len])?,
             conv_len,
+            capture: false,
+            snap: None,
         })
     }
 
@@ -860,6 +885,26 @@ impl Backend for SyclBackend {
         );
         self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
         self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
+        if state.capture {
+            let fresh = state.snap.as_ref().is_none_or(|s| s.cap < n);
+            if fresh {
+                let cap = n.max(SNAP_POSITIONS);
+                state.snap = Some(DeltaSnaps {
+                    conv: self.dev.alloc(4 * cap * state.conv_len)?,
+                    ssm: self.dev.alloc(4 * cap * state.ssm_len)?,
+                    cap,
+                    n: 0,
+                });
+            }
+            if let Some(sn) = state.snap.as_mut() {
+                sn.n = n;
+            }
+        }
+        let snaps = if state.capture {
+            state.snap.as_ref()
+        } else {
+            None
+        };
         self.dev.dn_conv(
             &qkvz,
             &w.conv1d,
@@ -869,6 +914,7 @@ impl Backend for SyclBackend {
             ch,
             stride,
             d.conv_kernel,
+            snaps.map(|s| &s.conv),
         )?;
         self.dev.dn_l2(&conv, 2 * d.n_k_heads, hd, ch, d.eps, n)?;
         self.dev.dn_delta(
@@ -884,6 +930,7 @@ impl Backend for SyclBackend {
             hd,
             ch,
             d.qk_dim(),
+            snaps.map(|s| &s.ssm),
         )?;
         self.dev
             .rms_norm(&o, Some((&w.norm, 1)), &normed, n * nv, hd, d.eps)?;
@@ -1127,6 +1174,19 @@ impl Backend for SyclBackend {
     ) -> Result<()> {
         let n = tokens.len();
         let (ne, width, hist) = (p.n_embd, p.width(), p.history());
+        if st.capture {
+            if st.snap.as_ref().is_none_or(|s| s.cap < n) {
+                let cap = n.max(SNAP_POSITIONS);
+                st.snap = Some(EngramSnaps {
+                    conv: self.dev.alloc(4 * cap * st.conv_len.max(1))?,
+                    cap,
+                    prev: Vec::new(),
+                });
+            }
+            if let Some(sn) = st.snap.as_mut() {
+                sn.prev.clear();
+            }
+        }
         if hist > 32 || p.conv_kernel > 8 {
             return Err(other("Engram conv dims unsupported"));
         }
@@ -1141,6 +1201,11 @@ impl Backend for SyclBackend {
             st.prev.rotate_right(1);
             if let Some(first) = st.prev.first_mut() {
                 *first = Some(tok);
+            }
+            if st.capture
+                && let Some(sn) = st.snap.as_mut()
+            {
+                sn.prev.push(st.prev.clone());
             }
             engram::gather(&w.host, &rows, out)?;
         }
@@ -1187,6 +1252,11 @@ impl Backend for SyclBackend {
             p.conv_kernel,
             hist,
             p.ngram_size,
+            if st.capture {
+                st.snap.as_ref().map(|s| &s.conv)
+            } else {
+                None
+            },
         )?;
         Ok(())
     }
@@ -1217,6 +1287,51 @@ impl Backend for SyclBackend {
             .copy(&src.conv, 0, &dst.conv, 0, 4 * src.conv_len)?;
         self.dev.copy(&src.ssm, 0, &dst.ssm, 0, 4 * src.ssm_len)?;
         Ok(())
+    }
+
+    fn snapshots_supported(&self) -> bool {
+        true
+    }
+
+    fn delta_net_capture(&self, s: &mut SyclDeltaState, on: bool) -> Result<()> {
+        s.capture = on;
+        Ok(())
+    }
+
+    fn delta_net_restore(&self, s: &mut SyclDeltaState, j: usize) -> Result<bool> {
+        let Some(sn) = s.snap.as_ref().filter(|sn| j < sn.n) else {
+            return Ok(false);
+        };
+        self.dev
+            .copy(&sn.conv, 4 * j * s.conv_len, &s.conv, 0, 4 * s.conv_len)?;
+        self.dev
+            .copy(&sn.ssm, 4 * j * s.ssm_len, &s.ssm, 0, 4 * s.ssm_len)?;
+        Ok(true)
+    }
+
+    fn engram_capture(&self, s: &mut SyclEngramState, on: bool) -> Result<()> {
+        s.capture = on;
+        Ok(())
+    }
+
+    fn engram_restore(&self, s: &mut SyclEngramState, j: usize) -> Result<bool> {
+        let Some(sn) = s.snap.as_ref().filter(|sn| j < sn.prev.len()) else {
+            return Ok(false);
+        };
+        if s.conv_len > 0 {
+            self.dev
+                .copy(&sn.conv, 4 * j * s.conv_len, &s.conv, 0, 4 * s.conv_len)?;
+        }
+        s.prev.clone_from(&sn.prev[j]);
+        Ok(true)
+    }
+
+    fn truncate_attention(&self, _d: &QsaDims, s: &mut SyclAttnState, len: usize) -> Result<bool> {
+        if len > s.len {
+            return Ok(false);
+        }
+        s.len = len;
+        Ok(true)
     }
 
     fn mark_attention(&self, d: &QsaDims, s: &SyclAttnState) -> Result<AttentionMark> {

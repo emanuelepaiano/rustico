@@ -78,6 +78,32 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
     const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
     const uint8_t* wb = static_cast<const uint8_t*>(w);
     try {
+        if (tokens > 1) {
+            // Several tokens per sub-group: every weight is read and decoded once for up to 4 (or 8)
+            // tokens (the verification pass of speculative decoding and small prefill chunks).
+            const bool wide = tokens > 4;
+            const int nt = wide ? 8 : 4;
+            const size_t groups = ((size_t)tokens + nt - 1) / nt;
+            c->q.submit([&](sycl::handler& h) {
+                h.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>(groups, (size_t)rows * 32), sycl::range<2>(1, 32)),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                        const size_t g = it.get_group(0), r = it.get_group(1);
+                        const int lane = (int)it.get_local_id(1);
+                        const int t0 = (int)g * nt, tn = sycl::min(nt, tokens - t0);
+                        float acc[8];
+                        if (wide)
+                            rd::lane_sum_nt<8>(type, wb + r * row_bytes, tables, x + (size_t)t0 * cols, (size_t)cols, tn, nb, lane, 32, acc);
+                        else
+                            rd::lane_sum_nt<4>(type, wb + r * row_bytes, tables, x + (size_t)t0 * cols, (size_t)cols, tn, nb, lane, 32, acc);
+                        for (int t = 0; t < tn; t++) {
+                            const float v = sycl::reduce_over_group(it.get_sub_group(), acc[t], sycl::plus<float>());
+                            if (lane == 0) y[(size_t)(t0 + t) * rows + r] = v;
+                        }
+                    });
+            });
+            return 0;
+        }
         c->q.submit([&](sycl::handler& h) {
             h.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>((size_t)tokens, (size_t)rows * 32),

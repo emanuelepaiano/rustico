@@ -14,10 +14,10 @@ int rsycl_rms_norm(rsycl_ctx*, const float*, const float*, float*, int, int, int
 int rsycl_swiglu(rsycl_ctx*, const float*, const float*, float*, int) STUB()
 int rsycl_rope(rsycl_ctx*, float*, const int32_t*, int, int, int, int, float, int, int, int, int, int) STUB()
 int rsycl_hc(rsycl_ctx*, int, int, int, int, int, int, const float*, const float*, float*, float*) STUB()
-int rsycl_dn_conv(rsycl_ctx*, const float*, const float*, float*, float*, int, int, int, int) STUB()
+int rsycl_dn_conv(rsycl_ctx*, const float*, const float*, float*, float*, int, int, int, int, float*) STUB()
 int rsycl_dn_l2(rsycl_ctx*, float*, int, int, int, float, int) STUB()
 int rsycl_dn_delta(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, float*, int, int, int,
-                   int, int, int) STUB()
+                   int, int, int, float*) STUB()
 int rsycl_dn_gate(rsycl_ctx*, float*, const float*, int, int, int, int) STUB()
 int rsycl_qsa_split(rsycl_ctx*, const float*, const float*, float*, float*, int, int, float, int) STUB()
 int rsycl_qsa_pool(rsycl_ctx*, const float*, const float*, float*, int, int, int, float, int) STUB()
@@ -33,7 +33,7 @@ int rsycl_moe_combine(rsycl_ctx*, const float*, const float*, const float*, cons
 int rsycl_eg_gate(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, int, int, float, int)
     STUB()
 int rsycl_eg_mul(rsycl_ctx*, const float*, const float*, float*, int, int, int) STUB()
-int rsycl_eg_conv(rsycl_ctx*, const float*, const float*, const float*, float*, float*, int, int, int, int, int) STUB()
+int rsycl_eg_conv(rsycl_ctx*, const float*, const float*, const float*, float*, float*, int, int, int, int, int, float*) STUB()
 
 #else  // ---- SYCL ----------------------------------------------------------------------------------
 
@@ -206,7 +206,8 @@ int rsycl_hc(rsycl_ctx* c, int mode, int n, int ne, int count, int low_rank, int
     });
 }
 
-int rsycl_dn_conv(rsycl_ctx* c, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k) {
+int rsycl_dn_conv(rsycl_ctx* c, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k,
+                  float* snap) {
     return items(c, (size_t)ch, [=](nd_item<1> it) {
         const size_t cc = it.get_global_id(0);
         if (cc >= (size_t)ch) return;
@@ -222,6 +223,8 @@ int rsycl_dn_conv(rsycl_ctx* c, const float* qkvz, const float* w, float* st, fl
             o[(size_t)t * ch + cc] = sum / (1.f + sycl::exp(-sum));
             for (int i = 0; i + 1 < k1; i++) s[i] = s[i + 1];
             s[k1 - 1] = xv;
+            if (snap)
+                for (int i = 0; i < k1; i++) snap[((size_t)t * ch + cc) * k1 + i] = s[i];
         }
         for (int i = 0; i < k1; i++) st[cc * k1 + i] = s[i];
     });
@@ -242,7 +245,7 @@ int rsycl_dn_l2(rsycl_ctx* c, float* x, int heads, int hd, int ch, float eps, in
 }
 
 int rsycl_dn_delta(rsycl_ctx* c, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
-                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk) {
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, float* snap) {
     const size_t groups = (size_t)n_v * hd / 4;
     if (groups == 0) return 0;
     return run(c, [&](sycl::handler& h) {
@@ -280,6 +283,8 @@ int rsycl_dn_delta(rsycl_ctx* c, const float* conv, const float* ba, const float
                 }
                 dot_q = sycl::reduce_over_group(sg, dot_q, sycl::plus<float>());
                 if (lane == 0) o[((size_t)t * n_v + hh) * hd + j] = dot_q * scale;
+                if (snap)
+                    for (uint32_t r = 0; r < reps; r++) snap[(size_t)t * n_v * hd * hd + row + lane + 32 * r] = m[r];
             }
             for (uint32_t r = 0; r < reps; r++) ssm[row + lane + 32 * r] = m[r];
         });
@@ -583,7 +588,7 @@ int rsycl_eg_mul(rsycl_ctx* c, const float* value, const float* gate, float* o, 
 }
 
 int rsycl_eg_conv(rsycl_ctx* c, const float* x, const float* gated, const float* w, float* hist, float* res, int n,
-                  int width, int k, int h, int dil) {
+                  int width, int k, int h, int dil, float* snap) {
     return items(c, (size_t)width, [=](nd_item<1> it) {
         const size_t cc = it.get_global_id(0);
         if (cc >= (size_t)width) return;
@@ -603,6 +608,8 @@ int rsycl_eg_conv(rsycl_ctx* c, const float* x, const float* gated, const float*
                 for (int i = 0; i + 1 < h; i++) hc[i] = hc[i + 1];
                 hc[h - 1] = xv;
             }
+            if (snap)
+                for (int i = 0; i < h; i++) snap[((size_t)t * width + cc) * h + i] = hc[i];
         }
         for (int i = 0; i < h; i++) hist[cc * h + i] = hc[i];
     });
