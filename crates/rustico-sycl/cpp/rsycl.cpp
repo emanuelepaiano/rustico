@@ -7,11 +7,7 @@
 #include <vector>
 
 #ifndef RSYCL_STUB
-#include <sycl/sycl.hpp>
-
-struct rsycl_ctx {
-    sycl::queue q;
-};
+#include "ctx.h"
 
 static std::vector<sycl::device> gpus() {
     std::vector<sycl::device> v;
@@ -44,7 +40,14 @@ void* rsycl_alloc(rsycl_ctx* c, size_t n) {
         return nullptr;
     }
 }
-void rsycl_free(rsycl_ctx* c, void* p) { sycl::free(p, c->q); }
+void rsycl_free(rsycl_ctx* c, void* p) {
+    // queued kernels may still read the block: wait before releasing it
+    try {
+        c->q.wait();
+    } catch (...) {
+    }
+    sycl::free(p, c->q);
+}
 int rsycl_upload(rsycl_ctx* c, void* dst, const void* src, size_t n) {
     try {
         c->q.memcpy(dst, src, n).wait();

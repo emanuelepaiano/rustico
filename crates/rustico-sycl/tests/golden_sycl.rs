@@ -16,6 +16,9 @@ use rustico_sycl::SyclBackend;
 
 const LAYERS: usize = 4;
 
+/// The tests share the process-wide CPU thread count and one GPU: run them one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn model() -> GgufModel {
     let dir = std::env::var("RUSTICO_MODELS").expect("RUSTICO_MODELS not set");
     let p = format!("{dir}/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
@@ -79,6 +82,7 @@ fn sparse_selection_on_sycl_matches_cpu() {
 }
 
 fn check(sparse: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if rustico_sycl::devices().is_empty() {
         eprintln!("no SYCL device: skipped");
         return;

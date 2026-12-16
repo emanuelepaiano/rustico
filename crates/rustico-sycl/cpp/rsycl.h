@@ -35,6 +35,46 @@ int rsycl_wait(rsycl_ctx*);
 int rsycl_matvec(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols,
                  int tokens, const uint32_t* tables);
 
+
+// ---- kernels of the model blocks (cpp/blocks.cpp; ports of crates/rustico-vulkan/shaders) --------
+// All take device (USM) pointers, enqueue on the in-order queue and return immediately (0 = ok);
+// with the host stub they return 3. f32 activations unless noted.
+int rsycl_copy(rsycl_ctx*, void* dst, const void* src, size_t bytes);
+int rsycl_zero(rsycl_ctx*, void* dst, size_t bytes);
+// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w[r % w_rows]; w_rows == 0: no scale. One row = ncols.
+int rsycl_rms_norm(rsycl_ctx*, const float* x, const float* w, float* y, int rows, int ncols, int w_rows, float eps);
+int rsycl_swiglu(rsycl_ctx*, const float* g, const float* u, float* o, int n);
+// NeoX / M-RoPE in place on x (tokens x heads x head_dim); pos = 4 int32 per token.
+int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, int head_dim, int n_dims,
+               float theta_scale, int s0, int s1, int s2, int s3, int interleaved);
+// Elementwise parts of the hyper-connections (see hc.comp for the modes).
+int rsycl_hc(rsycl_ctx*, int mode, int n, int ne, int count, int low_rank, int down_rows, const float* x,
+             const float* y, float* o, float* o2);
+int rsycl_dn_conv(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k);
+int rsycl_dn_l2(rsycl_ctx*, float* x, int heads, int hd, int ch, float eps, int n);
+int rsycl_dn_delta(rsycl_ctx*, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk);
+int rsycl_dn_gate(rsycl_ctx*, float* y, const float* z, int n, int vd, int stride, int off);
+int rsycl_qsa_split(rsycl_ctx*, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n);
+int rsycl_qsa_pool(rsycl_ctx*, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks);
+int rsycl_qsa_scores(rsycl_ctx*, const float* q, const float* pooled, float* scores, int pos0, int idx_heads, int ihd,
+                     int kpool, int nbmax, int n);
+int rsycl_qsa_select(rsycl_ctx*, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
+                     int nbmax, int stride, int n);
+int rsycl_qsa_attend(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* cells,
+                     const uint32_t* count, const float* gate, float* o, int n_head, int n_kv, int hd, int stride, int n);
+int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n);
+// Expert-indexed matvec: slot s uses expert ids[s] of `rows x cols` matrices stacked in w, and x row s / xdiv.
+int rsycl_matvec_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
+                     int cols, int slots, int xdiv, const uint32_t* tables);
+int rsycl_moe_combine(rsycl_ctx*, const float* o, const float* wts, const float* sh, const float* gl, float* y,
+                      int n_embd, int n_used, int has_shared, int n);
+int rsycl_eg_gate(rsycl_ctx*, const float* key, const float* res, const float* wk, const float* wq, float* gate,
+                  int ne, int count, float eps, int n);
+int rsycl_eg_mul(rsycl_ctx*, const float* value, const float* gate, float* o, int n, int ne, int count);
+int rsycl_eg_conv(rsycl_ctx*, const float* x, const float* gated, const float* w, float* hist, float* res, int n,
+                  int width, int k, int h, int dil);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,888 @@
+//! Safe wrappers of the block kernels of `cpp/blocks.cpp`. Every call enqueues on the in-order
+//! queue and returns at once; `SyclDevice::wait` (or a read) waits. Buffers are checked against
+//! the sizes the kernel will touch before the call: a wrong size is an error, not a device fault.
+
+use std::ffi::{c_int, c_void};
+
+use crate::{DeviceBuf, RawCtx, Result, SyclDevice, SyclError, chk};
+
+unsafe extern "C" {
+    fn rsycl_copy(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
+    fn rsycl_zero(c: *mut RawCtx, dst: *mut c_void, n: usize) -> c_int;
+    fn rsycl_rms_norm(
+        c: *mut RawCtx,
+        x: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        ncols: c_int,
+        w_rows: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsycl_swiglu(c: *mut RawCtx, g: *const f32, u: *const f32, o: *mut f32, n: c_int) -> c_int;
+    fn rsycl_rope(
+        c: *mut RawCtx,
+        x: *mut f32,
+        pos: *const i32,
+        tokens: c_int,
+        heads: c_int,
+        head_dim: c_int,
+        n_dims: c_int,
+        theta_scale: f32,
+        s0: c_int,
+        s1: c_int,
+        s2: c_int,
+        s3: c_int,
+        interleaved: c_int,
+    ) -> c_int;
+    fn rsycl_hc(
+        c: *mut RawCtx,
+        mode: c_int,
+        n: c_int,
+        ne: c_int,
+        count: c_int,
+        low_rank: c_int,
+        down_rows: c_int,
+        x: *const f32,
+        y: *const f32,
+        o: *mut f32,
+        o2: *mut f32,
+    ) -> c_int;
+    fn rsycl_dn_conv(
+        c: *mut RawCtx,
+        qkvz: *const f32,
+        w: *const f32,
+        st: *mut f32,
+        o: *mut f32,
+        n: c_int,
+        ch: c_int,
+        stride: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsycl_dn_l2(
+        c: *mut RawCtx,
+        x: *mut f32,
+        heads: c_int,
+        hd: c_int,
+        ch: c_int,
+        eps: f32,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_dn_delta(
+        c: *mut RawCtx,
+        conv: *const f32,
+        ba: *const f32,
+        dt_bias: *const f32,
+        a: *const f32,
+        ssm: *mut f32,
+        o: *mut f32,
+        n: c_int,
+        n_v: c_int,
+        n_k: c_int,
+        hd: c_int,
+        ch: c_int,
+        qk: c_int,
+    ) -> c_int;
+    fn rsycl_dn_gate(
+        c: *mut RawCtx,
+        y: *mut f32,
+        z: *const f32,
+        n: c_int,
+        vd: c_int,
+        stride: c_int,
+        off: c_int,
+    ) -> c_int;
+    fn rsycl_qsa_split(
+        c: *mut RawCtx,
+        qg: *const f32,
+        w: *const f32,
+        q: *mut f32,
+        gate: *mut f32,
+        n_head: c_int,
+        hd: c_int,
+        eps: f32,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_qsa_pool(
+        c: *mut RawCtx,
+        raw: *const f32,
+        w: *const f32,
+        o: *mut f32,
+        first: c_int,
+        kpool: c_int,
+        ihd: c_int,
+        eps: f32,
+        blocks: c_int,
+    ) -> c_int;
+    fn rsycl_qsa_scores(
+        c: *mut RawCtx,
+        q: *const f32,
+        pooled: *const f32,
+        scores: *mut f32,
+        pos0: c_int,
+        idx_heads: c_int,
+        ihd: c_int,
+        kpool: c_int,
+        nbmax: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_qsa_select(
+        c: *mut RawCtx,
+        scores: *mut f32,
+        cells: *mut u32,
+        count: *mut u32,
+        pos0: c_int,
+        kpool: c_int,
+        top_k: c_int,
+        nbmax: c_int,
+        stride: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_qsa_attend(
+        c: *mut RawCtx,
+        q: *const f32,
+        kc: *const f32,
+        vc: *const f32,
+        cells: *const u32,
+        count: *const u32,
+        gate: *const f32,
+        o: *mut f32,
+        n_head: c_int,
+        n_kv: c_int,
+        hd: c_int,
+        stride: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_moe_route(
+        c: *mut RawCtx,
+        logits: *const f32,
+        ids: *mut u32,
+        wts: *mut f32,
+        n_expert: c_int,
+        n_used: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_matvec_ids(
+        c: *mut RawCtx,
+        ty: c_int,
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        ids: *const u32,
+        rows: c_int,
+        cols: c_int,
+        slots: c_int,
+        xdiv: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_moe_combine(
+        c: *mut RawCtx,
+        o: *const f32,
+        wts: *const f32,
+        sh: *const f32,
+        gl: *const f32,
+        y: *mut f32,
+        n_embd: c_int,
+        n_used: c_int,
+        has_shared: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_eg_gate(
+        c: *mut RawCtx,
+        key: *const f32,
+        res: *const f32,
+        wk: *const f32,
+        wq: *const f32,
+        gate: *mut f32,
+        ne: c_int,
+        count: c_int,
+        eps: f32,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_eg_mul(
+        c: *mut RawCtx,
+        value: *const f32,
+        gate: *const f32,
+        o: *mut f32,
+        n: c_int,
+        ne: c_int,
+        count: c_int,
+    ) -> c_int;
+    fn rsycl_eg_conv(
+        c: *mut RawCtx,
+        x: *const f32,
+        gated: *const f32,
+        w: *const f32,
+        hist: *mut f32,
+        res: *mut f32,
+        n: c_int,
+        width: c_int,
+        k: c_int,
+        h: c_int,
+        dil: c_int,
+    ) -> c_int;
+}
+
+fn ci(v: usize) -> c_int {
+    c_int::try_from(v).expect("kernel dimension fits in an int")
+}
+
+/// `b` holds at least `floats` f32.
+fn need(b: &DeviceBuf, floats: usize, what: &str) -> Result<()> {
+    if b.bytes < 4 * floats {
+        return Err(SyclError::Shape(format!(
+            "{what}: buffer of {} bytes, {} needed",
+            b.bytes,
+            4 * floats
+        )));
+    }
+    Ok(())
+}
+
+fn f(b: &DeviceBuf) -> *const f32 {
+    b.ptr as *const f32
+}
+fn fm(b: &DeviceBuf) -> *mut f32 {
+    b.ptr as *mut f32
+}
+fn um(b: &DeviceBuf) -> *mut u32 {
+    b.ptr as *mut u32
+}
+
+impl SyclDevice {
+    fn c(&self) -> *mut RawCtx {
+        self.ctx.0
+    }
+
+    /// Device to device copy of `bytes` from `src + src_off` to `dst + dst_off`.
+    pub fn copy(
+        &self,
+        src: &DeviceBuf,
+        src_off: usize,
+        dst: &DeviceBuf,
+        dst_off: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if src_off + bytes > src.bytes || dst_off + bytes > dst.bytes {
+            return Err(SyclError::Shape("copy out of range".into()));
+        }
+        // SAFETY: ranges checked; both buffers belong to this context.
+        chk("copy", unsafe {
+            rsycl_copy(
+                self.c(),
+                dst.ptr.cast::<u8>().add(dst_off).cast(),
+                src.ptr.cast::<u8>().add(src_off).cast(),
+                bytes,
+            )
+        })
+    }
+
+    pub fn zero(&self, dst: &DeviceBuf) -> Result<()> {
+        // SAFETY: clears the whole allocation.
+        chk("zero", unsafe { rsycl_zero(self.c(), dst.ptr, dst.bytes) })
+    }
+
+    /// `y[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w[r % w_rows]` over `rows` rows of `ncols`
+    /// (`w` is `None`: no scale). `x` and `y` may be the same buffer.
+    pub fn rms_norm(
+        &self,
+        x: &DeviceBuf,
+        w: Option<(&DeviceBuf, usize)>,
+        y: &DeviceBuf,
+        rows: usize,
+        ncols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        need(x, rows * ncols, "rms_norm x")?;
+        need(y, rows * ncols, "rms_norm y")?;
+        let (wp, wr) = match w {
+            Some((b, w_rows)) => {
+                need(b, w_rows * ncols, "rms_norm w")?;
+                (f(b), w_rows)
+            }
+            None => (f(x), 0),
+        };
+        // SAFETY: sizes checked above.
+        chk("rms_norm", unsafe {
+            rsycl_rms_norm(self.c(), f(x), wp, fm(y), ci(rows), ci(ncols), ci(wr), eps)
+        })
+    }
+
+    pub fn swiglu(&self, g: &DeviceBuf, u: &DeviceBuf, o: &DeviceBuf, n: usize) -> Result<()> {
+        need(g, n, "swiglu g")?;
+        need(u, n, "swiglu u")?;
+        need(o, n, "swiglu o")?;
+        // SAFETY: sizes checked above.
+        chk("swiglu", unsafe {
+            rsycl_swiglu(self.c(), f(g), f(u), fm(o), ci(n))
+        })
+    }
+
+    /// NeoX / multimodal RoPE in place (`rope` is `(n_dims, theta_scale, sections, interleaved)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope(
+        &self,
+        x: &DeviceBuf,
+        pos: &DeviceBuf,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+        n_dims: usize,
+        theta_scale: f32,
+        sections: [i32; 4],
+        interleaved: bool,
+    ) -> Result<()> {
+        need(x, tokens * heads * head_dim, "rope x")?;
+        need(pos, 4 * tokens, "rope pos")?;
+        // SAFETY: sizes checked above.
+        chk("rope", unsafe {
+            rsycl_rope(
+                self.c(),
+                fm(x),
+                pos.ptr as *const i32,
+                ci(tokens),
+                ci(heads),
+                ci(head_dim),
+                ci(n_dims),
+                theta_scale,
+                sections[0],
+                sections[1],
+                sections[2],
+                sections[3],
+                c_int::from(interleaved),
+            )
+        })
+    }
+
+    /// One elementwise step of the hyper-connections (`mode`: see `hc.comp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc(
+        &self,
+        mode: i32,
+        n: usize,
+        ne: usize,
+        count: usize,
+        low_rank: usize,
+        down_rows: usize,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        o: &DeviceBuf,
+        o2: &DeviceBuf,
+    ) -> Result<()> {
+        // SAFETY: the kernel indexes by the counts above; callers size the buffers as the Vulkan
+        // backend does (checked in the backend's `hc_op`).
+        chk("hc", unsafe {
+            rsycl_hc(
+                self.c(),
+                mode,
+                ci(n),
+                ci(ne),
+                ci(count),
+                ci(low_rank),
+                ci(down_rows),
+                f(x),
+                f(y),
+                fm(o),
+                fm(o2),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dn_conv(
+        &self,
+        qkvz: &DeviceBuf,
+        w: &DeviceBuf,
+        st: &DeviceBuf,
+        o: &DeviceBuf,
+        n: usize,
+        ch: usize,
+        stride: usize,
+        k: usize,
+    ) -> Result<()> {
+        if k == 0 || k > 8 {
+            return Err(SyclError::Shape(format!("DeltaNet conv kernel {k}")));
+        }
+        need(qkvz, n * stride, "dn_conv qkvz")?;
+        need(w, ch * k, "dn_conv w")?;
+        need(st, ch * (k - 1), "dn_conv state")?;
+        need(o, n * ch, "dn_conv o")?;
+        // SAFETY: sizes checked above.
+        chk("dn_conv", unsafe {
+            rsycl_dn_conv(
+                self.c(),
+                f(qkvz),
+                f(w),
+                fm(st),
+                fm(o),
+                ci(n),
+                ci(ch),
+                ci(stride),
+                ci(k),
+            )
+        })
+    }
+
+    pub fn dn_l2(
+        &self,
+        x: &DeviceBuf,
+        heads: usize,
+        hd: usize,
+        ch: usize,
+        eps: f32,
+        n: usize,
+    ) -> Result<()> {
+        need(x, n * ch, "dn_l2 x")?;
+        // SAFETY: sizes checked above.
+        chk("dn_l2", unsafe {
+            rsycl_dn_l2(self.c(), fm(x), ci(heads), ci(hd), ci(ch), eps, ci(n))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dn_delta(
+        &self,
+        conv: &DeviceBuf,
+        ba: &DeviceBuf,
+        dt_bias: &DeviceBuf,
+        a: &DeviceBuf,
+        ssm: &DeviceBuf,
+        o: &DeviceBuf,
+        n: usize,
+        n_v: usize,
+        n_k: usize,
+        hd: usize,
+        ch: usize,
+        qk: usize,
+    ) -> Result<()> {
+        if hd % 32 != 0 || hd > 256 {
+            return Err(SyclError::Shape(format!("DeltaNet head_dim {hd}")));
+        }
+        need(conv, n * ch, "dn_delta conv")?;
+        need(ba, n * 2 * n_v, "dn_delta ba")?;
+        need(ssm, n_v * hd * hd, "dn_delta ssm")?;
+        need(o, n * n_v * hd, "dn_delta o")?;
+        // SAFETY: sizes checked above; `dt_bias` and `a` hold `n_v` values (set by the backend).
+        chk("dn_delta", unsafe {
+            rsycl_dn_delta(
+                self.c(),
+                f(conv),
+                f(ba),
+                f(dt_bias),
+                f(a),
+                fm(ssm),
+                fm(o),
+                ci(n),
+                ci(n_v),
+                ci(n_k),
+                ci(hd),
+                ci(ch),
+                ci(qk),
+            )
+        })
+    }
+
+    pub fn dn_gate(
+        &self,
+        y: &DeviceBuf,
+        z: &DeviceBuf,
+        n: usize,
+        vd: usize,
+        stride: usize,
+        off: usize,
+    ) -> Result<()> {
+        need(y, n * vd, "dn_gate y")?;
+        need(z, n * stride, "dn_gate z")?;
+        // SAFETY: sizes checked above.
+        chk("dn_gate", unsafe {
+            rsycl_dn_gate(self.c(), fm(y), f(z), ci(n), ci(vd), ci(stride), ci(off))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_split(
+        &self,
+        qg: &DeviceBuf,
+        w: &DeviceBuf,
+        q: &DeviceBuf,
+        gate: &DeviceBuf,
+        n_head: usize,
+        hd: usize,
+        eps: f32,
+        n: usize,
+    ) -> Result<()> {
+        need(qg, n * n_head * 2 * hd, "qsa_split qg")?;
+        need(w, hd, "qsa_split w")?;
+        need(q, n * n_head * hd, "qsa_split q")?;
+        need(gate, n * n_head * hd, "qsa_split gate")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_split", unsafe {
+            rsycl_qsa_split(
+                self.c(),
+                f(qg),
+                f(w),
+                fm(q),
+                fm(gate),
+                ci(n_head),
+                ci(hd),
+                eps,
+                ci(n),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_pool(
+        &self,
+        raw: &DeviceBuf,
+        w: &DeviceBuf,
+        o: &DeviceBuf,
+        first: usize,
+        kpool: usize,
+        ihd: usize,
+        eps: f32,
+        blocks: usize,
+    ) -> Result<()> {
+        if ihd > 256 {
+            return Err(SyclError::Shape(format!("indexer head dim {ihd}")));
+        }
+        need(raw, (first + blocks) * kpool * ihd, "qsa_pool raw")?;
+        need(w, ihd, "qsa_pool w")?;
+        need(o, blocks * ihd, "qsa_pool o")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_pool", unsafe {
+            rsycl_qsa_pool(
+                self.c(),
+                f(raw),
+                f(w),
+                fm(o),
+                ci(first),
+                ci(kpool),
+                ci(ihd),
+                eps,
+                ci(blocks),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_scores(
+        &self,
+        q: &DeviceBuf,
+        pooled: &DeviceBuf,
+        scores: &DeviceBuf,
+        pos0: usize,
+        idx_heads: usize,
+        ihd: usize,
+        kpool: usize,
+        nbmax: usize,
+        n: usize,
+    ) -> Result<()> {
+        need(q, n * idx_heads * ihd, "qsa_scores q")?;
+        need(pooled, nbmax * ihd, "qsa_scores pooled")?;
+        need(scores, n * nbmax, "qsa_scores scores")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_scores", unsafe {
+            rsycl_qsa_scores(
+                self.c(),
+                f(q),
+                f(pooled),
+                fm(scores),
+                ci(pos0),
+                ci(idx_heads),
+                ci(ihd),
+                ci(kpool),
+                ci(nbmax),
+                ci(n),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_select(
+        &self,
+        scores: &DeviceBuf,
+        cells: &DeviceBuf,
+        count: &DeviceBuf,
+        pos0: usize,
+        kpool: usize,
+        top_k: usize,
+        nbmax: usize,
+        stride: usize,
+        n: usize,
+    ) -> Result<()> {
+        if kpool > 256 {
+            return Err(SyclError::Shape(format!("kpool {kpool}")));
+        }
+        need(scores, n * nbmax, "qsa_select scores")?;
+        need(cells, n * stride, "qsa_select cells")?;
+        need(count, n, "qsa_select count")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_select", unsafe {
+            rsycl_qsa_select(
+                self.c(),
+                fm(scores),
+                um(cells),
+                um(count),
+                ci(pos0),
+                ci(kpool),
+                ci(top_k),
+                ci(nbmax),
+                ci(stride),
+                ci(n),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attend(
+        &self,
+        q: &DeviceBuf,
+        kc: &DeviceBuf,
+        vc: &DeviceBuf,
+        cells: &DeviceBuf,
+        count: &DeviceBuf,
+        gate: &DeviceBuf,
+        o: &DeviceBuf,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        stride: usize,
+        n: usize,
+    ) -> Result<()> {
+        if hd > 256 || stride > 4096 {
+            return Err(SyclError::Shape(format!("attention dims {hd} / {stride}")));
+        }
+        need(q, n * n_head * hd, "qsa_attend q")?;
+        need(gate, n * n_head * hd, "qsa_attend gate")?;
+        need(o, n * n_head * hd, "qsa_attend o")?;
+        need(cells, n * stride, "qsa_attend cells")?;
+        need(count, n, "qsa_attend count")?;
+        // SAFETY: sizes checked above; the cache rows named by `cells` exist (the backend grew
+        // the cache to hold every position).
+        chk("qsa_attend", unsafe {
+            rsycl_qsa_attend(
+                self.c(),
+                f(q),
+                f(kc),
+                f(vc),
+                um(cells),
+                um(count),
+                f(gate),
+                fm(o),
+                ci(n_head),
+                ci(n_kv),
+                ci(hd),
+                ci(stride),
+                ci(n),
+            )
+        })
+    }
+
+    pub fn moe_route(
+        &self,
+        logits: &DeviceBuf,
+        ids: &DeviceBuf,
+        wts: &DeviceBuf,
+        n_expert: usize,
+        n_used: usize,
+        n: usize,
+    ) -> Result<()> {
+        if n_expert > 1024 || n_used > 256 {
+            return Err(SyclError::Shape(format!("router {n_expert} / {n_used}")));
+        }
+        need(logits, n * n_expert, "moe_route logits")?;
+        need(ids, n * n_used, "moe_route ids")?;
+        need(wts, n * n_used, "moe_route wts")?;
+        // SAFETY: sizes checked above.
+        chk("moe_route", unsafe {
+            rsycl_moe_route(
+                self.c(),
+                f(logits),
+                um(ids),
+                fm(wts),
+                ci(n_expert),
+                ci(n_used),
+                ci(n),
+            )
+        })
+    }
+
+    /// `y[s] = W[ids[s]] x[s / xdiv]` for `slots` slots (`w`: stacked `rows × cols` matrices).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_ids(
+        &self,
+        ty: crate::QuantType,
+        w: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        ids: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        xdiv: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        let (bytes, vals) = ty.block();
+        if cols % vals != 0 || xdiv == 0 {
+            return Err(SyclError::Shape(format!("matvec_ids cols {cols}")));
+        }
+        if ty.needs_tables() && tables.is_none() {
+            return Err(SyclError::Shape(format!("{ty:?} needs the IQ tables")));
+        }
+        need(x, slots.div_ceil(xdiv) * cols, "matvec_ids x")?;
+        need(y, slots * rows, "matvec_ids y")?;
+        need(ids, slots, "matvec_ids ids")?;
+        if w.bytes < rows * cols / vals * bytes {
+            return Err(SyclError::Shape("matvec_ids weights".into()));
+        }
+        let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above; the expert ids come from the router (< n_expert), whose
+        // matrices are all in `w`.
+        chk("matvec_ids", unsafe {
+            rsycl_matvec_ids(
+                self.c(),
+                ty as c_int,
+                w.ptr,
+                f(x),
+                fm(y),
+                um(ids),
+                ci(rows),
+                ci(cols),
+                ci(slots),
+                ci(xdiv),
+                tab,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine(
+        &self,
+        o: &DeviceBuf,
+        wts: &DeviceBuf,
+        sh: &DeviceBuf,
+        gl: &DeviceBuf,
+        y: &DeviceBuf,
+        n_embd: usize,
+        n_used: usize,
+        has_shared: bool,
+        n: usize,
+    ) -> Result<()> {
+        need(o, n * n_used * n_embd, "moe_combine o")?;
+        need(wts, n * n_used, "moe_combine wts")?;
+        need(y, n * n_embd, "moe_combine y")?;
+        if has_shared {
+            need(sh, n * n_embd, "moe_combine shared")?;
+            need(gl, n, "moe_combine gate")?;
+        }
+        // SAFETY: sizes checked above.
+        chk("moe_combine", unsafe {
+            rsycl_moe_combine(
+                self.c(),
+                f(o),
+                f(wts),
+                f(sh),
+                f(gl),
+                fm(y),
+                ci(n_embd),
+                ci(n_used),
+                c_int::from(has_shared),
+                ci(n),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eg_gate(
+        &self,
+        key: &DeviceBuf,
+        res: &DeviceBuf,
+        wk: &DeviceBuf,
+        wq: &DeviceBuf,
+        gate: &DeviceBuf,
+        ne: usize,
+        count: usize,
+        eps: f32,
+        n: usize,
+    ) -> Result<()> {
+        need(key, n * count * ne, "eg_gate key")?;
+        need(res, n * count * ne, "eg_gate res")?;
+        need(wk, count * ne, "eg_gate wk")?;
+        need(wq, count * ne, "eg_gate wq")?;
+        need(gate, n * count, "eg_gate gate")?;
+        // SAFETY: sizes checked above.
+        chk("eg_gate", unsafe {
+            rsycl_eg_gate(
+                self.c(),
+                f(key),
+                f(res),
+                f(wk),
+                f(wq),
+                fm(gate),
+                ci(ne),
+                ci(count),
+                eps,
+                ci(n),
+            )
+        })
+    }
+
+    pub fn eg_mul(
+        &self,
+        value: &DeviceBuf,
+        gate: &DeviceBuf,
+        o: &DeviceBuf,
+        n: usize,
+        ne: usize,
+        count: usize,
+    ) -> Result<()> {
+        need(value, n * ne, "eg_mul value")?;
+        need(gate, n * count, "eg_mul gate")?;
+        need(o, n * ne * count, "eg_mul o")?;
+        // SAFETY: sizes checked above.
+        chk("eg_mul", unsafe {
+            rsycl_eg_mul(self.c(), f(value), f(gate), fm(o), ci(n), ci(ne), ci(count))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eg_conv(
+        &self,
+        x: &DeviceBuf,
+        gated: &DeviceBuf,
+        w: &DeviceBuf,
+        hist: &DeviceBuf,
+        res: &DeviceBuf,
+        n: usize,
+        width: usize,
+        k: usize,
+        h: usize,
+        dil: usize,
+    ) -> Result<()> {
+        if h > 32 || k > 8 {
+            return Err(SyclError::Shape(format!("Engram conv {k} / {h}")));
+        }
+        need(x, n * width, "eg_conv x")?;
+        need(gated, n * width, "eg_conv gated")?;
+        need(w, width * k, "eg_conv w")?;
+        need(hist, width * h, "eg_conv hist")?;
+        need(res, n * width, "eg_conv res")?;
+        // SAFETY: sizes checked above.
+        chk("eg_conv", unsafe {
+            rsycl_eg_conv(
+                self.c(),
+                f(x),
+                f(gated),
+                f(w),
+                fm(hist),
+                fm(res),
+                ci(n),
+                ci(width),
+                ci(k),
+                ci(h),
+                ci(dil),
+            )
+        })
+    }
+}
