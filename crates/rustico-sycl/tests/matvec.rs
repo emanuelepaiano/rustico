@@ -34,7 +34,13 @@ fn matvec_matches_the_reference_for_every_type() {
     let mut rng = Rng(0x1234_5678_9abc_def1);
     for (name, q, g) in cases() {
         let unit = q.block().1.max(32);
-        for (rows, cols, tokens) in [(1usize, unit, 1usize), (7, unit * 2, 3), (65, unit * 9, 2)] {
+        for (rows, cols, tokens) in [
+            (1usize, unit, 1usize),
+            (7, unit * 2, 3),
+            (65, unit * 9, 2),
+            (9, unit * 3, 5),
+            (13, unit * 2, 11),
+        ] {
             let (w, _, _) = random_weights(name, rows, cols, &mut rng);
             let mut deq = vec![0f32; rows * cols];
             rustico_quant::dequantize(g, &w, &mut deq).unwrap();

@@ -40,6 +40,11 @@
 - Prossimo passo: …
 -->
 
+### 2026-12-16 — M13: speculative decoding (ngram, MTP) su SYCL
+- Fatto: `serve --sycl --spec ngram[,mtp]` funziona senza modifiche al modello (l'output greedy è identico a quello senza speculazione, verificato su 2 prompt × 160 token). Nuovo matvec SYCL multi-token (`lane_sum_n`, 4 o 8 token per sub-group: ogni peso è decodificato una volta) per i batch da 2 a 15 token; test `matvec` esteso a 5 e 11 token; golden SYCL ok.
+- Misure (B60, serve, 160 token, temp 0): decode semplice 35–37 tok/s. `--spec ngram --spec-force`: 29–31 tok/s (28–32% di accettazione, passata di verifica 45–47 ms contro 27 ms di un decode, rollback 26 ms); con MTP 26–28 tok/s (34–38%, verifica 52 ms). Senza `--spec-force` la modalità automatica spegne da sola la speculazione (2 passate) e il decode resta a 35–36. Un forward da n token costa ≈ 29 ms + 6.5 ms per token in più (gli esperti MoE di token diversi non si condividono).
+- Perché non paga ancora: verifica + rollback (ri-esecuzione dei token accettati, ~26 ms) costano quasi un decode ciascuno, e l'accettazione è bassa. Il passo da fare è nel modello, non nel backend: salvare gli stati DeltaNet per posizione dentro la passata di verifica, così il rollback diventa una copia sul dispositivo invece di un forward.
+
 ### 2026-12-16 — M13: ottimizzazione di SYCL e Vulkan sulla B60 (D-043)
 - Fatto: profilo per kernel (`RUSTICO_SYCL_PROFILE=1`, chiamata drenata dopo ogni kernel). SYCL: matvec con tutte le 32 lane su ogni blocco e layout a lane contigue per K-quant/IQ4_XS; GEMM a tile 64×128 per i batch ≥ 16 token (decodifica dei pesi una volta in memoria locale, padding, float4, decodifica IQ a gruppi di 8 `val8`); `moe_sort` (counting sort degli slot per esperto) + `gemm_ids` per esperto; salto dei sub-group senza token. Vulkan: `moe_sort.comp` + `gemm_<tipo>_ids`, salto dei subgroup inattivi, `decode8` per i tipi IQ. `rustico serve --sycl <i>` e `bench --sycl <i>` aggiunti. `docker/Dockerfile.intel` scritto.
 - File: `crates/rustico-sycl/{cpp/gemm.cpp,cpp/dequant.h,src/{kernels,backend,lib}.rs,tests/matvec.rs}`, `crates/rustico-vulkan/{build.rs,shaders/moe_sort.comp,src/backend.rs}`, `crates/rustico-cli/src/{serve,bench,run}.rs`, `docker/Dockerfile.intel`, `docs/bench/2026-12-16-sycl-vulkan-opt.{md,it.md}`.
