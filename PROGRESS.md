@@ -26,6 +26,7 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo e corretto sulla B60 (golden 1.5e-6, greedy = CPU = Vulkan), ma lento: pp512 25.8 / tg 17.2 tok/s contro 183 / 25.9 di Vulkan; mancano XMX/oneMKL, confronto con llama.cpp SYCL, Docker |
 
 ---
 
@@ -38,6 +39,13 @@
 - Problemi: …
 - Prossimo passo: …
 -->
+
+### 2026-12-16 — M13: modello intero sul dispositivo (SYCL, B60), D-042
+- Fatto: `cpp/blocks.cpp` porta in SYCL gli shader Vulkan dei blocchi (copy, zero, rms_norm, swiglu, rope, hc, dn_*, qsa_*, moe_route, matvec_ids, moe_combine, eg_*); `src/kernels.rs` li espone con controlli di dimensione; `src/backend.rs` riscritto sul modello di `VulkanBackend`: buffer di attivazione, slot di scratch, pesi, stati DeltaNet/attenzione/Engram e checkpoint (save/load/copy_delta_net, mark/rewind/export/import_attention, save/load_engram) tutti sul dispositivo; embedding e hashing Engram sull'host. I controlli di dimensione del kernel `hc` sono in `hc_op` del backend. Pesi che non entrano o di tipo senza kernel restano sull'host (come Vulkan). `rustico bench --sycl <i>` aggiunto.
+- File: `crates/rustico-sycl/{cpp/blocks.cpp,cpp/ctx.h,cpp/rsycl.{h,cpp},src/{backend,kernels,lib}.rs,build.rs,tests/golden_sycl.rs}`, `crates/rustico-cli/src/{bench,run}.rs`, `docs/bench/2026-12-16-sycl-model-b60.{md,it.md}`, `docs/sycl-setup.{md,it.md}`, MILESTONES.md.
+- Test/bench (B60, reali): matvec 14 tipi ok; golden 4 layer 1.1e-6 e 1.5e-6, top-1 identico; `sycl_is_deterministic` a 40 layer bit-identico; `rustico run --temp 0 -n 24`: stessi 24 id di CPU e Vulkan; `bench --pp 512 --tg 128`: **SYCL 25.8 / 17.2 tok/s, Vulkan 183.0 / 25.9** nella stessa sessione. SYCL è corretto ma 0.14× (pp) e 0.66× (tg) di Vulkan: niente è ottimizzato.
+- Problemi: i due golden in parallelo abortivano («foreign exception») → serializzati con un mutex nel test (causa non indagata: due contesti SYCL o `set_threads` globale); un fix in `matvec_ids` (il controllo pretendeva multipli esatti della matrice, ma il buffer ha 8 byte di padding). `rustico run` campiona con seed casuale: per confrontare i backend serve `--temp 0` (all'inizio l'ho scambiato per non-determinismo del backend).
+- Prossimo passo: `joint_matrix` (XMX) o oneMKL per prefill e MoE a batch; fusione dei kernel/batch di submit nel decode; confronto Vulkan vs SYCL vs llama.cpp SYCL; immagine Docker. Merge in `develop` solo dopo conferma dell'utente.
 
 ### 2026-12-16 — M13: primo codice SYCL verificato sulla B60
 - Fatto: oneAPI 2026.2 era già installato; il runtime Level Zero di Ubuntu (23.x) non supporta Battlemage → PPA `kobuk-team/intel-graphics` (installato dall'utente); `sycl-ls` abortiva finché non sono stati attivati ReBAR e Above 4G Decoding nel BIOS (BAR 256M → 32G). `rustico-sycl` compila per la prima volta con `icpx` e gira sulla B60: matvec 14 tipi × 3 forme (42 casi, errore relativo ≤ 2.78e-6), golden a 4 layer (2 test, 6.0e-7 / 6.2e-7), `rustico run --sycl 0` sul modello intero: «The capital of France is Paris», 0.56 tok/s (solo il matmul su dispositivo, copie x/y a ogni chiamata).
@@ -1603,6 +1611,7 @@
   rumore delle misure. L'unico motivo rimasto sarebbero gli indirizzi fissi per i CUDA graphs, il
   cui tetto è la parte non sovrapposta dei 4.8 ms di API di lancio (D-035): da rivalutare solo con
   una misura che mostri la GPU in attesa dell'host. Voce M5 chiusa. `docs/bench/2026-12-16-decode-workspace.md`.
+- **D-042 (2026-12-16)** — I kernel dei blocchi SYCL (`cpp/blocks.cpp`) non hanno uno stub host: con `RSYCL_STUB` ogni funzione restituisce 3 e il backend dà un errore, invece di eseguire una copia host dell'algoritmo. Motivo: lo stub del matvec provava la logica di decodifica condivisa (`dequant.h`), ma una seconda implementazione host di DeltaNet/attenzione/MoE/Engram sarebbe codice parallelo da mantenere che non prova nulla sul codice SYCL; la correttezza si verifica sulla B60 contro `CpuBackend`. Conseguenza: i golden test e `rustico run --sycl` richiedono un dispositivo SYCL reale (i test saltano se `devices()` è vuoto).
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
