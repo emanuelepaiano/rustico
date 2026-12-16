@@ -739,7 +739,7 @@ impl SyclDevice {
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
         // SAFETY: sizes checked above; the expert ids come from the router (< n_expert), whose
         // matrices are all in `w`.
-        chk("matvec_ids", unsafe {
+        chk(ty.kernel_names().1, unsafe {
             rsycl_matvec_ids(
                 self.c(),
                 ty as c_int,

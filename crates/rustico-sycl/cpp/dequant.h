@@ -151,11 +151,76 @@ template <> inline float val<IQ1_M>(const uint8_t* b, const uint32_t* tab, uint3
     return dl * ((float)(int8_t)byteof(tab[T_IQ1S + 2 * idx + (j >> 2)], j & 3) + delta);
 }
 
-// Partial sum of lane `lane` of `nl` for one row: blocks lane, lane + nl, ... times x.
+// Partial sum of lane `lane` of `nl` for one row. Blocks of at least `nl` values are shared by all
+// lanes (lane l takes the values l*BV/nl ... of every block, so a 256-value block keeps 32 lanes
+// busy even on a short row); the two-value float blocks keep the block-per-lane split.
 template <int T>
 inline float lane_sum(const uint8_t* row, const uint32_t* tab, const float* x, int nb, int lane, int nl) {
     constexpr int BB = block_bytes(T), BV = block_vals(T);
     float acc = 0.f;
+    // K-quants and IQ4_XS: lane l takes value l of every 32-value group, so the loads of x and of
+    // the quantized bytes are contiguous across the sub-group and the scales are uniform.
+    if constexpr (T == Q6_K || T == Q4_K || T == Q5_K || T == IQ4_XS) {
+        if (nl == 32) {
+            const uint32_t l = (uint32_t)lane;
+            for (int b = 0; b < nb; b++) {
+                const uint8_t* blk = row + (size_t)b * BB;
+                const float* xb = x + (size_t)b * BV;
+                float s = 0.f;
+                if constexpr (T == Q6_K) {
+                    for (uint32_t n = 0; n < 2; n++) {
+                        const uint32_t ql0 = u8(blk, 64 * n + l), ql1 = u8(blk, 64 * n + 32 + l), qh = u8(blk, 128 + 32 * n + l);
+                        for (uint32_t q4 = 0; q4 < 4; q4++) {
+                            const uint32_t qlb = (q4 & 1) ? ql1 : ql0;
+                            const uint32_t nib = q4 >= 2 ? qlb >> 4 : qlb & 15;
+                            const int q = (int)(nib | (((qh >> (2 * q4)) & 3) << 4)) - 32;
+                            s += (float)i8(blk, 192 + 8 * n + (l >> 4) + 2 * q4) * (float)q * xb[n * 128 + q4 * 32 + l];
+                        }
+                    }
+                    s *= f16(blk, 208);
+                } else if constexpr (T == Q4_K || T == Q5_K) {
+                    const float d = f16(blk, 0), dmin = f16(blk, 2);
+                    const uint32_t qoff = T == Q4_K ? 16 : 48;
+                    const uint32_t qh = T == Q5_K ? u8(blk, 16 + l) : 0;
+                    for (uint32_t c = 0; c < 4; c++) {
+                        const uint32_t qb = u8(blk, qoff + 32 * c + l);
+                        for (uint32_t hi = 0; hi < 2; hi++) {
+                            const uint32_t j = 2 * c + hi;
+                            float sc, mn;
+                            sm(blk, 4, j, sc, mn);
+                            uint32_t nib = hi ? qb >> 4 : qb & 15;
+                            if constexpr (T == Q5_K) nib += ((qh >> j) & 1) << 4;
+                            s += (d * sc * (float)nib - dmin * mn) * xb[c * 64 + hi * 32 + l];
+                        }
+                    }
+                } else {
+                    const float d = f16(blk, 0);
+                    const uint32_t sh = u16(blk, 2);
+                    for (uint32_t ib = 0; ib < 8; ib++) {
+                        const uint32_t qb = u8(blk, 8 + 16 * ib + (l & 15));
+                        const uint32_t nib = l < 16 ? qb & 15 : qb >> 4;
+                        const uint32_t ls = ((u8(blk, 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+                        s += (float)((int)ls - 32) * kv(nib) * xb[ib * 32 + l];
+                    }
+                    s *= d;
+                }
+                acc += s;
+            }
+            return acc;
+        }
+    }
+    if (BV >= 32 && nl == 32) {
+        constexpr int VPL = BV / 32;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t* blk = row + (size_t)b * BB;
+            const float* xb = x + (size_t)b * BV + lane * VPL;
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < VPL; i++) s += val<T>(blk, tab, (uint32_t)(lane * VPL + i)) * xb[i];
+            acc += s;
+        }
+        return acc;
+    }
     for (int b = lane; b < nb; b += nl) {
         const uint8_t* blk = row + (size_t)b * BB;
         float s = 0.f;

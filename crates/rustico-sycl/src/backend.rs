@@ -487,6 +487,12 @@ impl SyclBackend {
     }
 }
 
+impl Drop for SyclBackend {
+    fn drop(&mut self) {
+        crate::print_profile();
+    }
+}
+
 impl Backend for SyclBackend {
     type Error = SyclBackendError;
     type Buffer = SyclBuf;
