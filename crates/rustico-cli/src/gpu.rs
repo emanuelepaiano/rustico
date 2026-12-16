@@ -146,6 +146,13 @@ mod imp {
 
     /// Cache statistics and their persistence.
     pub fn finish(a: &GpuArgs, model: &Model<'_, CudaBackend>, _m: &GgufModel) -> Result<()> {
+        let ps = model.backend().pool_stats();
+        eprintln!(
+            "pool: {} hits, {} misses (driver allocations), peak {:.2} GB",
+            ps.hits,
+            ps.misses,
+            ps.peak_in_use as f64 / 1e9
+        );
         if let Some(st) = model.backend().expert_stats() {
             eprintln!(
                 "expert cache: byte hit rate {:.1}% ({} hits, {} misses), {} uploads ({:.0} MiB)",
