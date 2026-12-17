@@ -472,6 +472,9 @@ pub struct SlotStatus {
 /// Requests kept in [`Telemetry::recent`].
 const RECENT: usize = 100;
 
+/// Buckets of [`SchedulerStats::spec_kept`].
+pub const SPEC_KEPT_BUCKETS: usize = 17;
+
 /// Counters since the scheduler started.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SchedulerStats {
@@ -499,6 +502,9 @@ pub struct SchedulerStats {
     pub spec_rollback_time: Duration,
     /// Time in block-drafter passes ([`Forward::block_draft`]).
     pub spec_draft_time: Duration,
+    /// Verification passes by how many draft tokens they kept (the last bucket: that many or
+    /// more): `P(draft position d kept) = Σ_{m ≥ d} n_m / Σ n_m`.
+    pub spec_kept: [u64; SPEC_KEPT_BUCKETS],
     pub generated_tokens: u64,
     pub prefill_time: Duration,
     pub decode_time: Duration,
@@ -2043,6 +2049,7 @@ impl<F: Forward> Scheduler<F> {
         self.stats.spec_verifies += 1;
         self.stats.spec_drafted += k as u64;
         self.stats.spec_accepted += m as u64;
+        self.stats.spec_kept[m.min(SPEC_KEPT_BUCKETS - 1)] += 1;
         self.spec_costs.accept = 0.8 * self.spec_costs.accept + 0.2 * (m as f64 / k as f64);
         let slot = &mut self.slots[i];
         if m < k {

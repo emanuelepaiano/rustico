@@ -45,6 +45,22 @@ pub fn report(s: &SchedulerStats) {
         (s.spec_accepted + s.spec_verifies) as f64 / s.spec_verifies as f64,
         s.spec_rollbacks
     );
+    let kept = &s.spec_kept;
+    let total: u64 = kept.iter().sum();
+    let by_pos: Vec<String> = (1..kept.len())
+        .take_while(|&d| kept[d..].iter().any(|&n| n > 0))
+        .map(|d| {
+            format!(
+                "{:.0}%",
+                100.0 * kept[d..].iter().sum::<u64>() as f64 / total.max(1) as f64
+            )
+        })
+        .collect();
+    eprintln!(
+        "kept at draft position 1, 2, …: {} (passes by tokens kept: {:?})",
+        by_pos.join(" / "),
+        &kept[..by_pos.len() + 1]
+    );
     eprintln!(
         "speculation time: {:.2} s drafting ({:.1} ms per pass), {:.2} s verifying ({:.1} ms per \
          pass), {:.2} s rolling back",
