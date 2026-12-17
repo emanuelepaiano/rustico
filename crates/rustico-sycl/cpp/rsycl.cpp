@@ -493,46 +493,82 @@ inline void k_scales(const uint8_t* b, int bq8_offset, int* sc, int* m) {
     m[1] = (int)((a1 >> 8) & 255);
 }
 
-inline float vec_dot_q4_k(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) {
-    const int bq8_offset = 2 * ((iqs / 2) / 4);
-    const int* q4 = reinterpret_cast<const int*>(b + 16 + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-    const int v0 = q4[0], v1 = q4[4];
+// A part of a Q4_K / Q5_K block decoded once (`k_pre`), then multiplied by the q8_1 of each token
+// (`k_dotp`) with vec_dot_q4_K_q8_1's arithmetic in its order: the same bits as the one-call form.
+struct KPart {
+    int v[2][2];  // [sub-block i][word]: the 4-bit (Q5_K: 5-bit) codes as 4 bytes
     int sc[2], m[2];
-    k_scales(b, bq8_offset, sc, m);
+    int bq8_offset, iq;  // iq = (iqs / 2) % 4
+    float d, dmin;
+};
+
+inline KPart q4_k_pre(const uint8_t* b, int iqs) {
+    KPart k;
+    k.bq8_offset = 2 * ((iqs / 2) / 4);
+    k.iq = (iqs / 2) % 4;
+    const int* q4 = reinterpret_cast<const int*>(b + 16 + 16 * k.bq8_offset + 4 * k.iq);
+    const int v0 = q4[0], v1 = q4[4];
+    k_scales(b, k.bq8_offset, k.sc, k.m);
+    for (int i = 0; i < 2; ++i) {
+        k.v[i][0] = (v0 >> (4 * i)) & 0x0F0F0F0F;
+        k.v[i][1] = (v1 >> (4 * i)) & 0x0F0F0F0F;
+    }
+    k.d = h2f(b);
+    k.dmin = h2f(b + 2);
+    return k;
+}
+
+inline float q4_k_dotp(const KPart& k, const uint8_t* q) {
     float sumf_d = 0.f, sumf_m = 0.f;
     for (int i = 0; i < 2; ++i) {
-        const int* q8 = q8qs(q, bq8_offset + i) + ((iqs / 2) % 4);
-        const float d8 = q8d(q, bq8_offset + i);
-        const int v0i = (v0 >> (4 * i)) & 0x0F0F0F0F;
-        const int v1i = (v1 >> (4 * i)) & 0x0F0F0F0F;
-        const int dot1 = dp4a(v1i, q8[4], dp4a(v0i, q8[0], 0));
+        const int* q8 = q8qs(q, k.bq8_offset + i) + k.iq;
+        const float d8 = q8d(q, k.bq8_offset + i);
+        const int dot1 = dp4a(k.v[i][1], q8[4], dp4a(k.v[i][0], q8[0], 0));
         const int dot2 = dp4a(0x01010101, q8[4], dp4a(0x01010101, q8[0], 0));
-        sumf_d += d8 * (float)(dot1 * sc[i]);
-        sumf_m += d8 * (float)(dot2 * m[i]);
+        sumf_d += d8 * (float)(dot1 * k.sc[i]);
+        sumf_m += d8 * (float)(dot2 * k.m[i]);
     }
-    return h2f(b) * sumf_d - h2f(b + 2) * sumf_m;
+    return k.d * sumf_d - k.dmin * sumf_m;
+}
+
+inline float vec_dot_q4_k(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) {
+    return q4_k_dotp(q4_k_pre(b, iqs), q);
+}
+
+inline KPart q5_k_pre(const uint8_t* b, int iqs) {
+    KPart k;
+    k.bq8_offset = 2 * ((iqs / 2) / 4);
+    k.iq = (iqs / 2) % 4;
+    const int* ql = reinterpret_cast<const int*>(b + 48 + 16 * k.bq8_offset + 4 * k.iq);
+    const int* qh = reinterpret_cast<const int*>(b + 16 + 4 * k.iq);
+    const int vl0 = ql[0], vl1 = ql[4];
+    const int vh0 = qh[0] >> k.bq8_offset, vh1 = qh[4] >> k.bq8_offset;
+    k_scales(b, k.bq8_offset, k.sc, k.m);
+    for (int i = 0; i < 2; ++i) {
+        k.v[i][0] = ((vl0 >> (4 * i)) & 0x0F0F0F0F) | (((vh0 >> i) << 4) & 0x10101010);
+        k.v[i][1] = ((vl1 >> (4 * i)) & 0x0F0F0F0F) | (((vh1 >> i) << 4) & 0x10101010);
+    }
+    k.d = h2f(b);
+    k.dmin = h2f(b + 2);
+    return k;
+}
+
+// vec_dot_q5_K_q8_1 adds the two words in the other order than Q4_K (v0 last): kept as it was.
+inline float q5_k_dotp(const KPart& k, const uint8_t* q) {
+    float sumf_d = 0.f, sumf_m = 0.f;
+    for (int i = 0; i < 2; ++i) {
+        const int* q8 = q8qs(q, k.bq8_offset + i) + k.iq;
+        const float d8 = q8d(q, k.bq8_offset + i);
+        const int dot1 = dp4a(k.v[i][0], q8[0], dp4a(k.v[i][1], q8[4], 0));
+        const int dot2 = dp4a(0x01010101, q8[0], dp4a(0x01010101, q8[4], 0));
+        sumf_d += d8 * (float)(dot1 * k.sc[i]);
+        sumf_m += d8 * (float)(dot2 * k.m[i]);
+    }
+    return k.d * sumf_d - k.dmin * sumf_m;
 }
 
 inline float vec_dot_q5_k(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) {
-    const int bq8_offset = 2 * ((iqs / 2) / 4);
-    const int* ql = reinterpret_cast<const int*>(b + 48 + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-    const int* qh = reinterpret_cast<const int*>(b + 16 + 4 * ((iqs / 2) % 4));
-    const int vl0 = ql[0], vl1 = ql[4];
-    const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
-    int sc[2], m[2];
-    k_scales(b, bq8_offset, sc, m);
-    float sumf_d = 0.f, sumf_m = 0.f;
-    for (int i = 0; i < 2; ++i) {
-        const int* q8 = q8qs(q, bq8_offset + i) + ((iqs / 2) % 4);
-        const float d8 = q8d(q, bq8_offset + i);
-        const int v0i = ((vl0 >> (4 * i)) & 0x0F0F0F0F) | (((vh0 >> i) << 4) & 0x10101010);
-        const int v1i = ((vl1 >> (4 * i)) & 0x0F0F0F0F) | (((vh1 >> i) << 4) & 0x10101010);
-        const int dot1 = dp4a(v0i, q8[0], dp4a(v1i, q8[4], 0));
-        const int dot2 = dp4a(0x01010101, q8[0], dp4a(0x01010101, q8[4], 0));
-        sumf_d += d8 * (float)(dot1 * sc[i]);
-        sumf_m += d8 * (float)(dot2 * m[i]);
-    }
-    return h2f(b) * sumf_d - h2f(b + 2) * sumf_m;
+    return q5_k_dotp(q5_k_pre(b, iqs), q);
 }
 
 // The 8 nibbles of q4 through the IQ4_NL value table (rd::kv): the low nibbles as 4 int8 (x), the
@@ -548,36 +584,67 @@ inline void iq4_values(uint32_t q4, int& x, int& y) {
     y = (int)hi;
 }
 
-inline float vec_dot_iq4_xs(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) {
+// A part of an IQ4_XS block decoded once (the 8 words of values, the scale), then multiplied by
+// each token's q8_1 with vec_dot_iq4_xs_q8_1's arithmetic in its order.
+struct Iq4Part {
+    int vx[4], vy[4];
+    int ls;  // the 6-bit scale minus 32
+    int qb;  // the q8_1 block, iqs / 4
+    float d;
+};
+
+inline Iq4Part iq4_xs_pre(const uint8_t* b, int iqs) {
     // d @0, scales_h @2 (u16), scales_l @4 (4), qs @8 (128); blocks are 136 bytes (8-byte aligned)
-    const int* u = q8qs(q, iqs / 4);
+    Iq4Part k;
     const uint32_t* qs = reinterpret_cast<const uint32_t*>(b + 8);
+    for (int j = 0; j < 4; ++j) iq4_values(qs[iqs + j], k.vx[j], k.vy[j]);
+    const uint32_t scales_h = *reinterpret_cast<const uint16_t*>(b + 2);
+    k.ls = (int)(((b[4 + iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((scales_h >> (iqs / 2)) & 0x03) << 4)) - 32;
+    k.qb = iqs / 4;
+    k.d = h2f(b);
+    return k;
+}
+
+inline float iq4_xs_dotp(const Iq4Part& k, const uint8_t* q) {
+    const int* u = q8qs(q, k.qb);
     int sumi = 0;
     for (int j = 0; j < 4; ++j) {
-        int vx, vy;
-        iq4_values(qs[iqs + j], vx, vy);
-        sumi = dp4a(vx, u[j], sumi);
-        sumi = dp4a(vy, u[j + 4], sumi);
+        sumi = dp4a(k.vx[j], u[j], sumi);
+        sumi = dp4a(k.vy[j], u[j + 4], sumi);
     }
-    const uint32_t scales_h = *reinterpret_cast<const uint16_t*>(b + 2);
-    const int ls = (int)(((b[4 + iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((scales_h >> (iqs / 2)) & 0x03) << 4));
-    sumi *= ls - 32;
-    return h2f(b) * q8d(q, iqs / 4) * (float)sumi;
+    sumi *= k.ls;
+    return k.d * q8d(q, k.qb) * (float)sumi;
+}
+
+inline float vec_dot_iq4_xs(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) {
+    return iq4_xs_dotp(iq4_xs_pre(b, iqs), q);
 }
 
 // Per type (`MV_IQ` is also used for the K-quants of 256 values): values and bytes per block, parts per block and 32-bit words of quants per part (vdr):
 // part p of a block is iqs = vdr · p in ggml's numbering.
+// `pre` decodes a part of a weight block once and `dotp` multiplies it by one token's q8_1, so a
+// multi-token matvec decodes each part once for all its tokens; `dot` = dotp(pre(...)). Types
+// without a decoded form keep the block pointer (MvRaw) and decode in `dotp`.
+struct RawPart {
+    const uint8_t* b;
+    int iqs;
+    const uint32_t* t;
+};
+template <class D> struct MvRaw {
+    static RawPart pre(const uint8_t* b, int iqs, const uint32_t* t) { return {b, iqs, t}; }
+    static float dotp(const RawPart& p, const uint8_t* q) { return D::dot(p.b, q, p.iqs, p.t); }
+};
 template <int T> struct Mv;
-template <> struct Mv<rd::Q6_K> {
+template <> struct Mv<rd::Q6_K> : MvRaw<Mv<rd::Q6_K>> {
     static constexpr int qk = 256, ts = 210, parts = 16, vdr = 2;
     static float dot(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) { return vec_dot_q6_k(b, q, iqs); }
 };
-template <> struct Mv<rd::Q8_0> {
+template <> struct Mv<rd::Q8_0> : MvRaw<Mv<rd::Q8_0>> {
     static constexpr int qk = 32, ts = 34, parts = 4, vdr = 2;
     static float dot(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) { return vec_dot_q8_0(b, q, iqs); }
 };
 #define MV_IQ(T, TS, PARTS, VDR, F)                                                     \
-    template <> struct Mv<rd::T> {                                                      \
+    template <> struct Mv<rd::T> : MvRaw<Mv<rd::T>> {                                   \
         static constexpr int qk = 256, ts = TS, parts = PARTS, vdr = VDR;               \
         static float dot(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* t) { \
             return F(b, q, iqs, t);                                                     \
@@ -589,10 +656,17 @@ MV_IQ(IQ2_S, 82, 8, 2, vec_dot_iq2_s)
 MV_IQ(IQ3_XXS, 98, 8, 2, vec_dot_iq3_xxs)
 MV_IQ(IQ3_S, 110, 8, 2, vec_dot_iq3_s)
 MV_IQ(IQ1_M, 56, 8, 1, vec_dot_iq1_m)
-MV_IQ(Q4_K, 144, 16, 2, vec_dot_q4_k)
-MV_IQ(Q5_K, 176, 16, 2, vec_dot_q5_k)
-MV_IQ(IQ4_XS, 136, 8, 4, vec_dot_iq4_xs)
 #undef MV_IQ
+#define MV_PRE(T, TS, PARTS, VDR, P, PRE, DOTP)                                          \
+    template <> struct Mv<rd::T> {                                                      \
+        static constexpr int qk = 256, ts = TS, parts = PARTS, vdr = VDR;               \
+        static P pre(const uint8_t* b, int iqs, const uint32_t*) { return PRE(b, iqs); } \
+        static float dotp(const P& p, const uint8_t* q) { return DOTP(p, q); }         \
+    };
+MV_PRE(Q4_K, 144, 16, 2, KPart, q4_k_pre, q4_k_dotp)
+MV_PRE(Q5_K, 176, 16, 2, KPart, q5_k_pre, q5_k_dotp)
+MV_PRE(IQ4_XS, 136, 8, 4, Iq4Part, iq4_xs_pre, iq4_xs_dotp)
+#undef MV_PRE
 
 // The fewest lanes per row of a type. 8 in general (Q6_K 248320×2048: 8 lanes 1009 µs, 16 1092);
 // 32 for IQ4_XS (12288×2048: 8 lanes 92.5 µs, 16 83.6, 32 79.5; 8192×2048 64.7 → 56.9) and Q4_K
@@ -706,8 +780,9 @@ static int mmvq(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int r
                 const int kb = p / M::parts, iqs = M::vdr * (p % M::parts);
                 const uint8_t* blk = wr + (size_t)kb * M::ts;
                 const size_t qo = (size_t)kb * (M::qk / 32) * Q8_1_BYTES;
+                const auto pw = M::pre(blk, iqs, tab);  // decoded once for the work-group's tokens
                 for (int t = 0; t < NT; t++)
-                    if (t < tn) acc[t] += M::dot(blk, xb + t * xstride + qo, iqs, tab);
+                    if (t < tn) acc[t] += M::dotp(pw, xb + t * xstride + qo);
             }
             for (int t = 0; t < NT; t++) {
                 if (t >= tn) break;

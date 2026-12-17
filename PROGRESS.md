@@ -33,6 +33,19 @@
 
 ## Log sessioni
 
+### 2026-12-17 — Piano B-Line F1, passo 1: matvec multi-token che decodifica i pesi una volta
+
+- Branch `feature/f1-verify` da `develop`. `crates/rustico-sycl/cpp/rsycl.cpp`: interfaccia `pre`/`dotp` per
+  tipo nel matvec a interi; Q4_K, Q5_K, IQ4_XS decodificano ogni parte del blocco una volta per tutti i token
+  del work-group (prima una volta per token). Aritmetica invariata.
+- Misure (`docs/bench/2026-12-17-f1-iq4xs.md`): IQ4_XS 12288×2048 a 8 token 473 → 118 µs; verifica k=8
+  46,96 → 41,51 ms (3,13× → 2,80× un decode), k=15 98,4 → 70,4; tg 67,0–67,4; pp invariato.
+- Test: testo greedy identico (md5), matvec 6/6 (più token = un token per ogni tipo), golden SYCL su Level
+  Zero tutti verdi.
+- Resta in F1 (obiettivo 8 token ≤ 2×): esperti letti una volta per esperto invece che per slot (IQ3_S ~9 ms
+  per passo), Q4_K/Q5_K multi-token a ~100 GB/s, copia dei logit (2,75 ms), soglia del GEMM a 16 token.
+- Prossimo: convertitore DFlash2 → GGUF (D-046), poi il resto di F1.
+
 ### 2026-12-17 — Batch SYCL non identico in greedy: trovato e corretto
 
 - Causa: in `forward_multi` le operazioni condivise (matmul, HC, MoE) scelgono l'algoritmo dal totale delle
