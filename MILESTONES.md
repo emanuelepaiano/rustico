@@ -264,7 +264,7 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] Input q8_1 condiviso fra i matvec di un blocco (`keep_q8`, 1978 → 1858 comandi/token) e logit copiati senza vettori temporanei: tg OpenCL **67,2 / 61,8** a 0 / 16k, Level Zero 63,5 / 58,7 (`docs/bench/2026-12-17-sycl-graph-probe.md`)
   - Piano B-Line (`docs/piano-b-line.md`, decisioni D-046–D-048):
     - [x] F0 Roofline del decode e curva di costo della verifica (`--verify`, colonne GB/s, `scripts/stream_bench.py`): 2,29 GB/token a 213 GB/s; k=8 = 3,1× un decode (`docs/bench/2026-12-17-roofline-b60.md`)
-    - [ ] Batch SYCL non identico in greedy (Problemi noti), prima di F1
+    - [x] Batch SYCL non identico in greedy: `forward_multi` raggruppa le righe per algoritmo (D-049), test `crates/rustico-sycl/tests/multi_seq.rs`
     - [ ] F1 Verifica multi-riga economica (obiettivo: 8 token ≤ 2× un decode)
     - [ ] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
     - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)

@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0 fatto; prima il problema del batch SYCL non identico (Problemi noti), poi F1 (verifica multi-riga economica). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0 fatto, batch SYCL identico (D-049); prossimo F1 (verifica multi-riga economica). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,29 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — Batch SYCL non identico in greedy: trovato e corretto
+
+- Causa: in `forward_multi` le operazioni condivise (matmul, HC, MoE) scelgono l'algoritmo dal totale delle
+  righe del passo. Su SYCL fino a 15 righe è il matvec a interi, da 16 il GEMM f32 a tile. Un token di decode
+  (o un blocco da verificare) in un passo con un prompt da 40 token, o tre blocchi da 8, passava dal GEMM
+  invece che dal matvec della sua esecuzione da sola: logit diversi fino a 2,8, testo greedy diverso.
+- Correzione (D-049): `Backend::uniform_rows()` (default nessun limite; SYCL `GEMM_MIN_TOKENS - 1` = 15);
+  `forward_multi` divide il passo in gruppi: le sequenze lunghe insieme, le corte a gruppi di al massimo 15
+  righe (`crates/rustico-model/src/qwen4exp/graph.rs`, `forward_group`).
+- Test nuovo `crates/rustico-sycl/tests/multi_seq.rs` (golden, modello intero): prompt corti insieme,
+  4 copie di un prompt da 40 token, decode misto a prompt da 8 e 40 token, 3 blocchi da 8 token. Prima della
+  correzione falliscono il misto da 40 (1,54) e i blocchi (2,8 / 2,7 / 1,2); dopo, tutto a 0.
+- Server (`serve --sycl 2 --parallel 4`, `scripts/stream_bench.py`): `essay3` 434 token in 8 risposte su 8
+  con 4 utenti insieme (prima a volte 512); 87,0 tok/s totali (prima 86,6), 62,4 per un utente.
+- Test: clippy del workspace pulito; `rustico-model`, `rustico-backend`, `rustico-engine`, `rustico-cli`
+  verdi; SYCL golden su Level Zero (`RUSTICO_SYCL_DEVICE=0`): golden 5/5, graph probe, matvec, multi_seq, qsa.
+  Nota: con il runtime 2026.3 il default `RUSTICO_SYCL_DEVICE=2` di `graph_probe.rs` è OpenCL, che non ha
+  grafi: va passato 0.
+- Aperto: CUDA e Vulkan restano senza limite; il test CUDA copre solo ≤ 16 righe (stesso difetto possibile
+  oltre). Il costo è una passata in più sui pesi quando decode e prefill si mescolano: in F1/F3 la soluzione
+  piena è rendere GEMM e matvec identici per riga.
+- Prossimo: F1 (verifica multi-riga economica).
 
 ### 2026-12-17 — Piano B-Line F0: roofline del decode e costo della verifica sulla B60
 
@@ -1991,8 +2014,14 @@
   fanno spill), con ripiego automatico ai kernel SYCL attuali e al SPIR-V generico sugli altri dispositivi.
   Rivede in parte D-043: le XMX si riprovano con pesi in formato adatto (D-047) o riordinati al caricamento.
   Decisione dell'utente.
+- **D-049 (2026-12-17)** — `forward_multi` raggruppa le righe per algoritmo: ogni backend dichiara con
+  `Backend::uniform_rows()` fino a quante righe calcola ogni riga come da sola (SYCL 15, da 16 GEMM f32), e il
+  passo si divide in un gruppo di sequenze lunghe e in gruppi di sequenze corte di al massimo quel numero di
+  righe. Garantisce che ogni sequenza abbia esattamente i logit della sua esecuzione da sola (identità del greedy
+  in batch e base per la verifica dello speculative di più utenti). Costo: una passata in più sui pesi quando
+  decode e prefill si mescolano. Da superare con kernel identici per riga su tutti i percorsi (F1/F3).
 ## Problemi noti / domande aperte
-- [ ] **Batch SYCL non identico** (2026-12-17, `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
+- [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
   512 con 4 richieste uguali insieme. Contraddice l'identità bit per bit di `multi_seq` sul percorso SYCL: va
   riprodotto (logit di una riga sola contro la stessa riga in un batch da 2–4) prima di F1/F7.

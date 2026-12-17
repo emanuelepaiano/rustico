@@ -569,6 +569,12 @@ impl Backend for SyclBackend {
     type AttentionState = SyclAttnState;
     type EngramState = SyclEngramState;
 
+    // below GEMM_MIN_TOKENS rows every product is the integer matvec, row by row; from it the
+    // tiled GEMM (dense and per expert), whose bits differ
+    fn uniform_rows(&self) -> usize {
+        GEMM_MIN_TOKENS - 1
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

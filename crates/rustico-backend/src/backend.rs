@@ -95,6 +95,14 @@ pub trait Backend {
 
     fn name(&self) -> &str;
 
+    /// Rows up to which a shared op (`matmul`, `hc_mix`, `moe_ffn`, …) computes every row with
+    /// the same algorithm it uses for that row alone; past it a call may switch to another one
+    /// (e.g. a tiled GEMM) whose rounding differs. `forward_multi` groups its rows so that each
+    /// sequence gets exactly the result of its lone run (default: no limit).
+    fn uniform_rows(&self) -> usize {
+        usize::MAX
+    }
+
     /// Memory and cache gauges (default: nothing).
     fn report(&self) -> DeviceReport {
         DeviceReport::default()
