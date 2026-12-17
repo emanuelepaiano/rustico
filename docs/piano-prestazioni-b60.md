@@ -213,6 +213,17 @@ Corretta anche la quantizzazione q8_1 (divisione non arrotondata correttamente s
   la JIT al primo uso: avvio più rapido e niente primo run lento. Va tenuto il fallback SPIR-V per altri
   dispositivi Intel.
 
+**Fatto in parte (2026-12-17)**:
+- `rustico hw` elenca backend e memoria di ogni dispositivo SYCL; il nome del motore diventa
+  `sycl:… (OpenCL)`. Nessuna scelta automatica: OpenCL è +5% in decode, Level Zero +2% nel prefill e
+  riporta la memoria libera. Documentato in `docs/sycl-setup.md` §5.
+- JIT: il driver Intel tiene già i binari compilati in `~/.cache/neo_compiler_cache`. Con la cache
+  `run -n 1` impiega 6,4 s, senza (`NEO_CACHE_PERSISTENT=0`) 17,6 s: il costo della JIT (~11 s) c'è solo
+  al primo run dopo una build o un aggiornamento del driver. La cache del runtime SYCL non aggiunge niente.
+- AOT: `RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64` (SPIR-V tenuto per gli altri dispositivi),
+  documentato; `build.rs` avvisa se manca `ocloc`. **Non verificato**: `intel-ocloc` non è installato
+  (disponibile nel PPA, serve `sudo`). Il guadagno atteso è solo sul primo avvio dopo una build.
+
 ## P8 — Confronto con llama.cpp sulla stessa scheda (richiede l'utente)
 
 `../llama.cpp/build-vulkan` è configurato ma la build si ferma: manca `SPIRV-Headers`

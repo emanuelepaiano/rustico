@@ -26,12 +26,28 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati): **tg 65,3 / 60,3 tok/s a 0 / 16k** (OpenCL), 62,2 / 57,2 (Level Zero); mancano P7 (AOT, `rustico hw`) e il grafo SYCL del decode, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati): **tg 65,3 / 60,3 tok/s a 0 / 16k** (OpenCL), 62,2 / 57,2 (Level Zero); P7 in parte (`rustico hw` col backend; AOT documentato, da provare con `ocloc`); manca il grafo SYCL del decode, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P7: backend in `rustico hw`, JIT e AOT
+
+- `cpp/rsycl.cpp`, `rsycl.h`, `src/lib.rs`: `rsycl_device_backend` / `rustico_sycl::device_backend`
+  ("OpenCL", "Level Zero"; "host" nello stub). `rustico hw` mostra backend e memoria (totale, libera se il
+  driver la dà) di ogni dispositivo, con una nota su quale scegliere. Il nome del backend del motore è
+  `sycl:<nome> (<backend>)` (la dashboard riconosce ancora "intel").
+- Misure di avvio (`run -n 1`, B60 OpenCL): 6,4 s con la cache del driver (`~/.cache/neo_compiler_cache`,
+  attiva di default), 17,6 s senza (`NEO_CACHE_PERSISTENT=0`); `SYCL_CACHE_PERSISTENT=1` invariato (6,44 s).
+  La JIT costa quindi solo al primo run dopo una build.
+- AOT: documentato `RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64` (`docs/sycl-setup.md` §5, anche .it);
+  `build.rs` avvisa se manca `ocloc`. Verificato solo che senza `ocloc` la build fallisce con l'avviso;
+  **la build AOT non è provata**: serve `sudo apt install intel-ocloc` (pacchetto del PPA, 26.44).
+- Test: rustico-sycl 5/5 + 2/2 (SYCL) e stub; clippy pulito; `run --sycl 0` → "Paris".
+- Prossimo: installare `intel-ocloc`, provare la build AOT (avvio a freddo, `--sycl 0` e `2`, UHD con
+  SPIR-V) e chiudere P7b; poi il grafo SYCL del decode o il residuo P4.
 
 ### 2026-12-17 — M13 / piano B60 P6: Q4_K, Q5_K, IQ4_XS a prodotti interi
 

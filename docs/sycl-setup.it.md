@@ -23,8 +23,8 @@ sycl-ls                                                # deve elencare la B60 (l
 source /opt/intel/oneapi/setvars.sh
 cargo clean -p rustico-sycl                 # per forzare il ricompilo con icpx
 cargo test -p rustico-sycl -- --nocapture   # stampa "stub: false" se ha usato SYCL davvero
-# opzionale: compilazione AOT per Battlemage invece del JIT da SPIR-V
-RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21 cargo test -p rustico-sycl -- --nocapture
+# opzionale: compilazione AOT per Battlemage, tenendo SPIR-V per gli altri dispositivi (sezione 5)
+RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64 cargo test -p rustico-sycl -- --nocapture
 ```
 
 `stub: false` e l'errore relativo ≲ 1e-6 sono il criterio di riuscita dello spike. Se `icpx` non compila `cpp/rsycl.cpp`, l'errore è nel codice SYCL, mai provato: riportalo e si corregge.
@@ -39,4 +39,29 @@ cargo build --release -p rustico-cli --features sycl
 RUSTICO_SYCL_DEVICE=0 RUSTICO_MODELS=$HOME/Modelli cargo test --release -p rustico-sycl --features golden --test golden_sycl -- --ignored --nocapture
 ```
 
-Il modello intero gira sul dispositivo (attivazioni, cache KV e stati ricorrenti compresi; sull'host restano solo il gather dell'embedding e l'hashing di Engram). Per confrontare i backend usa `--temp 0`: altrimenti `run` campiona con un seed casuale. Velocità dopo il primo giro di ottimizzazione (`docs/bench/2026-12-16-sycl-vulkan-opt.it.md`): pp512 ≈ 468, tg ≈ 39.7 tok/s sulla B60, contro ≈ 267 / 29.5 di Vulkan. `RUSTICO_SYCL_PROFILE=1` stampa il tempo per kernel (la coda viene svuotata dopo ogni chiamata: più lento, ma mostra dove va il tempo del dispositivo). `rustico serve --sycl 0` e `rustico bench --sycl 0` funzionano come quelli Vulkan; `docker/Dockerfile.intel` impacchetta la build Intel (non ancora costruita). I kernel dei blocchi non hanno stub host (D-042): i golden test e `run --sycl` richiedono un dispositivo SYCL reale, senza i golden test saltano. I golden hanno un lock interno (due contesti SYCL insieme abortiscono).
+Il modello intero gira sul dispositivo (attivazioni, cache KV e stati ricorrenti compresi; sull'host restano solo il gather dell'embedding e l'hashing di Engram). Per confrontare i backend usa `--temp 0`: altrimenti `run` campiona con un seed casuale. Velocità dopo il piano B60 (`docs/piano-prestazioni-b60.md`, P1–P6; `docs/bench/2026-12-17-sycl-kquants.it.md`): pp512 ≈ 510, tg ≈ 65 tok/s a profondità 0 e ≈ 60 a 16k su OpenCL (primo giro, `docs/bench/2026-12-16-sycl-vulkan-opt.it.md`: 468 / 39,7; Vulkan ≈ 267 / 29,5). `RUSTICO_SYCL_PROFILE=1` stampa il tempo per kernel (la coda viene svuotata dopo ogni chiamata: più lento, ma mostra dove va il tempo del dispositivo). `rustico serve --sycl 0` e `rustico bench --sycl 0` funzionano come quelli Vulkan; `docker/Dockerfile.intel` impacchetta la build Intel (non ancora costruita). I kernel dei blocchi non hanno stub host (D-042): i golden test e `run --sycl` richiedono un dispositivo SYCL reale, senza i golden test saltano. I golden hanno un lock interno (due contesti SYCL insieme abortiscono).
+
+## 5. Quale dispositivo, e il primo avvio
+
+`rustico hw` elenca ogni dispositivo SYCL con il suo backend e la memoria. La stessa scheda compare una volta per backend:
+
+```
+- [0] Intel(R) Arc(TM) Pro B60 Graphics — OpenCL, 23.4 GiB
+- [1] Intel(R) UHD Graphics — OpenCL, 36.1 GiB
+- [2] Intel(R) Arc(TM) Pro B60 Graphics — Level Zero, 23.9 GiB (23.4 GiB free)
+- [3] Intel(R) UHD Graphics — Level Zero, 36.1 GiB (26.5 GiB free)
+```
+
+Le voci Level Zero compaiono solo con l'ambiente di oneAPI (`setvars.sh`). Senza, il binario vede solo i due dispositivi OpenCL e `--sycl 0` è la B60. Il nome del backend (`sycl:… (OpenCL)`) è anche nella stringa del dispositivo del motore (`/v1/models`, dashboard).
+
+**Quale scegliere.** Sulla B60 (2026-12-17, `docs/bench/2026-12-17-sycl-kquants.it.md`) OpenCL è più veloce in decode del ~5% (65,3 contro 62,2 tok/s a profondità 0) e Level Zero nel prefill del ~2% (520 contro 510 tok/s). OpenCL inoltre non riporta la memoria libera, quindi il controllo del budget (`--vram-budget auto`) può usare solo il totale. Il testo prodotto è lo stesso con entrambi. L'indice non viene scelto in automatico.
+
+**Primo avvio dopo una build.** I kernel sono SPIR-V, compilati per la scheda dal driver al primo uso (JIT). Il driver Intel tiene il risultato in `~/.cache/neo_compiler_cache` (attivo di default). Il JIT costa quindi ~11 s solo al primo run dopo una ricompilazione o un aggiornamento del driver: `rustico run -n 1` impiega 17,6 s con `NEO_CACHE_PERSISTENT=0` e 6,4 s con la cache. La cache del runtime SYCL (`SYCL_CACHE_PERSISTENT=1`) non aggiunge niente.
+
+**AOT (opzionale).** Per saltare quel primo JIT si possono compilare i kernel in anticipo per Battlemage. Serve il compilatore offline di Intel `ocloc`: `sudo apt install intel-ocloc`, dallo stesso PPA del runtime.
+
+```bash
+RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64 cargo build --release -p rustico-cli --features sycl
+```
+
+`spir64` tiene una copia SPIR-V per ogni altra GPU Intel (la UHD, altre generazioni). Il solo `intel_gpu_bmg_g21` dà un binario che gira solo su Battlemage. Senza `ocloc` la build con questi target fallisce, e la build di default (JIT) non cambia. Non ancora misurato: `ocloc` non è installato sulla macchina di riferimento.

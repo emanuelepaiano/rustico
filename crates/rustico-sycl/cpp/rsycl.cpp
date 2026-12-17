@@ -25,6 +25,15 @@ const char* rsycl_device_name(int i) {
         for (auto& d : gpus()) names.push_back(d.get_info<sycl::info::device::name>());
     return i >= 0 && i < (int)names.size() ? names[i].c_str() : nullptr;
 }
+const char* rsycl_device_backend(int i) {
+    auto g = gpus();
+    if (i < 0 || i >= (int)g.size()) return nullptr;
+    switch (g[i].get_backend()) {
+        case sycl::backend::opencl: return "OpenCL";
+        case sycl::backend::ext_oneapi_level_zero: return "Level Zero";
+        default: return "other";
+    }
+}
 int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free) {
     auto g = gpus();
     if (i < 0 || i >= (int)g.size()) return 1;
@@ -840,6 +849,7 @@ struct rsycl_ctx {};
 int rsycl_is_stub(void) { return 1; }
 int rsycl_device_count(void) { return 0; }
 const char* rsycl_device_name(int i) { return i == 0 ? "host stub (no oneAPI)" : nullptr; }
+const char* rsycl_device_backend(int i) { return i == 0 ? "host" : nullptr; }
 int rsycl_device_mem(int, unsigned long long*, unsigned long long*) { return 1; }
 rsycl_ctx* rsycl_ctx_new(int device, int) { return device == 0 ? new rsycl_ctx{} : nullptr; }
 void rsycl_set_mmvq(rsycl_ctx*, int) {}
