@@ -200,7 +200,7 @@ fn main() -> Result<()> {
             chat,
             &chat_opts,
         ),
-        Cmd::Run(a) => run::run(&a),
+        Cmd::Run(a) => run::run(a, matches.subcommand_matches("run").expect("run matches")),
         Cmd::Describe(a) => describe::run(&a),
         Cmd::Serve(a) => serve::run(
             *a,

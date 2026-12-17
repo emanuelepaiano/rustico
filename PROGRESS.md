@@ -33,6 +33,18 @@
 
 ## Log sessioni
 
+### 2026-12-17 — SYCL: `--hardware`, `--vram-budget`, `--ram-budget` anche in `run`
+
+- `serve --sycl` aveva già i tre flag (P9/P10). Ora li ha anche `run` (SYCL e Vulkan): `--hardware
+  auto|laptop|desktop|workstation|max` (opzionale, spento di default: `run` è un'esecuzione breve) e
+  il controllo «entra nel dispositivo» prima del caricamento. Refactor: `gpu::device_memory`,
+  `GpuArgs::set_flag`, `hardware::changes_for` condivisi con `serve`.
+- Provato sulla B60 (`run --sycl 0 --hardware auto --chat`): fascia workstation (23.4 GiB), ctx
+  131072, stima 16168 MiB su 23990, avvio 6.0 s, generazione 42.5 tok/s (16 token, singola prova, non
+  un benchmark); con `--vram-budget 6G` rifiuta prima di caricare.
+- `bench` non ha il controllo: il contesto della sua K/V dipende dalla profondità misurata e la stima
+  userebbe il `--ctx` di default (falsi rifiuti). Da fare se serve.
+
 ### 2026-12-17 — Memoria del dispositivo e budget su SYCL/Vulkan (P9, P10)
 
 - **P9**: `rustico_sycl::device_memory(i)` (nuova `rsycl_device_mem`: `global_mem_size` e, se il driver

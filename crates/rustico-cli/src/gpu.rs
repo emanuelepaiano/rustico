@@ -95,6 +95,65 @@ impl GpuArgs {
     }
 }
 
+/// `(total, free)` memory in bytes of the device the model runs on; `free` is 0 when the driver
+/// does not report it. `None` on the CPU or when the device cannot be queried.
+pub fn device_memory(cpu: bool, vulkan: Option<usize>, sycl: Option<usize>) -> Option<(u64, u64)> {
+    if cpu {
+        return None;
+    }
+    if let Some(idx) = vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            return rustico_vulkan::enumerate()
+                .ok()?
+                .get(idx)
+                .map(|d| (d.vram_bytes, 0));
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = idx;
+            return None;
+        }
+    }
+    if let Some(idx) = sycl {
+        #[cfg(feature = "sycl")]
+        {
+            return rustico_sycl::device_memory(idx);
+        }
+        #[cfg(not(feature = "sycl"))]
+        {
+            let _ = idx;
+            return None;
+        }
+    }
+    #[cfg(feature = "cuda")]
+    {
+        rustico_cuda::hwbench::device_summary(0)
+            .ok()
+            .map(|d| (d.total_mem as u64, d.free_mem as u64))
+    }
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+impl GpuArgs {
+    /// Sets the flag a profile chose if it is one of these; false for any other flag.
+    pub fn set_flag(&mut self, flag: &str, value: &str) -> anyhow::Result<bool> {
+        match flag {
+            "ctx" => self.ctx = value.parse()?,
+            "parallel" => self.parallel = value.parse()?,
+            "expert-stats" => self.expert_stats = Some(PathBuf::from(value)),
+            "vram-budget" => self.vram_budget = value.into(),
+            "ram-budget" => self.ram_budget = value.into(),
+            "cache-type-k" => self.cache_type_k = value.into(),
+            "cache-type-v" => self.cache_type_v = value.into(),
+            "kv-offload" => self.kv_offload = value.into(),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 /// What a model needs on a backend that keeps every weight on the device (SYCL, Vulkan).
 #[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
 #[derive(Debug)]

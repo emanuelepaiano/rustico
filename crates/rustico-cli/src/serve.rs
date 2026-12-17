@@ -165,19 +165,13 @@ pub struct Args {
 
 /// Sets one flag a profile chose.
 fn set_flag(a: &mut Args, c: &profile::Change) -> Result<()> {
-    match c.flag {
-        "ctx" => a.gpu.ctx = c.value.parse()?,
-        "parallel" => a.gpu.parallel = c.value.parse()?,
-        "prefix-cache-ram" => a.prefix_cache_ram = c.value.clone(),
-        "max-queue" => a.max_queue = c.value.parse()?,
-        "kv-disk-cache" => a.kv_disk_cache = Some(PathBuf::from(&c.value)),
-        "expert-stats" => a.gpu.expert_stats = Some(PathBuf::from(&c.value)),
-        "vram-budget" => a.gpu.vram_budget = c.value.clone(),
-        "ram-budget" => a.gpu.ram_budget = c.value.clone(),
-        "cache-type-k" => a.gpu.cache_type_k = c.value.clone(),
-        "cache-type-v" => a.gpu.cache_type_v = c.value.clone(),
-        "kv-offload" => a.gpu.kv_offload = c.value.clone(),
-        other => bail!("profile sets an unknown flag {other}"),
+    if !a.gpu.set_flag(c.flag, &c.value)? {
+        match c.flag {
+            "prefix-cache-ram" => a.prefix_cache_ram = c.value.clone(),
+            "max-queue" => a.max_queue = c.value.parse()?,
+            "kv-disk-cache" => a.kv_disk_cache = Some(PathBuf::from(&c.value)),
+            other => bail!("profile sets an unknown flag {other}"),
+        }
     }
     eprintln!("  --{} {}", c.flag, c.value);
     Ok(())
@@ -214,78 +208,21 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<Vec<&'static str>
     Ok(changes.iter().map(|c| c.flag).collect())
 }
 
-/// Total VRAM of the device the model runs on, when it can be told.
-fn device_vram(a: &Args) -> Option<u64> {
-    device_memory(a).map(|(total, _)| total)
-}
-
-/// `(total, free)` memory in bytes of the device the model runs on; `free` is 0 when the driver
-/// does not report it. `None` on the CPU or when the device cannot be queried.
+/// `(total, free)` memory of the device the model runs on.
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
 fn device_memory(a: &Args) -> Option<(u64, u64)> {
-    if a.cpu {
-        return None;
-    }
-    if let Some(idx) = a.vulkan {
-        #[cfg(feature = "vulkan")]
-        {
-            return rustico_vulkan::enumerate()
-                .ok()?
-                .get(idx)
-                .map(|d| (d.vram_bytes, 0));
-        }
-        #[cfg(not(feature = "vulkan"))]
-        {
-            let _ = idx;
-            return None;
-        }
-    }
-    if let Some(idx) = a.sycl {
-        #[cfg(feature = "sycl")]
-        {
-            return rustico_sycl::device_memory(idx);
-        }
-        #[cfg(not(feature = "sycl"))]
-        {
-            let _ = idx;
-            return None;
-        }
-    }
-    #[cfg(feature = "cuda")]
-    {
-        rustico_cuda::hwbench::device_summary(0)
-            .ok()
-            .map(|d| (d.total_mem as u64, d.free_mem as u64))
-    }
-    #[cfg(not(feature = "cuda"))]
-    None
+    crate::gpu::device_memory(a.cpu, a.vulkan, a.sycl)
 }
 
 /// Sets the flags of `a.hardware` that neither the user typed nor `--profile` set (`done`).
 fn apply_hardware(a: &mut Args, m: &clap::ArgMatches, done: &[&'static str]) -> Result<()> {
-    let typed = |f: &str| {
-        done.contains(&f)
-            || m.value_source(&f.replace('-', "_"))
-                .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
-    };
     let dir = profile::cache_dir();
-    let vram = device_vram(a);
-    let (tier, changes) = hardware::plan(a.hardware, vram, &typed, profile::mem_available(), &dir);
-    let how = match (a.hardware, vram) {
-        (Hardware::Auto | Hardware::Max, Some(v)) => {
-            format!(
-                "detected from {:.1} GiB of VRAM",
-                v as f64 / (1u64 << 30) as f64
-            )
-        }
-        (Hardware::Auto | Hardware::Max, None) => "VRAM unknown, middle tier".to_string(),
-        _ => "as requested".to_string(),
+    let t = hardware::Target {
+        cpu: a.cpu,
+        vulkan: a.vulkan,
+        sycl: a.sycl,
     };
-    let mode = if a.hardware == Hardware::Max {
-        " (max)"
-    } else {
-        ""
-    };
-    eprintln!("hardware {}{mode}: {how}", tier.name());
+    let changes = hardware::changes_for(a.hardware, t, m, done, &dir);
     for c in &changes {
         set_flag(a, c)?;
     }
