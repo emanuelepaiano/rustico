@@ -253,7 +253,7 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - Piano in ordine di priorità, con misure, file e criteri di accettazione: **`docs/piano-prestazioni-b60.md`**
   - [x] P1 Attenzione sparsa a contesto lungo: radix-select e attenzione a parti dal CUDA; tg a 16k 22.9 → 44.9 tok/s, pp a 16k 178 → 430 (`docs/bench/2026-12-17-sycl-qsa.md`)
   - [x] P2 Pausa dell'host a contesto lungo: dopo P1 lo scarto a 16k è ~1 ms/token; scratch che raddoppia (metà delle `free`, nessun guadagno misurabile), contatore delle `free` nel profilo
-  - [ ] P3 `output` Q6_K da 175 GB/s a ≥ 350 (2.4 ms/token)
+  - [x] P3 `output` Q6_K da 174 a **367 GB/s** (2,40 → 1,14 ms): matvec a prodotti interi (q8_1 + dp4a, 2 righe per sub-group); tg OpenCL 47,8/46,1/44,9 → 51,7/49,7/48,2 a 0/4k/16k, Level Zero 50,1/48,1/46,8 (`docs/bench/2026-12-17-sycl-q6k.md`)
   - [ ] P4 Righe corte Q8_0 8192×256 (19.8 µs × 80): più righe per sub-group
   - [ ] P5 Esperti IQ (IQ2_XXS 31 GB/s, IQ3_XXS 46): tabelle in memoria locale
   - [ ] P6 Matvec medi K-quant / IQ4_XS (120–198 GB/s) verso ≥ 300

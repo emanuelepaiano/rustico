@@ -26,12 +26,31 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); mancano `output` Q6_K e tabelle IQ veloci, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P3 (attenzione sparsa, `output` Q6_K a prodotti interi): **tg 51,7 / 48,2 tok/s a 0 / 16k** (OpenCL), 50,1 / 46,8 (Level Zero); mancano righe corte, tabelle IQ veloci, matvec medi, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P3: matvec Q6_K a prodotti interi (`output`)
+
+- `crates/rustico-sycl/cpp/rsycl.cpp`: `quantize_q8_1` + `mmvq_q6_k` (porting di `vec_dot_q6_K_q8_1` dal
+  CUDA del progetto/ggml), `dp4a` con `__builtin_IB_dp4a_ss`. Due righe per sub-group, 16 lane per riga,
+  stessa divisione per 1..N token. `ctx.h`: buffer q8_1 e interruttore `mmvq`
+  (`rsycl_set_mmvq`, `SyclDevice::set_integer_matvec`, `RUSTICO_SYCL_NO_MMVQ=1`). THIRD_PARTY aggiornato
+  (anche per il porting di P1).
+- Micro-benchmark nuovo `tests/matvec.rs::matvec_bandwidth` (`#[ignore]`): Q6_K 248320×2048 2402 → 1135 µs
+  (174 → 367 GB/s). Provati e scartati: letture u16 (191), 2–16 righe per work-group (≤ 193), forma CUDA a 4
+  sub-group (214), 1 sub-group per riga (329), `dot_acc` (non diventa dp4a, 171).
+- Bench modello (`docs/bench/2026-12-17-sycl-q6k.md`): tg OpenCL 47,8/46,1/44,9 → **51,7/49,7/48,2** a
+  0/4k/16k, Level Zero 45,7/44,1/43,2 → **50,1/48,1/46,8**; pp invariato.
+- Test: il riferimento matvec Q6_K usa le attivazioni arrotondate a q8_1 (come i test CUDA), ≤ 3e-7; bit
+  per bit 1 token vs N ok; golden SYCL 4/4 (float a 1e-3 come prima; q8_1 con i criteri del golden CUDA:
+  peggiore 1,2e-2, top-1 46/48); clippy pulito; identità dello speculative (ngram, ngram+mtp) identica.
+- Decisione: sulla SYCL, Q6_K usa ora la stessa numerica del decode CUDA (attivazioni q8_1), non più i
+  prodotti float esatti. Motivo: banda ×2,1; la precisione del modello intero è quella già accettata su CUDA.
+- Prossimo: P4 (righe corte Q8_0 8192×256) o P6 con la stessa strada a prodotti interi (Q5_K, IQ4_XS, Q4_K).
 
 ### 2026-12-17 — M13 / piano B60 P2: pausa dell'host a contesto lungo
 

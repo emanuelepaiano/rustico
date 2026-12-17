@@ -23,6 +23,8 @@ int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free)
 // flags: RSYCL_PROFILE = queue with device timestamps (see rsycl_prof_*).
 #define RSYCL_PROFILE 1
 rsycl_ctx* rsycl_ctx_new(int device, int flags);
+// Integer-dot matvec (q8_1 activations) on (1) or off (0, exact float products) for this context.
+void rsycl_set_mmvq(rsycl_ctx*, int on);
 void rsycl_ctx_free(rsycl_ctx*);
 
 // Device (USM) memory. Return NULL on failure.

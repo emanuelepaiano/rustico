@@ -140,6 +140,13 @@ progetto. Per gli esperimenti di matvec già tentati e scartati vedi `docs/bench
 
 **Accettazione**: ≥ 350 GB/s (≤ 1.2 ms per token); stima −1.2 ms → ~+6% di decode.
 
+**Fatto (2026-12-17)**: 2402 → 1135 µs, **367 GB/s**. Le letture larghe e più righe per work-group con la
+decodifica float danno al massimo 193 GB/s; serve il prodotto intero di `mmvq` (attivazioni q8_1, `dp4a`
+con il builtin IGC `__builtin_IB_dp4a_ss`: `dot_acc` non diventa l'istruzione), con due righe per sub-group.
+Decode +7–10% (OpenCL 48,2 tok/s a 16k, Level Zero 46,8). Il percorso float resta con
+`RUSTICO_SYCL_NO_MMVQ=1`. Dettagli: `docs/bench/2026-12-17-sycl-q6k.md`. Per P6 la stessa strada (prodotti
+interi) è più promettente delle letture larghe.
+
 ## P4 — Righe corte: Q8_0 8192×256 (hc up), 1.6 ms per token
 
 **Misura**: 80 chiamate per token da 19.8 µs (2.2 MB → 112 GB/s). Ogni riga ha solo 8 blocchi Q8_0:

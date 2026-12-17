@@ -10,6 +10,7 @@
 #ifndef RSYCL_STUB
 #include "ctx.h"
 
+
 static std::vector<sycl::device> gpus() {
     std::vector<sycl::device> v;
     for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) v.push_back(d);
@@ -49,16 +50,19 @@ rsycl_ctx* rsycl_ctx_new(int device, int flags) {
                                          : sycl::property_list{sycl::property::queue::in_order()};
         auto* c = new rsycl_ctx{sycl::queue(g[device], props)};
         c->prof = prof;
+        c->mmvq = std::getenv("RUSTICO_SYCL_NO_MMVQ") == nullptr;
         return c;
     } catch (...) {
         return nullptr;
     }
 }
+void rsycl_set_mmvq(rsycl_ctx* c, int on) { c->mmvq = on != 0; }
 void rsycl_ctx_free(rsycl_ctx* c) {
     if (!c) return;
     try {
         c->q.wait();
         if (c->stage) sycl::free(c->stage, c->q);
+        if (c->q8) sycl::free(c->q8, c->q);
     } catch (...) {
     }
     delete c;
@@ -169,6 +173,153 @@ static int splitk_ways(int rows, int nb) {
     return s;
 }
 
+// ---- integer-dot matvec (mmvq) -----------------------------------------------------------------
+//
+// Ported from crates/rustico-cuda/kernels/mmvq.cu, itself ported from llama.cpp (MIT, commit
+// 5c28615b8): `ggml/src/ggml-cuda/vecdotq.cuh` (`vec_dot_q6_K_q8_1`), `mmvq.cu` (`mul_mat_vec_q`)
+// and `quantize.cu` (`quantize_q8_1`). The activations are quantized to q8_1 (blocks of 32 int8,
+// f16 scale and f16 scaled sum), the weights stay in their GGUF blocks, and a lane multiplies two
+// 32-bit words of quants of one block with `dot_acc` (dp4a). Same numerics as the CUDA backend.
+
+constexpr int Q8_1_BYTES = 36;
+
+namespace mv {
+
+inline float h2f(const uint8_t* p) {
+    return (float)sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t*>(p));
+}
+// 32-bit word i of x, 2-byte aligned.
+inline int int_b2(const uint8_t* x, int i) {
+    const uint16_t* x16 = reinterpret_cast<const uint16_t*>(x);
+    return (int)((uint32_t)x16[2 * i] | ((uint32_t)x16[2 * i + 1] << 16));
+}
+// Signed 4 × int8 dot product plus c: the IGC builtin is the dp4a instruction of Xe (a portable
+// dot_acc is not turned into it).
+#ifdef __SYCL_DEVICE_ONLY__
+extern "C" SYCL_EXTERNAL int __builtin_IB_dp4a_ss(int c, int a, int b, bool sat) __attribute__((const));
+inline int dp4a(int a, int b, int c) { return __builtin_IB_dp4a_ss(c, a, b, false); }
+#else
+inline int dp4a(int a, int b, int c) {
+    for (int k = 0; k < 4; k++) c += (int)(int8_t)(a >> (8 * k)) * (int)(int8_t)(b >> (8 * k));
+    return c;
+}
+#endif
+
+// Part iqs (0, 2, …, 30) of Q6_K block b against the q8_1 blocks q that cover it.
+inline float vec_dot_q6_k(const uint8_t* b, const uint8_t* q, int iqs) {
+    const int bq8 = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    int vl[2], vh[2];
+    for (int j = 0; j < 2; ++j) {
+        vl[j] = int_b2(b, iqs + j);
+        vh[j] = int_b2(b + 128, 8 * (iqs / 16) + iqs % 8 + j) >> vh_shift;
+    }
+    const int8_t* scales = reinterpret_cast<const int8_t*>(b + 192) + scale_offset;
+    float sumf = 0.f;
+    for (int i = 0; i < 2; ++i) {
+        const int sc = scales[4 * i];
+        const uint8_t* qb = q + (bq8 + 2 * i) * Q8_1_BYTES;
+        const int* q8 = reinterpret_cast<const int*>(qb + 4);
+        int sumi = 0;
+        for (int j = 0; j < 2; ++j) {
+            const int u = q8[iqs % 8 + j];
+            const int vil = (vl[j] >> (4 * i)) & 0x0F0F0F0F;
+            const int vih = ((vh[j] >> (4 * i)) << 4) & 0x30303030;
+            sumi = dp4a(vil | vih, u, sumi);
+            sumi = dp4a((int)0xE0E0E0E0, u, sumi);  // - 32 per value
+        }
+        sumf += h2f(qb) * (float)(sumi * sc);
+    }
+    return h2f(b + 208) * sumf;
+}
+
+}  // namespace mv
+
+// x (tokens × cols f32, cols a multiple of 32) → q8_1 blocks in c->q8: a sub-group per block.
+static int quantize_q8_1(rsycl_ctx* c, const float* x, int tokens, int cols, uint8_t** out) {
+    const size_t nblk = (size_t)tokens * cols / 32, bytes = nblk * Q8_1_BYTES;
+    if (bytes > c->q8_cap) {
+        if (c->q8) {
+            c->q.wait();
+            sycl::free(c->q8, c->q);
+        }
+        const size_t cap = std::max(bytes, 2 * c->q8_cap);
+        c->q8 = sycl::malloc_device<uint8_t>(cap, c->q);
+        if (!c->q8) {
+            c->q8_cap = 0;
+            return 1;
+        }
+        c->q8_cap = cap;
+    }
+    uint8_t* y = c->q8;
+    *out = y;
+    rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(nblk * 32), sycl::range<1>(32)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            auto sg = it.get_sub_group();
+            const size_t i = it.get_global_id(0);
+            const float xi = x[i];
+            const float amax = sycl::reduce_over_group(sg, sycl::fabs(xi), sycl::maximum<float>());
+            const float d = amax / 127.0f;
+            const int qv = amax == 0.0f ? 0 : (int)sycl::round(xi / d);
+            const int sum = sycl::reduce_over_group(sg, qv, sycl::plus<int>());
+            uint8_t* blk = y + (i / 32) * Q8_1_BYTES;
+            reinterpret_cast<int8_t*>(blk)[4 + i % 32] = (int8_t)qv;
+            if (i % 32 == 0) {
+                uint16_t* ds = reinterpret_cast<uint16_t*>(blk);
+                ds[0] = sycl::bit_cast<uint16_t>(sycl::half(d));
+                ds[1] = sycl::bit_cast<uint16_t>(sycl::half(d * (float)sum));
+            }
+        });
+    }));
+    return 0;
+}
+
+// y[t][r] = W[r] · x[t] for Q6_K: two rows per sub-group of 32, 16 lanes per row (the native
+// SIMD16 width of Xe2); lane l takes part 2·(l % 16) of every block of its row, and the 16 partial
+// sums are added by a fixed butterfly. The same split for any token count, so a token gets the same
+// bits alone and in a batch (verification of drafted tokens). Up to 8 tokens per work-group.
+// Measured on the B60 (248320 × 2048): one sub-group per row 329 GB/s, 4 sub-groups 214, two rows
+// per sub-group 367 (the old float matvec 174).
+static int mmvq_q6_k(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens) {
+    uint8_t* xq = nullptr;
+    if (quantize_q8_1(c, x, tokens, cols, &xq)) return 1;
+    constexpr int NT = 8;
+    const int nb = cols / 256;
+    const size_t row_bytes = (size_t)nb * 210, xstride = (size_t)(cols / 32) * Q8_1_BYTES;
+    const size_t groups = ((size_t)tokens + NT - 1) / NT;
+    // two rows per sub-group: 16 lanes per row, lane takes part 2·(lane % 16) of every block
+    rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(groups, ((size_t)rows + 1) / 2 * 32), sycl::range<2>(1, 32)),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+            auto sg = it.get_sub_group();
+            const size_t g = it.get_group(0);
+            const int lane = (int)it.get_local_id(1);
+            const size_t r = it.get_group(1) * 2 + lane / 16;
+            const bool live = r < (size_t)rows;
+            const int t0 = (int)g * NT, tn = sycl::min(NT, tokens - t0);
+            const uint8_t* wr = wb + (live ? r : 0) * row_bytes;
+            const uint8_t* xb = xq + (size_t)t0 * xstride;
+            float acc[NT];
+            for (int t = 0; t < NT; t++) acc[t] = 0.f;
+            const int kqs = 2 * (lane % 16);
+            for (int kb = 0; kb < nb; kb++) {
+                const uint8_t* blk = wr + (size_t)kb * 210;
+                for (int t = 0; t < NT; t++)
+                    if (t < tn) acc[t] += mv::vec_dot_q6_k(blk, xb + t * xstride + (size_t)kb * 8 * Q8_1_BYTES, kqs);
+            }
+            for (int t = 0; t < NT; t++) {
+                if (t >= tn) break;
+                float v = acc[t];
+                for (int m = 8; m > 0; m >>= 1) v += sycl::permute_group_by_xor(sg, v, m);
+                if (live && lane % 16 == 0) y[(size_t)(t0 + t) * rows + r] = v;
+            }
+        });
+    }));
+    return 0;
+}
+
 // One work-group of one sub-group (32 lanes) per (token, row), or of several per row (split-K, above); lane l takes blocks l, l+32, ...
 // and the sub-group reduces the partial sums (the same shape as the Vulkan matvec). The decoding
 // is rd::lane_sum_t, shared with the host stub.
@@ -179,6 +330,7 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
     const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
     const uint8_t* wb = static_cast<const uint8_t*>(w);
     try {
+        if (type == rd::Q6_K && c->mmvq) return mmvq_q6_k(c, wb, x, y, rows, cols, tokens);
         const int split = splitk_ways(rows, nb);
         const int per = (nb + split - 1) / split;
         if (tokens > 1 && split > 1) {
@@ -303,6 +455,7 @@ int rsycl_device_count(void) { return 0; }
 const char* rsycl_device_name(int i) { return i == 0 ? "host stub (no oneAPI)" : nullptr; }
 int rsycl_device_mem(int, unsigned long long*, unsigned long long*) { return 1; }
 rsycl_ctx* rsycl_ctx_new(int device, int) { return device == 0 ? new rsycl_ctx{} : nullptr; }
+void rsycl_set_mmvq(rsycl_ctx*, int) {}
 void rsycl_ctx_free(rsycl_ctx* c) { delete c; }
 void* rsycl_alloc(rsycl_ctx*, size_t n) { return std::malloc(n ? n : 1); }
 void rsycl_free(rsycl_ctx*, void* p) { std::free(p); }
