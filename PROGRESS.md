@@ -33,6 +33,20 @@
 
 ## Log sessioni
 
+### 2026-12-17 — M13: oneDNN per llama.cpp, compilatore oneAPI 2026.3
+
+- L'utente ha installato `intel-oneapi-dnnl-devel` e aggiornato il compilatore a 2026.3.
+- llama.cpp SYCL ricompilato con icpx 2026.3 e oneDNN: più lento su questo modello. pp512 492,9 / 509,0 /
+  407,7, tg128 4,64 / 4,85 / 4,92; con `GGML_SYCL_ENABLE_DNN=0` 536,0 / 517,0 / 399,3 e 12,31 / 7,66 /
+  11,40. Il suo backend più veloce resta Vulkan (957 / 43,3).
+- rustico con icpx 2026.3: Level Zero 510,0 / 453,4 / 435,0 e 63,32 / 60,23 / 58,78; OpenCL 510,0 /
+  446,8 / 429,0 e 66,93 / 63,85 / 61,41 (come con la 2026.2). Test SYCL 6/6 + 2/2, golden 5/5,
+  perplexity +0,44% invariata, `run` → "Paris".
+- Con il runtime 2026.3 l'ordine dei dispositivi è Level Zero prima anche senza `setvars.sh`: la B60 su
+  OpenCL è ora `--sycl 2` (`docs/sycl-setup.md` §5). I numeri dei documenti precedenti con "`--sycl 0`
+  (OpenCL)" si riferiscono al runtime 2026.2.
+- Prossimo: prefill con XMX.
+
 ### 2026-12-17 — M13 / piano B60 P8: confronto con llama.cpp sulla B60
 
 - Pacchetti installati dall'utente: `spirv-headers`, `intel-oneapi-mkl-devel` (porta il runtime del
