@@ -250,10 +250,15 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] Profilo con timestamp del dispositivo (`RUSTICO_SYCL_PROFILE=1`, per forma della matrice; il vecchio resta come `=drain`): la GPU è occupata ~95% del tempo (24.3 ms su 25.2 per token), il collo sono i kernel, non i lanci
   - [x] Upload asincroni da un anello pinned (posizioni RoPE, Engram, embedding): OpenCL 38.9 → 39.6 tok/s, Level Zero 17.5 → 38.5 (pp512 70 → 472)
   - [x] Matvec split-K per le matrici con poche righe (soglia 1024 sub-group): decode OpenCL 39.6 → **47.2** tok/s, Level Zero 38.5 → 45.4; Q8_0 260×8192 da 53.7 a 16.4 µs; matvec multi-token con gli stessi tratti e lo stesso decodificatore → identico bit per bit al token singolo, output greedy uguale con e senza speculazione (`docs/bench/2026-12-17-sycl-splitk.md`)
-  - [ ] Righe corte (Q8_0 8192×256, 19.8 µs): più righe per sub-group
-  - [ ] `output` Q6_K da 175 GB/s a ≥ 350
-  - [ ] Esperti IQ2_XXS / IQ3_XXS (31–46 GB/s): tabelle grid/segni in memoria locale
-  - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata
+  - Piano in ordine di priorità, con misure, file e criteri di accettazione: **`docs/piano-prestazioni-b60.md`**
+  - [ ] P1 Attenzione sparsa a contesto lungo: `qsa_select` + `qsa_attend` ~22 ms/token a 16k (tg 47.8 → 19.0); porting di radix-select e attenzione a parti dal CUDA
+  - [ ] P2 Pausa dell'host a contesto lungo (~11 ms/token a 16k fra tempo reale e GPU occupata): indagare con `perf`
+  - [ ] P3 `output` Q6_K da 175 GB/s a ≥ 350 (2.4 ms/token)
+  - [ ] P4 Righe corte Q8_0 8192×256 (19.8 µs × 80): più righe per sub-group
+  - [ ] P5 Esperti IQ (IQ2_XXS 31 GB/s, IQ3_XXS 46): tabelle in memoria locale
+  - [ ] P6 Matvec medi K-quant / IQ4_XS (120–198 GB/s) verso ≥ 300
+  - [ ] P7 `rustico hw` con il backend (OpenCL / Level Zero), compilazione AOT per la B60
+  - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata; dopo P1–P6
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 

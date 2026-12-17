@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M7: decidere la strada dopo D-040 (MTP, verifica più economica) oppure passare a M8. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | M13: piano prestazioni B60 (`docs/piano-prestazioni-b60.md`), da P1 (attenzione sparsa a contesto lungo). Altrimenti M7 dopo D-040 o M8; aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,12 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13: piano delle prestazioni della B60 (solo documentazione e misure)
+- Fatto: misurato il decode a profondità (bench `--sycl 0 --pp 512 --tg 64 --depth 0,4096,16384 --ctx 20000`): pp 475 / 182 / 168, tg **47.8 / 25.5 / 19.0** tok/s. Profilo a 16k: `qsa_select` 1.10 ms e `qsa_attend` 1.09 ms per layer (~22 ms per token su 41.7 di GPU), più ~11 ms per token di pausa fra tempo reale e GPU occupata. Cause lette nel codice: la selezione ripete 512 massimi su tutti i blocchi; l'attenzione usa 16 work-group in decode. Il CUDA ha già radix-select e attenzione a parti da portare. Scritto `docs/piano-prestazioni-b60.md` (P1–P8 con misure, file, come, vincoli, accettazione), aggiornato M13 in MILESTONES.md.
+- File: `docs/piano-prestazioni-b60.md`, MILESTONES.md, PROGRESS.md. Nessun codice toccato.
+- Test/bench: solo i due bench sopra (una esecuzione ciascuno, non ripetuti).
+- Prossimo passo: P1 del piano.
 
 ### 2026-12-17 — M13: matvec split-K su SYCL, decode B60 39.6 → 47.2 tok/s
 - Fatto: matvec a un token con `split` sub-group per riga (potenza di due ≤ 16, ≥ 4 blocchi ciascuno) scelto perché righe × split arrivi a 1024 (`RSYCL_SPLITK_TARGET`, env `RUSTICO_SYCL_SPLITK`, 0 = spento); somme parziali in memoria locale in ordine fisso. Il matvec multi-token (2–15 token) usa gli stessi tratti e lo stesso ordine, e il token singolo usa lo stesso decodificatore (`lane_sum_nt<1>`): i due percorsi coincidono bit per bit.
