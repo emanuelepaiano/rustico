@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use crate::gpu::GpuArgs;
@@ -44,6 +44,10 @@ pub struct Args {
     /// Timed passes per step size of `--verify`.
     #[arg(long, default_value_t = 8)]
     verify_reps: usize,
+    /// Feed the `--verify` passes with this text's tokens, in order, instead of random ones: the
+    /// experts consecutive tokens of real text choose overlap, random ones almost never do.
+    #[arg(long, value_name = "FILE")]
+    verify_text: Option<PathBuf>,
     /// Print one JSON object per depth instead of the markdown table.
     #[arg(long)]
     json: bool,
@@ -59,6 +63,23 @@ pub struct Args {
 
 /// Uniform token ids below `n_vocab` (xorshift64*).
 struct Tokens(u64, u32);
+
+/// The token ids of `--verify-text`, when given (enough for every pass, checked).
+fn verify_tokens(a: &Args, m: &rustico_gguf::GgufModel) -> Result<Option<Vec<u32>>> {
+    let Some(p) = &a.verify_text else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(p).with_context(|| p.display().to_string())?;
+    let ids = rustico_tokenizer::Tokenizer::from_gguf(m.header())?.encode(&text, false, false);
+    let need: usize = a.verify.iter().map(|k| k * (a.verify_reps + 1)).sum();
+    if ids.len() < need {
+        bail!(
+            "--verify-text has {} tokens, the passes need {need}",
+            ids.len()
+        );
+    }
+    Ok(Some(ids))
+}
 
 impl Tokens {
     fn next(&mut self) -> u32 {
@@ -87,6 +108,7 @@ pub fn run(a: &Args) -> Result<()> {
             return measure(
                 a,
                 &model,
+                verify_tokens(a, &m)?,
                 |_| None,
                 Hooks {
                     sync: |b| Ok(b.synchronize()?),
@@ -110,6 +132,7 @@ pub fn run(a: &Args) -> Result<()> {
             return measure(
                 a,
                 &model,
+                verify_tokens(a, &m)?,
                 |_| None,
                 Hooks {
                     sync: |b| Ok(b.synchronize()?),
@@ -140,6 +163,7 @@ pub fn run(a: &Args) -> Result<()> {
         measure(
             a,
             &model,
+            verify_tokens(a, &m)?,
             |model| {
                 let pool = model.backend().pool_stats();
                 let (free, total) = model.backend().device().mem_info().ok()?;
@@ -186,6 +210,7 @@ struct Hooks<B> {
 fn measure<B: rustico_backend::Backend>(
     a: &Args,
     model: &rustico_model::qwen4exp::Model<'_, B>,
+    text: Option<Vec<u32>>,
     mem: impl Fn(&rustico_model::qwen4exp::Model<'_, B>) -> MemInfo,
     hooks: Hooks<B>,
 ) -> Result<()>
@@ -243,10 +268,17 @@ where
         // the verify-cost curve, after pp (which it would slow down): ms per pass of k tokens with
         // all logits, like a speculative check
         let mut curve = Vec::new();
+        let mut at = 0usize; // next --verify-text token
         for &k in &a.verify {
             let mut all = vec![0.0f32; k * model.dims.n_vocab];
             let mut pass = |st: &mut _, ws: &mut _| -> Result<()> {
-                let b = toks.take(k);
+                let b = match &text {
+                    Some(t) => {
+                        at += k;
+                        t[at - k..at].to_vec()
+                    }
+                    None => toks.take(k),
+                };
                 model.forward(st, ws, &b, Logits::All, &mut all)?;
                 Ok(())
             };
