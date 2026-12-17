@@ -33,6 +33,13 @@
 
 ## Log sessioni
 
+### 2026-12-17 — M16: aggiornamento regolabile della Dashboard
+
+- Fatto: `GET /api/stats/stream?interval=<ms>` (500 di default, limitato a 200–60000, `stream_period`); in `util.js` `startStats` usa il periodo salvato (`getRefresh`/`setRefresh`/`refreshNow`, 0 = pausa: lo stream si chiude e il lato mostra «updates paused»); la Dashboard ha il selettore, «Refresh now» e l'ora dell'ultimo aggiornamento; la tabella «Running now» segue lo stesso periodo (non sotto 1 s).
+- Corretto un mio residuo: `web/js/app.js` conteneva ancora il blocco dell'indicatore di contesto nella sidebar (elemento `#ctx` e campo `slots` dello snapshot tolti in sessione ma non il JS), che lanciava un errore a ogni aggiornamento e lasciava vuoti i pannelli della Dashboard al primo caricamento. Era nel commit 88643ce; rimosso.
+- Test: `cargo test -p rustico-server --release` 59 verdi (nuovo: periodo limitato), clippy `-D warnings` ok. Provato nel browser sulla B60: a 1 s 5 aggiornamenti in 6 s, a 5 s 3 in 11 s, in pausa nessuno, «Refresh now» funziona anche in pausa. Nessun test automatico del JS della UI.
+- Aperto: l'indicatore di contesto globale (sidebar) non c'è: lo slot torna a `n_past` ~26–45 a fine richiesta e il contesto vive nella cache prefisso.
+
 ### 2026-12-17 — M13: piano delle prestazioni della B60 (solo documentazione e misure)
 - Fatto: misurato il decode a profondità (bench `--sycl 0 --pp 512 --tg 64 --depth 0,4096,16384 --ctx 20000`): pp 475 / 182 / 168, tg **47.8 / 25.5 / 19.0** tok/s. Profilo a 16k: `qsa_select` 1.10 ms e `qsa_attend` 1.09 ms per layer (~22 ms per token su 41.7 di GPU), più ~11 ms per token di pausa fra tempo reale e GPU occupata. Cause lette nel codice: la selezione ripete 512 massimi su tutti i blocchi; l'attenzione usa 16 work-group in decode. Il CUDA ha già radix-select e attenzione a parti da portare. Scritto `docs/piano-prestazioni-b60.md` (P1–P8 con misure, file, come, vincoli, accettazione), aggiornato M13 in MILESTONES.md.
 - File: `docs/piano-prestazioni-b60.md`, MILESTONES.md, PROGRESS.md. Nessun codice toccato.

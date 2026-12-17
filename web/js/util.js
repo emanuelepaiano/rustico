@@ -89,7 +89,21 @@ const subs = new Set();
 export let lastStats = null;
 let stopStats = null;
 export function onStats(fn) { subs.add(fn); if (lastStats) fn(lastStats); return () => subs.delete(fn); }
+let stateFn = () => {};
+const refreshSubs = new Set();
+// Refresh period of the stats stream in ms (0: paused), kept across visits.
+export const getRefresh = () => store.get('refresh', 500);
+export function onRefresh(fn) { refreshSubs.add(fn); return () => refreshSubs.delete(fn); }
 export function startStats(onState) {
-  stopStats && stopStats();
-  stopStats = sse('/api/stats/stream', s => { lastStats = s; subs.forEach(f => f(s)); }, onState);
+  if (onState) stateFn = onState;
+  stopStats && stopStats(); stopStats = null;
+  const ms = getRefresh();
+  if (!ms) { stateFn('paused'); return; }
+  stopStats = sse(`/api/stats/stream?interval=${ms}`, s => { lastStats = s; lastAt = Date.now(); subs.forEach(f => f(s)); }, stateFn);
 }
+export function setRefresh(ms) { store.set('refresh', ms); startStats(); refreshSubs.forEach(f => f(ms)); }
+// One snapshot now, whatever the period (also while paused).
+export async function refreshNow() {
+  const s = await api('/api/stats'); lastStats = s; lastAt = Date.now(); subs.forEach(f => f(s));
+}
+export let lastAt = 0;
