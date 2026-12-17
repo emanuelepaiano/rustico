@@ -3,6 +3,7 @@ mod bench_experts;
 mod chatopts;
 mod convert_dflash;
 mod describe;
+mod drafter;
 mod gpu;
 mod hardware;
 mod inspect;

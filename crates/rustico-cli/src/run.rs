@@ -70,6 +70,20 @@ pub struct Args {
     /// `--kv-offload` (see `rustico profiles`); off unless given. Flags you pass always win.
     #[arg(long, value_enum)]
     hardware: Option<crate::hardware::Hardware>,
+    /// Speculative decoding for greedy runs (`--temp 0`): `dflash2` drafts with the DFlash 2
+    /// block drafter of `--drafter` (CPU reference), `ngram` from the prompt's own text. Empty:
+    /// off.
+    #[arg(long, value_delimiter = ',')]
+    spec: Vec<String>,
+    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
+    #[arg(long)]
+    drafter: Option<PathBuf>,
+    /// Most tokens drafted per verification pass.
+    #[arg(long, default_value_t = 7)]
+    draft_max: usize,
+    /// Draft even when the measured costs say plain decoding is faster.
+    #[arg(long)]
+    spec_force: bool,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -211,7 +225,39 @@ where
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(ModelRunner::new(model, chunk)?, cfg)?;
+    for s in &a.spec {
+        if !matches!(s.as_str(), "dflash2" | "ngram") {
+            bail!("unknown --spec method {s:?} (dflash2, ngram)");
+        }
+    }
+    let block = a.spec.iter().any(|s| s == "dflash2");
+    let dfile = match (&a.drafter, block) {
+        (Some(p), true) => Some(crate::drafter::open(p)?),
+        (None, true) => bail!("--spec dflash2 needs --drafter <gguf>"),
+        (Some(_), false) => bail!("--drafter without --spec dflash2"),
+        (None, false) => None,
+    };
+    let dflash = match &dfile {
+        Some(f) => Some(crate::drafter::build(f, &model.dims)?),
+        None => None,
+    };
+    let mut runner = ModelRunner::new(model, chunk)?;
+    if let Some(d) = &dflash {
+        runner = runner.with_drafter(d)?;
+    }
+    let mut sched = Scheduler::new(runner, cfg)?;
+    if !a.spec.is_empty() {
+        let max_draft = match &dflash {
+            Some(d) => a.draft_max.min(d.cfg.block - 1),
+            None => a.draft_max,
+        };
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            force: a.spec_force,
+            block,
+            ..Default::default()
+        })?;
+    }
     let stop_tokens: Vec<u32> = (0..model.dims.n_vocab as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -295,6 +341,7 @@ where
             f.reason,
         );
     }
+    crate::drafter::report(&sched.stats());
     if !single {
         let n: usize = generated.iter().map(Vec::len).sum();
         eprintln!(

@@ -121,9 +121,13 @@ pub struct Args {
     router: Option<PathBuf>,
     /// Speculative decoding for greedy requests (temperature 0): `ngram` drafts continuations
     /// from the request's own text and the n-gram caches (`--ngram-cache`, `--ngram-static`);
-    /// `mtp` also drafts with the model's MTP block (blk.{n_layer}), which it loads. Empty: off.
+    /// `mtp` also drafts with the model's MTP block (blk.{n_layer}), which it loads; `dflash2`
+    /// drafts with the DFlash 2 block drafter of `--drafter` instead (CPU reference). Empty: off.
     #[arg(long, value_delimiter = ',')]
     spec: Vec<String>,
+    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
+    #[arg(long)]
+    drafter: Option<PathBuf>,
     /// Most tokens drafted per verification pass.
     #[arg(long, default_value_t = 8)]
     draft_max: usize,
@@ -326,7 +330,22 @@ where
         prompt_checkpoints: !a.no_prompt_checkpoints,
         max_queue: a.max_queue,
     };
-    let mut sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
+    let block = a.spec.iter().any(|s| s == "dflash2");
+    let dfile = match (&a.drafter, block) {
+        (Some(p), true) => Some(crate::drafter::open(p)?),
+        (None, true) => bail!("--spec dflash2 needs --drafter <gguf>"),
+        (Some(_), false) => bail!("--drafter without --spec dflash2"),
+        (None, false) => None,
+    };
+    let dflash = match &dfile {
+        Some(f) => Some(crate::drafter::build(f, &model.dims)?),
+        None => None,
+    };
+    let mut runner = ModelRunner::new(model, a.batch)?;
+    if let Some(d) = &dflash {
+        runner = runner.with_drafter(d)?;
+    }
+    let mut sched = Scheduler::new(runner, cfg)?;
     let mut prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
     if let Some(left) = ram_left
         && prefix_ram > left
@@ -379,11 +398,17 @@ where
             match m.as_str() {
                 "ngram" => {}
                 "mtp" => {}
-                other => bail!("unknown --spec method {other:?} (ngram)"),
+                "dflash2" => {}
+                other => bail!("unknown --spec method {other:?} (ngram, mtp, dflash2)"),
             }
         }
+        let max_draft = match &dflash {
+            Some(d) => a.draft_max.min(d.cfg.block - 1),
+            None => a.draft_max,
+        };
         sched.enable_speculative(rustico_engine::SpecConfig {
-            max_draft: a.draft_max,
+            max_draft,
+            block,
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
@@ -478,7 +503,9 @@ where
         (stats, server.join())
     });
     let (stats, server) = stats;
-    if stats.spec_verifies > 0 {
+    if block {
+        crate::drafter::report(&stats);
+    } else if stats.spec_verifies > 0 {
         eprintln!(
             "speculation: {} verification passes, {} tokens drafted, {} accepted ({:.0}%), {} rollbacks",
             stats.spec_verifies,
