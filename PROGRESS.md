@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M13: piano prestazioni B60 (`docs/piano-prestazioni-b60.md`), da P1 (attenzione sparsa a contesto lungo). Altrimenti M7 dopo D-040 o M8; aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0 fatto, batch SYCL identico (D-049); prossimo F1 (verifica multi-riga economica). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -33,6 +33,47 @@
 
 ## Log sessioni
 
+### 2026-12-17 — Batch SYCL non identico in greedy: trovato e corretto
+
+- Causa: in `forward_multi` le operazioni condivise (matmul, HC, MoE) scelgono l'algoritmo dal totale delle
+  righe del passo. Su SYCL fino a 15 righe è il matvec a interi, da 16 il GEMM f32 a tile. Un token di decode
+  (o un blocco da verificare) in un passo con un prompt da 40 token, o tre blocchi da 8, passava dal GEMM
+  invece che dal matvec della sua esecuzione da sola: logit diversi fino a 2,8, testo greedy diverso.
+- Correzione (D-049): `Backend::uniform_rows()` (default nessun limite; SYCL `GEMM_MIN_TOKENS - 1` = 15);
+  `forward_multi` divide il passo in gruppi: le sequenze lunghe insieme, le corte a gruppi di al massimo 15
+  righe (`crates/rustico-model/src/qwen4exp/graph.rs`, `forward_group`).
+- Test nuovo `crates/rustico-sycl/tests/multi_seq.rs` (golden, modello intero): prompt corti insieme,
+  4 copie di un prompt da 40 token, decode misto a prompt da 8 e 40 token, 3 blocchi da 8 token. Prima della
+  correzione falliscono il misto da 40 (1,54) e i blocchi (2,8 / 2,7 / 1,2); dopo, tutto a 0.
+- Server (`serve --sycl 2 --parallel 4`, `scripts/stream_bench.py`): `essay3` 434 token in 8 risposte su 8
+  con 4 utenti insieme (prima a volte 512); 87,0 tok/s totali (prima 86,6), 62,4 per un utente.
+- Test: clippy del workspace pulito; `rustico-model`, `rustico-backend`, `rustico-engine`, `rustico-cli`
+  verdi; SYCL golden su Level Zero (`RUSTICO_SYCL_DEVICE=0`): golden 5/5, graph probe, matvec, multi_seq, qsa.
+  Nota: con il runtime 2026.3 il default `RUSTICO_SYCL_DEVICE=2` di `graph_probe.rs` è OpenCL, che non ha
+  grafi: va passato 0.
+- Aperto: CUDA e Vulkan restano senza limite; il test CUDA copre solo ≤ 16 righe (stesso difetto possibile
+  oltre). Il costo è una passata in più sui pesi quando decode e prefill si mescolano: in F1/F3 la soluzione
+  piena è rendere GEMM e matvec identici per riga.
+- Prossimo: F1 (verifica multi-riga economica).
+
+### 2026-12-17 — Piano B-Line F0: roofline del decode e costo della verifica sulla B60
+
+- Branch `feature/b-line-f0` da `develop`. Nota: con il runtime 2026.3 `--sycl 0` è la B60 su Level Zero,
+  `--sycl 2` su OpenCL.
+- Codice: `crates/rustico-sycl/src/lib.rs` e `kernels.rs` (byte di pesi per chiamata nel profilo, colonne
+  GB/s e % del picco con `RUSTICO_SYCL_PEAK_GBS`, riga roofline per token); `crates/rustico-cli/src/bench.rs`
+  (`--verify k,… --verify-reps N`: passo di k token con tutti i logit dopo il pp, finestra di profilo per k);
+  `scripts/stream_bench.py` (metodo di B-Line: streaming, 512 token, mediana, `--concurrency`).
+- Misure (`docs/bench/2026-12-17-roofline-b60.md`): 2,29 GB di pesi per token, matvec a 213 GB/s (47% di
+  456), tetto ~200 tok/s sui soli matvec; esperti IQ al 21–33%, HC/esperto condiviso al ~40%, `output` al 91%.
+  Verifica: k=8 costa 3,1× un decode (B-Line ≈ 1×), k=15 5,2–6,6×, k=16 15–17× (GEMM f32 da
+  `GEMM_MIN_TOKENS = 16`). Nel passo da 8: IQ4_XS multi-token a 28 GB/s (473 µs contro 80), 4,9 GB letti
+  (slot non uniti per esperto), 2,8 ms di copia dei logit. Client: 62,7 tok/s a 1 utente, 86,6 totali a 4.
+- Problema nuovo: con 4 richieste greedy uguali in batch il testo cambia (Problemi noti).
+- Test: fmt, clippy pulito, `rustico-cli` 26/26, `rustico-sycl` verdi; pp invariato (506–509).
+- Prossimo: indagare il problema del batch, poi F1 (verifica multi-riga: IQ4_XS multi-token, esperti uniti per
+  esperto, soglia del GEMM, logit), poi rimisurare n-gram/MTP.
+
 ### 2026-12-17 — M13: oneDNN per llama.cpp, compilatore oneAPI 2026.3
 
 - L'utente ha installato `intel-oneapi-dnnl-devel` e aggiornato il compilatore a 2026.3.
@@ -46,6 +87,20 @@
   OpenCL è ora `--sycl 2` (`docs/sycl-setup.md` §5). I numeri dei documenti precedenti con "`--sycl 0`
   (OpenCL)" si riferiscono al runtime 2026.2.
 - Prossimo: prefill con XMX.
+
+### 2026-12-17 — Analisi di B-Line e piano per raggiungerne le prestazioni
+
+- Letto `../b-line` (fork Apache-2.0 di Xenithium, C++20/SYCL/ESIMD, stesso modello Qwen4-35B-A3B): documento
+  `docs/analisi-b-line.md`, piano `docs/piano-b-line.md` (F0–F8).
+- Numeri pubblicati da loro su 1× B60 (non rimisurati qui): decode 97,4 tok/s senza drafter, 175–260 con DFlash2,
+  prefill ~3.670 tok/s a 32K; rustico 66,8 / 507.
+- Cause principali: drafter a blocchi DFlash2 con verifica multi-riga economica (rimette in discussione D-040
+  sulla B60), kernel ESIMD con DPAS anche nel decode, MoE in 4 lanci con righe impacchettate per esperto, HC
+  fuse, lm_head a due stadi con scelta del token sul dispositivo, grafo del passo per chiave (D-045), prefill
+  W4A8 su XMX con pesi pensati per DPAS (D-043).
+- Nessun codice toccato, nessun test eseguito. Decise con l'utente DQ-1/2/3 del piano: D-046 (drafter
+  convertito a GGUF), D-047 (IQ3_XXS + percorso Q4_0/Q8_0), D-048 (ESIMD in libreria separata).
+- Prossimo: F0 (roofline e curva di costo della verifica a k = 1..16 sulla B60).
 
 ### 2026-12-17 — M13 / piano B60 P8: confronto con llama.cpp sulla B60
 
@@ -1947,7 +2002,29 @@
 - **D-043 (2026-12-16)** — Il prefill SYCL usa un GEMM f32 a tile, non XMX. `joint_matrix` con operandi f16 funziona sulla B60 ma, misurato con lo stesso tile, è più lento (250 contro 281 tok/s: il collo è la decodifica dei pesi in memoria locale) e sposta il top-1 nel golden del modello (errore di prodotto ~3e-4). Da riprovare solo se la decodifica diventa abbastanza economica da lasciare le moltiplicazioni come collo, e con una verifica del top-1 prima di adottarlo.
 - **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); solo SYCL lo implementa. L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
 - **D-045 (2026-12-17)** — Niente grafo SYCL del decode per ora. I grafi esistono solo su Level Zero; un probe che riesegue un passo registrato porta Level Zero da 15,59 a 15,02 ms/token, circa quanto OpenCL dà senza grafo. Un decode a grafo vero richiederebbe posizione, lunghezza KV e griglia dell'attenzione come dati sul dispositivo, buffer host stabili per gli upload e una nuova registrazione a ogni cambio di struttura del passo: troppo per l'1–2%. Il probe (`tests/graph_probe.rs`) resta per rimisurare.
+- **D-046 (2026-12-17)** — Pesi del drafter DFlash2 (DQ-1 di `docs/piano-b-line.md`): si convertono con uno
+  strumento in `tools/` da safetensors BF16 a GGUF (BF16 o Q8_0, architettura `dflash2`, config e controlli
+  dei valori neutri nei metadata). Il motore resta solo GGUF (APP.md §1, non-obiettivi). Decisione dell'utente.
+- **D-047 (2026-12-17)** — Formato degli esperti (DQ-2): GSQ-RCO-IQ3_XXS resta il quant di riferimento; in
+  F3/F6 si aggiunge un percorso per i GGUF Q4_0/Q8_0 (interi simmetrici a blocchi, adatti alle XMX) e si
+  sceglie per tipo e forma in base alle misure. Qualità sempre verificata con golden e perplexity.
+  Decisione dell'utente.
+- **D-048 (2026-12-17)** — ESIMD (DQ-3): i kernel caldi di Xe2 si scrivono in ESIMD con `xmx::dpas`, in una
+  libreria separata di `rustico-sycl` (variante 128 GRF più una a 256 GRF, `-doubleGRF`, solo per i kernel che
+  fanno spill), con ripiego automatico ai kernel SYCL attuali e al SPIR-V generico sugli altri dispositivi.
+  Rivede in parte D-043: le XMX si riprovano con pesi in formato adatto (D-047) o riordinati al caricamento.
+  Decisione dell'utente.
+- **D-049 (2026-12-17)** — `forward_multi` raggruppa le righe per algoritmo: ogni backend dichiara con
+  `Backend::uniform_rows()` fino a quante righe calcola ogni riga come da sola (SYCL 15, da 16 GEMM f32), e il
+  passo si divide in un gruppo di sequenze lunghe e in gruppi di sequenze corte di al massimo quel numero di
+  righe. Garantisce che ogni sequenza abbia esattamente i logit della sua esecuzione da sola (identità del greedy
+  in batch e base per la verifica dello speculative di più utenti). Costo: una passata in più sui pesi quando
+  decode e prefill si mescolano. Da superare con kernel identici per riga su tutti i percorsi (F1/F3).
 ## Problemi noti / domande aperte
+- [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
+  --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
+  512 con 4 richieste uguali insieme. Contraddice l'identità bit per bit di `multi_seq` sul percorso SYCL: va
+  riprodotto (logit di una riga sola contro la stessa riga in un batch da 2–4) prima di F1/F7.
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
 - [x] MTP: nel quant locale è integrato (`blk.40`, `nextn_predict_layers = 1`). Da ricontrollare su UD-Q4_K_M e sui file `mtp-*`.
