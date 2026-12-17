@@ -3,6 +3,7 @@ mod bench_experts;
 mod chatopts;
 mod describe;
 mod gpu;
+mod hardware;
 mod inspect;
 mod load;
 mod ngram_build;
@@ -166,7 +167,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Tune(a) => tune::run(&a),
         Cmd::Profiles => {
-            print!("{}", profile::table());
+            print!("{}\n{}", profile::table(), hardware::table());
             Ok(())
         }
         Cmd::Hw {

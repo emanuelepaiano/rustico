@@ -18,6 +18,7 @@ use rustico_server::{AppState, ServerConfig};
 use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
+use crate::hardware::{self, Hardware};
 use crate::profile::{self, Profile};
 
 #[derive(clap::Args)]
@@ -139,6 +140,13 @@ pub struct Args {
     /// pass yourself always win; the caches live in `$RUSTICO_CACHE` (default `~/.cache/rustico`).
     #[arg(long, value_enum)]
     profile: Option<Profile>,
+    /// Hardware profile: starting values for `--ram-budget`, `--ctx`, `--parallel`,
+    /// `--cache-type-k/v`, `--kv-offload` and `--prefix-cache-ram` (see `rustico profiles`).
+    /// `auto` picks the tier from the device's VRAM; `max` pushes the detected tier to the limit
+    /// (no budgets, long context, several sequences, big caches). Flags you pass yourself, and
+    /// those `--profile` sets, always win.
+    #[arg(long, value_enum, default_value_t = Hardware::Auto)]
+    hardware: Hardware,
     /// Threads for the reference CPU backend (default: all).
     #[arg(short, long)]
     threads: Option<usize>,
@@ -155,9 +163,43 @@ pub struct Args {
     gpu: GpuArgs,
 }
 
-/// Sets the flags of `a.profile` that the user did not type; prints what it did.
-fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<()> {
-    let Some(p) = a.profile else { return Ok(()) };
+/// Sets one flag a profile chose.
+fn set_flag(a: &mut Args, c: &profile::Change) -> Result<()> {
+    match c.flag {
+        "ctx" => a.gpu.ctx = c.value.parse()?,
+        "parallel" => a.gpu.parallel = c.value.parse()?,
+        "prefix-cache-ram" => a.prefix_cache_ram = c.value.clone(),
+        "max-queue" => a.max_queue = c.value.parse()?,
+        "kv-disk-cache" => a.kv_disk_cache = Some(PathBuf::from(&c.value)),
+        "expert-stats" => a.gpu.expert_stats = Some(PathBuf::from(&c.value)),
+        "vram-budget" => a.gpu.vram_budget = c.value.clone(),
+        "ram-budget" => a.gpu.ram_budget = c.value.clone(),
+        "cache-type-k" => a.gpu.cache_type_k = c.value.clone(),
+        "cache-type-v" => a.gpu.cache_type_v = c.value.clone(),
+        "kv-offload" => a.gpu.kv_offload = c.value.clone(),
+        other => bail!("profile sets an unknown flag {other}"),
+    }
+    eprintln!("  --{} {}", c.flag, c.value);
+    Ok(())
+}
+
+/// Creates the cache directory when a change needs it.
+fn ensure_cache_dir(changes: &[profile::Change], dir: &std::path::Path) -> Result<()> {
+    if changes
+        .iter()
+        .any(|c| c.flag == "kv-disk-cache" || c.flag == "expert-stats")
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Sets the flags of `a.profile` that the user did not type; prints what it did. Returns the
+/// flags it set.
+fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<Vec<&'static str>> {
+    let Some(p) = a.profile else {
+        return Ok(Vec::new());
+    };
     let typed = |f: &str| {
         m.value_source(&f.replace('-', "_"))
             .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
@@ -166,28 +208,62 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<()> {
     let changes = profile::plan(p, &typed, profile::mem_available(), &dir);
     eprintln!("profile {}: {}", p.name(), p.about());
     for c in &changes {
-        match c.flag {
-            "ctx" => a.gpu.ctx = c.value.parse()?,
-            "parallel" => a.gpu.parallel = c.value.parse()?,
-            "prefix-cache-ram" => a.prefix_cache_ram = c.value.clone(),
-            "max-queue" => a.max_queue = c.value.parse()?,
-            "kv-disk-cache" => a.kv_disk_cache = Some(PathBuf::from(&c.value)),
-            "expert-stats" => a.gpu.expert_stats = Some(PathBuf::from(&c.value)),
-            other => bail!("profile sets an unknown flag {other}"),
-        }
-        eprintln!("  --{} {}", c.flag, c.value);
+        set_flag(a, c)?;
     }
-    if changes
-        .iter()
-        .any(|c| c.flag == "kv-disk-cache" || c.flag == "expert-stats")
+    ensure_cache_dir(&changes, &dir)?;
+    Ok(changes.iter().map(|c| c.flag).collect())
+}
+
+/// Total VRAM of the device the model runs on, when it can be told.
+fn device_vram(a: &Args) -> Option<u64> {
+    if a.cpu || a.vulkan.is_some() || a.sycl.is_some() {
+        return None;
+    }
+    #[cfg(feature = "cuda")]
     {
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        rustico_cuda::hwbench::device_summary(0)
+            .ok()
+            .map(|d| d.total_mem as u64)
     }
-    Ok(())
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// Sets the flags of `a.hardware` that neither the user typed nor `--profile` set (`done`).
+fn apply_hardware(a: &mut Args, m: &clap::ArgMatches, done: &[&'static str]) -> Result<()> {
+    let typed = |f: &str| {
+        done.contains(&f)
+            || m.value_source(&f.replace('-', "_"))
+                .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
+    };
+    let dir = profile::cache_dir();
+    let vram = device_vram(a);
+    let (tier, changes) = hardware::plan(a.hardware, vram, &typed, profile::mem_available(), &dir);
+    let how = match (a.hardware, vram) {
+        (Hardware::Auto | Hardware::Max, Some(v)) => {
+            format!(
+                "detected from {:.1} GiB of VRAM",
+                v as f64 / (1u64 << 30) as f64
+            )
+        }
+        (Hardware::Auto | Hardware::Max, None) => "VRAM unknown, middle tier".to_string(),
+        _ => "as requested".to_string(),
+    };
+    let mode = if a.hardware == Hardware::Max {
+        " (max)"
+    } else {
+        ""
+    };
+    eprintln!("hardware {}{mode}: {how}", tier.name());
+    for c in &changes {
+        set_flag(a, c)?;
+    }
+    ensure_cache_dir(&changes, &dir)
 }
 
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
-    apply_profile(&mut args, matches)?;
+    let done = apply_profile(&mut args, matches)?;
+    apply_hardware(&mut args, matches, &done)?;
     let a = &args;
     if a.log_lines > 0 {
         // Before anything is printed: the Logs page shows the loading messages too.

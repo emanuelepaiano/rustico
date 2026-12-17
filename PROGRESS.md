@@ -33,6 +33,23 @@
 
 ## Log sessioni
 
+### 2026-12-17 — `serve --hardware auto|laptop|desktop|workstation|max`
+
+- Nuovo `crates/rustico-cli/src/hardware.rs` + flag `--hardware` (default `auto`) su `serve`:
+  imposta `--ram-budget` (90% di `MemAvailable`), `--ctx`, `--cache-type-k/v`, `--kv-offload`,
+  `--prefix-cache-ram`. `auto` sceglie la fascia dalla VRAM totale (CUDA): ≤8 GiB laptop,
+  8–16 desktop, ≥16 workstation; VRAM ignota (SYCL/Vulkan/CPU) → desktop.
+- `max`: fascia rilevata ma senza limiti (`--vram-budget auto`, `--ram-budget auto`), contesto e
+  sequenze maggiori, prefix cache fino al 25% della RAM, tier su disco e `--expert-stats`.
+- Precedenza: flag scritti → `--profile` (uso) → `--hardware` → default. All'avvio stampa fascia e
+  flag impostati; `rustico profiles` mostra la tabella.
+- Solo la fascia `laptop` parte da misure (macchina di riferimento); `desktop`/`workstation`/`max` e
+  `q4_0` sulla V del laptop sono ipotesi da verificare con un benchmark.
+- Limite noto: `auto`/`max` sulla VRAM libera dipende da altri processi sulla GPU (provato con un
+  `serve` già attivo: 2146 MiB liberi → avvio rifiutato dal piano, errore chiaro).
+- Test: 7 nuovi in `hardware.rs`; clippy `-D warnings` pulito. Non provato un avvio completo con
+  `--hardware max` (GPU occupata da un altro serve).
+
 ### 2026-12-17 — `--ram-budget` e `--vram-budget auto`
 
 - Nuovo `--ram-budget <SIZE|auto>` (default `auto` = nessun limite) su `serve`, `run`, `bench`,
