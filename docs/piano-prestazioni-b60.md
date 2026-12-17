@@ -63,7 +63,11 @@ Profilo a 16k: `qsa_select` 1.10 ms per layer (11.0 ms per token), `qsa_attend` 
 
 ---
 
-## P1 — Attenzione sparsa a contesto lungo (la voce più importante)
+## P1 — Attenzione sparsa a contesto lungo (la voce più importante) — fatto 2026-12-17
+
+**Esito** (`docs/bench/2026-12-17-sycl-qsa.md`): tg a 16k 22,9 → 44,9 tok/s, a 4k 25,9 → 46,1, a 46k 41,1;
+pp a 4k 182 → 447; `qsa_select` 1104 → 72 µs, `qsa_attend` 1083 → 97 µs per layer. Golden e identità dello
+speculative ok. Accettazione raggiunta.
 
 **Misura**: a 16k `qsa_select` + `qsa_attend` valgono ~22 ms per token su 41.7 di GPU; il decode scende da
 47.8 (profondità 0) a 19.0 tok/s, anche se con l'attenzione sparsa dovrebbe restare quasi costante (APP.md
@@ -99,6 +103,11 @@ sopra il budget e con pari merito nei punteggi.
 di quello a profondità 0 al netto della voce P2; pp a 4k ≥ 300; golden e identità dello speculative ok.
 
 ## P2 — Pausa dell'host a contesto lungo (~11 ms per token a 16k)
+
+**Dopo P1** lo scarto a 16k è ~1 ms (22,3 ms reali contro 21,5 occupati): la pausa sembra sparita con i kernel
+lunghi. Resta da confermare con un `perf` e un contatore delle `free` prima di chiudere la voce. Nota: lo slot di
+scratch dei punteggi (`scratch(73)`, n × nbmax) cresce ogni 4 token e ogni crescita libera il buffer vecchio
+(`rsycl_free` fa `q.wait()`): una sincronizzazione ogni 4 token in decode, da allocare con margine.
 
 **Misura**: a 16k il tempo reale per token (52.5 ms) supera il tempo occupato della GPU (41.7 ms) di
 ~11 ms; a profondità 0 lo scarto è ~1 ms. Qualcosa sull'host cresce col contesto o blocca la coda.

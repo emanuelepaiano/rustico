@@ -1063,6 +1063,8 @@ impl Backend for SyclBackend {
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
         }
+        let nsplit = SyclDevice::attend_splits(stride, n);
+        let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
         self.dev.qsa_attend(
             &q,
             &st.k,
@@ -1071,10 +1073,12 @@ impl Backend for SyclBackend {
             &count,
             &gate,
             &o,
+            &part,
             d.n_head,
             d.n_head_kv,
             hd,
             stride,
+            nsplit,
             n,
         )?;
         self.matmul_raw(&w.o, &o, &y.buf, n)

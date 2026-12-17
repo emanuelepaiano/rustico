@@ -33,6 +33,24 @@
 
 ## Log sessioni
 
+### 2026-12-17 — M13 / piano B60 P1: attenzione sparsa SYCL (radix-select + attenzione a parti)
+
+- `crates/rustico-sycl/cpp/blocks.cpp`: `rsycl_qsa_select` riscritto come radix-select (istogramma
+  locale su chiavi a 32 bit, compattazione con prefix-scan; blocchi in ordine crescente),
+  `rsycl_qsa_attend` diviso in parti (work-group testa KV × token × parte, softmax online, V in memoria
+  locale) + kernel di combinazione log-sum-exp. Porting da `crates/rustico-cuda/kernels/blocks.cu`.
+  `SyclDevice::attend_splits`: una parte ogni 32 celle fino a 32 token (stessa divisione in decode e in
+  verifica), meno oltre. Buffer delle parti nello scratch 74.
+- Bench (`docs/bench/2026-12-17-sycl-qsa.md`, OpenCL `--sycl 0`): tg 47.6/25.9/22.9 → 47.8/46.1/44.9
+  tok/s a profondità 0/4096/16384; pp 468/182/178 → 511/447/430; a 46000 token tg 41.1, pp 266. Level
+  Zero dopo: 45.7/44.1/43.2. Per layer a 16k: select 1104 → 72 µs, attend 1083 → 97 µs.
+- Test: nuovo `tests/qsa.rs` (selezione = insieme di `select_positions` con pari merito e sopra/sotto
+  il budget; attenzione vs f64 entro 1e-4; stessi bit da solo e in batch); matvec 4/4; golden SYCL 4/4;
+  clippy pulito; identità dello speculative (ngram e ngram+MTP con `--spec-force`) su 3 prompt: identica.
+- Osservazione P2: dopo P1 lo scarto tempo reale/occupato a 16k è ~1 ms (era ~11): da confermare.
+  Trovato un probabile sync ogni 4 token (slot scratch dei punteggi che cresce e libera con `q.wait()`).
+- Prossimo passo: P2 (conferma + allocazione con margine dello scratch), poi P3 (`output` Q6_K 2.4 ms).
+
 ### 2026-12-17 — SYCL: `--hardware`, `--vram-budget`, `--ram-budget` anche in `run`
 
 - `serve --sycl` aveva già i tre flag (P9/P10). Ora li ha anche `run` (SYCL e Vulkan): `--hardware
