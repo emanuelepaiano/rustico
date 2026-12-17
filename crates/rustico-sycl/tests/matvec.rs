@@ -40,6 +40,9 @@ fn matvec_matches_the_reference_for_every_type() {
             (65, unit * 9, 2),
             (9, unit * 3, 5),
             (13, unit * 2, 11),
+            // one token on long rows: split-K (several sub-groups per row), even and uneven runs
+            (3, unit * 64, 1),
+            (5, unit * 37, 1),
         ] {
             let (w, _, _) = random_weights(name, rows, cols, &mut rng);
             let mut deq = vec![0f32; rows * cols];
@@ -203,5 +206,54 @@ fn tiled_products_match_the_reference_for_every_type() {
         }
         println!("gemm_ids {name}: {:.2e}", worst / scale);
         assert!(worst / scale < 1e-4, "gemm_ids {name}: {}", worst / scale);
+    }
+}
+
+/// With split-K (matrices with few rows), the matvec of 2..15 tokens (the verification pass of
+/// speculative decoding) must give every token bit for bit what the one-token matvec gives it, or a
+/// greedy run with speculation could pick another token on a near tie.
+#[test]
+fn split_k_several_tokens_match_one_token_bit_for_bit() {
+    if is_stub() {
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let tabs_bytes = rustico_quant::iq_buffer::iq_tables();
+    let tabs = dev.alloc(tabs_bytes.len()).unwrap();
+    tabs.write(&tabs_bytes).unwrap();
+    let mut rng = Rng(0x0dd5_1ee7_cafe_f00d);
+    for (name, q, _) in cases() {
+        let unit = q.block().1.max(32);
+        // 5 rows (split 16 ways), 37 or 64 blocks (uneven and even runs)
+        for (rows, cols) in [(5usize, unit * 37), (3, unit * 64)] {
+            let (w, _, _) = random_weights(name, rows, cols, &mut rng);
+            let bw = dev.alloc(w.len() + 8).unwrap();
+            bw.write(&w).unwrap();
+            for tokens in [2usize, 3, 5, 8, 11, 15] {
+                let x: Vec<f32> = (0..tokens * cols).map(|_| rng.f32()).collect();
+                let (bx, by) = (upload_f32(&dev, &x), dev.alloc(4 * tokens * rows).unwrap());
+                dev.matvec(q, &bw, &bx, &by, rows, cols, tokens, Some(&tabs))
+                    .unwrap();
+                let many = read_f32(&by, tokens * rows);
+                for t in 0..tokens {
+                    let (bx1, by1) = (
+                        upload_f32(&dev, &x[t * cols..(t + 1) * cols]),
+                        dev.alloc(4 * rows).unwrap(),
+                    );
+                    dev.matvec(q, &bw, &bx1, &by1, rows, cols, 1, Some(&tabs))
+                        .unwrap();
+                    let one = read_f32(&by1, rows);
+                    for r in 0..rows {
+                        assert_eq!(
+                            many[t * rows + r].to_bits(),
+                            one[r].to_bits(),
+                            "{name} {rows}x{cols}, {tokens} tokens, token {t} row {r}: {} vs {}",
+                            many[t * rows + r],
+                            one[r]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -17,7 +17,9 @@ int rsycl_device_count(void);
 // Name of device `i` (static storage), or NULL.
 const char* rsycl_device_name(int i);
 
-rsycl_ctx* rsycl_ctx_new(int device);
+// flags: RSYCL_PROFILE = queue with device timestamps (see rsycl_prof_*).
+#define RSYCL_PROFILE 1
+rsycl_ctx* rsycl_ctx_new(int device, int flags);
 void rsycl_ctx_free(rsycl_ctx*);
 
 // Device (USM) memory. Return NULL on failure.
@@ -26,12 +28,28 @@ void rsycl_free(rsycl_ctx*, void*);
 int rsycl_upload(rsycl_ctx*, void* dst, const void* src, size_t bytes);
 int rsycl_download(rsycl_ctx*, void* dst, const void* src, size_t bytes);
 int rsycl_wait(rsycl_ctx*);
+// Enqueues a copy of `bytes` host bytes to `dst` and returns without waiting: the bytes go first to a
+// pinned staging ring (so `src` may be freed at once); the device copy runs in queue order. Copies
+// larger than a quarter of the ring (RSYCL_STAGE_BYTES) are blocking, like rsycl_upload.
+#define RSYCL_STAGE_BYTES (8u << 20)
+int rsycl_upload_async(rsycl_ctx*, void* dst, const void* src, size_t bytes);
+// Times the staging ring wrapped (each wrap drains the queue once).
+uint64_t rsycl_stage_wraps(rsycl_ctx*);
+// Device-timestamp profile (contexts made with RSYCL_PROFILE; no-ops otherwise). prof_tag gives `tag`
+// to the commands enqueued since the previous tag and returns how many events are kept;
+// prof_collect waits for the queue, then writes up to `max` records of 4 words (tag, submit, start,
+// end; device ns) in queue order, drops them and returns how many it wrote.
+size_t rsycl_prof_tag(rsycl_ctx*, int32_t tag);
+size_t rsycl_prof_collect(rsycl_ctx*, uint64_t* out, size_t max);
 
 // y[t * rows + r] = sum_c W[r][c] * x[t * cols + c] for `tokens` rows of x. `type` is the
 // rd::Type of cpp/dequant.h (0 f32, 1 f16, 2 bf16, 3 q8_0, 4 q4_k, 5 q5_k, 6 q6_k, 7 iq4_xs,
 // 8 iq2_xxs, 9 iq2_xs, 10 iq2_s, 11 iq3_xxs, 12 iq3_s, 13 iq1_s, 14 iq1_m), W in the GGUF layout,
 // `tables` the device copy of rustico_quant::iq_buffer (8480 words; may be NULL for non-IQ types).
 // cols must be a multiple of the type's block values. Returns 0 on success.
+// One token on a matrix with few rows splits each row over several sub-groups (split-K) so that about
+// RSYCL_SPLITK_TARGET sub-groups run; env RUSTICO_SYCL_SPLITK overrides the target (0: off).
+#define RSYCL_SPLITK_TARGET 1024
 int rsycl_matvec(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols,
                  int tokens, const uint32_t* tables);
 

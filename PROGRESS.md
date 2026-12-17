@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M7: decidere la strada dopo D-040 (MTP, verifica più economica) oppure passare a M8. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | M13: piano prestazioni B60 (`docs/piano-prestazioni-b60.md`), da P1 (attenzione sparsa a contesto lungo). Altrimenti M7 dopo D-040 o M8; aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -26,12 +26,34 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 468 / tg 39.7 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); mancano il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); mancano `output` Q6_K e tabelle IQ veloci, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13: piano delle prestazioni della B60 (solo documentazione e misure)
+- Fatto: misurato il decode a profondità (bench `--sycl 0 --pp 512 --tg 64 --depth 0,4096,16384 --ctx 20000`): pp 475 / 182 / 168, tg **47.8 / 25.5 / 19.0** tok/s. Profilo a 16k: `qsa_select` 1.10 ms e `qsa_attend` 1.09 ms per layer (~22 ms per token su 41.7 di GPU), più ~11 ms per token di pausa fra tempo reale e GPU occupata. Cause lette nel codice: la selezione ripete 512 massimi su tutti i blocchi; l'attenzione usa 16 work-group in decode. Il CUDA ha già radix-select e attenzione a parti da portare. Scritto `docs/piano-prestazioni-b60.md` (P1–P8 con misure, file, come, vincoli, accettazione), aggiornato M13 in MILESTONES.md.
+- File: `docs/piano-prestazioni-b60.md`, MILESTONES.md, PROGRESS.md. Nessun codice toccato.
+- Test/bench: solo i due bench sopra (una esecuzione ciascuno, non ripetuti).
+- Prossimo passo: P1 del piano.
+
+### 2026-12-17 — M13: matvec split-K su SYCL, decode B60 39.6 → 47.2 tok/s
+- Fatto: matvec a un token con `split` sub-group per riga (potenza di due ≤ 16, ≥ 4 blocchi ciascuno) scelto perché righe × split arrivi a 1024 (`RSYCL_SPLITK_TARGET`, env `RUSTICO_SYCL_SPLITK`, 0 = spento); somme parziali in memoria locale in ordine fisso. Il matvec multi-token (2–15 token) usa gli stessi tratti e lo stesso ordine, e il token singolo usa lo stesso decodificatore (`lane_sum_nt<1>`): i due percorsi coincidono bit per bit.
+- Scoperto: già prima dello split-K il matvec a un token e quello multi-token differivano nell'ultimo bit su Q8_0 (FMA fuse diversamente dal compilatore): l'identità greedy con la speculazione del 2026-12-16 reggeva per fortuna; un prompt di codice dava 443 o 446 caratteri secondo la configurazione e la cache prefisso.
+- File: `crates/rustico-sycl/cpp/{rsycl.cpp,rsycl.h}`, `crates/rustico-sycl/tests/matvec.rs` (forme split-K nel test di riferimento, nuovo test bit per bit), `docs/bench/2026-12-17-sycl-splitk{,.it}.md`, MILESTONES.md.
+- Test/bench: `cargo test -p rustico-sycl --release` 3 verdi (il nuovo test fallisce sul codice vecchio), golden SYCL 4 verdi, clippy `-D warnings` e fmt ok; `run --temp 0 -n 24` identico (md5). Server, 2 prompt × 160 token × 2 richieste: senza speculazione, ngram, ngram forzato, ngram+MTP forzato → stesso md5. Bench tg128: OpenCL 46.8–47.3 (5 run), Level Zero 45.2–45.6 (4 run); pp512 invariato (460–476). Soglia: 512 → 44.0, 1024 → 47.1–47.6, 2048 → 45.8–46.8, 4096 → 43.7–44.7, spento 39.4–39.7. Dispositivo occupato 20.2 ms/token (era 24.3).
+- Problemi: il primo run Level Zero dopo ogni ricompilazione è lento (24.3 e 18.4 tok/s, 2 su 2), probabilmente JIT dei kernel al primo uso, non verificato; Q8_0 8192×256 non diviso peggiora da 16.4 a 19.8 µs col decodificatore condiviso (compensato).
+- Prossimo passo: `output` Q6_K (2.4 ms/token a 175 GB/s), righe da 256 colonne (più righe per sub-group), tabelle IQ2_XXS/IQ3_XXS in memoria locale.
+
+### 2026-12-17 — M13: profilo del decode SYCL con timestamp del dispositivo, upload asincroni
+- Fatto: branch `feature/sycl-decode-latency`. (1) Profilo `RUSTICO_SYCL_PROFILE=1` riscritto: coda con `enable_profiling`, ogni comando tiene evento e chiamata Rust (`rsycl_rec`, `rsycl_prof_tag`, `rsycl_prof_collect`), niente svuotamenti; per chiamata e per forma della matrice tempo occupato, pause fra i comandi, trasferimenti bloccanti/asincroni; il profilo vecchio resta come `=drain`; `bench` con `RUSTICO_PROFILE_TG=1` profila solo la generazione. (2) `rsycl_upload_async`: anello pinned da 8 MiB, copia accodata senza attesa (svuota la coda solo quando l'anello ricomincia); usato da `write_f32` e dai buffer delle posizioni RoPE.
+- Scoperto: la B60 è in un box **Thunderbolt 3** (JHL6340); `--sycl 0` è la B60 **via OpenCL** e `--sycl 2` via **Level Zero** (tutte le misure SYCL precedenti sono su OpenCL). Su Level Zero le `memcpy` bloccanti sincronizzavano il copy engine e dimezzavano il decode.
+- File: `crates/rustico-sycl/{cpp/{ctx.h,rsycl.h,rsycl.cpp,blocks.cpp,gemm.cpp},src/{lib.rs,backend.rs,kernels.rs}}`, `crates/rustico-cli/src/bench.rs`, `docs/bench/2026-12-17-sycl-decode-profile{,.it}.md`, MILESTONES.md.
+- Test/bench: `cargo test -p rustico-sycl --release` verde, golden SYCL (4, `--features golden -- --ignored`, `RUSTICO_MODELS=~/Modelli`) verdi, clippy `-D warnings` (rustico-sycl, rustico-cli con `sycl`) ok, fmt ok; `rustico run --sycl 0 --temp 0 -n 24` identico byte per byte alla build `7ff3765`. Bench pp512/tg128: OpenCL 464 / 38.9 → 464 / **39.6**; Level Zero 70.5 / 17.5 → **472 / 38.5**. Profilo: dispositivo occupato 24.3 ms/token su 25.2 di tempo reale; matvec Q8_0 260×8192 (hc down_inject) 4.3 ms/token a 42 GB/s, `output` Q6_K 2.4 ms a 175 GB/s, esperti IQ2_XXS a 31 GB/s. Micro-benchmark a parte: lancio diretto ~4 µs/kernel, grafo SYCL (solo Level Zero) 1.1 µs.
+- Problemi: il run con `enable_profiling` rallenta a 13.7 tok/s (le pause misurate in quel run non valgono per un run normale; i tempi dei kernel sì). Confronto con llama.cpp ancora assente: la build Vulkan in `../llama.cpp` richiede `spirv-headers`. Nessun confronto contro la 3060 fatto in questa sessione.
+- Prossimo passo: matvec split-K per le matrici con poche righe (stima −4/−5 ms per token), poi `output` Q6_K e tabelle IQ in memoria locale.
 
 ### 2026-12-16 — M16e: sensori della GPU Intel B60 e prova a 47k token (CUDA e SYCL)
 

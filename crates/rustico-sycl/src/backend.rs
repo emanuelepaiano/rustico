@@ -274,11 +274,13 @@ impl SyclBackend {
         }
     }
 
+    /// Enqueues the upload of `v` without waiting (staged copy, in queue order: kernels enqueued
+    /// after this call see the data; large copies block).
     fn write_f32(&self, v: &[f32], b: &DeviceBuf) -> Result<()> {
         if v.is_empty() {
             return Ok(());
         }
-        Ok(b.write(&f32_bytes(v))?)
+        Ok(b.write_async(&f32_bytes(v))?)
     }
 
     fn vec_buf(&self, v: &[f32]) -> Result<DeviceBuf> {
@@ -981,7 +983,7 @@ impl Backend for SyclBackend {
                 .collect(),
         };
         let pb: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
-        pos_buf.write(&pb)?;
+        pos_buf.write_async(&pb)?;
         // projections
         self.matmul_raw(&w.q, &x.buf, &qg, n)?;
         self.dev
@@ -1019,7 +1021,7 @@ impl Backend for SyclBackend {
                 .flat_map(|bk| [(bk * d.kpool) as i32; 4])
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
-            bpos.write(&p)?;
+            bpos.write_async(&p)?;
             self.rope(&d.rope, &pooled, &bpos, m, 1, ihd)?;
             self.dev
                 .copy(&pooled, 0, &st.pooled, row(nb_old, ihd), row(m, ihd))?;

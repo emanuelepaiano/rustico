@@ -23,13 +23,17 @@ unsafe extern "C" {
     fn rsycl_is_stub() -> c_int;
     fn rsycl_device_count() -> c_int;
     fn rsycl_device_name(i: c_int) -> *const c_char;
-    fn rsycl_ctx_new(device: c_int) -> *mut RawCtx;
+    fn rsycl_ctx_new(device: c_int, flags: c_int) -> *mut RawCtx;
     fn rsycl_ctx_free(c: *mut RawCtx);
     fn rsycl_alloc(c: *mut RawCtx, bytes: usize) -> *mut c_void;
     fn rsycl_free(c: *mut RawCtx, p: *mut c_void);
     fn rsycl_upload(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
     fn rsycl_download(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
     fn rsycl_wait(c: *mut RawCtx) -> c_int;
+    fn rsycl_upload_async(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
+    fn rsycl_stage_wraps(c: *mut RawCtx) -> u64;
+    fn rsycl_prof_tag(c: *mut RawCtx, tag: i32) -> usize;
+    fn rsycl_prof_collect(c: *mut RawCtx, out: *mut u64, max: usize) -> usize;
     fn rsycl_matvec(
         c: *mut RawCtx,
         ty: c_int,
@@ -101,7 +105,12 @@ pub struct SyclDevice {
 impl SyclDevice {
     pub fn new(index: usize) -> Result<Self> {
         // SAFETY: plain call; NULL is handled below.
-        let ctx = unsafe { rsycl_ctx_new(index as c_int) };
+        let flags = if prof::mode() == prof::Mode::Device {
+            1 // RSYCL_PROFILE
+        } else {
+            0
+        };
+        let ctx = unsafe { rsycl_ctx_new(index as c_int, flags) };
         if ctx.is_null() {
             return Err(SyclError::NoDevice(index));
         }
@@ -161,7 +170,7 @@ impl SyclDevice {
         }
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
         // SAFETY: sizes checked above; all buffers belong to this context.
-        chk(ty.kernel_names().0, unsafe {
+        chk(prof::shaped(ty.kernel_names().0, rows, cols), unsafe {
             rsycl_matvec(
                 self.ctx.0,
                 ty as c_int,
@@ -298,6 +307,19 @@ impl DeviceBuf {
             rsycl_upload(self.ctx.0, self.ptr, data.as_ptr().cast(), data.len())
         })
     }
+    /// Like [`write`](Self::write) but returns without waiting for the copy: the bytes go through a
+    /// pinned staging ring (so `data` may be dropped at once) and reach the device in queue order,
+    /// before any kernel enqueued after this call.
+    pub fn write_async(&self, data: &[u8]) -> Result<()> {
+        if data.len() > self.bytes {
+            return Err(SyclError::Shape("write past the end".into()));
+        }
+        // SAFETY: bounds checked; `ptr` is a live allocation of this context; the C++ side copies
+        // `data` before returning.
+        chk("upload_async", unsafe {
+            rsycl_upload_async(self.ctx.0, self.ptr, data.as_ptr().cast(), data.len())
+        })
+    }
     /// Writes `data` at byte offset `off`.
     pub fn write_at(&self, off: usize, data: &[u8]) -> Result<()> {
         if off + data.len() > self.bytes {
@@ -350,10 +372,14 @@ impl Drop for DeviceBuf {
     }
 }
 
-/// `RUSTICO_SYCL_PROFILE=1`: after every kernel call the queue is drained and the time since the
-/// previous call is charged to that kernel (host work in between included), so the numbers are
-/// serialized and slower than a normal run, but they show where the device time goes.
-mod prof {
+/// Kernel profile, chosen by `RUSTICO_SYCL_PROFILE`:
+/// - `drain`: after every call the queue is drained and the time since the previous call is charged
+///   to that call (host work in between included): serialized and slower than a normal run;
+/// - any other value: the queue records device timestamps (`enable_profiling`) and every command is
+///   charged to the Rust call that enqueued it, with nothing drained, so the run keeps its normal
+///   overlap of host and device. Besides the device time per call it reports how long the device sat
+///   idle between commands (the host did not feed it) and how many blocking transfers there were.
+pub(crate) mod prof {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::{LazyLock, Mutex};
@@ -361,55 +387,302 @@ mod prof {
 
     use super::RawCtx;
 
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Mode {
+        Off,
+        Drain,
+        Device,
+    }
+
     pub static CTX: AtomicPtr<RawCtx> = AtomicPtr::new(std::ptr::null_mut());
-    pub static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("RUSTICO_SYCL_PROFILE").is_some());
-    type Table = HashMap<&'static str, (u64, f64)>;
-    static STATE: LazyLock<Mutex<(Instant, Table)>> =
-        LazyLock::new(|| Mutex::new((Instant::now(), HashMap::new())));
+    static MODE: LazyLock<Mode> =
+        LazyLock::new(|| match std::env::var("RUSTICO_SYCL_PROFILE").as_deref() {
+            Err(_) => Mode::Off,
+            Ok("drain") => Mode::Drain,
+            Ok(_) => Mode::Device,
+        });
+
+    pub fn mode() -> Mode {
+        *MODE
+    }
+
+    /// Kept events past which they are collected (one queue drain every few dozen tokens).
+    const FLUSH_EVENTS: usize = 1 << 16;
+    /// Idle gaps from this long are counted apart (host stalls rather than dispatch latency).
+    const LONG_GAP_NS: u64 = 50_000;
+
+    #[derive(Default)]
+    struct Call {
+        calls: u64,
+        commands: u64,
+        device_ns: u64,
+        seconds: f64, // drain mode
+    }
+
+    #[derive(Default)]
+    struct State {
+        names: Vec<&'static str>,
+        index: HashMap<&'static str, i32>,
+        calls: Vec<Call>,
+        last: Option<Instant>,
+        // device mode
+        prev_end: Option<u64>,
+        first_start: Option<u64>,
+        last_end: u64,
+        busy_ns: u64,
+        idle_ns: u64,
+        long_gaps: u64,
+        long_gap_ns: u64,
+        collects: u64,
+        events: u64,
+        wall: Option<Instant>,
+        wraps0: u64,
+    }
+
+    impl State {
+        fn idx(&mut self, what: &'static str) -> i32 {
+            if let Some(&i) = self.index.get(what) {
+                return i;
+            }
+            let i = self.names.len() as i32;
+            self.names.push(what);
+            self.index.insert(what, i);
+            self.calls.push(Call::default());
+            i
+        }
+
+        /// Reads back the kept events (drains the queue) and adds them up.
+        fn collect(&mut self, c: *mut RawCtx, kept: usize) {
+            if kept == 0 {
+                return;
+            }
+            let mut buf = vec![0u64; 4 * kept];
+            // SAFETY: `buf` holds `kept` records of 4 words; the context is live.
+            let n = unsafe { super::rsycl_prof_collect(c, buf.as_mut_ptr(), kept) };
+            for r in buf[..4 * n].chunks_exact(4) {
+                let (tag, start, end) = (r[0] as i64, r[2], r[3]);
+                let dur = end.saturating_sub(start);
+                if let Some(pe) = self.prev_end {
+                    let gap = start.saturating_sub(pe);
+                    self.idle_ns += gap;
+                    if gap >= LONG_GAP_NS {
+                        self.long_gaps += 1;
+                        self.long_gap_ns += gap;
+                    }
+                }
+                self.first_start.get_or_insert(start);
+                self.prev_end = Some(end.max(self.prev_end.unwrap_or(0)));
+                self.last_end = self.last_end.max(end);
+                self.busy_ns += dur;
+                self.events += 1;
+                if let Some(call) = usize::try_from(tag)
+                    .ok()
+                    .and_then(|t| self.calls.get_mut(t))
+                {
+                    call.commands += 1;
+                    call.device_ns += dur;
+                }
+            }
+            self.collects += 1;
+            // the drain above left the device idle while the host waited: not a gap of the run
+            self.prev_end = None;
+        }
+    }
+
+    static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
     pub fn mark(what: &'static str) {
         let c = CTX.load(Ordering::Relaxed);
-        if c.is_null() || matches!(what, "upload" | "download" | "wait") {
-            // transfers drain the queue themselves: restart the clock after them
-            STATE.lock().expect("profile").0 = Instant::now();
+        if c.is_null() {
             return;
         }
-        // SAFETY: the context outlives the profile (it is only set by a live `SyclDevice`).
-        unsafe { super::rsycl_wait(c) };
         let mut g = STATE.lock().expect("profile");
-        let now = Instant::now();
-        let dt = now.duration_since(g.0).as_secs_f64();
-        let e = g.1.entry(what).or_insert((0, 0.0));
-        e.0 += 1;
-        e.1 += dt;
-        g.0 = now;
+        g.wall.get_or_insert_with(Instant::now);
+        let i = g.idx(what);
+        g.calls[i as usize].calls += 1;
+        match mode() {
+            Mode::Off => {}
+            Mode::Drain => {
+                if matches!(what, "upload" | "download" | "wait") {
+                    // transfers drain the queue themselves: restart the clock after them
+                    g.last = Some(Instant::now());
+                    return;
+                }
+                // SAFETY: the context outlives the profile (it is only set by a live `SyclDevice`).
+                unsafe { super::rsycl_wait(c) };
+                let now = Instant::now();
+                let dt = g.last.map_or(0.0, |l| now.duration_since(l).as_secs_f64());
+                g.calls[i as usize].seconds += dt;
+                g.last = Some(now);
+            }
+            Mode::Device => {
+                // SAFETY: as above.
+                let kept = unsafe { super::rsycl_prof_tag(c, i) };
+                if kept >= FLUSH_EVENTS {
+                    g.collect(c, kept);
+                }
+            }
+        }
     }
 
-    pub fn report() {
-        let g = STATE.lock().expect("profile");
-        let mut v: Vec<_> = g.1.iter().collect();
-        v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
-        let total: f64 = v.iter().map(|x| x.1.1).sum();
-        eprintln!("sycl profile: {total:.3} s in {} kernels", v.len());
-        for (n, (c, t)) in v {
-            eprintln!(
-                "  {n:<14} {c:>8} calls {t:>8.3} s {:>8.1} us each",
-                t / *c as f64 * 1e6
-            );
+    /// `name` with the matrix shape (`name RxC`) in the device profile, so that the calls of one
+    /// kernel on matrices of different shapes are told apart; `name` itself otherwise.
+    pub fn shaped(name: &'static str, rows: usize, cols: usize) -> &'static str {
+        if mode() != Mode::Device {
+            return name;
+        }
+        type Names = HashMap<(&'static str, usize, usize), &'static str>;
+        static NAMES: LazyLock<Mutex<Names>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+        let mut m = NAMES.lock().expect("profile names");
+        m.entry((name, rows, cols))
+            .or_insert_with(|| Box::leak(format!("{name} {rows}x{cols}").into_boxed_str()))
+    }
+
+    /// Drops what was measured so far (e.g. the model load).
+    pub fn reset() {
+        let c = CTX.load(Ordering::Relaxed);
+        let mut g = STATE.lock().expect("profile");
+        if !c.is_null() && mode() == Mode::Device {
+            // SAFETY: the context is live; tag -2 marks commands that belong to no call.
+            let kept = unsafe { super::rsycl_prof_tag(c, -2) };
+            g.collect(c, kept);
+        }
+        let wraps0 = if c.is_null() {
+            0
+        } else {
+            // SAFETY: the context is live.
+            unsafe { super::rsycl_stage_wraps(c) }
+        };
+        let (names, index) = (std::mem::take(&mut g.names), std::mem::take(&mut g.index));
+        let n = names.len();
+        *g = State {
+            names,
+            index,
+            calls: (0..n).map(|_| Call::default()).collect(),
+            wall: Some(Instant::now()),
+            wraps0,
+            ..State::default()
+        };
+    }
+
+    pub fn report(title: &str) {
+        let c = CTX.load(Ordering::Relaxed);
+        let mut g = STATE.lock().expect("profile");
+        match mode() {
+            Mode::Off => {}
+            Mode::Drain => {
+                let mut v: Vec<_> = g
+                    .names
+                    .iter()
+                    .zip(&g.calls)
+                    .filter(|x| x.1.calls > 0)
+                    .collect();
+                v.sort_by(|a, b| b.1.seconds.total_cmp(&a.1.seconds));
+                let total: f64 = v.iter().map(|x| x.1.seconds).sum();
+                eprintln!(
+                    "sycl profile ({title}, drain): {total:.3} s in {} kernels",
+                    v.len()
+                );
+                for (n, k) in v {
+                    eprintln!(
+                        "  {n:<14} {:>8} calls {:>8.3} s {:>8.1} us each",
+                        k.calls,
+                        k.seconds,
+                        k.seconds / k.calls as f64 * 1e6
+                    );
+                }
+            }
+            Mode::Device => {
+                if !c.is_null() {
+                    // SAFETY: the context is live.
+                    let kept = unsafe { super::rsycl_prof_tag(c, -2) };
+                    g.collect(c, kept);
+                }
+                let wall = g.wall.map_or(0.0, |w| w.elapsed().as_secs_f64());
+                let span = g
+                    .last_end
+                    .saturating_sub(g.first_start.unwrap_or(g.last_end));
+                let ms = |ns: u64| ns as f64 / 1e6;
+                eprintln!(
+                    "sycl profile ({title}, device timestamps): wall {:.1} ms, device span {:.1} ms, \
+                     busy {:.1} ms ({:.0}% of the span), idle between commands {:.1} ms \
+                     ({} gaps >= {} us: {:.1} ms), {} commands, {} read-backs",
+                    wall * 1e3,
+                    ms(span),
+                    ms(g.busy_ns),
+                    100.0 * g.busy_ns as f64 / span.max(1) as f64,
+                    ms(g.idle_ns),
+                    g.long_gaps,
+                    LONG_GAP_NS / 1000,
+                    ms(g.long_gap_ns),
+                    g.events,
+                    g.collects,
+                );
+                let host = |n: &str| g.index.get(n).map_or(0, |&i| g.calls[i as usize].calls);
+                let wraps = if c.is_null() {
+                    0
+                } else {
+                    // SAFETY: the context is live.
+                    unsafe { super::rsycl_stage_wraps(c) }.saturating_sub(g.wraps0)
+                };
+                eprintln!(
+                    "  host: {} blocking uploads, {} async uploads ({wraps} ring wraps), {} downloads, {} waits",
+                    host("upload"),
+                    host("upload_async"),
+                    host("download"),
+                    host("wait"),
+                );
+                let mut v: Vec<_> = g
+                    .names
+                    .iter()
+                    .zip(&g.calls)
+                    .filter(|x| x.1.calls > 0)
+                    .collect();
+                v.sort_by_key(|x| std::cmp::Reverse(x.1.device_ns));
+                eprintln!(
+                    "  {:<14} {:>8} {:>9} {:>10} {:>9} {:>6}",
+                    "call", "calls", "commands", "device ms", "us/call", "%busy"
+                );
+                for (n, k) in v {
+                    eprintln!(
+                        "  {n:<14} {:>8} {:>9} {:>10.2} {:>9.1} {:>5.1}%",
+                        k.calls,
+                        k.commands,
+                        ms(k.device_ns),
+                        k.device_ns as f64 / 1e3 / k.calls.max(1) as f64,
+                        100.0 * k.device_ns as f64 / g.busy_ns.max(1) as f64,
+                    );
+                }
+            }
         }
     }
 }
 
-/// Prints the per-kernel profile (`RUSTICO_SYCL_PROFILE`); a no-op otherwise.
+/// Prints the kernel profile (`RUSTICO_SYCL_PROFILE`) measured since the start or the last
+/// [`profile_reset`]; a no-op when the profile is off.
 pub fn print_profile() {
-    if *prof::ON {
-        prof::report();
+    if prof::mode() != prof::Mode::Off {
+        prof::report("whole run");
+    }
+}
+
+/// Prints the profile of a window (e.g. the generation of `rustico bench`) and starts a new one.
+pub fn profile_window(title: &str) {
+    if prof::mode() != prof::Mode::Off {
+        prof::report(title);
+        prof::reset();
+    }
+}
+
+/// Starts a new profile window, dropping what was measured so far.
+pub fn profile_reset() {
+    if prof::mode() != prof::Mode::Off {
+        prof::reset();
     }
 }
 
 fn chk(what: &'static str, code: c_int) -> Result<()> {
-    if *prof::ON {
+    if prof::mode() != prof::Mode::Off {
         prof::mark(what);
     }
     if code == 0 {

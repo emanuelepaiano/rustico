@@ -105,7 +105,16 @@ pub fn run(a: &Args) -> Result<()> {
                 |_| None,
                 Hooks {
                     sync: |b| Ok(b.synchronize()?),
-                    profiler: |_, _| Ok(()),
+                    // `RUSTICO_SYCL_PROFILE` with `RUSTICO_PROFILE_TG=1`: the generation alone
+                    profiler: |b, on| {
+                        b.synchronize()?;
+                        if on {
+                            rustico_sycl::profile_reset();
+                        } else {
+                            rustico_sycl::profile_window("tg");
+                        }
+                        Ok(())
+                    },
                 },
             );
         }
