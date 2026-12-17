@@ -271,7 +271,10 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
       - [ ] Q4_K / Q5_K multi-token oltre ~100 GB/s
       - [ ] Logit della verifica senza copia da 1 MB per token (anticipo di F4)
       - [ ] Soglia del GEMM a 16 token
-    - [ ] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
+    - [~] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
+      - [x] Convertitore safetensors → GGUF (`rustico convert-dflash`, arch `dflash2`, BF16 o Q8_0; test su drafter sintetico)
+      - [ ] Conversione dei pesi veri di RadixArk (da scaricare) e lettura con `inspect`
+      - [ ] Feature tap, passata del drafter (CPU poi SYCL), catena, alberi
     - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
     - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
     - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)

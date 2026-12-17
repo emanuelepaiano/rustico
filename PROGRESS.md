@@ -33,6 +33,26 @@
 
 ## Log sessioni
 
+### 2026-12-17 — Piano B-Line F2, passo 1: convertitore DFlash2 → GGUF (D-046)
+
+- `crates/rustico-cli/src/convert_dflash.rs`, comando `rustico convert-dflash --src <cartella HF> --out
+  <file.gguf> [--type bf16|q8_0]`. Legge `config.json` con gli stessi controlli di `DFlashConfig::load` di
+  B-Line (solo `DFlash2DraftModel`; sink bias, Gemma norm, softcapping, output_multiplier, FoPE, rotary
+  parziale/interleaved, attention_mode ≠ gqa rifiutati se non neutri), uno o più safetensors (anche con
+  indice), e scrive arch `dflash2` con i metadati (layer, teste, finestra, block_size, target layer,
+  mask token, conv, selettore). Ogni tensore deve essere noto e della forma attesa dal config: un tensore
+  sconosciuto o mancante è un errore. `--type q8_0` quantizza le proiezioni 2-D come `quantize_row_q8_0`;
+  norme, kernel base delle conv e codebook restano come salvati. Nomi GGUF: `fc`, `hidden_norm`,
+  `output_norm`, `selector.{proj,pred_codebook,succ_codebook}`, `blk.N.{attn_q,attn_k,attn_v,attn_output,
+  ffn_gate,ffn_up,ffn_down,attn_norm,ffn_norm,attn_q_norm,attn_k_norm,attn_conv_proj,attn_conv_base,
+  ffn_conv_proj,ffn_conv_base}`.
+- `rustico-cpu`: `ggml_round::f32_to_f16` reso pubblico (scala f16 di Q8_0). `rustico-cli` dipende ora da
+  `rustico-quant` e `memmap2` (già nel workspace).
+- Test: 3 unit test (config e controlli; cartella sintetica → GGUF con valori BF16 identici e Q8_0 entro
+  mezzo passo; tensori sconosciuti o mancanti rifiutati). Clippy pulito.
+- **Non provato sui pesi veri**: il drafter di RadixArk (`Qwen4-35B-A3B-Dflash2`, ~0,8 GB BF16) non è sul
+  disco. Prossimo: scaricarlo, convertirlo, `rustico inspect`; poi feature tap e passata del drafter.
+
 ### 2026-12-17 — Piano B-Line F1, passo 1: matvec multi-token che decodifica i pesi una volta
 
 - Branch `feature/f1-verify` da `develop`. `crates/rustico-sycl/cpp/rsycl.cpp`: interfaccia `pre`/`dotp` per
