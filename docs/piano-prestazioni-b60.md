@@ -184,6 +184,55 @@ lontano dalla banda.
 sono disponibili: `llama-bench` con lo stesso GGUF a profondità 0/4096/16384, risultati in `docs/bench/`
 (chiude la voce aperta di M13).
 
+## P9 — Leggere la memoria del dispositivo su SYCL e Vulkan (piccola, serve a `--hardware auto`)
+
+Oggi `serve --hardware auto` legge la VRAM solo con CUDA (`device_summary`); su `--sycl`/`--vulkan` la
+VRAM risulta ignota e la fascia ricade su `desktop` (`crates/rustico-cli/src/serve.rs`, `device_vram`).
+Una B60 da 24 GB dovrebbe risultare `workstation`.
+
+- **Vulkan**: `DeviceInfo::vram_bytes` esiste già (heap device-local più grande). Basta esporre una
+  funzione che dato l'indice restituisca quel valore senza creare il backend completo.
+- **SYCL**: `rustico-sycl` espone solo `devices()` (nomi). Aggiungere in `cpp/rsycl.cpp` una
+  `rsycl_device_mem(i, &total, &free)` con `info::device::global_mem_size` e, dove il driver la offre,
+  l'estensione Intel per la memoria libera (`ext_intel_free_memory`); la versione stub restituisce 0.
+  **Da verificare sulla scheda**: se OpenCL e Level Zero riportano la stessa cifra e se la memoria
+  libera è disponibile su entrambi (la B60 compare due volte, vedi P7). Se manca, ripiego: totale da
+  sysfs `xe` (`/sys/class/drm/card*/device/`, stessa fonte della card hardware della dashboard) e
+  nessuna misura del libero.
+- `device_vram(a)` in `serve.rs` usa queste funzioni per `--sycl N` / `--vulkan N`; `--cpu` resta `None`.
+- Per `--hardware auto|max` su queste schede il budget VRAM `auto` diventa «memoria libera meno un
+  margine» solo se il libero è leggibile, altrimenti il totale.
+- **Test**: unità sulla scelta della fascia (già in `hardware.rs`); in `rustico-sycl` un test che il
+  totale sia > 0 e ≥ il libero, saltato con lo stub. **Fatto quando**: `rustico serve --sycl 0
+  --hardware auto` stampa «workstation» sulla B60 e `rustico profiles` resta invariato.
+
+## P10 — Budget su SYCL e Vulkan: controllo «entra o no» prima del caricamento
+
+Oggi `--vram-budget` e la parte VRAM di `--ram-budget` non hanno effetto su SYCL/Vulkan: il modello
+viene caricato in blocco senza piano. `--ram-budget` limita soltanto `--prefix-cache-ram`, senza
+sottrarre ciò che il modello occupa (`serve.rs`, rami `--sycl`/`--vulkan`/`--cpu`).
+
+Non serve un piano a cache di esperti come su CUDA: su questi backend ogni peso sta nel dispositivo.
+Basta una stima e un confronto.
+
+1. **Stima** dei byte da mettere sul dispositivo: somma dei tensori del GGUF caricati (esperti inclusi,
+   MTP solo con `--spec mtp`) + cache K/V del contesto (`--ctx`, tipo `--cache-type-k/v`) + attivazioni
+   e stati DeltaNet. Riusare `rustico_moe::plan` con un'opzione «tutto sul dispositivo» invece di una
+   seconda stima: i numeri restano coerenti con `rustico inspect --vram-budget`.
+2. **Confronto** con `--vram-budget` (se non `auto`) e con la memoria del dispositivo (P9). Se non entra:
+   errore prima di allocare, con le tre parti più grandi e il suggerimento (`--ctx` più basso, K/V
+   `q4_0`, un quant più piccolo), come fa `BudgetTooSmall`. Con `auto` e memoria ignota: nessun controllo.
+3. **`--ram-budget`**: sottrarre dal tetto la RAM del modello (embedding, parte mappata) prima di
+   ridurre `--prefix-cache-ram`, come già fa il ramo CUDA (`plan.bytes_in(Place::Ram)`).
+4. **Messaggio di avvio** con stima e budget, per vedere subito quanto margine resta.
+
+- **Rischio**: la stima non conosce la frammentazione né il costo dei kernel/JIT; tenere un margine
+  fisso (prima proposta 650 MiB come CUDA) e confrontare la stima con la memoria realmente allocata dopo
+  il caricamento (misurare, poi registrare lo scarto in `docs/bench/`).
+- **Test**: unità sul confronto (budget troppo piccolo → errore con le parti più grandi; `auto` →
+  nessun errore; MTP conta solo se attivo); prova reale sulla B60 con un budget volutamente basso.
+- **Dipende da P9** per il caso `auto`; il caso con budget esplicito si può fare prima.
+
 ## Da non fare ora
 
 - **Grafo SYCL del decode / fusione dei kernel piccoli**: la GPU è già occupata ~95% a profondità 0; un
