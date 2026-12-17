@@ -33,6 +33,13 @@
 
 ## Log sessioni
 
+### 2026-12-17 — `serve`: Ctrl-C chiude anche con connessioni aperte
+
+- Problema (segnalato dall'utente): `Ctrl-C` non chiudeva `rustico serve`, serviva `kill`. Riprodotto: senza client il processo esce in 0,4 s; con **una sola** connessione in streaming aperta (un `curl` su `/api/stats/stream`, una risposta SSE di un agente, una generazione lunga) non esce mai, perché `axum::serve(...).with_graceful_shutdown` aspetta la fine di tutte le risposte in corso. Non dipende dalla dashboard v2: vale per qualunque client che tenga uno stream aperto.
+- Fatto (`rustico-server/src/lib.rs`): dopo `Ctrl-C` il server smette di accettare e concede `SHUTDOWN_GRACE` = 3 s alle risposte in corso, poi chiude comunque; un secondo `Ctrl-C` chiude subito; `rt.shutdown_timeout(1 s)`.
+- Test a mano (CUDA, IQ3_XXS, porta 18080): nessun client 0,4 s; stream aperto 3,4 s; generazione in streaming di 3000 token 3,5 s; stream + generazione 3,6 s; doppio `Ctrl-C` 0,4 s dopo il secondo segnale. Prima della correzione: ancora in esecuzione dopo 10 s negli ultimi due casi. Clippy `-D warnings` ok, `cargo test -p rustico-server --release` verde. Nessun test automatico: il segnale va al processo di test.
+- Aperto: le richieste in corso vengono interrotte dopo 3 s (non completate); il messaggio «shutting down» usa `tracing`, quindi non si vede finché non c'è un subscriber.
+
 ### 2026-12-17 — M16: aggiornamento regolabile della Dashboard
 
 - Fatto: `GET /api/stats/stream?interval=<ms>` (500 di default, limitato a 200–60000, `stream_period`); in `util.js` `startStats` usa il periodo salvato (`getRefresh`/`setRefresh`/`refreshNow`, 0 = pausa: lo stream si chiude e il lato mostra «updates paused»); la Dashboard ha il selettore, «Refresh now» e l'ora dell'ultimo aggiornamento; la tabella «Running now» segue lo stesso periodo (non sotto 1 s).

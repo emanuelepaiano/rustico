@@ -21,10 +21,11 @@ mod ui;
 pub mod vision;
 
 use std::convert::Infallible;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{FromRequest, Path, Query, Request as HttpRequest, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -256,15 +257,35 @@ pub fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
         if let Some(r) = &state.router {
             r.spawn_health();
         }
-        axum::serve(listener, router(state.clone()))
-            .with_graceful_shutdown(async {
+        // Ctrl-C stops accepting and lets the responses in flight finish, but an SSE stream or a
+        // long generation never would: after `SHUTDOWN_GRACE` (or a second Ctrl-C) the server
+        // stops waiting and the runtime drops what is left.
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stopped = stop.clone();
+        let serving = axum::serve(listener, router(state.clone()))
+            .with_graceful_shutdown(async move { stopped.notified().await })
+            .into_future();
+        tokio::pin!(serving);
+        tokio::select! {
+            r = &mut serving => r,
+            () = async {
                 let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
+                tracing::info!("shutting down (Ctrl-C again to stop at once)");
+                stop.notify_one();
+                tokio::select! {
+                    () = tokio::time::sleep(SHUTDOWN_GRACE) => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            } => Ok(()),
+        }
     });
     state.client.shutdown();
+    rt.shutdown_timeout(Duration::from_secs(1));
     r
 }
+
+/// How long a Ctrl-C waits for the responses in flight before closing them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 async fn auth(
     State(st): State<Arc<AppState>>,
