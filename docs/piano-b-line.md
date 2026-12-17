@@ -83,6 +83,14 @@ speculative con `--spec ngram,mtp --spec-force`.
 
 **Subito dopo**: rimisurare n-gram e MTP con il modello di costo (D-040 va rivista con i numeri della B60).
 
+**Fatto (2026-12-17, D-050)**: matvec multi-token che decodifica ogni parte una volta (tutti i tipi a prodotto
+intero), slot degli esperti uniti per esperto da 3 token (`moe_sort` con elenco degli esperti usati),
+`GEMM_MIN_TOKENS` 16 → 192, `bench --verify-text`. Passo da 8 token 3,13× → **2,46×** un decode (testo);
+16 token 261 → 63 ms; 4 utenti 86,6 → ~98 tok/s totali; identità dello speculative verificata. Obiettivo
+2× non raggiunto: i matvec densi multi-token restano a ~100 GB/s (caricamenti q8_1 per token, servono kernel
+DPAS: F3) e la copia dei logit (2,8 ms) richiede il campionamento sul dispositivo (F4).
+(`docs/bench/2026-12-17-f1-iq4xs.md`, `docs/bench/2026-12-17-f1-verify.md`)
+
 ## F2 — Drafter a blocchi DFlash2 (la leva più grande, ×1,8–2,6 attesi)
 
 **Prerequisiti**: DQ-1, F1.

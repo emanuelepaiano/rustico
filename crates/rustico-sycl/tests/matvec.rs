@@ -218,7 +218,8 @@ fn tiled_products_match_the_reference_for_every_type() {
             dev.alloc(4 * slots).unwrap(),
             dev.alloc(4 * (n_exp + 1)).unwrap(),
         );
-        dev.moe_sort(&bids, &perm, &offs, slots, n_exp).unwrap();
+        dev.moe_sort(&bids, &perm, &offs, None, slots, n_exp)
+            .unwrap();
         dev.gemm_ids(
             q,
             &bw,
@@ -466,6 +467,112 @@ fn matvec_ids_matches_the_reference_for_every_type() {
             let one = read_f32(&by1, rows);
             for r in 0..rows {
                 assert_eq!(one[r].to_bits(), got[r].to_bits(), "{name}: slot 0 row {r}");
+            }
+        }
+    }
+}
+
+fn upload_u32(dev: &SyclDevice, v: &[u32]) -> rustico_sycl::DeviceBuf {
+    let b = dev.alloc(4 * v.len().max(1)).unwrap();
+    b.write(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+        .unwrap();
+    b
+}
+
+/// The expert matvec on slots grouped by expert (`moe_sort` + `matvec_sorted`, each expert read
+/// once for up to 8 slots) gives every slot the bits of `matvec_ids`, also with more than 8 slots
+/// of one expert and for the gate/up (x row per token) and down (x row per slot) forms.
+#[test]
+fn sorted_expert_slots_match_matvec_ids_bit_for_bit() {
+    if is_stub() {
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let tabs_bytes = rustico_quant::iq_buffer::iq_tables();
+    let tabs = dev.alloc(tabs_bytes.len()).unwrap();
+    tabs.write(&tabs_bytes).unwrap();
+    let mut rng = Rng(0x5047_7ed0_0bad_c0de);
+    let n_exp = 5usize;
+    for (name, q, g) in cases() {
+        if !integer_dot(g) {
+            continue;
+        }
+        let unit = q.block().1.max(32);
+        // (rows, cols, tokens, n_used, xdiv): 8 slots per token; xdiv n_used = gate/up, 1 = down
+        for (rows, cols, tokens, xdiv_used) in
+            [(5usize, unit * 8, 3usize, true), (33, unit * 2, 15, false)]
+        {
+            let n_used = 4usize;
+            let slots = tokens * n_used;
+            let xdiv = if xdiv_used { n_used } else { 1 };
+            let (w, _, _) = random_weights(name, rows * n_exp, cols, &mut rng);
+            let x: Vec<f32> = (0..slots.div_ceil(xdiv) * cols)
+                .map(|_| rng.f32())
+                .collect();
+            // as the router: distinct experts per token; expert 1 in every token (15 slots: two
+            // work-groups of it), the others rotated over the tokens
+            let others = [0u32, 2, 3, 4];
+            let ids: Vec<u32> = (0..slots)
+                .map(|s| {
+                    let (t, k) = (s / n_used, s % n_used);
+                    if k == 0 { 1 } else { others[(k - 1 + t) % 4] }
+                })
+                .collect();
+            let bw = dev.alloc(w.len() + 8).unwrap();
+            bw.write(&w).unwrap();
+            let (bids, bx) = (upload_u32(&dev, &ids), upload_f32(&dev, &x));
+            let (ya, yb) = (
+                dev.alloc(4 * slots * rows).unwrap(),
+                dev.alloc(4 * slots * rows).unwrap(),
+            );
+            dev.matvec_ids(
+                q,
+                &bw,
+                &bx,
+                &ya,
+                &bids,
+                rows,
+                cols,
+                slots,
+                xdiv,
+                Some(&tabs),
+            )
+            .unwrap();
+            let (perm, offs) = (
+                dev.alloc(4 * slots).unwrap(),
+                dev.alloc(4 * (n_exp + 1)).unwrap(),
+            );
+            let act = dev.alloc(4 * slots.min(n_exp)).unwrap();
+            dev.moe_sort(&bids, &perm, &offs, Some(&act), slots, n_exp)
+                .unwrap();
+            let done = dev
+                .matvec_sorted(
+                    q,
+                    &bw,
+                    &bx,
+                    &yb,
+                    &perm,
+                    &offs,
+                    &act,
+                    rows,
+                    cols,
+                    slots,
+                    xdiv,
+                    n_exp,
+                    tokens,
+                    Some(&tabs),
+                )
+                .unwrap();
+            assert!(done, "{name}: no sorted form");
+            let (a, b) = (read_f32(&ya, slots * rows), read_f32(&yb, slots * rows));
+            for i in 0..slots * rows {
+                assert_eq!(
+                    a[i].to_bits(),
+                    b[i].to_bits(),
+                    "{name} {rows}x{cols}: slot {} row {}",
+                    i / rows,
+                    i % rows
+                );
             }
         }
     }

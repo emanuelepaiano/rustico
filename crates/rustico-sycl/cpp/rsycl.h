@@ -128,8 +128,17 @@ int rsycl_gemm(rsycl_ctx*, int type, const void* w, const float* x, float* y, in
 int rsycl_gemm_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* perm,
                    const uint32_t* offs, int rows, int cols, int max_count, int xdiv, int n_expert,
                    const uint32_t* tables);
-// Counting sort of `slots` expert ids (< n_expert <= 1024): perm = slots grouped by expert, offs[n_expert + 1].
-int rsycl_moe_sort(rsycl_ctx*, const uint32_t* ids, uint32_t* perm, uint32_t* offs, int slots, int n_expert);
+#define RSYCL_NO_EXPERT 0xffffffffu
+// Counting sort of `slots` expert ids (< n_expert <= 1024): perm = slots grouped by expert, offs[n_expert + 1];
+// act (optional, min(slots, n_expert) entries) = the experts with slots in order, then RSYCL_NO_EXPERT.
+int rsycl_moe_sort(rsycl_ctx*, const uint32_t* ids, uint32_t* perm, uint32_t* offs, uint32_t* act, int slots,
+                   int n_expert);
+// rsycl_matvec_ids on slots grouped by expert (rsycl_moe_sort with act), each expert's matrix read once
+// for up to 8 of its slots; the same bits per slot as rsycl_matvec_ids. `max_count` bounds the slots of
+// one expert. -1 when the type has no integer-dot matvec (use rsycl_matvec_ids).
+int rsycl_mmvq_sorted(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* perm,
+                      const uint32_t* offs, const uint32_t* act, int rows, int cols, int slots, int xdiv,
+                      int n_expert, int max_count, const uint32_t* tables);
 
 #ifdef __cplusplus
 }

@@ -204,7 +204,9 @@ fn quant_type(t: G) -> Option<QuantType> {
 }
 
 /// Batches of at least this many tokens use the tiled product instead of one matvec per token.
-const GEMM_MIN_TOKENS: usize = 16;
+const GEMM_MIN_TOKENS: usize = 192;
+/// From this many tokens the expert matvec groups the slots by expert (each expert read once).
+const SORTED_MIN_TOKENS: usize = 3;
 /// Positions the per-token state snapshots of a verification pass are sized for (at least).
 const SNAP_POSITIONS: usize = 9;
 
@@ -1170,21 +1172,27 @@ impl Backend for SyclBackend {
         let kept = self.keep_q8(&g.router, &x.buf, n);
         self.matmul_raw(&g.router, &x.buf, &logits, n)?;
         self.dev.moe_route(&logits, &ids, &wts, ne_x, nu, n)?;
-        // a batch: group the slots by expert and run one tiled product per expert
-        let sorted = if n >= GEMM_MIN_TOKENS
+        // a batch: group the slots by expert, then one tiled product per expert (from
+        // GEMM_MIN_TOKENS tokens) or the integer matvec reading each expert once for its slots (the
+        // same bits per slot as alone). One token has 8 distinct experts; at 2 tokens the sort costs
+        // more than the shared reads save (verify pass on text, B60: 18.8 → 19.5 ms; 3 tokens 22.6 →
+        // 21.9, 8 tokens 40.2 → 36.2)
+        let gemm = n >= GEMM_MIN_TOKENS
             && [&g.gate, &g.up, &g.down]
                 .iter()
-                .all(|e| crate::kernels::gemm_ok(e.ty, e.cols))
-        {
+                .all(|e| crate::kernels::gemm_ok(e.ty, e.cols));
+        let sorted = if gemm || n >= SORTED_MIN_TOKENS {
             let (perm, offs) = (b(12, slots)?, b(13, ne_x + 1)?);
-            self.dev.moe_sort(&ids, &perm, &offs, slots, ne_x)?;
-            Some((perm, offs))
+            let act = (!gemm).then(|| b(15, slots.min(ne_x))).transpose()?;
+            self.dev
+                .moe_sort(&ids, &perm, &offs, act.as_deref(), slots, ne_x)?;
+            Some((perm, offs, act))
         } else {
             None
         };
         let run = |e: &SyclExperts, x: &DeviceBuf, y: &DeviceBuf, xdiv: usize| -> Result<()> {
             match &sorted {
-                Some((perm, offs)) => Ok(self.dev.gemm_ids(
+                Some((perm, offs, _)) if gemm => Ok(self.dev.gemm_ids(
                     e.ty,
                     &e.buf,
                     x,
@@ -1199,7 +1207,27 @@ impl Backend for SyclBackend {
                     ne_x,
                     Some(&self.tables),
                 )?),
-                None => self.matvec_ids(e, x, y, &ids, slots, xdiv),
+                Some((perm, offs, Some(act)))
+                    if self.dev.matvec_sorted(
+                        e.ty,
+                        &e.buf,
+                        x,
+                        y,
+                        perm,
+                        offs,
+                        act,
+                        e.rows,
+                        e.cols,
+                        slots,
+                        xdiv,
+                        ne_x,
+                        n,
+                        Some(&self.tables),
+                    )? =>
+                {
+                    Ok(())
+                }
+                _ => self.matvec_ids(e, x, y, &ids, slots, xdiv),
             }
         };
         run(&g.gate, &x.buf, &gt, nu)?;

@@ -265,12 +265,12 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - Piano B-Line (`docs/piano-b-line.md`, decisioni D-046–D-048):
     - [x] F0 Roofline del decode e curva di costo della verifica (`--verify`, colonne GB/s, `scripts/stream_bench.py`): 2,29 GB/token a 213 GB/s; k=8 = 3,1× un decode (`docs/bench/2026-12-17-roofline-b60.md`)
     - [x] Batch SYCL non identico in greedy: `forward_multi` raggruppa le righe per algoritmo (D-049), test `crates/rustico-sycl/tests/multi_seq.rs`
-    - [~] F1 Verifica multi-riga economica (obiettivo: 8 token ≤ 2× un decode)
+    - [x] F1 Verifica multi-riga economica (obiettivo: 8 token ≤ 2× un decode; raggiunto 2,46×, il resto in F3/F4: D-050)
       - [x] Matvec multi-token che decodifica ogni parte dei pesi una volta (IQ4_XS 473 → 118 µs; k=8 3,13× → 2,80×, `docs/bench/2026-12-17-f1-iq4xs.md`)
-      - [ ] Esperti letti una volta per esperto (non per slot)
-      - [ ] Q4_K / Q5_K multi-token oltre ~100 GB/s
-      - [ ] Logit della verifica senza copia da 1 MB per token (anticipo di F4)
-      - [ ] Soglia del GEMM a 16 token
+      - [x] Esperti letti una volta per esperto da 3 token, tutti i tipi a prodotto intero decodificati una volta (k=8 2,75× → 2,46× su testo, `docs/bench/2026-12-17-f1-verify.md`)
+      - [x] Soglia del GEMM 16 → 192 (a 16 token 261 → 63 ms per passo)
+      - [ ] → F3: matvec densi multi-token oltre ~100 GB/s (limite: caricamenti q8_1 per token; serve un kernel DPAS)
+      - [ ] → F4: logit della verifica senza copia da 1 MB per token (il sampler applica le penalità su ogni riga)
     - [~] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
       - [x] Convertitore safetensors → GGUF (`rustico convert-dflash`, arch `dflash2`, BF16 o Q8_0; test su drafter sintetico)
       - [ ] Conversione dei pesi veri di RadixArk (da scaricare) e lettura con `inspect`

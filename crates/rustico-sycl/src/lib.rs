@@ -651,6 +651,18 @@ pub(crate) mod prof {
             .or_insert_with(|| Box::leak(format!("{name} {rows}x{cols}").into_boxed_str()))
     }
 
+    /// `name` followed by ` tag` (e.g. a variant of a kernel), with the same rule as [`shaped`].
+    pub fn tagged(name: &'static str, tag: &'static str) -> &'static str {
+        if mode() != Mode::Device {
+            return name;
+        }
+        type Names = HashMap<(&'static str, &'static str), &'static str>;
+        static NAMES: LazyLock<Mutex<Names>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+        let mut m = NAMES.lock().expect("profile names");
+        m.entry((name, tag))
+            .or_insert_with(|| Box::leak(format!("{name} {tag}").into_boxed_str()))
+    }
+
     /// The number of tokens of the current window, for the per-token roofline line.
     pub fn set_tokens(n: usize) {
         STATE.lock().expect("profile").per_token = n as u64;
