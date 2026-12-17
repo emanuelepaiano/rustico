@@ -102,12 +102,13 @@ sopra il budget e con pari merito nei punteggi.
 **Accettazione**: tg a 16k ≥ 35 tok/s (stima: ~22 ms di attenzione → ~1–2 ms); tg a 4k e 16k entro ~10%
 di quello a profondità 0 al netto della voce P2; pp a 4k ≥ 300; golden e identità dello speculative ok.
 
-## P2 — Pausa dell'host a contesto lungo (~11 ms per token a 16k)
+## P2 — Pausa dell'host a contesto lungo (~11 ms per token a 16k) — chiusa 2026-12-17
 
-**Dopo P1** lo scarto a 16k è ~1 ms (22,3 ms reali contro 21,5 occupati): la pausa sembra sparita con i kernel
-lunghi. Resta da confermare con un `perf` e un contatore delle `free` prima di chiudere la voce. Nota: lo slot di
-scratch dei punteggi (`scratch(73)`, n × nbmax) cresce ogni 4 token e ogni crescita libera il buffer vecchio
-(`rsycl_free` fa `q.wait()`): una sincronizzazione ogni 4 token in decode, da allocare con margine.
+**Esito (2026-12-17, chiusa per l'accettazione)**: dopo P1 lo scarto a 16k è ~1 ms per token (22,3 ms reali
+contro 21,5 occupati nel run profilato): la pausa spariva con i kernel lunghi. Non fatto il `perf`. Il profilo
+conta ora le `free` (`… N frees (each waits)`): in decode non ce ne sono a ogni token nel bench; con un prompt
+corto e una generazione lunga lo slot dei punteggi cresceva ogni 4 token. Ora gli slot di scratch che crescono
+raddoppiano: `run -n 1500` 546 → 269 `free`, velocità invariata (45,1/46,1 contro 45,4/46,2 tok/s).
 
 **Misura**: a 16k il tempo reale per token (52.5 ms) supera il tempo occupato della GPU (41.7 ms) di
 ~11 ms; a profondità 0 lo scarto è ~1 ms. Qualcosa sull'host cresce col contesto o blocca la coda.

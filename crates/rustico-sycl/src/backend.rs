@@ -265,7 +265,14 @@ impl SyclBackend {
         let bytes = (4 * floats).max(16);
         match &v[slot] {
             Some(b) if b.len() >= bytes => Ok(b.clone()),
-            _ => {
+            old => {
+                // A slot that grows (the block scores grow with the context) doubles: freeing the
+                // old buffer drains the queue (`rsycl_free` waits), so it must not happen every
+                // few tokens of the decode.
+                let bytes = match old {
+                    Some(o) => bytes.max(2 * o.len()),
+                    None => bytes,
+                };
                 let b = Arc::new(self.dev.alloc(bytes)?);
                 self.dev.zero(&b)?;
                 v[slot] = Some(b.clone());

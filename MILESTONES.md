@@ -252,7 +252,7 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] Matvec split-K per le matrici con poche righe (soglia 1024 sub-group): decode OpenCL 39.6 → **47.2** tok/s, Level Zero 38.5 → 45.4; Q8_0 260×8192 da 53.7 a 16.4 µs; matvec multi-token con gli stessi tratti e lo stesso decodificatore → identico bit per bit al token singolo, output greedy uguale con e senza speculazione (`docs/bench/2026-12-17-sycl-splitk.md`)
   - Piano in ordine di priorità, con misure, file e criteri di accettazione: **`docs/piano-prestazioni-b60.md`**
   - [x] P1 Attenzione sparsa a contesto lungo: radix-select e attenzione a parti dal CUDA; tg a 16k 22.9 → 44.9 tok/s, pp a 16k 178 → 430 (`docs/bench/2026-12-17-sycl-qsa.md`)
-  - [ ] P2 Pausa dell'host a contesto lungo (~11 ms/token a 16k fra tempo reale e GPU occupata): indagare con `perf`
+  - [x] P2 Pausa dell'host a contesto lungo: dopo P1 lo scarto a 16k è ~1 ms/token; scratch che raddoppia (metà delle `free`, nessun guadagno misurabile), contatore delle `free` nel profilo
   - [ ] P3 `output` Q6_K da 175 GB/s a ≥ 350 (2.4 ms/token)
   - [ ] P4 Righe corte Q8_0 8192×256 (19.8 µs × 80): più righe per sub-group
   - [ ] P5 Esperti IQ (IQ2_XXS 31 GB/s, IQ3_XXS 46): tabelle in memoria locale

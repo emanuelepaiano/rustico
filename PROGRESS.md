@@ -33,6 +33,17 @@
 
 ## Log sessioni
 
+### 2026-12-17 — M13 / piano B60 P2: pausa dell'host a contesto lungo
+
+- Dopo P1 lo scarto tempo reale / GPU occupata a 16k è ~1 ms per token (22,3 contro 21,5 ms): voce chiusa
+  per l'accettazione (≤ 2 ms), senza `perf`.
+- `crates/rustico-sycl/src/lib.rs`: contatore delle `DeviceBuf` liberate (ogni `rsycl_free` svuota la coda),
+  stampato nel profilo. `backend.rs`: uno slot di scratch che cresce raddoppia invece di crescere al minimo.
+- Misura (`run --sycl 0 --temp 0 -n 1500`, prompt corto, 2 run per build): `free` 546 → 269, velocità
+  invariata (45,06/46,11 contro 45,36/46,15 tok/s). Il raddoppio non dà guadagno misurabile; resta per non
+  sincronizzare ogni 4 token. Test sycl 6/6, golden 4/4, clippy pulito.
+- Prossimo: P3 (`output` Q6_K, 2,4 ms per token a 175 GB/s).
+
 ### 2026-12-17 — M13 / piano B60 P1: attenzione sparsa SYCL (radix-select + attenzione a parti)
 
 - `crates/rustico-sycl/cpp/blocks.cpp`: `rsycl_qsa_select` riscritto come radix-select (istogramma

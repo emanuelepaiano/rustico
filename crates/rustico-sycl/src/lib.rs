@@ -375,8 +375,13 @@ impl DeviceBuf {
 unsafe impl Send for DeviceBuf {}
 unsafe impl Sync for DeviceBuf {}
 
+/// Device buffers freed so far: each free drains the queue (`rsycl_free` waits), so frees in the
+/// decode loop are synchronizations (reported by the profile).
+static FREES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
+        FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: allocated by `rsycl_alloc` on this context, freed once.
         unsafe { rsycl_free(self.ctx.0, self.ptr) }
     }
@@ -447,6 +452,7 @@ pub(crate) mod prof {
         events: u64,
         wall: Option<Instant>,
         wraps0: u64,
+        frees0: u64,
     }
 
     impl State {
@@ -571,6 +577,7 @@ pub(crate) mod prof {
             calls: (0..n).map(|_| Call::default()).collect(),
             wall: Some(Instant::now()),
             wraps0,
+            frees0: super::FREES.load(Ordering::Relaxed),
             ..State::default()
         };
     }
@@ -636,11 +643,14 @@ pub(crate) mod prof {
                     unsafe { super::rsycl_stage_wraps(c) }.saturating_sub(g.wraps0)
                 };
                 eprintln!(
-                    "  host: {} blocking uploads, {} async uploads ({wraps} ring wraps), {} downloads, {} waits",
+                    "  host: {} blocking uploads, {} async uploads ({wraps} ring wraps), {} downloads, {} waits, {} frees (each waits)",
                     host("upload"),
                     host("upload_async"),
                     host("download"),
                     host("wait"),
+                    super::FREES
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(g.frees0),
                 );
                 let mut v: Vec<_> = g
                     .names
