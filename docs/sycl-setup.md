@@ -60,7 +60,7 @@ The whole model runs on the device (activations, KV cache and recurrent state in
 - [3] Intel(R) UHD Graphics — Level Zero, 36.1 GiB (26.5 GiB free)
 ```
 
-The Level Zero entries appear only with oneAPI's environment (`setvars.sh`). Without it the binary sees the two OpenCL devices only, and `--sycl 0` is the B60. The backend name (`sycl:… (OpenCL)`) is also in the engine's device string (`/v1/models`, dashboard).
+The Level Zero entries appear only with oneAPI's environment (`setvars.sh`). Without it the binary sees the two OpenCL devices only, and `--sycl 0` is the B60. **The order depends on the SYCL runtime that gets loaded**: the 2026.2 runtime lists OpenCL first (as above), the 2026.3 runtime Level Zero first (`[0]` B60 Level Zero, `[2]` B60 OpenCL). Always check `rustico hw` in the environment you run in. The backend name (`sycl:… (OpenCL)`) is also in the engine's device string (`/v1/models`, dashboard).
 
 **Which one.** On the B60 (2026-12-17, `docs/bench/2026-12-17-sycl-kquants.md`), OpenCL decodes ~5% faster (65.3 against 62.2 tok/s at depth 0) and Level Zero prefills ~2% faster (520 against 510 tok/s). OpenCL also reports no free memory, so the budget check (`--vram-budget auto`) can only use the total. Both give the same text. The index is not chosen automatically.
 
@@ -73,3 +73,7 @@ RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64 cargo build --release -p rustico-c
 ```
 
 `spir64` keeps a SPIR-V copy for any other Intel GPU (the UHD, other generations). `intel_gpu_bmg_g21` alone gives a binary that runs on Battlemage only. Without `ocloc`, the build with these targets fails (with a warning from `build.rs`), and the default build (JIT) is unaffected. Measured on the B60 (`docs/bench/2026-12-17-sycl-aot.md`): the first start without a driver cache drops from 16–18 s to 6.6 s, decode speed and output are unchanged, and each build of the SYCL library takes ~28 s more. AOT is therefore worth it for a release build that starts on machines with a cold driver cache, not during development.
+
+## 6. oneMKL and the `compiler/latest` trap
+
+Installing `intel-oneapi-mkl-devel` (needed only to build llama.cpp's SYCL backend) pulls in a newer *runtime* of the compiler (2026.3) without `icpx`, and moves `/opt/intel/oneapi/compiler/latest` to it. After `setvars.sh`, `icpx` is then no longer on `PATH`. `build.rs` now also looks in every `/opt/intel/oneapi/compiler/<version>/bin` and takes the newest that has `icpx`. It warns when oneAPI's environment is set but no compiler is found, because the build would otherwise silently fall back to the host stub. To keep compiler and runtime of the same version: `sudo apt install intel-oneapi-compiler-dpcpp-cpp` (upgrades the compiler to 2026.3).

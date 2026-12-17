@@ -23,7 +23,21 @@ fn find_icpx() -> Option<PathBuf> {
     };
     let mut cands = vec![PathBuf::from("icpx")];
     cands.push("/opt/intel/oneapi/compiler/latest/bin/icpx".into());
-    cands.into_iter().find(ok)
+    // `latest` may point to a runtime-only version (installing oneMKL pulls in a newer compiler
+    // runtime without icpx): then the newest version directory that has the compiler.
+    let mut versions: Vec<PathBuf> = std::fs::read_dir("/opt/intel/oneapi/compiler")
+        .map(|d| d.flatten().map(|e| e.path().join("bin/icpx")).collect())
+        .unwrap_or_default();
+    versions.sort();
+    cands.extend(versions.into_iter().rev());
+    let found = cands.into_iter().find(ok);
+    if found.is_none() && env::var_os("ONEAPI_ROOT").is_some() {
+        println!(
+            "cargo:warning=oneAPI's environment is set but no icpx was found: building the host \
+             stub (nothing will run on a GPU)"
+        );
+    }
+    found
 }
 
 /// The newest GCC installation that has the libstdc++ headers: clang (so `icpx`) picks the newest
@@ -74,6 +88,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/dequant.h");
     println!("cargo:rerun-if-env-changed=ICPX");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_STUB");
+    println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_GCC");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_TARGETS");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
