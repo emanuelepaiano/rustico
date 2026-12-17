@@ -322,12 +322,28 @@ fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()>
     #[cfg(feature = "sycl")]
     if !no_gpu {
         println!("\n## SYCL devices\n");
+        const GIB: f64 = (1u64 << 30) as f64;
         if rustico_sycl::is_stub() {
             println!("(host stub: built without oneAPI, nothing runs on a GPU)");
         }
         for (i, n) in rustico_sycl::devices().iter().enumerate() {
-            println!("- [{i}] {n}");
+            let backend = rustico_sycl::device_backend(i).unwrap_or_default();
+            let mem = match rustico_sycl::device_memory(i) {
+                Some((t, 0)) => format!(", {:.1} GiB", t as f64 / GIB),
+                Some((t, f)) => format!(
+                    ", {:.1} GiB ({:.1} GiB free)",
+                    t as f64 / GIB,
+                    f as f64 / GIB
+                ),
+                None => String::new(),
+            };
+            println!("- [{i}] {n} — {backend}{mem}");
         }
+        println!(
+            "\nThe same card is listed once per runtime backend; pick it with `--sycl <index>`. \
+             On the Arc Pro B60, OpenCL decodes ~5% faster and Level Zero prefills ~2% faster \
+             (docs/sycl-setup.md)."
+        );
     }
     #[cfg(feature = "vulkan")]
     if !no_gpu {

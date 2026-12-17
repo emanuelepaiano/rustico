@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn rsycl_device_count() -> c_int;
     fn rsycl_device_name(i: c_int) -> *const c_char;
     fn rsycl_device_mem(i: c_int, total: *mut u64, free: *mut u64) -> c_int;
+    fn rsycl_device_backend(i: c_int) -> *const c_char;
     fn rsycl_ctx_new(device: c_int, flags: c_int) -> *mut RawCtx;
     fn rsycl_ctx_free(c: *mut RawCtx);
     fn rsycl_set_mmvq(c: *mut RawCtx, on: c_int);
@@ -81,6 +82,22 @@ pub fn devices() -> Vec<String> {
             })
             .collect()
     }
+}
+
+/// The runtime backend of SYCL device `index`: "OpenCL", "Level Zero", "other" ("host" for the
+/// stub). The same card is listed once per backend (the B60 twice with oneAPI's environment).
+pub fn device_backend(index: usize) -> Option<String> {
+    // SAFETY: plain call; the result is NULL or a static C string.
+    let p = unsafe { rsycl_device_backend(index as c_int) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: non-NULL, NUL-terminated, static storage.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Total and free memory of SYCL device `index` in bytes; `free` is 0 when the driver does not

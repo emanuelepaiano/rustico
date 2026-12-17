@@ -1,8 +1,10 @@
 //! Builds `cpp/rsycl.cpp` into a static library. With oneAPI (`icpx`, found through `ICPX`, `PATH`
 //! or `/opt/intel/oneapi`) it is the SYCL implementation; without it, a host stub of the same C
 //! interface, so the crate and its tests build and run on any machine. `RUSTICO_SYCL_STUB=1`
-//! forces the stub. `RUSTICO_SYCL_TARGETS` (e.g. `intel_gpu_bmg_g21`) selects ahead-of-time
-//! compilation for Battlemage instead of JIT from SPIR-V.
+//! forces the stub. `RUSTICO_SYCL_TARGETS` (e.g. `intel_gpu_bmg_g21,spir64`: Battlemage ahead of time
+//! plus SPIR-V for the other devices) selects ahead-of-time compilation, which needs Intel's `ocloc`
+//! (docs/sycl-setup.md, section 5). By default the kernels are SPIR-V, compiled by the driver on
+//! first use and kept in its cache (`~/.cache/neo_compiler_cache`).
 
 use std::{env, path::PathBuf, process::Command};
 
@@ -113,6 +115,15 @@ fn main() {
         cmd.arg(format!("--gcc-install-dir={}", g.display()));
     }
     if let Ok(t) = env::var("RUSTICO_SYCL_TARGETS") {
+        // An ahead-of-time target needs `ocloc`: say so before icpx fails with a less clear error.
+        let aot = t.split(',').any(|x| x.trim() != "spir64");
+        let has_ocloc = Command::new("ocloc").arg("--help").output().is_ok();
+        if aot && !has_ocloc {
+            println!(
+                "cargo:warning=RUSTICO_SYCL_TARGETS={t} needs Intel's offline compiler `ocloc` \
+                 (sudo apt install intel-ocloc), not found in PATH"
+            );
+        }
         cmd.arg(format!("-fsycl-targets={t}"));
     }
     // librsycl.so finds libsycl through its own RUNPATH (the one of the executable does not

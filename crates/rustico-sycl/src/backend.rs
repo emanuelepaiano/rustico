@@ -234,8 +234,9 @@ impl SyclBackend {
         let tables = dev.alloc(t.len())?;
         tables.write(&t)?;
         let name = format!(
-            "sycl:{}{}",
+            "sycl:{} ({}){}",
             crate::devices().get(device).cloned().unwrap_or_default(),
+            crate::device_backend(device).unwrap_or_default(),
             if crate::is_stub() { " (stub)" } else { "" }
         );
         Ok(Self {

@@ -16,6 +16,9 @@ int rsycl_is_stub(void);
 int rsycl_device_count(void);
 // Name of device `i` (static storage), or NULL.
 const char* rsycl_device_name(int i);
+// Runtime backend of device `i` ("OpenCL", "Level Zero", "other"; "host" for the stub), or NULL.
+// The same card shows up once per backend: with oneAPI's environment the B60 is listed twice.
+const char* rsycl_device_backend(int i);
 // Total and free device memory in bytes (free is 0 when the driver does not report it).
 // Returns 0 on success, non-zero for an unknown device.
 int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free);
