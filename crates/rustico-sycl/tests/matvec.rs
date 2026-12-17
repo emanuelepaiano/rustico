@@ -65,11 +65,18 @@ fn matvec_matches_the_reference_for_every_type() {
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
+            // Q6_K goes through the integer-dot matvec (q8_1 activations, like the CUDA backend
+            // and llama.cpp): the reference multiplies by the q8_1-rounded activations.
+            let xr = if g == G::Q6_K && !is_stub() {
+                q8_1_values(&x)
+            } else {
+                x.clone()
+            };
             let (mut worst, mut scale) = (0f64, 1e-9f64);
             for t in 0..tokens {
                 for r in 0..rows {
                     let want: f64 = (0..cols)
-                        .map(|c| deq[r * cols + c] as f64 * x[t * cols + c] as f64)
+                        .map(|c| deq[r * cols + c] as f64 * xr[t * cols + c] as f64)
                         .sum();
                     worst = worst.max((got[t * rows + r] as f64 - want).abs());
                     scale = scale.max(want.abs());
@@ -82,6 +89,40 @@ fn matvec_matches_the_reference_for_every_type() {
             assert!(worst / scale < 1e-4, "{name}: {}", worst / scale);
         }
     }
+}
+
+/// f32 → f16 bits (round to nearest even; flushes values below the normal range to zero), as in
+/// crates/rustico-cuda/tests/quant_kernels.rs.
+fn f16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = b & 0x7f_ffff;
+    if exp <= 0 {
+        return sign;
+    }
+    let mut h = (exp as u32) << 10 | mant >> 13;
+    let rest = mant & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
+/// ggml's `quantize_q8_1` on the host: per 32 values d = amax / 127 (stored as f16),
+/// q = round(x / d) half away from zero; the values the integer-dot matvec multiplies (q · f16(d)).
+fn q8_1_values(x: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    for b in x.chunks(32) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let dh = rustico_quant::f16_to_f32(f16_bits(d));
+        for &v in b {
+            let q = if amax == 0.0 { 0.0 } else { (v / d).round() };
+            out.push(q * dh);
+        }
+    }
+    out
 }
 
 fn read_f32(b: &rustico_sycl::DeviceBuf, n: usize) -> Vec<f32> {
@@ -269,4 +310,64 @@ fn the_device_memory_is_reported() {
         assert!(total > 0 && free <= total);
     }
     assert!(rustico_sycl::device_memory(999).is_none());
+}
+
+/// Micro-benchmark of the one-token matvec on the model's big matrices (`--ignored`): GB/s of the
+/// weights read. `RUSTICO_MV_BENCH=q6_k:248320x2048,…` picks the shapes.
+#[test]
+#[ignore]
+fn matvec_bandwidth() {
+    if is_stub() {
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let tabs_bytes = rustico_quant::iq_buffer::iq_tables();
+    let tabs = dev.alloc(tabs_bytes.len()).unwrap();
+    tabs.write(&tabs_bytes).unwrap();
+    let spec = std::env::var("RUSTICO_MV_BENCH")
+        .unwrap_or_else(|_| "q6_k:248320x2048,q5_k:12288x2048,iq4_xs:12288x2048".into());
+    let mut rng = Rng(0x5151_7272_9393_a4a4);
+    for item in spec.split(',') {
+        let (name, shape) = item.split_once(':').unwrap();
+        let (r, c) = shape.split_once('x').unwrap();
+        let (rows, cols): (usize, usize) = (r.parse().unwrap(), c.parse().unwrap());
+        let (q, _) = cases()
+            .into_iter()
+            .find(|(n, _, _)| *n == name)
+            .map(|(_, q, g)| (q, g))
+            .unwrap();
+        // one random row repeated: the generator is slow for 400 MB and the speed does not depend
+        // on the values
+        let (w1, _, _) = random_weights(name, 64, cols, &mut rng);
+        let rb = w1.len() / 64;
+        let bw = dev.alloc(rows * rb + 8).unwrap();
+        let chunk: Vec<u8> = w1.iter().cycle().take(rb * 4096).cloned().collect();
+        let mut off = 0;
+        while off < rows * rb {
+            let n = chunk.len().min(rows * rb - off);
+            bw.write_at(off, &chunk[..n]).unwrap();
+            off += n;
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rng.f32()).collect();
+        let bx = upload_f32(&dev, &x);
+        let by = dev.alloc(4 * rows).unwrap();
+        for _ in 0..5 {
+            dev.matvec(q, &bw, &bx, &by, rows, cols, 1, Some(&tabs))
+                .unwrap();
+        }
+        dev.wait().unwrap();
+        let iters = 50;
+        let t = std::time::Instant::now();
+        for _ in 0..iters {
+            dev.matvec(q, &bw, &bx, &by, rows, cols, 1, Some(&tabs))
+                .unwrap();
+        }
+        dev.wait().unwrap();
+        let s = t.elapsed().as_secs_f64() / iters as f64;
+        println!(
+            "{name} {rows}x{cols}: {:.1} us, {:.0} GB/s",
+            s * 1e6,
+            (rows * rb) as f64 / s / 1e9
+        );
+    }
 }

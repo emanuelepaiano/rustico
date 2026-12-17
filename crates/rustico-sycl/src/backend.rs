@@ -265,7 +265,14 @@ impl SyclBackend {
         let bytes = (4 * floats).max(16);
         match &v[slot] {
             Some(b) if b.len() >= bytes => Ok(b.clone()),
-            _ => {
+            old => {
+                // A slot that grows (the block scores grow with the context) doubles: freeing the
+                // old buffer drains the queue (`rsycl_free` waits), so it must not happen every
+                // few tokens of the decode.
+                let bytes = match old {
+                    Some(o) => bytes.max(2 * o.len()),
+                    None => bytes,
+                };
                 let b = Arc::new(self.dev.alloc(bytes)?);
                 self.dev.zero(&b)?;
                 v[slot] = Some(b.clone());
@@ -1063,6 +1070,8 @@ impl Backend for SyclBackend {
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
         }
+        let nsplit = SyclDevice::attend_splits(stride, n);
+        let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
         self.dev.qsa_attend(
             &q,
             &st.k,
@@ -1071,10 +1080,12 @@ impl Backend for SyclBackend {
             &count,
             &gate,
             &o,
+            &part,
             d.n_head,
             d.n_head_kv,
             hd,
             stride,
+            nsplit,
             n,
         )?;
         self.matmul_raw(&w.o, &o, &y.buf, n)

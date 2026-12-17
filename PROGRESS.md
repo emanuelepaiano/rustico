@@ -26,12 +26,60 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); mancano `output` Q6_K e tabelle IQ veloci, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P3 (attenzione sparsa, `output` Q6_K a prodotti interi): **tg 51,7 / 48,2 tok/s a 0 / 16k** (OpenCL), 50,1 / 46,8 (Level Zero); mancano righe corte, tabelle IQ veloci, matvec medi, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P3: matvec Q6_K a prodotti interi (`output`)
+
+- `crates/rustico-sycl/cpp/rsycl.cpp`: `quantize_q8_1` + `mmvq_q6_k` (porting di `vec_dot_q6_K_q8_1` dal
+  CUDA del progetto/ggml), `dp4a` con `__builtin_IB_dp4a_ss`. Due righe per sub-group, 16 lane per riga,
+  stessa divisione per 1..N token. `ctx.h`: buffer q8_1 e interruttore `mmvq`
+  (`rsycl_set_mmvq`, `SyclDevice::set_integer_matvec`, `RUSTICO_SYCL_NO_MMVQ=1`). THIRD_PARTY aggiornato
+  (anche per il porting di P1).
+- Micro-benchmark nuovo `tests/matvec.rs::matvec_bandwidth` (`#[ignore]`): Q6_K 248320×2048 2402 → 1135 µs
+  (174 → 367 GB/s). Provati e scartati: letture u16 (191), 2–16 righe per work-group (≤ 193), forma CUDA a 4
+  sub-group (214), 1 sub-group per riga (329), `dot_acc` (non diventa dp4a, 171).
+- Bench modello (`docs/bench/2026-12-17-sycl-q6k.md`): tg OpenCL 47,8/46,1/44,9 → **51,7/49,7/48,2** a
+  0/4k/16k, Level Zero 45,7/44,1/43,2 → **50,1/48,1/46,8**; pp invariato.
+- Test: il riferimento matvec Q6_K usa le attivazioni arrotondate a q8_1 (come i test CUDA), ≤ 3e-7; bit
+  per bit 1 token vs N ok; golden SYCL 4/4 (float a 1e-3 come prima; q8_1 con i criteri del golden CUDA:
+  peggiore 1,2e-2, top-1 46/48); clippy pulito; identità dello speculative (ngram, ngram+mtp) identica.
+- Decisione: sulla SYCL, Q6_K usa ora la stessa numerica del decode CUDA (attivazioni q8_1), non più i
+  prodotti float esatti. Motivo: banda ×2,1; la precisione del modello intero è quella già accettata su CUDA.
+- Prossimo: P4 (righe corte Q8_0 8192×256) o P6 con la stessa strada a prodotti interi (Q5_K, IQ4_XS, Q4_K).
+
+### 2026-12-17 — M13 / piano B60 P2: pausa dell'host a contesto lungo
+
+- Dopo P1 lo scarto tempo reale / GPU occupata a 16k è ~1 ms per token (22,3 contro 21,5 ms): voce chiusa
+  per l'accettazione (≤ 2 ms), senza `perf`.
+- `crates/rustico-sycl/src/lib.rs`: contatore delle `DeviceBuf` liberate (ogni `rsycl_free` svuota la coda),
+  stampato nel profilo. `backend.rs`: uno slot di scratch che cresce raddoppia invece di crescere al minimo.
+- Misura (`run --sycl 0 --temp 0 -n 1500`, prompt corto, 2 run per build): `free` 546 → 269, velocità
+  invariata (45,06/46,11 contro 45,36/46,15 tok/s). Il raddoppio non dà guadagno misurabile; resta per non
+  sincronizzare ogni 4 token. Test sycl 6/6, golden 4/4, clippy pulito.
+- Prossimo: P3 (`output` Q6_K, 2,4 ms per token a 175 GB/s).
+
+### 2026-12-17 — M13 / piano B60 P1: attenzione sparsa SYCL (radix-select + attenzione a parti)
+
+- `crates/rustico-sycl/cpp/blocks.cpp`: `rsycl_qsa_select` riscritto come radix-select (istogramma
+  locale su chiavi a 32 bit, compattazione con prefix-scan; blocchi in ordine crescente),
+  `rsycl_qsa_attend` diviso in parti (work-group testa KV × token × parte, softmax online, V in memoria
+  locale) + kernel di combinazione log-sum-exp. Porting da `crates/rustico-cuda/kernels/blocks.cu`.
+  `SyclDevice::attend_splits`: una parte ogni 32 celle fino a 32 token (stessa divisione in decode e in
+  verifica), meno oltre. Buffer delle parti nello scratch 74.
+- Bench (`docs/bench/2026-12-17-sycl-qsa.md`, OpenCL `--sycl 0`): tg 47.6/25.9/22.9 → 47.8/46.1/44.9
+  tok/s a profondità 0/4096/16384; pp 468/182/178 → 511/447/430; a 46000 token tg 41.1, pp 266. Level
+  Zero dopo: 45.7/44.1/43.2. Per layer a 16k: select 1104 → 72 µs, attend 1083 → 97 µs.
+- Test: nuovo `tests/qsa.rs` (selezione = insieme di `select_positions` con pari merito e sopra/sotto
+  il budget; attenzione vs f64 entro 1e-4; stessi bit da solo e in batch); matvec 4/4; golden SYCL 4/4;
+  clippy pulito; identità dello speculative (ngram e ngram+MTP con `--spec-force`) su 3 prompt: identica.
+- Osservazione P2: dopo P1 lo scarto tempo reale/occupato a 16k è ~1 ms (era ~11): da confermare.
+  Trovato un probabile sync ogni 4 token (slot scratch dei punteggi che cresce e libera con `q.wait()`).
+- Prossimo passo: P2 (conferma + allocazione con margine dello scratch), poi P3 (`output` Q6_K 2.4 ms).
 
 ### 2026-12-17 — SYCL: `--hardware`, `--vram-budget`, `--ram-budget` anche in `run`
 

@@ -6,6 +6,10 @@ use std::ffi::{c_int, c_void};
 
 use crate::{DeviceBuf, RawCtx, Result, SyclDevice, SyclError, chk};
 
+/// Up to this many tokens [`SyclDevice::attend_splits`] gives every token the full split (the
+/// speculative verification batches stay below it).
+pub const ATTEND_SPLIT_TOKENS: usize = 32;
+
 unsafe extern "C" {
     fn rsycl_gemm(
         c: *mut RawCtx,
@@ -183,10 +187,12 @@ unsafe extern "C" {
         count: *const u32,
         gate: *const f32,
         o: *mut f32,
+        part: *mut f32,
         n_head: c_int,
         n_kv: c_int,
         hd: c_int,
         stride: c_int,
+        nsplit: c_int,
         n: c_int,
     ) -> c_int;
     fn rsycl_moe_route(
@@ -681,6 +687,18 @@ impl SyclDevice {
         })
     }
 
+    /// Parts per token of [`Self::qsa_attend`] for `n` tokens and `stride` cells at most: one per
+    /// 32 cells up to `ATTEND_SPLIT_TOKENS` tokens (decode and speculative verification split
+    /// alike, so a token gives the same bits), then fewer as the tokens alone fill the device.
+    pub fn attend_splits(stride: usize, n: usize) -> usize {
+        let full = stride.div_ceil(32).clamp(1, 1024);
+        if n <= ATTEND_SPLIT_TOKENS {
+            full
+        } else {
+            (256 / n).clamp(1, full)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_attend(
         &self,
@@ -691,15 +709,25 @@ impl SyclDevice {
         count: &DeviceBuf,
         gate: &DeviceBuf,
         o: &DeviceBuf,
+        part: &DeviceBuf,
         n_head: usize,
         n_kv: usize,
         hd: usize,
         stride: usize,
+        nsplit: usize,
         n: usize,
     ) -> Result<()> {
-        if hd > 256 || stride > 4096 {
-            return Err(SyclError::Shape(format!("attention dims {hd} / {stride}")));
+        if hd > 256
+            || hd % 32 != 0
+            || n_kv == 0
+            || n_head / n_kv > 8
+            || !(1..=1024).contains(&nsplit)
+        {
+            return Err(SyclError::Shape(format!(
+                "attention dims hd {hd}, heads {n_head}/{n_kv}, {nsplit} parts"
+            )));
         }
+        need(part, n * n_head * nsplit * (hd + 2), "qsa_attend part")?;
         need(q, n * n_head * hd, "qsa_attend q")?;
         need(gate, n * n_head * hd, "qsa_attend gate")?;
         need(o, n * n_head * hd, "qsa_attend o")?;
@@ -717,10 +745,12 @@ impl SyclDevice {
                 um(count),
                 f(gate),
                 fm(o),
+                fm(part),
                 ci(n_head),
                 ci(n_kv),
                 ci(hd),
                 ci(stride),
+                ci(nsplit),
                 ci(n),
             )
         })

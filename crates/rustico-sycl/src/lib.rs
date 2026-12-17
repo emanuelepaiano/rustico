@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn rsycl_device_mem(i: c_int, total: *mut u64, free: *mut u64) -> c_int;
     fn rsycl_ctx_new(device: c_int, flags: c_int) -> *mut RawCtx;
     fn rsycl_ctx_free(c: *mut RawCtx);
+    fn rsycl_set_mmvq(c: *mut RawCtx, on: c_int);
     fn rsycl_alloc(c: *mut RawCtx, bytes: usize) -> *mut c_void;
     fn rsycl_free(c: *mut RawCtx, p: *mut c_void);
     fn rsycl_upload(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
@@ -141,6 +142,14 @@ impl SyclDevice {
             ptr: p,
             bytes,
         })
+    }
+
+    /// Integer-dot matvec (activations quantized to q8_1, `dp4a`, as on CUDA and in llama.cpp) for
+    /// the types that have one (Q6_K). On by default (off with `RUSTICO_SYCL_NO_MMVQ`); off gives
+    /// the exact float products, which the golden test compares with the CPU at 1e-3.
+    pub fn set_integer_matvec(&self, on: bool) {
+        // SAFETY: `ctx` is live; a plain flag store.
+        unsafe { rsycl_set_mmvq(self.ctx.0, on as c_int) }
     }
 
     pub fn wait(&self) -> Result<()> {
@@ -375,8 +384,13 @@ impl DeviceBuf {
 unsafe impl Send for DeviceBuf {}
 unsafe impl Sync for DeviceBuf {}
 
+/// Device buffers freed so far: each free drains the queue (`rsycl_free` waits), so frees in the
+/// decode loop are synchronizations (reported by the profile).
+static FREES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
+        FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: allocated by `rsycl_alloc` on this context, freed once.
         unsafe { rsycl_free(self.ctx.0, self.ptr) }
     }
@@ -447,6 +461,7 @@ pub(crate) mod prof {
         events: u64,
         wall: Option<Instant>,
         wraps0: u64,
+        frees0: u64,
     }
 
     impl State {
@@ -571,6 +586,7 @@ pub(crate) mod prof {
             calls: (0..n).map(|_| Call::default()).collect(),
             wall: Some(Instant::now()),
             wraps0,
+            frees0: super::FREES.load(Ordering::Relaxed),
             ..State::default()
         };
     }
@@ -636,11 +652,14 @@ pub(crate) mod prof {
                     unsafe { super::rsycl_stage_wraps(c) }.saturating_sub(g.wraps0)
                 };
                 eprintln!(
-                    "  host: {} blocking uploads, {} async uploads ({wraps} ring wraps), {} downloads, {} waits",
+                    "  host: {} blocking uploads, {} async uploads ({wraps} ring wraps), {} downloads, {} waits, {} frees (each waits)",
                     host("upload"),
                     host("upload_async"),
                     host("download"),
                     host("wait"),
+                    super::FREES
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(g.frees0),
                 );
                 let mut v: Vec<_> = g
                     .names

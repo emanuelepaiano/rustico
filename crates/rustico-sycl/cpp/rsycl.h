@@ -23,6 +23,8 @@ int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free)
 // flags: RSYCL_PROFILE = queue with device timestamps (see rsycl_prof_*).
 #define RSYCL_PROFILE 1
 rsycl_ctx* rsycl_ctx_new(int device, int flags);
+// Integer-dot matvec (q8_1 activations) on (1) or off (0, exact float products) for this context.
+void rsycl_set_mmvq(rsycl_ctx*, int on);
 void rsycl_ctx_free(rsycl_ctx*);
 
 // Device (USM) memory. Return NULL on failure.
@@ -84,8 +86,10 @@ int rsycl_qsa_scores(rsycl_ctx*, const float* q, const float* pooled, float* sco
                      int kpool, int nbmax, int n);
 int rsycl_qsa_select(rsycl_ctx*, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
                      int nbmax, int stride, int n);
+// Attention in nsplit parts per token (part: n·n_head·nsplit·(hd + 2) floats), then their merge.
 int rsycl_qsa_attend(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* cells,
-                     const uint32_t* count, const float* gate, float* o, int n_head, int n_kv, int hd, int stride, int n);
+                     const uint32_t* count, const float* gate, float* o, float* part, int n_head, int n_kv, int hd,
+                     int stride, int nsplit, int n);
 int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n);
 // Expert-indexed matvec: slot s uses expert ids[s] of `rows x cols` matrices stacked in w, and x row s / xdiv.
 int rsycl_matvec_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,

@@ -251,9 +251,9 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] Upload asincroni da un anello pinned (posizioni RoPE, Engram, embedding): OpenCL 38.9 → 39.6 tok/s, Level Zero 17.5 → 38.5 (pp512 70 → 472)
   - [x] Matvec split-K per le matrici con poche righe (soglia 1024 sub-group): decode OpenCL 39.6 → **47.2** tok/s, Level Zero 38.5 → 45.4; Q8_0 260×8192 da 53.7 a 16.4 µs; matvec multi-token con gli stessi tratti e lo stesso decodificatore → identico bit per bit al token singolo, output greedy uguale con e senza speculazione (`docs/bench/2026-12-17-sycl-splitk.md`)
   - Piano in ordine di priorità, con misure, file e criteri di accettazione: **`docs/piano-prestazioni-b60.md`**
-  - [ ] P1 Attenzione sparsa a contesto lungo: `qsa_select` + `qsa_attend` ~22 ms/token a 16k (tg 47.8 → 19.0); porting di radix-select e attenzione a parti dal CUDA
-  - [ ] P2 Pausa dell'host a contesto lungo (~11 ms/token a 16k fra tempo reale e GPU occupata): indagare con `perf`
-  - [ ] P3 `output` Q6_K da 175 GB/s a ≥ 350 (2.4 ms/token)
+  - [x] P1 Attenzione sparsa a contesto lungo: radix-select e attenzione a parti dal CUDA; tg a 16k 22.9 → 44.9 tok/s, pp a 16k 178 → 430 (`docs/bench/2026-12-17-sycl-qsa.md`)
+  - [x] P2 Pausa dell'host a contesto lungo: dopo P1 lo scarto a 16k è ~1 ms/token; scratch che raddoppia (metà delle `free`, nessun guadagno misurabile), contatore delle `free` nel profilo
+  - [x] P3 `output` Q6_K da 174 a **367 GB/s** (2,40 → 1,14 ms): matvec a prodotti interi (q8_1 + dp4a, 2 righe per sub-group); tg OpenCL 47,8/46,1/44,9 → 51,7/49,7/48,2 a 0/4k/16k, Level Zero 50,1/48,1/46,8 (`docs/bench/2026-12-17-sycl-q6k.md`)
   - [ ] P4 Righe corte Q8_0 8192×256 (19.8 µs × 80): più righe per sub-group
   - [ ] P5 Esperti IQ (IQ2_XXS 31 GB/s, IQ3_XXS 46): tabelle in memoria locale
   - [ ] P6 Matvec medi K-quant / IQ4_XS (120–198 GB/s) verso ≥ 300

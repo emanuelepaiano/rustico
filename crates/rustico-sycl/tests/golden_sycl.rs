@@ -118,6 +118,8 @@ fn check(sparse: bool) {
         .unwrap_or(0);
     let gpu = Model::new(SyclBackend::new(idx).unwrap(), &v).unwrap();
     eprintln!("SYCL load {:.1} s", t.elapsed().as_secs_f64());
+    // First the exact float products, held to 1e-3; the default integer-dot matvec is below.
+    gpu.backend().device().set_integer_matvec(false);
     let got = run(&gpu, &prompt, &batches, DECODE);
 
     let cpu = Model::new(CpuBackend::new(), &v).unwrap();
@@ -146,6 +148,33 @@ fn check(sparse: bool) {
         "{} logit rows, worst max-abs error / max |logit| = {worst:.1e}",
         got.len()
     );
+
+    // The default decode path: integer dot products on q8_1 activations (ggml's mmvq, as on
+    // CUDA) for the Q6_K matrices. Only the prompt rows: decode feeds back each run's own token.
+    gpu.backend().device().set_integer_matvec(true);
+    let got = run(&gpu, &prompt, &batches, DECODE);
+    let (mut worst, mut same) = (0f64, 0);
+    for (a, b) in got.iter().zip(&want).take(prompt.len()) {
+        let scale = b.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
+        let err = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f64 - *y as f64).abs())
+            .fold(0f64, f64::max)
+            / scale;
+        assert!(a.iter().all(|v| v.is_finite()), "q8_1 matvec: non-finite");
+        worst = worst.max(err);
+        same += (argmax(a) == argmax(b)) as usize;
+    }
+    eprintln!(
+        "q8_1 matvec: {} prompt rows, worst {worst:.1e}, same top-1 in {same}",
+        prompt.len()
+    );
+    // The same criteria as the CUDA golden test (golden_gpu.rs): max-abs over the logits of a
+    // truncated model is harsh on activation rounding; the full model (perplexity, speculative
+    // identity) is the accuracy check. Here: no gross error, same top-1 almost everywhere.
+    assert!(worst < 0.5, "q8_1 matvec: {worst:.1e}");
+    assert!(same * 10 >= prompt.len() * 9);
     rustico_cpu::reference::set_threads(1);
 }
 

@@ -63,7 +63,11 @@ Profilo a 16k: `qsa_select` 1.10 ms per layer (11.0 ms per token), `qsa_attend` 
 
 ---
 
-## P1 — Attenzione sparsa a contesto lungo (la voce più importante)
+## P1 — Attenzione sparsa a contesto lungo (la voce più importante) — fatto 2026-12-17
+
+**Esito** (`docs/bench/2026-12-17-sycl-qsa.md`): tg a 16k 22,9 → 44,9 tok/s, a 4k 25,9 → 46,1, a 46k 41,1;
+pp a 4k 182 → 447; `qsa_select` 1104 → 72 µs, `qsa_attend` 1083 → 97 µs per layer. Golden e identità dello
+speculative ok. Accettazione raggiunta.
 
 **Misura**: a 16k `qsa_select` + `qsa_attend` valgono ~22 ms per token su 41.7 di GPU; il decode scende da
 47.8 (profondità 0) a 19.0 tok/s, anche se con l'attenzione sparsa dovrebbe restare quasi costante (APP.md
@@ -98,7 +102,13 @@ sopra il budget e con pari merito nei punteggi.
 **Accettazione**: tg a 16k ≥ 35 tok/s (stima: ~22 ms di attenzione → ~1–2 ms); tg a 4k e 16k entro ~10%
 di quello a profondità 0 al netto della voce P2; pp a 4k ≥ 300; golden e identità dello speculative ok.
 
-## P2 — Pausa dell'host a contesto lungo (~11 ms per token a 16k)
+## P2 — Pausa dell'host a contesto lungo (~11 ms per token a 16k) — chiusa 2026-12-17
+
+**Esito (2026-12-17, chiusa per l'accettazione)**: dopo P1 lo scarto a 16k è ~1 ms per token (22,3 ms reali
+contro 21,5 occupati nel run profilato): la pausa spariva con i kernel lunghi. Non fatto il `perf`. Il profilo
+conta ora le `free` (`… N frees (each waits)`): in decode non ce ne sono a ogni token nel bench; con un prompt
+corto e una generazione lunga lo slot dei punteggi cresceva ogni 4 token. Ora gli slot di scratch che crescono
+raddoppiano: `run -n 1500` 546 → 269 `free`, velocità invariata (45,1/46,1 contro 45,4/46,2 tok/s).
 
 **Misura**: a 16k il tempo reale per token (52.5 ms) supera il tempo occupato della GPU (41.7 ms) di
 ~11 ms; a profondità 0 lo scarto è ~1 ms. Qualcosa sull'host cresce col contesto o blocca la coda.
@@ -129,6 +139,13 @@ progetto. Per gli esperimenti di matvec già tentati e scartati vedi `docs/bench
 **Vincoli**: stesso cambiamento nel percorso multi-token (test bit per bit).
 
 **Accettazione**: ≥ 350 GB/s (≤ 1.2 ms per token); stima −1.2 ms → ~+6% di decode.
+
+**Fatto (2026-12-17)**: 2402 → 1135 µs, **367 GB/s**. Le letture larghe e più righe per work-group con la
+decodifica float danno al massimo 193 GB/s; serve il prodotto intero di `mmvq` (attivazioni q8_1, `dp4a`
+con il builtin IGC `__builtin_IB_dp4a_ss`: `dot_acc` non diventa l'istruzione), con due righe per sub-group.
+Decode +7–10% (OpenCL 48,2 tok/s a 16k, Level Zero 46,8). Il percorso float resta con
+`RUSTICO_SYCL_NO_MMVQ=1`. Dettagli: `docs/bench/2026-12-17-sycl-q6k.md`. Per P6 la stessa strada (prodotti
+interi) è più promettente delle letture larghe.
 
 ## P4 — Righe corte: Q8_0 8192×256 (hc up), 1.6 ms per token
 

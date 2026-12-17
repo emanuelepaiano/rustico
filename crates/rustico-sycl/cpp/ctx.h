@@ -20,6 +20,13 @@ struct rsycl_ctx {
     uint8_t* stage = nullptr;
     size_t stage_len = 0, stage_head = 0;
     uint64_t stage_wraps = 0;
+    // q8_1 copy of the activations for the integer-dot matvec (rsycl.cpp, mmvq): grown on demand,
+    // never shrunk (a free drains the queue).
+    uint8_t* q8 = nullptr;
+    size_t q8_cap = 0;
+    // Integer-dot matvec for the types that have one (Q6_K); off: the float decode of rd::lane_sum.
+    // Default on, off with RUSTICO_SYCL_NO_MMVQ; rsycl_set_mmvq changes it.
+    bool mmvq = true;
 };
 
 // Keeps the event of a command just enqueued on `c->q` (profile only).

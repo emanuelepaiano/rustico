@@ -24,7 +24,7 @@ int rsycl_qsa_pool(rsycl_ctx*, const float*, const float*, float*, int, int, int
 int rsycl_qsa_scores(rsycl_ctx*, const float*, const float*, float*, int, int, int, int, int, int) STUB()
 int rsycl_qsa_select(rsycl_ctx*, float*, uint32_t*, uint32_t*, int, int, int, int, int, int) STUB()
 int rsycl_qsa_attend(rsycl_ctx*, const float*, const float*, const float*, const uint32_t*, const uint32_t*,
-                     const float*, float*, int, int, int, int, int) STUB()
+                     const float*, float*, float*, int, int, int, int, int, int) STUB()
 int rsycl_moe_route(rsycl_ctx*, const float*, uint32_t*, float*, int, int, int) STUB()
 int rsycl_matvec_ids(rsycl_ctx*, int, const void*, const float*, float*, const uint32_t*, int, int, int, int,
                      const uint32_t*) STUB()
@@ -359,86 +359,225 @@ int rsycl_qsa_scores(rsycl_ctx* c, const float* q, const float* pooled, float* s
     });
 }
 
+// Order-preserving key of a float: larger floats give larger unsigned keys.
+inline uint32_t sel_key(float f) {
+    const uint32_t u = sycl::bit_cast<uint32_t>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Top n_top = top_k / kpool blocks of each token by score (ties: the lowest blocks), as a radix
+// select on the 32-bit keys (4 passes of 8 bits over a local histogram) and a compaction with a
+// prefix scan: the selected blocks come out in ascending order, then the token's incomplete block
+// (the tail, newest cell first). Ported from `qsa_select` in crates/rustico-cuda/kernels/blocks.cu.
+// A work-group of 256 per token; decode and n-token verification give the same cells per token.
 int rsycl_qsa_select(rsycl_ctx* c, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
                      int nbmax, int stride, int n) {
     if (n <= 0) return 0;
     return run(c, [&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sv(range<1>(WG), h);
-        sycl::local_accessor<uint32_t, 1> si(range<1>(WG), h);
+        sycl::local_accessor<uint32_t, 1> hist(range<1>(256), h);
+        sycl::local_accessor<uint32_t, 1> sh(range<1>(2), h);
         h.parallel_for(nd_range<1>(range<1>((size_t)n * WG), range<1>(WG)), [=](nd_item<1> it) {
+            auto grp = it.get_group();
             const size_t t = it.get_group(0);
             const uint32_t lane = (uint32_t)it.get_local_id(0);
             const uint32_t pos = (uint32_t)pos0 + (uint32_t)t;
-            const uint32_t nvis = (pos + 1) / (uint32_t)kpool;
-            const uint32_t ntop = sycl::min((uint32_t)top_k / (uint32_t)kpool, nvis);
-            for (uint32_t r = 0; r < ntop; r++) {
-                float bv = -2.f;
-                uint32_t bi = 0xFFFFFFFFu;
-                for (uint32_t i = lane; i < nvis; i += (uint32_t)WG) {
-                    const float v = scores[t * nbmax + i];
-                    if (v > bv) { bv = v; bi = i; }
-                }
-                sv[lane] = bv;
-                si[lane] = bi;
-                sycl::group_barrier(it.get_group());
-                for (uint32_t s = 128; s > 0; s >>= 1) {
-                    if (lane < s) {
-                        const float ov = sv[lane + s];
-                        const uint32_t oi = si[lane + s];
-                        if (ov > sv[lane] || (ov == sv[lane] && oi < si[lane])) { sv[lane] = ov; si[lane] = oi; }
+            const uint32_t kp = (uint32_t)kpool;
+            const uint32_t visible = (pos + 1) / kp;
+            const uint32_t n_top = (uint32_t)top_k / kp;
+            const float* sc = scores + t * (size_t)nbmax;
+            uint32_t* out = cells + t * (size_t)stride;
+            const bool all = visible <= n_top;
+            uint32_t thr = 0, k_eq = 0;
+            if (!all) {
+                uint32_t prefix = 0, mask = 0, k = n_top;
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    hist[lane] = 0;  // WG == 256 bins
+                    sycl::group_barrier(grp);
+                    for (uint32_t b = lane; b < visible; b += (uint32_t)WG) {
+                        const uint32_t key = sel_key(sc[b]);
+                        if ((key & mask) == prefix) {
+                            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                             sycl::access::address_space::local_space>
+                                a(hist[(key >> shift) & 255u]);
+                            a.fetch_add(1u);
+                        }
                     }
-                    sycl::group_barrier(it.get_group());
+                    sycl::group_barrier(grp);
+                    if (lane == 0) {
+                        uint32_t cum = 0, d = 255;
+                        for (;; --d) {
+                            if (cum + hist[d] >= k || d == 0) break;
+                            cum += hist[d];
+                        }
+                        sh[0] = k - cum;
+                        sh[1] = prefix | (d << shift);
+                    }
+                    sycl::group_barrier(grp);
+                    k = sh[0];
+                    prefix = sh[1];
+                    mask |= 255u << shift;
+                    sycl::group_barrier(grp);
                 }
-                const uint32_t best = si[0];
-                sycl::group_barrier(it.get_group());
-                if (lane < (uint32_t)kpool) cells[t * stride + r * kpool + lane] = best * kpool + lane;
-                if (lane == 0) scores[t * nbmax + best] = -1.f;
-                sycl::group_barrier(it.get_group());
+                thr = prefix;
+                k_eq = k;  // blocks equal to thr to keep, the lowest first
             }
-            const uint32_t ntail = (pos + 1) % (uint32_t)kpool;
-            if (lane < ntail) cells[t * stride + ntop * kpool + lane] = pos - lane;
-            if (lane == 0) count[t] = ntop * kpool + ntail;
+            uint32_t base = 0, eq_seen = 0;
+            for (uint32_t b0 = 0; b0 < visible; b0 += (uint32_t)WG) {
+                const uint32_t b = b0 + lane;
+                const bool in = b < visible;
+                const uint32_t key = in ? sel_key(sc[b]) : 0u;
+                const uint32_t eq = (!all && in && key == thr) ? 1u : 0u;
+                const uint32_t eq_pre = sycl::exclusive_scan_over_group(grp, eq, sycl::plus<uint32_t>());
+                const uint32_t eq_tot = sycl::reduce_over_group(grp, eq, sycl::plus<uint32_t>());
+                const bool sel = in && (all || key > thr || (eq && eq_seen + eq_pre < k_eq));
+                const uint32_t one = sel ? 1u : 0u;
+                const uint32_t at = sycl::exclusive_scan_over_group(grp, one, sycl::plus<uint32_t>());
+                const uint32_t sel_tot = sycl::reduce_over_group(grp, one, sycl::plus<uint32_t>());
+                if (sel)
+                    for (uint32_t j = 0; j < kp; j++) out[(base + at) * kp + j] = b * kp + j;
+                base += sel_tot;
+                eq_seen += eq_tot;
+            }
+            const uint32_t ntail = (pos + 1) % kp;
+            for (uint32_t j = lane; j < ntail; j += (uint32_t)WG) out[base * kp + j] = pos - j;
+            if (lane == 0) count[t] = base * kp + ntail;
         });
     });
 }
 
+// Attention over the selected cells in parts (ported from `qsa_attend_part_*` and
+// `qsa_attend_combine` in crates/rustico-cuda/kernels/blocks.cu). Work-group (kv head, token,
+// part): the g = n_head / n_kv query heads of a KV head share every K/V row it reads. A part
+// covers `per` cells (a multiple of ATT_CHUNK), walked ATT_CHUNK at a time with an online
+// softmax: a sub-group per cell computes the g logits from a K row read once, contiguously; a
+// sub-group per head keeps its (m, s, acc) and accumulates the V rows staged ATT_TILE at a time in
+// local memory. part[((t·nh + h)·nsplit + j)·(hd + 2)] = acc (hd), m, s. The split of a token's
+// cells depends only on nsplit, so a token gives the same bits in decode and in verification as
+// long as the backend picks the same nsplit (it does for n ≤ its threshold).
+constexpr uint32_t ATT_CHUNK = 32, ATT_TILE = 16, ATT_HD = 256, ATT_G = 8;
+
 int rsycl_qsa_attend(rsycl_ctx* c, const float* q, const float* kc, const float* vc, const uint32_t* cells,
-                     const uint32_t* count, const float* gate, float* o, int n_head, int n_kv, int hd, int stride, int n) {
+                     const uint32_t* count, const float* gate, float* o, float* part, int n_head, int n_kv, int hd,
+                     int stride, int nsplit, int n) {
     if (n <= 0) return 0;
+    const int g = n_head / n_kv;
+    if (hd > (int)ATT_HD || hd % 32 || g > (int)ATT_G || nsplit < 1 || nsplit > 1024) return 2;
+    const uint32_t per = (uint32_t)(((stride + nsplit - 1) / nsplit + ATT_CHUNK - 1) / ATT_CHUNK * ATT_CHUNK);
+    const int e1 = run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 2> qs(range<2>(ATT_G, ATT_HD), h);
+        sycl::local_accessor<float, 2> lg(range<2>(ATT_G, ATT_CHUNK), h);
+        sycl::local_accessor<float, 2> tile(range<2>(ATT_TILE, ATT_HD), h);
+        sycl::local_accessor<uint32_t, 1> rows(range<1>(ATT_CHUNK), h);
+        h.parallel_for(nd_range<3>(range<3>((size_t)nsplit, (size_t)n, (size_t)n_kv * WG), range<3>(1, 1, WG)),
+                       [=](nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            auto grp = it.get_group();
+            auto sg = it.get_sub_group();
+            const uint32_t j = (uint32_t)it.get_group(0), t = (uint32_t)it.get_group(1);
+            const uint32_t kvh = (uint32_t)it.get_group(2);
+            const uint32_t tid = (uint32_t)it.get_local_id(2);
+            const uint32_t w = (uint32_t)sg.get_group_id()[0], lane = (uint32_t)sg.get_local_id()[0];
+            const uint32_t nw = (uint32_t)WG / 32, gg = (uint32_t)g, uhd = (uint32_t)hd, nd = uhd / 32;
+            const uint32_t nh = (uint32_t)n_head, h0 = kvh * gg;
+            const size_t kvd = (size_t)n_kv * hd, col = (size_t)kvh * hd;
+            const uint32_t nc = count[t];
+            const uint32_t c0 = sycl::min(j * per, nc), c1 = sycl::min(nc, c0 + per);
+            const bool head = w < gg;
+            float m = -3.4e38f, s = 0.f;
+            float acc[ATT_HD / 32];
+            for (uint32_t k = 0; k < ATT_HD / 32; k++) acc[k] = 0.f;
+            for (uint32_t i = tid; i < gg * uhd; i += (uint32_t)WG)
+                qs[i / uhd][i % uhd] = q[((size_t)t * nh + h0) * uhd + i];
+            const float scale = 1.f / sycl::sqrt((float)hd);
+            for (uint32_t cb = c0; cb < c1; cb += ATT_CHUNK) {
+                const uint32_t len = sycl::min(ATT_CHUNK, c1 - cb);
+                if (tid < len) rows[tid] = cells[(size_t)t * stride + cb + tid];
+                sycl::group_barrier(grp);  // rows, qs; the previous chunk's lg and tile are consumed
+                // logits: a sub-group per cell, the g heads at once
+                for (uint32_t ci = w; ci < len; ci += nw) {
+                    const float* kr = kc + (size_t)rows[ci] * kvd + col;
+                    float kv[ATT_HD / 32];
+                    for (uint32_t k = 0; k < ATT_HD / 32; k++) kv[k] = k < nd ? kr[lane + 32 * k] : 0.f;
+                    for (uint32_t hh = 0; hh < ATT_G; hh++) {
+                        if (hh >= gg) break;
+                        float d = 0.f;
+                        for (uint32_t k = 0; k < ATT_HD / 32; k++)
+                            if (k < nd) d += qs[hh][lane + 32 * k] * kv[k];
+                        d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
+                        if (lane == 0) lg[hh][ci] = d * scale;
+                    }
+                }
+                sycl::group_barrier(grp);
+                // online softmax of the chunk, a sub-group per head (its own row of lg)
+                if (head) {
+                    float cm = -3.4e38f;
+                    for (uint32_t ci = lane; ci < len; ci += 32) cm = sycl::fmax(cm, lg[w][ci]);
+                    cm = sycl::reduce_over_group(sg, cm, sycl::maximum<float>());
+                    const float mn = sycl::fmax(m, cm);
+                    const float r = sycl::exp(m - mn);
+                    s *= r;
+                    for (uint32_t k = 0; k < ATT_HD / 32; k++) acc[k] *= r;
+                    float cs = 0.f;
+                    for (uint32_t ci = lane; ci < len; ci += 32) {
+                        const float e = sycl::exp(lg[w][ci] - mn);
+                        lg[w][ci] = e;
+                        cs += e;
+                    }
+                    s += sycl::reduce_over_group(sg, cs, sycl::plus<float>());
+                    m = mn;
+                }
+                // values, ATT_TILE rows at a time
+                for (uint32_t tb = 0; tb < len; tb += ATT_TILE) {
+                    const uint32_t tn = sycl::min(ATT_TILE, len - tb);
+                    sycl::group_barrier(grp);  // the previous tile is consumed; lg holds e
+                    const uint32_t rpp = (uint32_t)WG / uhd, r0 = tid / uhd, i = tid % uhd;
+                    if (r0 < rpp)
+                        for (uint32_t r = r0; r < tn; r += rpp) tile[r][i] = vc[(size_t)rows[tb + r] * kvd + col + i];
+                    sycl::group_barrier(grp);
+                    if (head)
+                        for (uint32_t ci = 0; ci < tn; ci++) {
+                            const float e = lg[w][tb + ci];
+                            for (uint32_t k = 0; k < ATT_HD / 32; k++)
+                                if (k < nd) acc[k] += e * tile[ci][lane + 32 * k];
+                        }
+                }
+            }
+            if (head) {
+                float* pt = part + (((size_t)t * nh + h0 + w) * (size_t)nsplit + j) * (uhd + 2);
+                for (uint32_t k = 0; k < ATT_HD / 32; k++)
+                    if (k < nd) pt[lane + 32 * k] = acc[k];
+                if (lane == 0) {
+                    pt[uhd] = m;
+                    pt[uhd + 1] = s;
+                }
+            }
+        });
+    });
+    if (e1) return e1;
+    // out[t, h] = Σ_j acc_j·e^(m_j − M) / Σ_j s_j·e^(m_j − M) · σ(gate): a work-group per (h, t)
     return run(c, [&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> lg(range<1>(4096), h);
-        sycl::local_accessor<float, 1> qh(range<1>(256), h);
+        sycl::local_accessor<float, 1> wj(range<1>(1024), h);
         h.parallel_for(nd_range<2>(range<2>((size_t)n_head * WG, (size_t)n), range<2>(WG, 1)), [=](nd_item<2> it) {
             const size_t hh = it.get_group(0), t = it.get_group(1);
             const uint32_t lane = (uint32_t)it.get_local_id(0);
-            const size_t kvh = hh / (size_t)(n_head / n_kv), kvd = (size_t)n_kv * hd;
-            const uint32_t nc = count[t];
-            const float scale = 1.f / sycl::sqrt((float)hd);
-            if (lane < (uint32_t)hd) qh[lane] = q[(t * n_head + hh) * (size_t)hd + lane];
-            sycl::group_barrier(it.get_group());
+            const size_t uhd = (size_t)hd;
+            const float* pt = part + (t * n_head + hh) * (size_t)nsplit * (uhd + 2);
             float m = -3.4e38f;
-            for (uint32_t cc = lane; cc < nc; cc += (uint32_t)WG) {
-                const size_t row = cells[t * stride + cc];
-                float d = 0.f;
-                for (int i = 0; i < hd; i++) d += qh[i] * kc[row * kvd + kvh * hd + i];
-                d *= scale;
-                lg[cc] = d;
-                m = sycl::fmax(m, d);
-            }
+            for (uint32_t j = lane; j < (uint32_t)nsplit; j += (uint32_t)WG)
+                if (pt[j * (uhd + 2) + uhd + 1] > 0.f) m = sycl::fmax(m, pt[j * (uhd + 2) + uhd]);
             m = wg_max(it, m);
-            float s = 0.f;
-            for (uint32_t cc = lane; cc < nc; cc += (uint32_t)WG) {
-                const float e = sycl::exp(lg[cc] - m);
-                lg[cc] = e;
-                s += e;
+            float den = 0.f;
+            for (uint32_t j = lane; j < (uint32_t)nsplit; j += (uint32_t)WG) {
+                const float* pj = pt + j * (uhd + 2);
+                const float wt = pj[uhd + 1] > 0.f ? sycl::exp(pj[uhd] - m) : 0.f;
+                wj[j] = wt;
+                den += pj[uhd + 1] * wt;
             }
-            s = wg_sum(it, s);
-            sycl::group_barrier(it.get_group());
-            if (lane < (uint32_t)hd) {
-                float acc = 0.f;
-                for (uint32_t cc = 0; cc < nc; cc++) acc += lg[cc] * vc[(size_t)cells[t * stride + cc] * kvd + kvh * hd + lane];
-                const size_t oi = (t * n_head + hh) * (size_t)hd + lane;
-                o[oi] = acc * (1.f / s) * (1.f / (1.f + sycl::exp(-gate[oi])));
+            den = wg_sum(it, den);  // a group barrier: every wj is written
+            for (uint32_t i = lane; i < (uint32_t)hd; i += (uint32_t)WG) {
+                float a = 0.f;
+                for (uint32_t j = 0; j < (uint32_t)nsplit; j++) a += pt[j * (uhd + 2) + i] * wj[j];
+                const size_t oi = (t * n_head + hh) * uhd + i;
+                o[oi] = a / den * sigm(gate[oi]);
             }
         });
     });
