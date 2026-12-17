@@ -126,9 +126,13 @@ enum Cmd {
         /// Print the raw `tokenizer.chat_template` and exit.
         #[arg(long)]
         chat_template: bool,
-        /// Print the memory placement plan for this VRAM budget (e.g. 5.5G) instead.
+        /// Print the memory placement plan for this VRAM budget (e.g. 5.5G, or `auto`: the memory
+        /// free on the device) instead.
         #[arg(long, value_name = "SIZE")]
         vram_budget: Option<String>,
+        /// RAM budget of the plan (e.g. 24G); `auto`: no limit.
+        #[arg(long, value_name = "SIZE", default_value = "auto")]
+        ram_budget: String,
         /// Context length of the plan.
         #[arg(long, default_value_t = 65536)]
         ctx: usize,
@@ -242,6 +246,7 @@ fn main() -> Result<()> {
         Cmd::Inspect {
             model,
             vram_budget: Some(vram_budget),
+            ram_budget,
             ctx,
             expert_cache,
             cache_type_k,
@@ -255,6 +260,7 @@ fn main() -> Result<()> {
             &model,
             &inspect::PlanArgs {
                 vram_budget,
+                ram_budget,
                 ctx,
                 expert_cache,
                 cache_type_k,

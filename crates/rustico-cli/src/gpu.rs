@@ -5,9 +5,15 @@ use std::path::PathBuf;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct GpuArgs {
-    /// VRAM budget (e.g. 5.8G); the plan keeps the expert cache inside it.
-    #[arg(long, default_value = "5.8G")]
+    /// VRAM budget (e.g. 5.8G); the plan keeps the expert cache inside it. `auto`: no limit, the
+    /// plan uses the memory the device has free at start-up.
+    #[arg(long, default_value = "auto")]
     pub vram_budget: String,
+    /// RAM budget (e.g. 24G): most RAM rustico keeps resident (mapped experts and embedding,
+    /// pinned K/V, Engram rows, prefix cache). The Engram and prefix caches are cut to fit;
+    /// start-up fails if the rest does not. `auto`: no limit.
+    #[arg(long, default_value = "auto")]
+    pub ram_budget: String,
     /// Context length the plan reserves the KV cache for.
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
@@ -59,7 +65,30 @@ pub struct GpuArgs {
     pub no_paged_kv: bool,
 }
 
+/// VRAM to plan for: the given size, or for `auto` what the device has free now.
+pub fn resolve_vram(s: &str) -> anyhow::Result<u64> {
+    match rustico_moe::parse_budget(s)? {
+        Some(n) => Ok(n),
+        None => free_vram(),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn free_vram() -> anyhow::Result<u64> {
+    anyhow::bail!("--vram-budget auto needs the CUDA build: give a size (e.g. 5.8G)")
+}
+
 impl GpuArgs {
+    /// VRAM the plan may use (`--vram-budget`).
+    pub fn vram_bytes(&self) -> anyhow::Result<u64> {
+        resolve_vram(&self.vram_budget)
+    }
+
+    /// RAM rustico may keep resident (`--ram-budget`); `None`: no limit.
+    pub fn ram_bytes(&self) -> anyhow::Result<Option<u64>> {
+        Ok(rustico_moe::parse_budget(&self.ram_budget)?)
+    }
+
     /// Positions of one sequence.
     pub fn slot_ctx(&self) -> usize {
         self.ctx / self.parallel.max(1)
@@ -83,6 +112,18 @@ mod imp {
 
     use super::GpuArgs;
 
+    /// Free device memory, after the CUDA context exists (`--vram-budget auto`).
+    pub(super) fn free_vram() -> Result<u64> {
+        let d = rustico_cuda::hwbench::device_summary(0).context("querying the CUDA device")?;
+        eprintln!(
+            "vram budget: auto, {:.0} MiB free of {:.0} MiB on {}",
+            d.free_mem as f64 / (1 << 20) as f64,
+            d.total_mem as f64 / (1 << 20) as f64,
+            d.name
+        );
+        Ok(d.free_mem as u64)
+    }
+
     /// The plan, then the model on the hybrid CUDA backend, warmed up from the statistics.
     pub fn load<'m>(
         a: &GpuArgs,
@@ -90,7 +131,8 @@ mod imp {
         cfg: &ModelConfig,
     ) -> Result<(Model<'m, CudaBackend>, Plan)> {
         let d = Dims::from_config(cfg);
-        let mut po = PlanOptions::new(parse_size(&a.vram_budget)?, a.slot_ctx());
+        let mut po = PlanOptions::new(a.vram_bytes()?, a.slot_ctx());
+        po.ram_budget = a.ram_bytes()?;
         po.n_seq = a.parallel.max(1);
         po.expert_cache = a.expert_cache.as_deref().map(parse_size).transpose()?;
         po.engram_cache = parse_size(&a.engram_cache)?;
@@ -121,7 +163,7 @@ mod imp {
         o.prefill_gpu_min_tokens = min_tokens;
         (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.slot_ctx());
         o.prefill_group = po.prefill_group;
-        o.engram_cache = po.engram_cache as usize;
+        o.engram_cache = plan.options.engram_cache as usize;
         o.prefetch_experts = a.prefetch_experts;
         o.kv_host = po.kv_ram;
         o.paged_kv = !a.no_paged_kv;
