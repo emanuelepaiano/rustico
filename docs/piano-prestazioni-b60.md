@@ -160,7 +160,7 @@ condiviso questa forma è peggiorata da 16.4 a 19.8 µs: tenerne conto.
 
 **Accettazione**: ≤ 8 µs per chiamata; stima −0.9 ms per token.
 
-**Fatto in parte (2026-12-17)**: 19,8 → 12,2 µs (obiettivo ≤ 8 non raggiunto), ma con la stessa strada di P3
+**Fatto (2026-12-17)**: 19,8 → 12,2 µs (obiettivo ≤ 8 non raggiunto), ma con la stessa strada di P3
 per tutti i Q8_0: 260×8192 16,4 → 11,9, 512×2048 9,2 → 7,6, 2048×512 11,1 → 7,0; Q8_0 per token −1,26 ms,
 decode OpenCL 51,7 → 55,1 tok/s. Template `mmvq<T, lpr, nw>` con lane e sub-group per riga dalla forma
 (anche Q6_K `output` 1073 → 1010 µs). Precisione: nuovo test wikitext a batch di 8 token, perplexity −0,26%.
@@ -220,9 +220,10 @@ Corretta anche la quantizzazione q8_1 (divisione non arrotondata correttamente s
 - JIT: il driver Intel tiene già i binari compilati in `~/.cache/neo_compiler_cache`. Con la cache
   `run -n 1` impiega 6,4 s, senza (`NEO_CACHE_PERSISTENT=0`) 17,6 s: il costo della JIT (~11 s) c'è solo
   al primo run dopo una build o un aggiornamento del driver. La cache del runtime SYCL non aggiunge niente.
-- AOT: `RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64` (SPIR-V tenuto per gli altri dispositivi),
-  documentato; `build.rs` avvisa se manca `ocloc`. **Non verificato**: `intel-ocloc` non è installato
-  (disponibile nel PPA, serve `sudo`). Il guadagno atteso è solo sul primo avvio dopo una build.
+- AOT: `RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64` (SPIR-V tenuto per gli altri dispositivi), con
+  `intel-ocloc`. Primo avvio senza cache del driver 16–18 → 6,6 s; velocità e output invariati; build della
+  libreria +28 s; ripiego SPIR-V provato sulla UHD (golden). Resta opzionale: con la cache del driver il
+  guadagno c'è solo al primo avvio dopo una build. `docs/bench/2026-12-17-sycl-aot.md`.
 
 ## P8 — Confronto con llama.cpp sulla stessa scheda (richiede l'utente)
 

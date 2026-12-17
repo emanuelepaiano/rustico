@@ -72,4 +72,4 @@ The Level Zero entries appear only with oneAPI's environment (`setvars.sh`). Wit
 RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64 cargo build --release -p rustico-cli --features sycl
 ```
 
-`spir64` keeps a SPIR-V copy for any other Intel GPU (the UHD, other generations). `intel_gpu_bmg_g21` alone gives a binary that runs on Battlemage only. Without `ocloc`, the build with these targets fails, and the default build (JIT) is unaffected. Not measured yet: `ocloc` is not installed on the reference machine.
+`spir64` keeps a SPIR-V copy for any other Intel GPU (the UHD, other generations). `intel_gpu_bmg_g21` alone gives a binary that runs on Battlemage only. Without `ocloc`, the build with these targets fails (with a warning from `build.rs`), and the default build (JIT) is unaffected. Measured on the B60 (`docs/bench/2026-12-17-sycl-aot.md`): the first start without a driver cache drops from 16–18 s to 6.6 s, decode speed and output are unchanged, and each build of the SYCL library takes ~28 s more. AOT is therefore worth it for a release build that starts on machines with a cold driver cache, not during development.
