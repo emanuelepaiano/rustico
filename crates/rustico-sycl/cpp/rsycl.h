@@ -16,6 +16,9 @@ int rsycl_is_stub(void);
 int rsycl_device_count(void);
 // Name of device `i` (static storage), or NULL.
 const char* rsycl_device_name(int i);
+// Total and free device memory in bytes (free is 0 when the driver does not report it).
+// Returns 0 on success, non-zero for an unknown device.
+int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free);
 
 // flags: RSYCL_PROFILE = queue with device timestamps (see rsycl_prof_*).
 #define RSYCL_PROFILE 1

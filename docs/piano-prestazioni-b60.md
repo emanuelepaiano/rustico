@@ -184,7 +184,7 @@ lontano dalla banda.
 sono disponibili: `llama-bench` con lo stesso GGUF a profondità 0/4096/16384, risultati in `docs/bench/`
 (chiude la voce aperta di M13).
 
-## P9 — Leggere la memoria del dispositivo su SYCL e Vulkan (piccola, serve a `--hardware auto`)
+## P9 — Leggere la memoria del dispositivo su SYCL e Vulkan (piccola, serve a `--hardware auto`) — fatto 2026-12-17, SYCL non verificato (Resizable BAR spento)
 
 Oggi `serve --hardware auto` legge la VRAM solo con CUDA (`device_summary`); su `--sycl`/`--vulkan` la
 VRAM risulta ignota e la fascia ricade su `desktop` (`crates/rustico-cli/src/serve.rs`, `device_vram`).
@@ -206,7 +206,7 @@ Una B60 da 24 GB dovrebbe risultare `workstation`.
   totale sia > 0 e ≥ il libero, saltato con lo stub. **Fatto quando**: `rustico serve --sycl 0
   --hardware auto` stampa «workstation» sulla B60 e `rustico profiles` resta invariato.
 
-## P10 — Budget su SYCL e Vulkan: controllo «entra o no» prima del caricamento
+## P10 — Budget su SYCL e Vulkan: controllo «entra o no» prima del caricamento — fatto 2026-12-17 per `serve`, verificato su Vulkan
 
 Oggi `--vram-budget` e la parte VRAM di `--ram-budget` non hanno effetto su SYCL/Vulkan: il modello
 viene caricato in blocco senza piano. `--ram-budget` limita soltanto `--prefix-cache-ram`, senza

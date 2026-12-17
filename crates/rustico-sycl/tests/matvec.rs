@@ -257,3 +257,16 @@ fn split_k_several_tokens_match_one_token_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn the_device_memory_is_reported() {
+    if rustico_sycl::is_stub() {
+        return;
+    }
+    for i in 0..rustico_sycl::devices().len() {
+        let (total, free) = rustico_sycl::device_memory(i).expect("a known device");
+        eprintln!("device {i}: total {total} free {free}");
+        assert!(total > 0 && free <= total);
+    }
+    assert!(rustico_sycl::device_memory(999).is_none());
+}
