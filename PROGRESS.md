@@ -26,12 +26,30 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati) e input q8_1 condiviso: **tg 67,2 / 61,8 tok/s a 0 / 16k** (OpenCL), 63,5 / 58,7 (Level Zero); P7 (`rustico hw` col backend, AOT opzionale: primo avvio 16–18 → 6,6 s); grafo SYCL misurato e non adottato (D-045); mancano il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati) e input q8_1 condiviso: **tg 67,2 / 61,8 tok/s a 0 / 16k** (OpenCL), 63,5 / 58,7 (Level Zero); P7 (`rustico hw` col backend, AOT opzionale: primo avvio 16–18 → 6,6 s); grafo SYCL misurato e non adottato (D-045); P8: decode 1,55–1,7 volte llama.cpp, prefill 0,53 volte llama.cpp Vulkan (XMX); manca la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P8: confronto con llama.cpp sulla B60
+
+- Pacchetti installati dall'utente: `spirv-headers`, `intel-oneapi-mkl-devel` (porta il runtime del
+  compilatore 2026.3 senza `icpx` e sposta `compiler/latest`: `build.rs` ora cerca `icpx` in ogni
+  versione e avvisa invece di ricadere in silenzio sullo stub; con il runtime 2026.3 l'ordine dei
+  dispositivi cambia, Level Zero prima di OpenCL; `docs/sycl-setup.md` §5–6).
+- llama.cpp `5c28615b8`: build Vulkan; build SYCL con icpx 2026.2 e `-DGGML_SYCL_DNN=OFF` (oneDNN non
+  installato).
+- Risultati (`docs/bench/2026-12-17-llamacpp-b60.md`), pp512 / tg128 a 0 / 4k / 16k:
+  - llama.cpp Vulkan 957 / 790 / 541, 43,3 / 35,9 / 36,4;
+  - llama.cpp SYCL 537 / 530 / 480, 9,0 / 12,1 / 12,0;
+  - rustico SYCL OpenCL 507 / 447 / 429, **66,8 / 63,9 / 61,6**; Level Zero 509 / 453 / 435,
+    63,3 / 60,5 / 58,7.
+- Decode: rustico 1,55–1,7 volte llama.cpp. Prefill: llama.cpp Vulkan 1,9 volte rustico a profondità 0
+  (matrici cooperative XMX).
+- Prossimo: prefill con XMX (rivedere D-043 prendendo come riferimento gli shader coopmat di llama.cpp);
+  eventualmente oneDNN per un confronto SYCL completo (`sudo apt install intel-oneapi-dnnl-devel`).
 
 ### 2026-12-17 — M13 / piano B60: grafo SYCL del decode (probe), input q8_1 condiviso
 

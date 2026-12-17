@@ -225,12 +225,17 @@ Corretta anche la quantizzazione q8_1 (divisione non arrotondata correttamente s
   libreria +28 s; ripiego SPIR-V provato sulla UHD (golden). Resta opzionale: con la cache del driver il
   guadagno c'è solo al primo avvio dopo una build. `docs/bench/2026-12-17-sycl-aot.md`.
 
-## P8 — Confronto con llama.cpp sulla stessa scheda (richiede l'utente)
+## P8 — Confronto con llama.cpp sulla stessa scheda — fatto 2026-12-17
 
 `../llama.cpp/build-vulkan` è configurato ma la build si ferma: manca `SPIRV-Headers`
 (`sudo apt install spirv-headers`, da fare a cura dell'utente). La build SYCL richiede oneMKL. Quando
 sono disponibili: `llama-bench` con lo stesso GGUF a profondità 0/4096/16384, risultati in `docs/bench/`
 (chiude la voce aperta di M13).
+
+**Fatto (2026-12-17)**, `docs/bench/2026-12-17-llamacpp-b60.md`: decode rustico SYCL (OpenCL) 66,8 / 63,9 /
+61,6 tok/s contro llama.cpp Vulkan 43,3 / 35,9 / 36,4 e llama.cpp SYCL 9,0 / 12,1 / 12,0 (senza oneDNN);
+prefill llama.cpp Vulkan 957 / 790 / 541 contro rustico 507 / 447 / 429. Il prefill (XMX) è il prossimo
+obiettivo.
 
 ## P9 — Leggere la memoria del dispositivo su SYCL e Vulkan (piccola, serve a `--hardware auto`) — fatto 2026-12-17, SYCL non verificato (Resizable BAR spento)
 
