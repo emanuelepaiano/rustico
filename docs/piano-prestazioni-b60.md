@@ -160,6 +160,13 @@ condiviso questa forma è peggiorata da 16.4 a 19.8 µs: tenerne conto.
 
 **Accettazione**: ≤ 8 µs per chiamata; stima −0.9 ms per token.
 
+**Fatto in parte (2026-12-17)**: 19,8 → 12,2 µs (obiettivo ≤ 8 non raggiunto), ma con la stessa strada di P3
+per tutti i Q8_0: 260×8192 16,4 → 11,9, 512×2048 9,2 → 7,6, 2048×512 11,1 → 7,0; Q8_0 per token −1,26 ms,
+decode OpenCL 51,7 → 55,1 tok/s. Template `mmvq<T, lpr, nw>` con lane e sub-group per riga dalla forma
+(anche Q6_K `output` 1073 → 1010 µs). Precisione: nuovo test wikitext a batch di 8 token, perplexity −0,26%.
+Resto: la quantizzazione q8_1 è un comando a parte (~1,2 µs per chiamata); fonderla o condividerla fra le
+matrici che leggono lo stesso input. Dettagli: `docs/bench/2026-12-17-sycl-q8-rows.md`.
+
 ## P5 — Matvec degli esperti IQ: tabelle in memoria locale
 
 **Misura** (ms per token, GB/s): IQ3_S 512×2048 1.0 (127) e 2048×512 1.0 (106), IQ2_XXS 0.7 (**31**),
@@ -175,6 +182,12 @@ di griglia invece di uno (il GEMM lo fa già con `val8`, vedi D-043 e
 
 **Accettazione**: IQ2_XXS e IQ3_XXS ≥ 150 GB/s, IQ3_S ≥ 200; stima −1.5 ms per token.
 
+**Fatto (2026-12-17), soglie di banda non raggiunte**: prodotti interi (`vec_dot_iq*_q8_1` dal CUDA) nella
+forma `IDS` del template `mmvq`; IQ2_XXS 68 → 20 µs, IQ3_XXS 67 → 24, IQ3_S 29 → 24 (gate/up) e 34 → 27
+(down), 102–149 GB/s. Su 64 token 277 → 178 ms: −1,5 ms per token come stimato; decode OpenCL 55,1 → 59,4
+tok/s. Le griglie in memoria locale (l'idea qui sopra) non danno niente (181 ms contro 178). Perplexity
+invariata. Dettagli: `docs/bench/2026-12-17-sycl-iq-experts.md`.
+
 ## P6 — Matvec medi K-quant e IQ4_XS (12288×2048, 2048×4096)
 
 **Misura**: Q5_K 12288×2048 87 µs (198 GB/s), IQ4_XS 12288×2048 112 µs (120 GB/s), Q4_K 12288×2048
@@ -184,6 +197,12 @@ di griglia invece di uno (il GEMM lo fa già con `val8`, vedi D-043 e
 lontano dalla banda.
 
 **Accettazione**: ≥ 300 GB/s per forma; stima −1.2 ms per token.
+
+**Fatto (2026-12-17), soglia raggiunta solo in parte**: prodotti interi (`vec_dot_q4_K/q5_K/iq4_xs_q8_1`) nel
+template `mmvq`, minimo di lane per riga secondo il tipo (32 per IQ4_XS e Q4_K). Q4_K 250–303 GB/s, Q5_K
+262–297, IQ4_XS 132–169. Su 64 token 291 → 198 ms (−1,46 ms per token); decode OpenCL 59,4 → 65,3 tok/s.
+Corretta anche la quantizzazione q8_1 (divisione non arrotondata correttamente sul dispositivo). Dettagli:
+`docs/bench/2026-12-17-sycl-kquants.md`.
 
 ## P7 — Usabilità e avvio (piccole, indipendenti)
 

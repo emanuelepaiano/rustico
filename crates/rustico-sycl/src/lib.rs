@@ -145,7 +145,7 @@ impl SyclDevice {
     }
 
     /// Integer-dot matvec (activations quantized to q8_1, `dp4a`, as on CUDA and in llama.cpp) for
-    /// the types that have one (Q6_K). On by default (off with `RUSTICO_SYCL_NO_MMVQ`); off gives
+    /// the types that have one (Q6_K, Q8_0). On by default (off with `RUSTICO_SYCL_NO_MMVQ`); off gives
     /// the exact float products, which the golden test compares with the CPU at 1e-3.
     pub fn set_integer_matvec(&self, on: bool) {
         // SAFETY: `ctx` is live; a plain flag store.

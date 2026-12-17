@@ -24,10 +24,14 @@ struct rsycl_ctx {
     // never shrunk (a free drains the queue).
     uint8_t* q8 = nullptr;
     size_t q8_cap = 0;
-    // Integer-dot matvec for the types that have one (Q6_K); off: the float decode of rd::lane_sum.
+    // Integer-dot matvec for the types that have one (Q6_K, Q8_0); off: the float decode of rd::lane_sum.
     // Default on, off with RUSTICO_SYCL_NO_MMVQ; rsycl_set_mmvq changes it.
     bool mmvq = true;
 };
+
+// Integer-dot matvec_ids (rsycl.cpp); -1 when the type has none.
+int rsycl_mmvq_ids(rsycl_ctx* c, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
+                   int cols, int slots, int xdiv, const uint32_t* tables);
 
 // Keeps the event of a command just enqueued on `c->q` (profile only).
 inline void rsycl_rec(rsycl_ctx* c, const sycl::event& e) {

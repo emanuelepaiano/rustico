@@ -848,6 +848,7 @@ dependencies = [
  "rustico-gguf",
  "rustico-model",
  "rustico-quant",
+ "rustico-tokenizer",
  "rustico-vulkan",
  "thiserror",
 ]
