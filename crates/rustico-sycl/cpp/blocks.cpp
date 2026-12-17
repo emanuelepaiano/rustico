@@ -655,6 +655,8 @@ int rsycl_matvec_ids(rsycl_ctx* c, int type, const void* w, const float* x, floa
                      int cols, int slots, int xdiv, const uint32_t* tables) {
     if (type < 0 || type >= rd::N_TYPES || cols % rd::block_vals(type) != 0) return 2;
     if (slots <= 0) return 0;
+    const int rc = rsycl_mmvq_ids(c, type, w, x, y, ids, rows, cols, slots, xdiv, tables);
+    if (rc >= 0) return rc;
     const int nb = cols / rd::block_vals(type);
     const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
     const uint8_t* wb = static_cast<const uint8_t*>(w);

@@ -242,16 +242,190 @@ inline float vec_dot_q8_0(const uint8_t* b, const uint8_t* q, int iqs) {
     return h2f(b) * h2f(q) * (float)sumi;
 }
 
-// Per type: values and bytes per block, parts per block (two 32-bit words of quants each).
+// ---- IQ types (vec_dot_iq*_q8_1 of ggml-cuda through crates/rustico-cuda/kernels/mmvq.cu). The grids
+// come from the table buffer (rustico_quant::iq_buffer, word offsets rd::T_*): a 64-bit grid entry
+// is two words, low first. The CUDA byte-SIMD intrinsics are written out in 32-bit arithmetic.
+
+// __vcmpne4(x, 0): 0xFF in each byte of x that is not zero.
+inline uint32_t bytes_ne0(uint32_t x) {
+    const uint32_t t = (((x & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x) & 0x80808080u;
+    return (t >> 7) * 0xFFu;
+}
+// __vsub4(a, b): byte-wise a - b, without borrows between bytes.
+inline uint32_t sub4(uint32_t a, uint32_t b) {
+    return ((a | 0x80808080u) - (b & 0x7F7F7F7Fu)) ^ ((a ^ ~b) & 0x80808080u);
+}
+// ±grid bytes: the bytes whose sign bit is set in `sel` (one bit per byte) negated.
+inline int signed_grid(uint32_t g, uint32_t sel) {
+    const uint32_t m = bytes_ne0(sel);
+    return (int)sub4(g ^ m, m);
+}
+inline uint32_t unpack_ksigns(uint32_t v) {
+    const uint32_t p = (uint32_t)sycl::popcount(v) & 1;
+    return (v ^ p << 7) * 0x01010101u;
+}
+inline uint32_t g64lo(const uint32_t* tab, uint32_t base, uint32_t i) { return tab[base + 2 * i]; }
+inline uint32_t g64hi(const uint32_t* tab, uint32_t base, uint32_t i) { return tab[base + 2 * i + 1]; }
+inline uint32_t byte_of(uint32_t w, int i) { return (w >> (8 * i)) & 255; }
+inline const int* q8qs(const uint8_t* q, int b) { return reinterpret_cast<const int*>(q + b * Q8_1_BYTES + 4); }
+inline float q8d(const uint8_t* q, int b) { return h2f(q + b * Q8_1_BYTES); }
+
+inline float vec_dot_iq2_xxs(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* tab) {
+    const uint8_t* qs = b + 2;
+    const uint32_t q2 = (uint32_t)int_b2(qs, iqs), aux32 = (uint32_t)int_b2(qs, iqs + 1);
+    const int* u = q8qs(q, iqs / 2);
+    int sumi = 0;
+    for (int k0 = 0; k0 < 8; k0 += 2) {
+        const uint32_t gi = byte_of(q2, k0 / 2);
+        const uint32_t signs = unpack_ksigns((aux32 >> (7 * k0 / 2)) & 127);
+        sumi = dp4a(signed_grid(g64lo(tab, rd::T_IQ2XXS, gi), signs & 0x08040201u), u[k0], sumi);
+        sumi = dp4a(signed_grid(g64hi(tab, rd::T_IQ2XXS, gi), signs & 0x80402010u), u[k0 + 1], sumi);
+    }
+    const int ls = (int)(aux32 >> 27 | 1);
+    sumi = sumi * ls / 8;
+    return h2f(b) * q8d(q, iqs / 2) * (float)sumi;
+}
+
+inline float vec_dot_iq2_xs(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* tab) {
+    const uint8_t* qs = b + 2;
+    const uint32_t w0 = (uint32_t)int_b2(qs, iqs), w1 = (uint32_t)int_b2(qs, iqs + 1);
+    const uint32_t q2[4] = {w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF, w1 >> 16};
+    const uint32_t scale = b[66 + iqs / 2];
+    const int ls0 = (int)(scale & 0x0F), ls1 = (int)(scale >> 4);
+    const int* u = q8qs(q, iqs / 2);
+    int sumi0 = 0, sumi1 = 0;
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t gi = q2[l0 / 2] & 0x1FF;
+        const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
+        const int gl = signed_grid(g64lo(tab, rd::T_IQ2XS, gi), signs & 0x08040201u);
+        const int gh = signed_grid(g64hi(tab, rd::T_IQ2XS, gi), signs & 0x80402010u);
+        if (l0 < 4) {
+            sumi0 = dp4a(gl, u[l0], sumi0);
+            sumi0 = dp4a(gh, u[l0 + 1], sumi0);
+        } else {
+            sumi1 = dp4a(gl, u[l0], sumi1);
+            sumi1 = dp4a(gh, u[l0 + 1], sumi1);
+        }
+    }
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    return h2f(b) * q8d(q, iqs / 2) * (float)sumi;
+}
+
+inline float vec_dot_iq2_s(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* tab) {
+    const uint8_t* qs = b + 2;  // 32 grid bytes then 32 sign bytes
+    const uint32_t qsp = (uint32_t)int_b2(qs, iqs / 2);
+    const int qh = b[66 + iqs / 2];
+    const uint32_t s8 = (uint32_t)int_b2(qs, 8 + iqs / 2);
+    const uint32_t scale = b[74 + iqs / 2];
+    const int ls0 = (int)(scale & 0x0F), ls1 = (int)(scale >> 4);
+    const int* u = q8qs(q, iqs / 2);
+    int sumi0 = 0, sumi1 = 0;
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t gi = byte_of(qsp, l0 / 2) | (((uint32_t)qh << (8 - l0)) & 0x300);
+        const uint32_t sb = byte_of(s8, l0 / 2);
+        const int gl = signed_grid(g64lo(tab, rd::T_IQ2S, gi), ((sb & 0x03) << 7) | ((sb & 0x0C) << 21));
+        const int gh = signed_grid(g64hi(tab, rd::T_IQ2S, gi), ((sb & 0x30) << 3) | ((sb & 0xC0) << 17));
+        if (l0 < 4) {
+            sumi0 = dp4a(gl, u[l0], sumi0);
+            sumi0 = dp4a(gh, u[l0 + 1], sumi0);
+        } else {
+            sumi1 = dp4a(gl, u[l0], sumi1);
+            sumi1 = dp4a(gh, u[l0 + 1], sumi1);
+        }
+    }
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    return h2f(b) * q8d(q, iqs / 2) * (float)sumi;
+}
+
+inline float vec_dot_iq3_xxs(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* tab) {
+    const uint8_t* qs = b + 2;  // 64 grid bytes then 32 bytes of scales and signs
+    const uint32_t w0 = (uint32_t)int_b2(qs, iqs), w1 = (uint32_t)int_b2(qs, iqs + 1);
+    const uint32_t aux32 = (uint32_t)int_b2(qs, 16 + iqs / 2);
+    const int* u = q8qs(q, iqs / 2);
+    int sumi = 0;
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t w = l0 < 4 ? w0 : w1;
+        const uint32_t signs = unpack_ksigns((aux32 >> (7 * l0 / 2)) & 127);
+        const int gl = signed_grid(tab[rd::T_IQ3XXS + byte_of(w, l0 % 4)], signs & 0x08040201u);
+        const int gh = signed_grid(tab[rd::T_IQ3XXS + byte_of(w, l0 % 4 + 1)], signs & 0x80402010u);
+        sumi = dp4a(gl, u[l0], sumi);
+        sumi = dp4a(gh, u[l0 + 1], sumi);
+    }
+    const int ls = (int)(aux32 >> 28);
+    sumi = (ls * sumi + sumi / 2) / 2;
+    return h2f(b) * q8d(q, iqs / 2) * (float)sumi;
+}
+
+inline float vec_dot_iq3_s(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* tab) {
+    // d @0, qs @2 (64), qh @66 (8), signs @74 (32), scales @106 (4)
+    const uint8_t* qs = b + 2;
+    const uint32_t w0 = (uint32_t)int_b2(qs, iqs), w1 = (uint32_t)int_b2(qs, iqs + 1);
+    const int qh = b[66 + iqs / 2];
+    const uint32_t s8 = (uint32_t)int_b2(b + 74, iqs / 2);
+    const int* u = q8qs(q, iqs / 2);
+    int sumi = 0;
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t w = l0 < 4 ? w0 : w1;
+        const uint32_t g0 = tab[rd::T_IQ3S + (byte_of(w, l0 % 4) | (((uint32_t)qh << (8 - l0)) & 0x100))];
+        const uint32_t g1 = tab[rd::T_IQ3S + (byte_of(w, l0 % 4 + 1) | (((uint32_t)qh << (7 - l0)) & 0x100))];
+        const uint32_t sb = byte_of(s8, l0 / 2);
+        sumi = dp4a(signed_grid(g0, ((sb & 0x03) << 7) | ((sb & 0x0C) << 21)), u[l0], sumi);
+        sumi = dp4a(signed_grid(g1, ((sb & 0x30) << 3) | ((sb & 0xC0) << 17)), u[l0 + 1], sumi);
+    }
+    sumi *= 1 + 2 * ((b[106 + iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    return h2f(b) * q8d(q, iqs / 2) * (float)sumi;
+}
+
+inline float vec_dot_iq1_m(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* tab) {
+    // qs @0 (32), qh @32 (16), scales @48 (8); blocks are 56 bytes, so 4-byte aligned words
+    constexpr float IQ1M_DELTA = 0.125f;
+    const uint32_t qsp = *reinterpret_cast<const uint32_t*>(b + 4 * iqs);
+    const int* u = q8qs(q, iqs);
+    int sumi[2] = {0, 0};
+    float sumf[2] = {0.f, 0.f};
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int qhl = b[32 + 2 * iqs + l0 / 4] >> (4 * ((l0 / 2) % 2));
+        const uint32_t gi = byte_of(qsp, l0 / 2) | (((uint32_t)qhl & 0x07) << 8);
+        sumi[l0 / 4] = dp4a((int)g64lo(tab, rd::T_IQ1S, gi), u[l0], sumi[l0 / 4]);
+        sumi[l0 / 4] = dp4a((int)g64hi(tab, rd::T_IQ1S, gi), u[l0 + 1], sumi[l0 / 4]);
+        const float delta = (qhl & 0x08) ? -IQ1M_DELTA : IQ1M_DELTA;
+        const int sumy = dp4a(u[l0 + 1], 0x01010101, dp4a(u[l0], 0x01010101, 0));
+        sumf[l0 / 4] += delta * (float)sumy;
+    }
+    const uint16_t* sc = reinterpret_cast<const uint16_t*>(b + 48);
+    const uint16_t scale = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
+    const float d = (float)sycl::bit_cast<sycl::half>(scale) * q8d(q, iqs);
+    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+    const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+    const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+    return d * (((float)sumi[0] + sumf[0]) * (float)sc0 + ((float)sumi[1] + sumf[1]) * (float)sc1);
+}
+
+// Per type: values and bytes per block, parts per block and 32-bit words of quants per part (vdr):
+// part p of a block is iqs = vdr · p in ggml's numbering.
 template <int T> struct Mv;
 template <> struct Mv<rd::Q6_K> {
-    static constexpr int qk = 256, ts = 210, parts = 16;
-    static float dot(const uint8_t* b, const uint8_t* q, int iqs) { return vec_dot_q6_k(b, q, iqs); }
+    static constexpr int qk = 256, ts = 210, parts = 16, vdr = 2;
+    static float dot(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) { return vec_dot_q6_k(b, q, iqs); }
 };
 template <> struct Mv<rd::Q8_0> {
-    static constexpr int qk = 32, ts = 34, parts = 4;
-    static float dot(const uint8_t* b, const uint8_t* q, int iqs) { return vec_dot_q8_0(b, q, iqs); }
+    static constexpr int qk = 32, ts = 34, parts = 4, vdr = 2;
+    static float dot(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t*) { return vec_dot_q8_0(b, q, iqs); }
 };
+#define MV_IQ(T, TS, PARTS, VDR, F)                                                     \
+    template <> struct Mv<rd::T> {                                                      \
+        static constexpr int qk = 256, ts = TS, parts = PARTS, vdr = VDR;               \
+        static float dot(const uint8_t* b, const uint8_t* q, int iqs, const uint32_t* t) { \
+            return F(b, q, iqs, t);                                                     \
+        }                                                                               \
+    };
+MV_IQ(IQ2_XXS, 66, 8, 2, vec_dot_iq2_xxs)
+MV_IQ(IQ2_XS, 74, 8, 2, vec_dot_iq2_xs)
+MV_IQ(IQ2_S, 82, 8, 2, vec_dot_iq2_s)
+MV_IQ(IQ3_XXS, 98, 8, 2, vec_dot_iq3_xxs)
+MV_IQ(IQ3_S, 110, 8, 2, vec_dot_iq3_s)
+MV_IQ(IQ1_M, 56, 8, 1, vec_dot_iq1_m)
+#undef MV_IQ
 
 }  // namespace mv
 
@@ -297,16 +471,20 @@ static int quantize_q8_1(rsycl_ctx* c, const float* x, int tokens, int cols, uin
 
 // y[t][r] = W[r] · x[t] with integer dot products. A row is handled by `lpr` lanes of each of `nw`
 // sub-groups of a work-group (lpr · nw threads; a sub-group of 32 holds 32 / lpr rows); thread j of
-// a row takes parts j, j + lpr · nw, … of the row (part p: block p / parts, words 2·(p % parts)).
+// a row takes parts j, j + lpr · nw, … of the row (part p: block p / parts, iqs vdr·(p % parts)).
 // The partial sums are added by a fixed butterfly over the lpr lanes, then over the sub-groups in
 // order. lpr and nw depend on the shape only, never on the token count, so a token gets the same
 // bits alone and in a batch (verification of drafted tokens). Up to 8 tokens per work-group.
-template <int T, int lpr, int nw>
-static int mmvq(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens) {
+// IDS: the expert-indexed form of rsycl_matvec_ids, one slot per work-group row: slot s multiplies
+// matrix ids[s] (of `rows` × cols, stacked in wb) by x row s / xdiv into y row s.
+template <int T, int lpr, int nw, bool IDS>
+static int mmvq(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens,
+                const uint32_t* tab, const uint32_t* ids, int xdiv) {
     using M = mv::Mv<T>;
     uint8_t* xq = nullptr;
-    if (quantize_q8_1(c, x, tokens, cols, &xq)) return 1;
-    constexpr int NT = 8, rps = 32 / lpr, stride = lpr * nw;
+    const int xrows = IDS ? (tokens - 1) / xdiv + 1 : tokens;
+    if (quantize_q8_1(c, x, xrows, cols, &xq)) return 1;
+    constexpr int NT = IDS ? 1 : 8, rps = 32 / lpr, stride = lpr * nw;
     const int nb = cols / M::qk, np = nb * M::parts;
     const size_t row_bytes = (size_t)nb * M::ts, xstride = (size_t)(cols / 32) * Q8_1_BYTES;
     const size_t groups = ((size_t)tokens + NT - 1) / NT, wgs = ((size_t)rows + rps - 1) / rps;
@@ -322,16 +500,17 @@ static int mmvq(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int r
             const bool live = r < (size_t)rows;
             const int j = w * lpr + lane % lpr;
             const int t0 = (int)g * NT, tn = sycl::min(NT, tokens - t0);
-            const uint8_t* wr = wb + (live ? r : 0) * row_bytes;
-            const uint8_t* xb = xq + (size_t)t0 * xstride;
+            const size_t mat = IDS ? (size_t)ids[g] * rows : 0;
+            const uint8_t* wr = wb + (mat + (live ? r : 0)) * row_bytes;
+            const uint8_t* xb = xq + (IDS ? (size_t)(g / xdiv) : (size_t)t0) * xstride;
             float acc[NT];
             for (int t = 0; t < NT; t++) acc[t] = 0.f;
             for (int p = j; p < np; p += stride) {
-                const int kb = p / M::parts, iqs = 2 * (p % M::parts);
+                const int kb = p / M::parts, iqs = M::vdr * (p % M::parts);
                 const uint8_t* blk = wr + (size_t)kb * M::ts;
                 const size_t qo = (size_t)kb * (M::qk / 32) * Q8_1_BYTES;
                 for (int t = 0; t < NT; t++)
-                    if (t < tn) acc[t] += M::dot(blk, xb + t * xstride + qo, iqs);
+                    if (t < tn) acc[t] += M::dot(blk, xb + t * xstride + qo, iqs, tab);
             }
             for (int t = 0; t < NT; t++) {
                 if (t >= tn) break;
@@ -361,27 +540,52 @@ static int mmvq(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int r
     return 0;
 }
 
-template <int T>
-static int mmvq_any(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens, int lpr,
-                    int nw) {
+template <int T, bool IDS>
+static int mmvq_any(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens,
+                    const uint32_t* tab, const uint32_t* ids, int xdiv, int lpr, int nw) {
 #define MV_CASE(L, W) \
-    if (lpr == L && nw == W) return mmvq<T, L, W>(c, wb, x, y, rows, cols, tokens);
+    if (lpr == L && nw == W) return mmvq<T, L, W, IDS>(c, wb, x, y, rows, cols, tokens, tab, ids, xdiv);
     MV_CASE(4, 1) MV_CASE(8, 1) MV_CASE(16, 1) MV_CASE(32, 1) MV_CASE(32, 2) MV_CASE(32, 4)
 #undef MV_CASE
     return 2;
 }
 
 // Threads per row of mmvq (lpr lanes × nw sub-groups) for a shape: about 4 parts (8 words of
-// quants) per thread, then fewer threads while the matrix still fills ~1100 sub-groups, at least 8
-// lanes and at most 4 sub-groups per row. Measured on the B60 in the decode profile (µs per call,
+// quants) per thread (at least 8 lanes), then fewer threads while the matrix still fills ~1100
+// sub-groups, at most 4 sub-groups per row. Measured on the B60 in the decode profile (µs per call,
 // float matvec → this): Q8_0 8192×256 19.8 → 11.5, 2048×512 11.1 → 6.6, 512×2048 9.2 → 7.3,
 // 260×8192 16.4 → 11.9; Q6_K 248320×2048 1009 µs with 8 lanes (16: 1092), 2048×4096 19.6 with 16.
 static void mmvq_shape(int parts, int rows, int& lpr, int& nw) {
-    int t = 4;
+    int t = 8;
     while (t * 2 <= parts / 4 && t < 128) t *= 2;
     while (t > 8 && (size_t)rows * t / 32 > 1100) t /= 2;
     lpr = t < 32 ? t : 32;
     nw = t / lpr;
+}
+
+// The integer-dot form of rsycl_matvec_ids for the IQ types of the experts; -1 for a type without
+// one (the caller keeps the float matvec). The shape rule counts 8 slots (one token's experts),
+// never the actual slot count, so a token gets the same bits in any batch. Measured on the B60
+// (decode profile, µs per call, float → integer): IQ3_S 512×2048 28.8 → 24.2, 2048×512 33.8 → 26.6,
+// IQ2_XXS 512×2048 68.3 → 20.0, IQ3_XXS 67.2 → 24.1, IQ2_S 26.2 → 20.9. The grids in local memory
+// (copied per work-group of 4–8 sub-groups) gave nothing: 178 → 181 ms over 64 tokens.
+int rsycl_mmvq_ids(rsycl_ctx* c, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
+                   int cols, int slots, int xdiv, const uint32_t* tables) {
+    if (!c->mmvq || cols % 256 != 0) return -1;
+    const uint8_t* wb = static_cast<const uint8_t*>(w);
+    int lpr, nw;
+    mmvq_shape((cols / 256) * 8, rows * 8, lpr, nw);
+    try {
+        switch (type) {
+#define IDS_CASE(T) \
+    case rd::T: return mmvq_any<rd::T, true>(c, wb, x, y, rows, cols, slots, tables, ids, xdiv, lpr, nw);
+            IDS_CASE(IQ2_XXS) IDS_CASE(IQ2_XS) IDS_CASE(IQ2_S) IDS_CASE(IQ3_XXS) IDS_CASE(IQ3_S) IDS_CASE(IQ1_M)
+#undef IDS_CASE
+            default: return -1;
+        }
+    } catch (...) {
+        return 1;
+    }
 }
 
 // One work-group of one sub-group (32 lanes) per (token, row), or of several per row (split-K, above); lane l takes blocks l, l+32, ...
@@ -397,8 +601,9 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
         if ((type == rd::Q6_K || type == rd::Q8_0) && c->mmvq) {
             int lpr, nw;
             mmvq_shape(nb * (type == rd::Q6_K ? mv::Mv<rd::Q6_K>::parts : mv::Mv<rd::Q8_0>::parts), rows, lpr, nw);
-            return type == rd::Q6_K ? mmvq_any<rd::Q6_K>(c, wb, x, y, rows, cols, tokens, lpr, nw)
-                                    : mmvq_any<rd::Q8_0>(c, wb, x, y, rows, cols, tokens, lpr, nw);
+            return type == rd::Q6_K
+                       ? mmvq_any<rd::Q6_K, false>(c, wb, x, y, rows, cols, tokens, tables, nullptr, 1, lpr, nw)
+                       : mmvq_any<rd::Q8_0, false>(c, wb, x, y, rows, cols, tokens, tables, nullptr, 1, lpr, nw);
         }
         const int split = splitk_ways(rows, nb);
         const int per = (nb + split - 1) / split;

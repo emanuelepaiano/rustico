@@ -182,6 +182,12 @@ di griglia invece di uno (il GEMM lo fa già con `val8`, vedi D-043 e
 
 **Accettazione**: IQ2_XXS e IQ3_XXS ≥ 150 GB/s, IQ3_S ≥ 200; stima −1.5 ms per token.
 
+**Fatto (2026-12-17), soglie di banda non raggiunte**: prodotti interi (`vec_dot_iq*_q8_1` dal CUDA) nella
+forma `IDS` del template `mmvq`; IQ2_XXS 68 → 20 µs, IQ3_XXS 67 → 24, IQ3_S 29 → 24 (gate/up) e 34 → 27
+(down), 102–149 GB/s. Su 64 token 277 → 178 ms: −1,5 ms per token come stimato; decode OpenCL 55,1 → 59,4
+tok/s. Le griglie in memoria locale (l'idea qui sopra) non danno niente (181 ms contro 178). Perplexity
+invariata. Dettagli: `docs/bench/2026-12-17-sycl-iq-experts.md`.
+
 ## P6 — Matvec medi K-quant e IQ4_XS (12288×2048, 2048×4096)
 
 **Misura**: Q5_K 12288×2048 87 µs (198 GB/s), IQ4_XS 12288×2048 112 µs (120 GB/s), Q4_K 12288×2048

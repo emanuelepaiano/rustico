@@ -26,12 +26,31 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P4 (attenzione sparsa, `output` Q6_K a prodotti interi): P4 (Q8_0 a prodotti interi): **tg 55,1 / 51,2 tok/s a 0 / 16k** (OpenCL), 52,3 / 48,5 (Level Zero); mancano righe corte, tabelle IQ veloci, matvec medi, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P5 (attenzione sparsa, `output` Q6_K a prodotti interi): P4–P5 (Q8_0 ed esperti IQ a prodotti interi): **tg 59,4 / 54,7 tok/s a 0 / 16k** (OpenCL), 56,2 / 52,1 (Level Zero); mancano righe corte, tabelle IQ veloci, matvec medi, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P5: esperti IQ a prodotti interi
+
+- Branch `feature/sycl-iq-experts`, sopra `feature/sycl-short-rows` (P4, non ancora mergiato).
+- `crates/rustico-sycl/cpp/rsycl.cpp`:
+  - porting di `vec_dot_iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s/iq1_m` dal CUDA del progetto (intrinseche a
+    byte riscritte a 32 bit, griglie dal buffer delle tabelle);
+  - forma `IDS` di `mmvq` e `rsycl_mmvq_ids`, chiamata da `rsycl_matvec_ids` in `blocks.cpp`;
+  - la regola della forma conta 8 slot fissi (stessi bit in ogni batch), minimo 8 lane per riga.
+- Nuovo test `matvec_ids_matches_the_reference_for_every_type`: tutti i tipi; IQ2_*/IQ3_XXS fino a 4e-5
+  per il troncamento intero di ggml, soglia 1e-4; slot da solo = stessi bit.
+- Profilo: esperti 276,6 → 178 ms su 64 token (−1,5 ms per token); IQ2_XXS 68 → 20 µs, IQ3_XXS 67 → 24,
+  IQ3_S 29/34 → 24/27. Soglie di banda del piano non raggiunte (102–149 GB/s). Griglie in memoria locale
+  provate e scartate (181 contro 178 ms).
+- Bench (`docs/bench/2026-12-17-sycl-iq-experts.md`): tg OpenCL 55,1/52,9/51,2 → **59,4/56,3/54,7** a
+  0/4k/16k, Level Zero 52,3/50,1/48,5 → **56,2/53,8/52,1**; pp invariato.
+- Test: matvec 5/5, qsa 2/2, golden SYCL 5/5; wikitext (8 blocchi) perplexity +0,00%, top-1 93,7%; clippy
+  pulito; identità dello speculative identica.
+- Prossimo: P6 (Q5_K, Q4_K, IQ4_XS a prodotti interi).
 
 ### 2026-12-17 — M13 / piano B60 P4: matvec Q8_0 a prodotti interi, lane per riga secondo la forma
 

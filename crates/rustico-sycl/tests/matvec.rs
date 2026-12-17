@@ -375,3 +375,96 @@ fn matvec_bandwidth() {
         rustico_sycl::print_profile();
     }
 }
+
+/// The expert-indexed matvec (slot s: expert ids[s], x row s / xdiv) of every type, against the
+/// dequantized f64 product. The IQ types of the experts go through the integer-dot form (q8_1
+/// activations, as on CUDA): their reference multiplies by the q8_1-rounded activations, with the
+/// the same tolerance for every type (see below for the integer rounding of IQ2_* and IQ3_XXS).
+/// A slot gives the same bits whatever the number of slots (batch of drafted tokens).
+#[test]
+fn matvec_ids_matches_the_reference_for_every_type() {
+    if is_stub() {
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let tabs_bytes = rustico_quant::iq_buffer::iq_tables();
+    let tabs = dev.alloc(tabs_bytes.len()).unwrap();
+    tabs.write(&tabs_bytes).unwrap();
+    let mut rng = Rng(0x0e0e_1d5e_77a1_4b2c);
+    let n_exp = 3usize;
+    for (name, q, g) in cases() {
+        let unit = q.block().1.max(32);
+        let integer = matches!(
+            g,
+            G::IQ2_XXS | G::IQ2_XS | G::IQ2_S | G::IQ3_XXS | G::IQ3_S | G::IQ1_M
+        );
+        // (rows, cols, slots, xdiv): gate/up (one x row per token, several experts) and down
+        for (rows, cols, slots, xdiv) in [
+            (5usize, unit * 8, 6usize, 2usize),
+            (33, unit * 2, 4, 1),
+            (7, unit, 9, 3),
+        ] {
+            let (w, _, _) = random_weights(name, rows * n_exp, cols, &mut rng);
+            let mut deq = vec![0f32; rows * n_exp * cols];
+            rustico_quant::dequantize(g, &w, &mut deq).unwrap();
+            let xrows = slots.div_ceil(xdiv);
+            let x: Vec<f32> = (0..xrows * cols).map(|_| rng.f32()).collect();
+            let ids: Vec<u32> = (0..slots).map(|s| ((s * 7 + 1) % n_exp) as u32).collect();
+            let bw = dev.alloc(w.len() + 8).unwrap();
+            bw.write(&w).unwrap();
+            let bids = dev.alloc(4 * slots).unwrap();
+            bids.write(
+                &ids.iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .unwrap();
+            let (bx, by) = (upload_f32(&dev, &x), dev.alloc(4 * slots * rows).unwrap());
+            dev.matvec_ids(
+                q,
+                &bw,
+                &bx,
+                &by,
+                &bids,
+                rows,
+                cols,
+                slots,
+                xdiv,
+                Some(&tabs),
+            )
+            .unwrap();
+            let got = read_f32(&by, slots * rows);
+            let xr = if integer { q8_1_values(&x) } else { x.clone() };
+            let (mut worst, mut scale) = (0f64, 1e-9f64);
+            for s in 0..slots {
+                let e = ids[s] as usize;
+                for r in 0..rows {
+                    let want: f64 = (0..cols)
+                        .map(|c| {
+                            deq[(e * rows + r) * cols + c] as f64 * xr[(s / xdiv) * cols + c] as f64
+                        })
+                        .sum();
+                    worst = worst.max((got[s * rows + r] as f64 - want).abs());
+                    scale = scale.max(want.abs());
+                }
+            }
+            // ggml truncates the integer partial sums of IQ2_* and IQ3_XXS (`sumi * ls / 8`): on
+            // these short rows that is up to ~3e-5 of the largest output (CUDA, longer rows: 7e-6).
+            // A decoding error (grid, sign, scale) is ~1e-1.
+            let tol = 1e-4;
+            println!(
+                "ids {name} {rows}x{cols} slots {slots}/{xdiv}: max relative error {:.2e}",
+                worst / scale
+            );
+            assert!(worst / scale < tol, "{name}: {}", worst / scale);
+            // the first slot alone gives the same bits
+            let (bx1, by1) = (upload_f32(&dev, &x[..cols]), dev.alloc(4 * rows).unwrap());
+            dev.matvec_ids(q, &bw, &bx1, &by1, &bids, rows, cols, 1, 1, Some(&tabs))
+                .unwrap();
+            let one = read_f32(&by1, rows);
+            for r in 0..rows {
+                assert_eq!(one[r].to_bits(), got[r].to_bits(), "{name}: slot 0 row {r}");
+            }
+        }
+    }
+}
