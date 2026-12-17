@@ -273,8 +273,14 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
       - [ ] → F4: logit della verifica senza copia da 1 MB per token (il sampler applica le penalità su ogni riga)
     - [~] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
       - [x] Convertitore safetensors → GGUF (`rustico convert-dflash`, arch `dflash2`, BF16 o Q8_0; test su drafter sintetico)
-      - [ ] Conversione dei pesi veri di RadixArk (da scaricare) e lettura con `inspect`
-      - [ ] Feature tap, passata del drafter (CPU poi SYCL), catena, alberi
+      - [x] Conversione dei pesi veri di RadixArk e lettura con `inspect`
+      - [x] Loader `dflash2` in `rustico-model` (config dai metadati)
+      - [x] Feature tap (input del mixer del layer L + 1, tap 1 di B-Line), costo nullo senza drafter
+      - [x] Passata del drafter, riferimento CPU f32, test contro f64 indipendente
+      - [x] Catena di 7 bozze nello scheduler (`--spec dflash2 --drafter`), greedy identico (4 prompt), 2,84 token per passo su CPU (`docs/bench/2026-12-17-f2-dflash2-cpu.md`)
+      - [ ] Passata del drafter sul dispositivo (SYCL) e misura tok/s sulla B60 (≥ 150 tok/s)
+      - [ ] Feature tap nelle passate di più sequenze (`forward_group`)
+      - [ ] Alberi (7 nodi)
     - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
     - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
     - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)

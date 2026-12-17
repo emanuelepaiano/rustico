@@ -112,6 +112,12 @@ DPAS: F3) e la copia dei logit (2,8 ms) richiede il campionamento sul dispositiv
 **Accettazione**: accettazione media ≥ 2,5 token per passo sul mix di F0; decode ≥ 150 tok/s con il drafter
 sul kernel di oggi (poi sale con F3); greedy identico byte per byte con drafter acceso e spento.
 
+**Fatto su CPU (2026-12-18, D-051)**: loader `dflash2`, feature tap (input del mixer del layer L + 1),
+passata f32 di riferimento, catena di 7 nello scheduler (`run`/`serve --spec dflash2 --drafter`). Sul
+riferimento CPU (4 prompt × 48 token): greedy identico con e senza drafter, **2,84 token per passo** (codice
+6,71, matematica 2,56, chat 2,44, prosa 1,88; `docs/bench/2026-12-17-f2-dflash2-cpu.md`). Restano la passata
+sul dispositivo, il tap con più utenti, gli alberi e la misura dei tok/s sulla B60.
+
 ## F3 — Kernel di decode per Xe2 (ESIMD + DPAS, fusioni)
 
 **Prerequisito**: DQ-3. Obiettivo: ogni matvec pesante ≥ 70% della banda (oggi 40–190 GB/s).

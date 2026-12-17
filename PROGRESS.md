@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), convertitore DFlash2 fatto; prossimo F2 (drafter vero, feature tap) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); prossimo F2 sul dispositivo (SYCL) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,38 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 su CPU (feature tap, passata f32, catena), identità verificata
+
+- `crates/rustico-model/src/dflash.rs`: `DFlashConfig` dai metadati `dflash2.*` (nessuna costante cablata,
+  controlli: 2 tap, gruppi, teste, blocco, mask), `load` con le forme di tutti i tensori, `check_target`.
+- `crates/rustico-model/src/qwen4exp/graph.rs`: `Model::enable_taps` / `read_taps` (feature del layer L =
+  input del mixer del layer L + 1, cioè il mix HC dei 4 flussi: tap 1 di B-Line, verificato nel loro
+  `src/arch/qwen38/model.cpp`, `K.xa` dopo il mixer di attenzione di `id + 1`); costo nullo senza drafter.
+  `embed_rows`, `head_rows` per il drafter; `State::drafter` (contesto opaco per sequenza).
+- `crates/rustico-spec/src/block.rs`: trait `BlockDrafter`, `DraftTarget`, `DraftContext`.
+- `crates/rustico-cpu/src/reference/dflash.rs`: passata f32 (contesto K/V, 5 layer con conv a 2 tap
+  proiettate, attenzione causale 16q/2kv con finestra, SwiGLU, testa del target, top-16, selettore con
+  codebook); porting da B-Line (Apache-2.0, `THIRD_PARTY.md`).
+- `crates/rustico-engine`: `Forward::block_draft`, `SpecConfig::block` (sempre `max_draft` bozze),
+  `ModelRunner::with_drafter` (feature di ogni passata a sequenza singola nel contesto; le righe rifiutate
+  si scartano alla bozza dopo), `SchedulerStats::spec_kept` / `spec_draft_time`.
+- `crates/rustico-cli`: `run` / `serve --spec dflash2 --drafter <gguf>` (`src/drafter.rs`);
+  `scripts/dflash_check.sh` (identità greedy + accettazione).
+- Misure (`docs/bench/2026-12-17-f2-dflash2-cpu.md`, `run --cpu`, IQ3_XXS, 4 prompt × 48 token, thinking
+  spento, catena di 7, tutto verificato): **id greedy identici** con e senza drafter su tutti; token per passo
+  codice 6,71, matematica 2,56, chat 2,44, prosa 1,88, **media 2,84** (103/366 accettati); tenuti alle
+  posizioni 1/2/3/4: 73/39/23/14%. Sul riferimento CPU la verifica da 8 righe costa ~43–68 s contro 6–9 s
+  di un decode (D-040), la passata del drafter ~2,3 s: qui nessuno speedup, atteso.
+- Test: 5 unit test del drafter (contro un'implementazione f64 indipendente su un drafter GGUF casuale:
+  hidden < 2·10⁻⁴, stesse bozze; causalità bit per bit; contesto; trait; config rifiutate), 2 dello
+  scheduler (identità greedy con un drafter a blocchi finto, 1 e 2 slot). `cargo test --workspace` (esclusi
+  `rustico-cuda/sycl/vulkan`, non eseguibili qui) verde; clippy -D warnings pulito (workspace e
+  `rustico-cli --features sycl` in compilazione). **GPU non usata** (B60 occupata da F3).
+- `cargo test --workspace` completo: interrotto `rustico-cuda` `backend_ops` in debug dopo 35 min (senza GPU
+  NVIDIA; non toccato da questa sessione).
+- Prossimo: passata del drafter sul dispositivo (SYCL; la testa del target già passa da `Backend::matmul`),
+  feature tap anche in `forward_group` (più utenti), alberi (7 nodi), poi misura tok/s sulla B60.
 
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
@@ -2090,6 +2122,14 @@
   quelle di un token da solo per l'identità dei bit → kernel DPAS in F3; la copia dei logit (2,8 ms a 8 token)
   → campionamento sul dispositivo in F4. Con la soglia a 192 tutte le righe sotto 192 usano i prodotti a
   interi su q8_1 (come llama.cpp), non più il GEMM float da 16: perplexity sul modello intero −0,09% dal float.
+- **D-051 (2026-12-18)** — Drafter DFlash 2 (F2): la feature del layer L è l'input del mixer del layer
+  L + 1 (tap 1 di B-Line), catturata solo se un drafter è attaccato. La passata di riferimento è in f32 su
+  CPU senza gli arrotondamenti bf16 di B-Line (il greedy resta identico comunque: il target verifica tutto).
+  Il contesto del drafter vive nello `State` della sequenza come `Box<dyn Any + Send>`; il trait
+  `BlockDrafter` sta in `rustico-spec` (senza dipendenze), l'implementazione in `rustico-cpu`. Con un drafter
+  a blocchi lo scheduler propone sempre `max_draft` bozze (una passata le dà tutte) e non usa n-gram/MTP.
+  Le passate di più sequenze non catturano feature: il contesto riparte al primo buco (bozze peggiori, mai
+  sbagliate).
 ## Problemi noti / domande aperte
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
