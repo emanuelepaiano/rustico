@@ -1,5 +1,5 @@
 //! Monitoring: `/metrics` (Prometheus text), `/api/stats` (JSON snapshot) and
-//! `/api/stats/stream` (the same snapshot as server-sent events, twice a second).
+//! `/api/stats/stream` (the same snapshot as server-sent events, every 500 ms or `?interval=` ms).
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::header;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -173,11 +173,28 @@ pub(crate) async fn stats(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(snapshot(&st))
 }
 
-/// The snapshot every 500 ms until the client goes away.
-pub(crate) async fn stream(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+/// Query of `/api/stats/stream`.
+#[derive(serde::Deserialize)]
+pub(crate) struct StreamQuery {
+    /// Milliseconds between snapshots (default 500, clamped to 200..=60000).
+    interval: Option<u64>,
+}
+
+/// Period of the stats stream: 500 ms by default, never below 200 ms (the snapshot is not free)
+/// or above a minute.
+fn stream_period(ms: Option<u64>) -> u64 {
+    ms.unwrap_or(500).clamp(200, 60_000)
+}
+
+/// The snapshot every `?interval=` ms (500 by default) until the client goes away.
+pub(crate) async fn stream(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<StreamQuery>,
+) -> impl IntoResponse {
+    let every = stream_period(q.interval);
     let (tx, rx) = unbounded_channel::<Result<SseEvent, Infallible>>();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut tick = tokio::time::interval(Duration::from_millis(every));
         loop {
             tick.tick().await;
             let ev = SseEvent::default().data(snapshot(&st).to_string());
@@ -376,6 +393,14 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_period_is_bounded() {
+        assert_eq!(stream_period(None), 500);
+        assert_eq!(stream_period(Some(2000)), 2000);
+        assert_eq!(stream_period(Some(0)), 200);
+        assert_eq!(stream_period(Some(u64::MAX)), 60_000);
+    }
 
     #[test]
     fn host_memory_is_read_from_proc_text() {

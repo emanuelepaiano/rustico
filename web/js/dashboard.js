@@ -1,5 +1,5 @@
 // Dashboard: live throughput, latency, memory, caches, speculation, expert heatmap, router, requests.
-import { $, fmt, mb, esc, onStats, api } from './util.js';
+import { $, fmt, mb, esc, onStats, api, getRefresh, setRefresh, onRefresh, refreshNow } from './util.js';
 
 const N = 240;
 const hist = { dec: [], pre: [], hit: [] };
@@ -85,6 +85,10 @@ export function hardware(box, warn, hw, device) {
 
 export function mount(root) {
   root.innerHTML = `
+  <div class="refresh"><label>Refresh <select id="rf" aria-label="Refresh period">
+    <option value="500">every 0.5 s</option><option value="1000">every 1 s</option><option value="2000">every 2 s</option>
+    <option value="5000">every 5 s</option><option value="10000">every 10 s</option><option value="30000">every 30 s</option><option value="0">paused</option></select></label>
+   <button id="rn" class="s" title="Fetch the stats now">Refresh now</button><span class="mut" id="upd"></span></div>
   <div class="card" style="margin-bottom:14px"><div class="big" id="top"></div></div>
   <div class="grid">
    <div class="card"><h2>Throughput (tokens/s)</h2><canvas id="c-tp"></canvas><div class="legend"><span><i style="background:var(--a)"></i>decode</span><span><i style="background:var(--c)"></i>prefill</span></div></div>
@@ -102,6 +106,12 @@ export function mount(root) {
    <div class="card wide"><h2>Recent requests</h2><div style="overflow:auto"><table id="reqs"></table></div></div>
   </div>`;
   const q = s => $(s, root);
+  const rf = q('#rf');
+  rf.value = String(getRefresh());
+  if (rf.value !== String(getRefresh())) { rf.append(new Option(`every ${getRefresh() / 1000} s`, getRefresh())); rf.value = String(getRefresh()); }
+  rf.onchange = () => setRefresh(+rf.value);
+  q('#rn').onclick = () => refreshNow().catch(() => {});
+  const offRf = onRefresh(ms => { rf.value = String(ms); restartLive(); });
 
   function onSnap(s) {
     const st = s.stats;
@@ -114,6 +124,7 @@ export function mount(root) {
       push(hist.hit, g.expert_cache_hit_bytes != null && hb + mbs > 0 ? 100 * hb / (hb + mbs) : null);
     }
     prev = s;
+    q('#upd').textContent = 'updated ' + new Date().toLocaleTimeString();
     const rec = s.recent.filter(r => r.reason != 'cancelled'), hasD = rec.filter(r => r.decode_tok_s > 0);
     const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
     q('#top').innerHTML = [
@@ -168,7 +179,11 @@ export function mount(root) {
     const id = e.target.dataset && e.target.dataset.c;
     if (id) { try { await api(`/api/requests/${id}/cancel`, { method: 'POST' }); } catch { /* already done */ } live(); }
   });
-  const t = setInterval(live, 1000); live();
+  // "Running now" follows the same period as the stats (at least every 5 s, so a stop is not stale).
+  let t = 0;
+  function restartLive() { clearInterval(t); const ms = getRefresh(); t = ms ? setInterval(live, Math.max(ms, 1000)) : 0; }
+  restartLive(); live();
+  q('#rn').addEventListener('click', live);
   const off = onStats(onSnap);
-  return () => { clearInterval(t); off(); };
+  return () => { clearInterval(t); off(); offRf(); };
 }
