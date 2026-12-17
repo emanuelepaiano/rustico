@@ -24,7 +24,7 @@ struct rsycl_ctx {
     // never shrunk (a free drains the queue).
     uint8_t* q8 = nullptr;
     size_t q8_cap = 0;
-    // Integer-dot matvec for the types that have one (Q6_K); off: the float decode of rd::lane_sum.
+    // Integer-dot matvec for the types that have one (Q6_K, Q8_0); off: the float decode of rd::lane_sum.
     // Default on, off with RUSTICO_SYCL_NO_MMVQ; rsycl_set_mmvq changes it.
     bool mmvq = true;
 };

@@ -20,5 +20,7 @@ golden = []
 
 [dev-dependencies]
 rustico-model = { path = "../rustico-model" }
+# only for the wikitext check of the integer-dot matvec (golden_sycl.rs)
+rustico-tokenizer = { path = "../rustico-tokenizer" }
 # only for `testutil::random_weights` (valid random blocks of every type)
 rustico-vulkan = { path = "../rustico-vulkan" }

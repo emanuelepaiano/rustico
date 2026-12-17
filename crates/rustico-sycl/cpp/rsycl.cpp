@@ -234,6 +234,25 @@ inline float vec_dot_q6_k(const uint8_t* b, const uint8_t* q, int iqs) {
     return h2f(b + 208) * sumf;
 }
 
+// Part iqs (0, 2, 4, 6) of Q8_0 block b against its q8_1 block q.
+inline float vec_dot_q8_0(const uint8_t* b, const uint8_t* q, int iqs) {
+    const int* q8 = reinterpret_cast<const int*>(q + 4);
+    int sumi = 0;
+    for (int i = 0; i < 2; ++i) sumi = dp4a(int_b2(b + 2, iqs + i), q8[iqs + i], sumi);
+    return h2f(b) * h2f(q) * (float)sumi;
+}
+
+// Per type: values and bytes per block, parts per block (two 32-bit words of quants each).
+template <int T> struct Mv;
+template <> struct Mv<rd::Q6_K> {
+    static constexpr int qk = 256, ts = 210, parts = 16;
+    static float dot(const uint8_t* b, const uint8_t* q, int iqs) { return vec_dot_q6_k(b, q, iqs); }
+};
+template <> struct Mv<rd::Q8_0> {
+    static constexpr int qk = 32, ts = 34, parts = 4;
+    static float dot(const uint8_t* b, const uint8_t* q, int iqs) { return vec_dot_q8_0(b, q, iqs); }
+};
+
 }  // namespace mv
 
 // x (tokens × cols f32, cols a multiple of 32) → q8_1 blocks in c->q8: a sub-group per block.
@@ -276,48 +295,93 @@ static int quantize_q8_1(rsycl_ctx* c, const float* x, int tokens, int cols, uin
     return 0;
 }
 
-// y[t][r] = W[r] · x[t] for Q6_K: two rows per sub-group of 32, 16 lanes per row (the native
-// SIMD16 width of Xe2); lane l takes part 2·(l % 16) of every block of its row, and the 16 partial
-// sums are added by a fixed butterfly. The same split for any token count, so a token gets the same
+// y[t][r] = W[r] · x[t] with integer dot products. A row is handled by `lpr` lanes of each of `nw`
+// sub-groups of a work-group (lpr · nw threads; a sub-group of 32 holds 32 / lpr rows); thread j of
+// a row takes parts j, j + lpr · nw, … of the row (part p: block p / parts, words 2·(p % parts)).
+// The partial sums are added by a fixed butterfly over the lpr lanes, then over the sub-groups in
+// order. lpr and nw depend on the shape only, never on the token count, so a token gets the same
 // bits alone and in a batch (verification of drafted tokens). Up to 8 tokens per work-group.
-// Measured on the B60 (248320 × 2048): one sub-group per row 329 GB/s, 4 sub-groups 214, two rows
-// per sub-group 367 (the old float matvec 174).
-static int mmvq_q6_k(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens) {
+template <int T, int lpr, int nw>
+static int mmvq(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens) {
+    using M = mv::Mv<T>;
     uint8_t* xq = nullptr;
     if (quantize_q8_1(c, x, tokens, cols, &xq)) return 1;
-    constexpr int NT = 8;
-    const int nb = cols / 256;
-    const size_t row_bytes = (size_t)nb * 210, xstride = (size_t)(cols / 32) * Q8_1_BYTES;
-    const size_t groups = ((size_t)tokens + NT - 1) / NT;
-    // two rows per sub-group: 16 lanes per row, lane takes part 2·(lane % 16) of every block
+    constexpr int NT = 8, rps = 32 / lpr, stride = lpr * nw;
+    const int nb = cols / M::qk, np = nb * M::parts;
+    const size_t row_bytes = (size_t)nb * M::ts, xstride = (size_t)(cols / 32) * Q8_1_BYTES;
+    const size_t groups = ((size_t)tokens + NT - 1) / NT, wgs = ((size_t)rows + rps - 1) / rps;
     rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(groups, ((size_t)rows + 1) / 2 * 32), sycl::range<2>(1, 32)),
+        sycl::local_accessor<float, 1> part(sycl::range<1>(nw > 1 ? (size_t)nw * 32 * NT : 1), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(groups, wgs * nw * 32), sycl::range<2>(1, (size_t)nw * 32)),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
             auto sg = it.get_sub_group();
             const size_t g = it.get_group(0);
-            const int lane = (int)it.get_local_id(1);
-            const size_t r = it.get_group(1) * 2 + lane / 16;
+            const int li = (int)it.get_local_id(1), w = li / 32, lane = li % 32;
+            const int rl = lane / lpr;  // row of the sub-group
+            const size_t r = it.get_group(1) * rps + rl;
             const bool live = r < (size_t)rows;
+            const int j = w * lpr + lane % lpr;
             const int t0 = (int)g * NT, tn = sycl::min(NT, tokens - t0);
             const uint8_t* wr = wb + (live ? r : 0) * row_bytes;
             const uint8_t* xb = xq + (size_t)t0 * xstride;
             float acc[NT];
             for (int t = 0; t < NT; t++) acc[t] = 0.f;
-            const int kqs = 2 * (lane % 16);
-            for (int kb = 0; kb < nb; kb++) {
-                const uint8_t* blk = wr + (size_t)kb * 210;
+            for (int p = j; p < np; p += stride) {
+                const int kb = p / M::parts, iqs = 2 * (p % M::parts);
+                const uint8_t* blk = wr + (size_t)kb * M::ts;
+                const size_t qo = (size_t)kb * (M::qk / 32) * Q8_1_BYTES;
                 for (int t = 0; t < NT; t++)
-                    if (t < tn) acc[t] += mv::vec_dot_q6_k(blk, xb + t * xstride + (size_t)kb * 8 * Q8_1_BYTES, kqs);
+                    if (t < tn) acc[t] += M::dot(blk, xb + t * xstride + qo, iqs);
             }
             for (int t = 0; t < NT; t++) {
                 if (t >= tn) break;
                 float v = acc[t];
-                for (int m = 8; m > 0; m >>= 1) v += sycl::permute_group_by_xor(sg, v, m);
-                if (live && lane % 16 == 0) y[(size_t)(t0 + t) * rows + r] = v;
+                for (int m = lpr / 2; m > 0; m >>= 1) v += sycl::permute_group_by_xor(sg, v, m);
+                acc[t] = v;
+            }
+            if constexpr (nw == 1) {
+                if (live && lane % lpr == 0)
+                    for (int t = 0; t < tn; t++) y[(size_t)(t0 + t) * rows + r] = acc[t];
+                return;
+            }
+            if (lane % lpr == 0)
+                for (int t = 0; t < tn; t++) part[((size_t)w * 32 + rl) * NT + t] = acc[t];
+            sycl::group_barrier(it.get_group());
+            if (w == 0 && lane < rps) {
+                const size_t rr = it.get_group(1) * rps + lane;
+                if (rr < (size_t)rows)
+                    for (int t = 0; t < tn; t++) {
+                        float v = 0.f;
+                        for (int i = 0; i < nw; i++) v += part[((size_t)i * 32 + lane) * NT + t];
+                        y[(size_t)(t0 + t) * rows + rr] = v;
+                    }
             }
         });
     }));
     return 0;
+}
+
+template <int T>
+static int mmvq_any(rsycl_ctx* c, const uint8_t* wb, const float* x, float* y, int rows, int cols, int tokens, int lpr,
+                    int nw) {
+#define MV_CASE(L, W) \
+    if (lpr == L && nw == W) return mmvq<T, L, W>(c, wb, x, y, rows, cols, tokens);
+    MV_CASE(4, 1) MV_CASE(8, 1) MV_CASE(16, 1) MV_CASE(32, 1) MV_CASE(32, 2) MV_CASE(32, 4)
+#undef MV_CASE
+    return 2;
+}
+
+// Threads per row of mmvq (lpr lanes × nw sub-groups) for a shape: about 4 parts (8 words of
+// quants) per thread, then fewer threads while the matrix still fills ~1100 sub-groups, at least 8
+// lanes and at most 4 sub-groups per row. Measured on the B60 in the decode profile (µs per call,
+// float matvec → this): Q8_0 8192×256 19.8 → 11.5, 2048×512 11.1 → 6.6, 512×2048 9.2 → 7.3,
+// 260×8192 16.4 → 11.9; Q6_K 248320×2048 1009 µs with 8 lanes (16: 1092), 2048×4096 19.6 with 16.
+static void mmvq_shape(int parts, int rows, int& lpr, int& nw) {
+    int t = 4;
+    while (t * 2 <= parts / 4 && t < 128) t *= 2;
+    while (t > 8 && (size_t)rows * t / 32 > 1100) t /= 2;
+    lpr = t < 32 ? t : 32;
+    nw = t / lpr;
 }
 
 // One work-group of one sub-group (32 lanes) per (token, row), or of several per row (split-K, above); lane l takes blocks l, l+32, ...
@@ -330,7 +394,12 @@ int rsycl_matvec(rsycl_ctx* c, int type, const void* w, const float* x, float* y
     const size_t row_bytes = (size_t)nb * rd::block_bytes(type);
     const uint8_t* wb = static_cast<const uint8_t*>(w);
     try {
-        if (type == rd::Q6_K && c->mmvq) return mmvq_q6_k(c, wb, x, y, rows, cols, tokens);
+        if ((type == rd::Q6_K || type == rd::Q8_0) && c->mmvq) {
+            int lpr, nw;
+            mmvq_shape(nb * (type == rd::Q6_K ? mv::Mv<rd::Q6_K>::parts : mv::Mv<rd::Q8_0>::parts), rows, lpr, nw);
+            return type == rd::Q6_K ? mmvq_any<rd::Q6_K>(c, wb, x, y, rows, cols, tokens, lpr, nw)
+                                    : mmvq_any<rd::Q8_0>(c, wb, x, y, rows, cols, tokens, lpr, nw);
+        }
         const int split = splitk_ways(rows, nb);
         const int per = (nb + split - 1) / split;
         if (tokens > 1 && split > 1) {

@@ -65,9 +65,9 @@ fn matvec_matches_the_reference_for_every_type() {
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
-            // Q6_K goes through the integer-dot matvec (q8_1 activations, like the CUDA backend
+            // Q6_K and Q8_0 go through the integer-dot matvec (q8_1 activations, like the CUDA backend
             // and llama.cpp): the reference multiplies by the q8_1-rounded activations.
-            let xr = if g == G::Q6_K && !is_stub() {
+            let xr = if matches!(g, G::Q6_K | G::Q8_0) && !is_stub() {
                 q8_1_values(&x)
             } else {
                 x.clone()
@@ -356,6 +356,9 @@ fn matvec_bandwidth() {
                 .unwrap();
         }
         dev.wait().unwrap();
+        // With RUSTICO_SYCL_PROFILE=1 the device timestamps are printed too: small matrices are
+        // limited by the host's submission rate in the wall time below.
+        rustico_sycl::profile_reset();
         let iters = 50;
         let t = std::time::Instant::now();
         for _ in 0..iters {
@@ -369,5 +372,6 @@ fn matvec_bandwidth() {
             s * 1e6,
             (rows * rb) as f64 / s / 1e9
         );
+        rustico_sycl::print_profile();
     }
 }

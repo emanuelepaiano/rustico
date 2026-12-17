@@ -26,12 +26,37 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P3 (attenzione sparsa, `output` Q6_K a prodotti interi): **tg 51,7 / 48,2 tok/s a 0 / 16k** (OpenCL), 50,1 / 46,8 (Level Zero); mancano righe corte, tabelle IQ veloci, matvec medi, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P4 (attenzione sparsa, `output` Q6_K a prodotti interi): P4 (Q8_0 a prodotti interi): **tg 55,1 / 51,2 tok/s a 0 / 16k** (OpenCL), 52,3 / 48,5 (Level Zero); mancano righe corte, tabelle IQ veloci, matvec medi, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P4: matvec Q8_0 a prodotti interi, lane per riga secondo la forma
+
+- Merge di `feature/sycl-qsa` (P1–P3) in develop (`bccbb22`); P4 su `feature/sycl-short-rows`.
+- `crates/rustico-sycl/cpp/rsycl.cpp`:
+  - `mmvq<T, lpr, nw>` (Q6_K e Q8_0) sostituisce `mmvq_q6_k`; `vec_dot_q8_0` (porting CUDA/ggml).
+  - `mmvq_shape` sceglie lane e sub-group per riga solo dalla forma (~4 parti per thread, ~1100 sub-group,
+    almeno 8 lane, al massimo 4 sub-group).
+  - Tutti i Q8_0 ora con attivazioni q8_1, come su CUDA.
+- `tests/matvec.rs`: riferimento q8_1 anche per Q8_0. `matvec_bandwidth` stampa anche il profilo a
+  timestamp con `RUSTICO_SYCL_PROFILE=1`: per le matrici piccole il tempo reale misura l'host.
+- Nuovo test `golden_sycl.rs::integer_matvec_keeps_the_perplexity`:
+  - modello intero, wikitext-2 a batch di 8 token, intero contro float;
+  - nuova dev-dependency interna `rustico-tokenizer` (solo per questo test).
+- Profilo del decode (µs per chiamata): Q8_0 8192×256 19,8 → 12,2 (obiettivo 8 non raggiunto),
+  260×8192 16,4 → 11,9, 512×2048 9,2 → 7,6, 2048×512 11,1 → 7,0; Q6_K `output` 1073 → 1010 (8 lane).
+- Bench (`docs/bench/2026-12-17-sycl-q8-rows.md`): tg OpenCL 51,7/49,7/48,2 → **55,1/52,9/51,2** a 0/4k/16k,
+  Level Zero 50,1/48,1/46,8 → **52,3/50,1/48,5**; pp invariato.
+- Precisione: wikitext 8 blocchi perplexity float 7,2638, intero 7,2448 (−0,26%), stesso top-1 nel 94,3%,
+  KL 2,2e-2. Solo Q6_K (P3): 95,7%, KL 1,5e-2. Golden SYCL 5/5: sul modello troncato il percorso q8_1 ha
+  peggiore 2,3e-1 (prima 1,2e-2; CUDA 2,8e-1), top-1 44–45/48, sopra la soglia del 90% ma con poco margine.
+- Test matvec 4/4 (bit per bit 1 vs N token anche con più sub-group per riga), qsa 2/2, clippy pulito,
+  identità dello speculative (ngram, ngram+mtp) identica.
+- Prossimo: P5 (tabelle IQ in memoria locale per gli esperti) o P6 (Q5_K / IQ4_XS / Q4_K a prodotti
+  interi, stessa strada). Residuo P4: quantizzazione q8_1 fusa o condivisa (~0,3 ms per token).
 
 ### 2026-12-17 — M13 / piano B60 P3: matvec Q6_K a prodotti interi (`output`)
 
