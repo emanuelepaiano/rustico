@@ -257,7 +257,7 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] P4 Righe corte Q8_0: matvec a prodotti interi anche per Q8_0, lane e sub-group per riga scelti dalla forma; 8192×256 19,8 → 12,2 µs (obiettivo 8 non raggiunto), Q8_0 per token 4,08 → 2,82 ms; tg OpenCL **55,1 / 51,2** a 0 / 16k, Level Zero 52,3 / 48,5; perplexity −0,26% (`docs/bench/2026-12-17-sycl-q8-rows.md`)
   - [ ] Residuo P4: quantizzazione q8_1 fusa nel matvec o condivisa fra le matrici con lo stesso input (~1,2 µs per chiamata, ~0,3 ms per token)
   - [x] P5 Esperti IQ a prodotti interi (IQ2_XXS 68 → 20 µs, IQ3_XXS 67 → 24, IQ3_S 29/34 → 24/27): −1,5 ms per token; tg OpenCL **59,4 / 54,7** a 0 / 16k, Level Zero 56,2 / 52,1; tabelle in memoria locale provate e scartate; soglie di banda del piano non raggiunte (102–149 GB/s) (`docs/bench/2026-12-17-sycl-iq-experts.md`)
-  - [ ] P6 Matvec medi K-quant / IQ4_XS (120–198 GB/s) verso ≥ 300
+  - [x] P6 Matvec Q4_K / Q5_K / IQ4_XS a prodotti interi: −1,46 ms per token; Q4_K 250–303 GB/s, Q5_K 262–297, IQ4_XS 132–169 (soglia 300 non raggiunta per IQ4_XS); tg OpenCL **65,3 / 60,3** a 0 / 16k, Level Zero 62,2 / 57,2; corretta la quantizzazione q8_1 (divisione non IEEE sul dispositivo) (`docs/bench/2026-12-17-sycl-kquants.md`)
   - [ ] P7 `rustico hw` con il backend (OpenCL / Level Zero), compilazione AOT per la B60
   - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata; dopo P1–P6
 

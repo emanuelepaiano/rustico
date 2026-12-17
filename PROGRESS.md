@@ -26,12 +26,33 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P5 (attenzione sparsa, `output` Q6_K a prodotti interi): P4–P5 (Q8_0 ed esperti IQ a prodotti interi): **tg 59,4 / 54,7 tok/s a 0 / 16k** (OpenCL), 56,2 / 52,1 (Level Zero); mancano righe corte, tabelle IQ veloci, matvec medi, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati): **tg 65,3 / 60,3 tok/s a 0 / 16k** (OpenCL), 62,2 / 57,2 (Level Zero); mancano P7 (AOT, `rustico hw`) e il grafo SYCL del decode, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P6: Q4_K, Q5_K, IQ4_XS a prodotti interi
+
+- `crates/rustico-sycl/cpp/rsycl.cpp`:
+  - porting di `vec_dot_q4_K/q5_K/iq4_xs_q8_1` (IQ4_XS con `rd::kv` al posto di `__byte_perm`);
+  - un solo elenco `MMVQ_TYPES` e un solo `mmvq_dispatch` per il percorso denso e per gli esperti: tutti
+    i tipi quantizzati tranne IQ1_S;
+  - `lane_floor` per tipo (32 per IQ4_XS e Q4_K, 8 per gli altri).
+- Correzione: la q8_1 delle attivazioni sulla GPU differiva da ggml in ~1 valore su 3840 (divisione non
+  arrotondata correttamente; `-fp-model=precise` e `float_control` non la cambiano). Ora c'è un passo di
+  correzione con `fma`, e la quantizzazione coincide col riferimento. Trovata con un caso IQ3_XXS a
+  2,4e-4; il difetto era presente da P3.
+- Profilo: Q5_K 12288×2048 86,9 → 58,3 µs, Q4_K 79,4 → 46,7, IQ4_XS 111,7 → 79,3; in tutto 291 → 198 ms
+  su 64 token (−1,46 ms/token). Soglia di 300 GB/s raggiunta da Q4_K 12288×2048; IQ4_XS 132–169 GB/s.
+  Varianti di lookup per IQ4_XS provate e scartate.
+- Bench (`docs/bench/2026-12-17-sycl-kquants.md`): tg OpenCL 59,4/56,3/54,7 → **65,3/62,3/60,3** a
+  0/4k/16k, Level Zero 56,2/53,8/52,1 → **62,2/59,5/57,2**; pp invariato.
+- Test: matvec 5/5, qsa 2/2, golden SYCL 5/5. Wikitext: perplexity +0,44%, top-1 93,4%. Sul modello
+  troncato l'errore è 2,8e-1, pari al CUDA. Clippy pulito, identità dello speculative identica.
+- Prossimo: P7 (`rustico hw` col backend, AOT per la B60) o il residuo P4 (quantizzazione q8_1 condivisa
+  fra le matrici con lo stesso input); IQ4_XS resta il tipo più lontano dalla banda.
 
 ### 2026-12-17 — M13 / piano B60 P5: esperti IQ a prodotti interi
 

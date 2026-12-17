@@ -24,6 +24,11 @@ fn cases() -> Vec<(&'static str, Q, G)> {
     ]
 }
 
+/// The types with an integer-dot matvec (`MMVQ_TYPES` in cpp/rsycl.cpp): q8_1 activations.
+fn integer_dot(g: G) -> bool {
+    !matches!(g, G::F32 | G::F16 | G::BF16 | G::IQ1_S)
+}
+
 #[test]
 fn matvec_matches_the_reference_for_every_type() {
     let dev = SyclDevice::new(0).expect("device 0");
@@ -65,9 +70,9 @@ fn matvec_matches_the_reference_for_every_type() {
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
-            // Q6_K and Q8_0 go through the integer-dot matvec (q8_1 activations, like the CUDA backend
-            // and llama.cpp): the reference multiplies by the q8_1-rounded activations.
-            let xr = if matches!(g, G::Q6_K | G::Q8_0) && !is_stub() {
+            // The quantized types go through the integer-dot matvec (q8_1 activations, like the CUDA
+            // backend and llama.cpp): the reference multiplies by the q8_1-rounded activations.
+            let xr = if integer_dot(g) && !is_stub() {
                 q8_1_values(&x)
             } else {
                 x.clone()
@@ -377,7 +382,7 @@ fn matvec_bandwidth() {
 }
 
 /// The expert-indexed matvec (slot s: expert ids[s], x row s / xdiv) of every type, against the
-/// dequantized f64 product. The IQ types of the experts go through the integer-dot form (q8_1
+/// dequantized f64 product. The quantized types go through the integer-dot form (q8_1
 /// activations, as on CUDA): their reference multiplies by the q8_1-rounded activations, with the
 /// the same tolerance for every type (see below for the integer rounding of IQ2_* and IQ3_XXS).
 /// A slot gives the same bits whatever the number of slots (batch of drafted tokens).
@@ -394,10 +399,7 @@ fn matvec_ids_matches_the_reference_for_every_type() {
     let n_exp = 3usize;
     for (name, q, g) in cases() {
         let unit = q.block().1.max(32);
-        let integer = matches!(
-            g,
-            G::IQ2_XXS | G::IQ2_XS | G::IQ2_S | G::IQ3_XXS | G::IQ3_S | G::IQ1_M
-        );
+        let integer = integer_dot(g);
         // (rows, cols, slots, xdiv): gate/up (one x row per token, several experts) and down
         for (rows, cols, slots, xdiv) in [
             (5usize, unit * 8, 6usize, 2usize),

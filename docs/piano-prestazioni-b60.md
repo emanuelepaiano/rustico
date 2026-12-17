@@ -198,6 +198,12 @@ lontano dalla banda.
 
 **Accettazione**: ≥ 300 GB/s per forma; stima −1.2 ms per token.
 
+**Fatto (2026-12-17), soglia raggiunta solo in parte**: prodotti interi (`vec_dot_q4_K/q5_K/iq4_xs_q8_1`) nel
+template `mmvq`, minimo di lane per riga secondo il tipo (32 per IQ4_XS e Q4_K). Q4_K 250–303 GB/s, Q5_K
+262–297, IQ4_XS 132–169. Su 64 token 291 → 198 ms (−1,46 ms per token); decode OpenCL 59,4 → 65,3 tok/s.
+Corretta anche la quantizzazione q8_1 (divisione non arrotondata correttamente sul dispositivo). Dettagli:
+`docs/bench/2026-12-17-sycl-kquants.md`.
+
 ## P7 — Usabilità e avvio (piccole, indipendenti)
 
 - `rustico hw` e i messaggi di `--sycl` mostrano il backend del dispositivo (OpenCL / Level Zero); oggi
