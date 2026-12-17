@@ -1,56 +1,58 @@
-# Modello target: Qwen4-35B-A3B — dump GGUF
+# Target model: Qwen4-35B-A3B — GGUF dump
 
-Generato il 2026-12-09 con `rustico inspect` (parser `rustico-gguf`) sui file presenti in locale:
+*[Italiano](model-qwen4-35b-a3b.it.md) · English*
 
-- `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (14.47 GiB) — split 1/2: tutto tranne Engram
-- `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (20.27 GiB) — **split 2/2** (`split.no = 1`): solo la tabella Engram
+Generated on 2026-12-09 with `rustico inspect` (the `rustico-gguf` parser) on the files present locally:
 
-Cartella: `/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b/` (fuori dal repo). Elenco completo dei tensori
+- `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (14.47 GiB) — split 1/2: everything except Engram
+- `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (20.27 GiB) — **split 2/2** (`split.no = 1`): only the Engram table
+
+Folder: `/mnt/data/ai/models/llm/gguf/Qwen4-35b-a3b/` (outside the repo). Full list of tensors
 in [`model-qwen4-35b-a3b-tensors.md`](model-qwen4-35b-a3b-tensors.md).
 
-Controllo di coerenza: `data_offset` + offset dell'ultimo tensore + sua dimensione = 15 537 914 144 byte,
-esattamente la dimensione del file split 1. `split.tensors.count = 912` = 911 + 1.
+Consistency check: `data_offset` + offset of the last tensor + its size = 15 537 914 144 bytes,
+exactly the size of the split 1 file. `split.tensors.count = 912` = 911 + 1.
 
-> ⚠️ Questo **non** è il quant di riferimento di APP.md (UD-Q4_K_M). È un quant "GSQ-RCO" con esperti
-> fra IQ1_M e IQ3_S (mix per layer, imatrix). Va bene per sviluppare loader, tokenizer e riferimento
-> CPU; i numeri di memoria/banda per UD-Q4_K_M vanno rifatti quando quel file sarà scaricato.
+> ⚠️ This is **not** the reference quant of APP.md (UD-Q4_K_M). It is a "GSQ-RCO" quant with experts
+> between IQ1_M and IQ3_S (per-layer mix, imatrix). It is fine for developing the loader, tokenizer and CPU
+> reference; the memory/bandwidth numbers for UD-Q4_K_M must be redone when that file is downloaded.
 
-## Scoperte rispetto ad APP.md §3
+## Findings compared to APP.md §3
 
-| Tema | APP.md | GGUF reale | Impatto |
-|------|--------|------------|---------|
-| Engram | "Engram", 20B param, ~10–12 GB su disco | Nome llama.cpp: **`ple`** (per-layer embedding). Tensore `per_layer_token_embd.weight` 128 × 160 003 584, **Q8_0, 20.27 GiB**, in un file split separato | Su disco occupa ~2× la stima. Lookup per token: 16 righe × 136 B ≈ **2.2 KB/token** → da NVMe è trascurabile; D-004 confermata |
-| Struttura Engram | bigrammi/trigrammi, 10M righe, 8 head per n-gram | `ple.ngram_size = 3`, `heads_per_ngram = 8`, 16 `head_vocab_sizes` (primi ≈ 10 000 019…), `head_offsets` cumulativi, `layer_multipliers` u64 (3 valori, hashing) | 2 ordini (bi/tri) × 8 head = 16 sotto-tabelle concatenate; riga = 128 dim (`embedding_length_per_layer_input`) |
-| Layer di iniezione | "layer 2" | `ple.layers = [1]` (indice 0-based), tensori `blk.1.ple_*` (key 2048×8192, value 2048×2048, conv 4×8192, 3 norm) | Stesso layer, convenzione 0-based |
-| MTP | file `mtp-*` separato | **incluso** nel file principale come `blk.40` (`nextn_predict_layers = 1`, `block_count = 41`): attention completa + MoE (esperti Q4_K) + `nextn.{eh_proj,enorm,hnorm,hc_head_*}` | Il loader deve escludere l'ultimo blocco dal forward principale |
-| Layer di attention | 3, 7, …, 39 | `attention.recurrent_layers` (bool × 41) e `attention.compress_ratios` (0/4 × 41): attention ai layer 3,7,…,39 e 40 (MTP) | Layout da metadata, non da `full_attention_interval` |
-| DeltaNet | 16 head QK / 32 V, dim 128 | `ssm.group_count 16`, `time_step_rank 32`, `state_size 128`, `inner_size 4096`, `conv_kernel 4`; proiezione fusa `attn_qkv_gate` 2048×12288, `ssm_beta_alpha` 2048×64 | Coerente |
-| Hyper-connections | 4 rami, low-rank 256 | `hyper_connection.count 4`, `low_rank 256`; per layer `hc_{attn,ffn}_{norm,up,down_inject}` (down_inject 8192×260 = 256 + 4) + `output_hc_*` in testa | Stream residuo 4 × 2048 = 8192 |
-| Indexer | MQA 4/1, dim 128, top 2048 | `indexer.head_count 4`, `key_length 128`, `top_k 2048`; `indexer.{q_proj 2048×512, k_proj 2048×128, q_norm, k_norm}` | Coerente |
-| RoPE | sezioni [11,11,10], 64 dim, θ 1e7 | `rope.dimension_sections [11,11,10,0]`, `dimension_count 64`, `freq_base 1e7` | Coerente |
-| Embedding token | RAM, ~0.3–0.5 GB | `token_embd` **BF16, 970 MiB** (in questo quant) | Lookup su CPU; occupa più RAM del previsto |
-| Tokenizer | — | `gpt2` BPE, pre `qwen4`, 248 320 token, 247 587 merges, `add_bos = false`, eos 248046, pad 248044 | Input per M1 tokenizer |
+| Topic | APP.md | Real GGUF | Impact |
+|-------|--------|-----------|--------|
+| Engram | "Engram", 20B params, ~10–12 GB on disk | llama.cpp name: **`ple`** (per-layer embedding). Tensor `per_layer_token_embd.weight` 128 × 160 003 584, **Q8_0, 20.27 GiB**, in a separate split file | On disk it takes ~2× the estimate. Lookup per token: 16 rows × 136 B ≈ **2.2 KB/token** → from NVMe it is negligible; D-004 confirmed |
+| Engram structure | bigrams/trigrams, 10M rows, 8 heads per n-gram | `ple.ngram_size = 3`, `heads_per_ngram = 8`, 16 `head_vocab_sizes` (the first ≈ 10 000 019…), cumulative `head_offsets`, u64 `layer_multipliers` (3 values, hashing) | 2 orders (bi/tri) × 8 heads = 16 concatenated sub-tables; row = 128 dims (`embedding_length_per_layer_input`) |
+| Injection layer | "layer 2" | `ple.layers = [1]` (0-based index), tensors `blk.1.ple_*` (key 2048×8192, value 2048×2048, conv 4×8192, 3 norms) | Same layer, 0-based convention |
+| MTP | separate `mtp-*` file | **included** in the main file as `blk.40` (`nextn_predict_layers = 1`, `block_count = 41`): full attention + MoE (Q4_K experts) + `nextn.{eh_proj,enorm,hnorm,hc_head_*}` | The loader must exclude the last block from the main forward pass |
+| Attention layers | 3, 7, …, 39 | `attention.recurrent_layers` (bool × 41) and `attention.compress_ratios` (0/4 × 41): attention at layers 3,7,…,39 and 40 (MTP) | Layout from metadata, not from `full_attention_interval` |
+| DeltaNet | 16 QK heads / 32 V, dim 128 | `ssm.group_count 16`, `time_step_rank 32`, `state_size 128`, `inner_size 4096`, `conv_kernel 4`; fused projection `attn_qkv_gate` 2048×12288, `ssm_beta_alpha` 2048×64 | Consistent |
+| Hyper-connections | 4 branches, low-rank 256 | `hyper_connection.count 4`, `low_rank 256`; per layer `hc_{attn,ffn}_{norm,up,down_inject}` (down_inject 8192×260 = 256 + 4) + `output_hc_*` at the head | Residual stream 4 × 2048 = 8192 |
+| Indexer | MQA 4/1, dim 128, top 2048 | `indexer.head_count 4`, `key_length 128`, `top_k 2048`; `indexer.{q_proj 2048×512, k_proj 2048×128, q_norm, k_norm}` | Consistent |
+| RoPE | sections [11,11,10], 64 dims, θ 1e7 | `rope.dimension_sections [11,11,10,0]`, `dimension_count 64`, `freq_base 1e7` | Consistent |
+| Token embedding | RAM, ~0.3–0.5 GB | `token_embd` **BF16, 970 MiB** (in this quant) | CPU lookup; takes more RAM than expected |
+| Tokenizer | — | `gpt2` BPE, pre `qwen4`, 248 320 tokens, 247 587 merges, `add_bos = false`, eos 248046, pad 248044 | Input for the M1 tokenizer |
 
-## Budget di questo quant (IQ3_XXS GSQ-RCO)
+## Budget of this quant (IQ3_XXS GSQ-RCO)
 
-| Ruolo | Tensori | GiB |
-|-------|--------:|----:|
-| Esperti routed (41 layer, incl. MTP) | 123 | 11.70 |
-| Embedding token (BF16) | 1 | 0.95 |
+| Role | Tensors | GiB |
+|------|--------:|----:|
+| Routed experts (41 layers, incl. MTP) | 123 | 11.70 |
+| Token embedding (BF16) | 1 | 0.95 |
 | Attention / DeltaNet / indexer | 328 | 0.99 |
 | `lm_head` (+ `output_hc_*`) | 4 | 0.40 |
-| Hyper-connections, altro | 85 | 0.18 |
-| Engram: proiezioni al layer 1 (`blk.1.ple_*`) | 6 | 0.04 |
+| Hyper-connections, other | 85 | 0.18 |
+| Engram: projections at layer 1 (`blk.1.ple_*`) | 6 | 0.04 |
 | Shared expert | 164 | 0.13 |
 | Router | 41 | 0.08 |
-| Engram: tabella (split 2) | 1 | 20.27 |
+| Engram: table (split 2) | 1 | 20.27 |
 
-Per token in decode gli esperti routed letti sono 8/256 dei layer 0–39:
-(11.70 − 0.42 GiB del layer MTP) × 8/256 ≈ **0.35 GiB ≈ 378 MB/token**. Con la banda RAM misurata
-(~19 GB/s, `docs/bench/hw.md`) il tetto "tutto su CPU, nessuna cache VRAM" è ~50 tok/s per la sola
-lettura degli esperti; il quant di riferimento UD-Q4_K_M sarà circa 1.5–1.7× più pesante.
+Per decode token, the routed experts read are 8/256 of layers 0–39:
+(11.70 − 0.42 GiB of the MTP layer) × 8/256 ≈ **0.35 GiB ≈ 378 MB/token**. With the measured RAM bandwidth
+(~19 GB/s, `docs/bench/hw.md`) the "everything on CPU, no VRAM cache" ceiling is ~50 tok/s just for
+reading the experts; the reference quant UD-Q4_K_M will be about 1.5–1.7× heavier.
 
-### Tipi degli esperti per layer (gate/up uguali in ogni layer)
+### Expert types per layer (gate/up equal in every layer)
 
 | layer | down | gate/up |
 |---|---|---|
@@ -96,27 +98,27 @@ lettura degli esperti; il quant di riferimento UD-Q4_K_M sarà circa 1.5–1.7×
 | 39 | IQ3_S | IQ3_S |
 | 40 | Q4_K | Q4_K |
 
-## Confronto con UD-Q4_K_M (header letto da Hugging Face, 2026-12-09)
+## Comparison with UD-Q4_K_M (header read from Hugging Face, 2026-12-09)
 
-Letti i primi 16 MiB di `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M/…-00001-of-00002.gguf` (richiesta HTTP
-Range) e analizzati con `rustico inspect` su un file sparso della lunghezza reale. Dimensioni degli
-split dall'API di Hugging Face.
+Read the first 16 MiB of `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M/…-00001-of-00002.gguf` (HTTP
+Range request) and analyzed with `rustico inspect` on a sparse file of the real length. Split sizes
+from the Hugging Face API.
 
-| | GSQ-RCO-IQ3_XXS (locale) | UD-Q4_K_M |
+| | GSQ-RCO-IQ3_XXS (local) | UD-Q4_K_M |
 |--|--:|--:|
-| Split 1 (tutto tranne Engram) | 15.54 GB | 23.66 GB |
+| Split 1 (everything except Engram) | 15.54 GB | 23.66 GB |
 | Split 2: Engram (`per_layer_token_embd`) | 21.76 GB, Q8_0 | 11.52 GB, **Q4_K** |
-| MTP (`blk.40`) incluso | sì, 487 MB | sì, 594 MB |
-| Esperti routed, layer 0–39 | 11.28 GiB, **~3.0 bpw** (IQ1_M…IQ3_S) | 18.77 GiB, **~5.0 bpw** (gate/up Q4_K·IQ4_XS·Q5_K, down Q5_K·Q6_K) |
-| Esperti letti per token | 378 MB | 630 MB |
-| Pesi residenti in VRAM (attention, DeltaNet, `lm_head`, …) | 1.91 GB (BF16/Q4_K–Q6_K) | 2.56 GB (quasi tutto Q8_0) |
+| MTP (`blk.40`) included | yes, 487 MB | yes, 594 MB |
+| Routed experts, layers 0–39 | 11.28 GiB, **~3.0 bpw** (IQ1_M…IQ3_S) | 18.77 GiB, **~5.0 bpw** (gate/up Q4_K·IQ4_XS·Q5_K, down Q5_K·Q6_K) |
+| Experts read per token | 378 MB | 630 MB |
+| Resident weights in VRAM (attention, DeltaNet, `lm_head`, …) | 1.91 GB (BF16/Q4_K–Q6_K) | 2.56 GB (almost all Q8_0) |
 | `token_embd` | BF16, 1.02 GB | Q5_K, 0.35 GB |
-| Cache esperti in VRAM disponibile @64k | ~2.3 GiB (20% dei byte) | ~1.6 GiB (8.7% dei byte) |
+| Expert cache in VRAM available @64k | ~2.3 GiB (20% of bytes) | ~1.6 GiB (8.7% of bytes) |
 
-Il file `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` ha la stessa dimensione dello split 2 dei quant
-unsloth Q8_0/UD-Q6_K/UD-Q8_K_XL: è probabilmente la stessa tabella Engram Q8_0.
+The file `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` has the same size as split 2 of the
+unsloth quants Q8_0/UD-Q6_K/UD-Q8_K_XL: it is probably the same Q8_0 Engram table.
 
-## Dump: file principale (split 1/2)
+## Dump: main file (split 1/2)
 
 | field | value |
 |---|---|
@@ -325,4 +327,3 @@ unsloth Q8_0/UD-Q6_K/UD-Q8_K_XL: è probabilmente la stessa tabella Engram Q8_0.
 | pattern | layers | shape (ggml order) | types | MiB/layer (max) | GiB total |
 |---|---|---|---|---:|---:|
 | `per_layer_token_embd.weight` | — | 128×160003584 | Q8_0 | 20752.42 | 20.266 |
-

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+# lets dependents find librsycl.so (`DEP_RSYCL_RPATH`, see rustico-cli/build.rs)
+links = "rsycl"
 
 [dependencies]
 thiserror.workspace = true

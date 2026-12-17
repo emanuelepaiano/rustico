@@ -152,7 +152,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 - [x] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda — VNNI + segni in registri maschera (vpermb non serve), IQ1_M 0.45 → 2.7 GB/s, esperti a 8 thread 11.6 → 12.7 GB/s (~65% della banda; `docs/bench/2026-12-10-cpu-avx512.md`)
 - [x] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — `kernels/mmq.cu`, 1.3–10× sul prodotto (`docs/bench/2026-12-10-mmq.md`); pp512 @4k 185.7 → 275.5 tok/s con DeltaNet chunked e flash attention
 - [~] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer — sync misurata: 9.5 µs con copia bloccante, 21.6 µs con spin su memoria mappata (resta la copia); CUDA graphs non fatti, D-035 (`docs/bench/2026-12-10-decode-sync.md`)
-- [~] Workspace pre-allocati per il decode GPU (niente scratch dal pool né `Vec` host per op) (D-020) — fatto per i logit (`LOGIT_ROWS`) e per gli upload piccoli (ring pinned, nessuna differenza misurabile); restano gli scratch dal pool (prerequisito dei CUDA graphs, D-035)
+- [x] Workspace pre-allocati per il decode GPU (D-020) — fatto per i logit (`LOGIT_ROWS`) e per gli upload piccoli; **gli scratch dal pool non si cambiano** (D-041): ~1100 allocazioni/token a 126 ns = 0.14 ms su ~35 ms (0.4%, `docs/bench/2026-12-16-decode-workspace.md`)
 
 ## M6 — Cache in RAM e su disco
 - [~] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico — fatto l'indice (`rustico-kv::prefix`: hash chain, lookup al checkpoint più lungo, 10 test); fatto anche `Backend::export/import_attention` (CPU+CUDA, test bit-exact); mancano `Model::export_kv/import_kv` e l'integrazione nello scheduler
@@ -170,7 +170,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 ## M7 — Speculative decoding (n-gram + MTP)
 - [x] Forward di verifica batch (k token draft) con logit per ogni posizione — `Forward::verify` (`Logits::All`)
 - [~] Accept/reject greedy e speculative sampling per temperature > 0 — greedy fatto (solo richieste a temperatura 0); **sampling con temperatura non fatto**
-- [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **gli stati intermedi dal kernel verify non sono fatti**
+- [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **stati intermedi per posizione dal kernel verify: fatti su SYCL** (rollback 26 → 0.4 ms, D-044), non su CUDA/Vulkan
 - [x] Drafter n-gram (usa cache M6) — cache per richiesta + dinamica + statica (`Scheduler::enable_speculative`, `serve --spec ngram`)
 - [x] Drafter MTP: blocco `blk.40` con cache propria, bozze multi-step, esperti nello schema di offload comune — `serve --spec mtp` (accettazione 71–74% a k=1); **nessuno speedup** (verifica da 2 token ≈ 2× un decode, D-040), il modello di costo lo tiene spento di default
 - [x] Draft adattivo (lunghezza in base all'acceptance rate e al costo MoE del batch) — `SpecCosts`: misura online; spegne la speculazione quando non conviene
@@ -238,15 +238,29 @@ Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/
 
 ## M13 — Backend SYCL per Intel Xe2 (pianificata, ADR-005)
 Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Richiede oneAPI (`icpx`) e la B60.
-- [~] Spike: matvec Q8_0 in SYCL su B60 corretto contro il riferimento CPU — **scritto ma non compilato né eseguito su SYCL**: manca oneAPI sulla macchina; la libreria C++ ha uno stub host con la stessa interfaccia C e il test (`crates/rustico-sycl/tests/matvec.rs`) passa solo sullo stub. Installazione di oneAPI in `docs/sycl-setup.md`
-- [~] Crate `rustico-sycl` (creato: libreria C++ `cpp/rsycl.{h,cpp}`, `build.rs` che usa `icpx` se c'è e altrimenti lo stub, FFI sicura, `is_stub()`; manca l'integrazione col trait `Backend` e la feature nel CLI): libreria C++ (`icpx`) con interfaccia C piatta + FFI Rust, `build.rs`, feature `sycl` spenta di default; nessun tipo SYCL fuori dal crate
-- [~] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo — matvec generico per 14 tipi (`cpp/dequant.h`, porting dei `val` degli shader Vulkan), corretto contro `rustico_quant` **sullo stub host**; SYCL non compilato, nessun micro-benchmark, nessuna ottimizzazione
-- [ ] Matrici con `joint_matrix` (XMX) per prefill e MoE a batch; oneMKL per le matmul dense
-- [~] Blocchi del trait e golden test identici a quelli di Vulkan — `SyclBackend` (matmul sul dispositivo, resto delegato al `CpuBackend`, attivazioni sull'host) con golden a 4 layer: 6.7e-7 **sullo stub**; `rustico run --sycl <i>` genera correttamente (stub); i blocchi su SYCL mancano
-- [ ] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`); tenere come percorso Intel di riferimento quello chiaramente più veloce (soglia in ADR-005)
-- [ ] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri`
+- [x] Spike: matvec Q8_0 in SYCL su B60 corretto contro il riferimento CPU — **verificato su B60 reale il 2026-12-16** (level_zero, `stub: false`): 14 tipi × 3 forme = 42 casi, errore relativo massimo 2.78e-6 (`crates/rustico-sycl/tests/matvec.rs`). Servono ReBAR e Above 4G Decoding nel BIOS e il compute-runtime recente (PPA `kobuk-team/intel-graphics`), vedi `docs/sycl-setup.md`
+- [x] Crate `rustico-sycl`: libreria C++ (`cpp/rsycl.{h,cpp}`) linkata da `icpx` come `librsycl.so` (il link di rustc non incorpora i kernel: SIGSEGV), `build.rs` con fallback allo stub, FFI sicura, `is_stub()`, feature `sycl` del CLI (spenta di default) con rpath; nessun tipo SYCL fuori dal crate
+- [~] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo — matvec generico per 14 tipi (`cpp/dequant.h`, porting dei `val` degli shader Vulkan), corretto contro `rustico_quant` **sulla B60** (≤ 2.78e-6); nessun micro-benchmark, nessuna ottimizzazione
+- [x] GEMM a tile per il prefill e GEMM per esperto sugli slot raggruppati (MoE), 15 tipi, f32 — pp512 25.8 → 468 tok/s su SYCL e 183 → 267 su Vulkan (`docs/bench/2026-12-16-sycl-vulkan-opt.md`). **`joint_matrix` (XMX, operandi f16) provato e scartato** (più lento e fuori tolleranza sul golden, D-043); oneMKL non provato (richiede il pacchetto oneMKL, assente)
+- [x] Blocchi del trait e golden test identici a quelli di Vulkan — `SyclBackend` interamente sul dispositivo (`cpp/blocks.cpp`: norm, RoPE, HC, DeltaNet, attenzione sparsa, MoE, Engram; sull'host restano solo l'embedding e l'hashing di Engram). **Verificato sulla B60 il 2026-12-16**: golden a 4 layer 1.1e-6 / 1.5e-6 (2 test), modello intero deterministico, 24 token greedy identici a CPU e Vulkan; pp512 25.8 / tg 17.2 tok/s (`docs/bench/2026-12-16-sycl-model-b60.md`). I kernel dei blocchi non hanno stub host (D-042)
+- [~] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`) — Vulkan contro SYCL fatto: SYCL 468 / 39.7 tok/s (pp512 / tg), Vulkan 267 / 29.5; **SYCL è il percorso Intel più veloce** per soglia ADR-005. Manca llama.cpp (SYCL e Vulkan): le build richiedono oneMKL, SPIRV-Headers e glslang, non installati
+- [~] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri` — `docker/Dockerfile.intel` (builder `intel/oneapi-basekit`, runtime Ubuntu con il PPA del compute-runtime, SYCL + Vulkan); **scritta, non costruita né provata**
 
-**Uscita:** `rustico serve --backend sycl` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
+- Prestazioni del decode sulla B60 (aggiunte il 2026-12-17, `docs/bench/2026-12-17-sycl-decode-profile.md`). Nota: `--sycl 0` è la B60 via **OpenCL**, `--sycl 2` via **Level Zero**
+  - [x] Profilo con timestamp del dispositivo (`RUSTICO_SYCL_PROFILE=1`, per forma della matrice; il vecchio resta come `=drain`): la GPU è occupata ~95% del tempo (24.3 ms su 25.2 per token), il collo sono i kernel, non i lanci
+  - [x] Upload asincroni da un anello pinned (posizioni RoPE, Engram, embedding): OpenCL 38.9 → 39.6 tok/s, Level Zero 17.5 → 38.5 (pp512 70 → 472)
+  - [x] Matvec split-K per le matrici con poche righe (soglia 1024 sub-group): decode OpenCL 39.6 → **47.2** tok/s, Level Zero 38.5 → 45.4; Q8_0 260×8192 da 53.7 a 16.4 µs; matvec multi-token con gli stessi tratti e lo stesso decodificatore → identico bit per bit al token singolo, output greedy uguale con e senza speculazione (`docs/bench/2026-12-17-sycl-splitk.md`)
+  - Piano in ordine di priorità, con misure, file e criteri di accettazione: **`docs/piano-prestazioni-b60.md`**
+  - [ ] P1 Attenzione sparsa a contesto lungo: `qsa_select` + `qsa_attend` ~22 ms/token a 16k (tg 47.8 → 19.0); porting di radix-select e attenzione a parti dal CUDA
+  - [ ] P2 Pausa dell'host a contesto lungo (~11 ms/token a 16k fra tempo reale e GPU occupata): indagare con `perf`
+  - [ ] P3 `output` Q6_K da 175 GB/s a ≥ 350 (2.4 ms/token)
+  - [ ] P4 Righe corte Q8_0 8192×256 (19.8 µs × 80): più righe per sub-group
+  - [ ] P5 Esperti IQ (IQ2_XXS 31 GB/s, IQ3_XXS 46): tabelle in memoria locale
+  - [ ] P6 Matvec medi K-quant / IQ4_XS (120–198 GB/s) verso ≥ 300
+  - [ ] P7 `rustico hw` con il backend (OpenCL / Level Zero), compilazione AOT per la B60
+  - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata; dopo P1–P6
+
+**Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
 ---
 
@@ -287,6 +301,26 @@ Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embed
 - [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti (caricarlo a richiesta o girare sulla CPU)
 
 **Uscita:** una foto nella richiesta chat produce una descrizione corretta e il numero di token d'immagine coincide con llama.cpp.
+
+---
+
+## M16 — Dashboard v2: log, playground interattivo, ispezione richieste (🔄 M16a–e in gran parte fatte, 2026-12-16)
+Punto di partenza (rivisto il 2026-12-16 confrontando `crates/rustico-server/src/ui/index.html` con la UI di llama-swap, `../llama-swap/ui`):
+la dashboard di M8 è una pagina sola da 157 righe con JS minificato a mano. Mancano: **nessun log** (`tracing` va solo su stderr), il playground
+invia solo con Ctrl+Enter, niente markdown / blocchi `<think>` / storico / modifica e rigenera, nessuna vista delle richieste (prompt e risposta),
+nessuna cancellazione dalla UI, nessuna vista degli slot né della configurazione effettiva. Da llama-swap si riprende l'organizzazione
+(pagine con route, log in streaming con storia, composer con invio/stop, attività, ispezione), **non lo stack**: AGENTS.md §10 vieta un build step Node
+obbligatorio, quindi JS vanilla a moduli ES nativi, nessun bundler, asset in `web/` incorporati nel binario (APP.md §4.1, §8.3).
+Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; le altre sono incrementali e indipendenti.
+
+- [x] **M16a — Base:** UI in `web/` (HTML + CSS + moduli ES: `app.js`, `util.js`, `md.js`, `dashboard.js`, `logs.js`, `playground.js`, `requests.js`, `config.js`), incorporata con `include_str!` da un'unica tabella (`ui.rs`; `rust-embed` non serve, ADR-006); `serve --ui-dir <path>` serve da disco; routing a hash (`#/dashboard`, `#/playground`, `#/logs`, `#/requests`, `#/config`) con ultima pagina ricordata; tema chiaro/scuro; chiave API in un solo modulo (mai nell'URL, SSE via `fetch`); layout a barra laterale con regole per lo schermo stretto (non provato su un telefono vero); test: ogni file è servito, nessun import mancante, totale < 300 KiB (ora ~60 KiB)
+- [~] **M16b — Log:** fatti: buffer ad anello alimentato da una copia di **stderr** (non un layer `tracing`: il codice stampa con `eprintln!`, ADR-006) — `--log-lines`, `GET /api/logs?since=&level=&q=&tail=`, SSE `GET /api/logs/stream` (storia, poi live, riprendibile), protetti dalla API key; pagina Log con autoscroll che si ferma se si scorre in alto + "Jump to latest", pausa, livello, filtro testo/regex, a capo sì/no, colori per livello, copia, scarica, svuota. **Non fatti:** id richiesta nelle righe e filtro per richiesta; contatore delle righe perse; colori ANSI
+- [~] **M16c — Playground interattivo:** fatti: **Invio invia, Maiusc+Invio va a capo** (impostazione per Ctrl+Invio; non durante la composizione IME), textarea che cresce, pulsante invia ⇄ **Stop** (anche Esc; la risposta parziale resta), ↑ richiama l'ultimo messaggio; markdown sicuro (HTML sempre escapato) con copia per blocco di codice; `reasoning_content` e `<think>` in sezione comprimibile; per messaggio copia / modifica (e reinvia) / rigenera / reinvia / elimina da qui / continua (solo in modalità completion); storico in IndexedDB (rinomina, elimina, esporta/importa JSON); preset con nome (parametri + system prompt); parametri completi (min_p, penalità, stop, priority, top probabilities con tooltip); **indicatore di contesto** (barra «usato / massimo», esatto dopo ogni risposta da `prompt_n + cache_n + predicted_n`, stimato con `/tokenize` mentre si scrive, cresce in streaming; arancione > 80%, rosso > 95%); statistiche per messaggio (tok/s, token in cache, upstream, finish reason). **Non fatti:** continua in modalità chat, ramifica, vista del prompt dopo il template, completion modificabile in-place, allegati immagine, confronto A/B, tool call come schede, barra di avanzamento del prefill
+- [~] **M16d — Richieste:** fatti: tabella delle richieste **in corso** (stato, token, TTFT) con **Annulla** (`POST /api/requests/{id}/cancel`, anche dalla Dashboard), storico filtrabile/ordinabile con export CSV, cattura opzionale (`--capture-requests N`, **spenta di default**, solo in memoria, 256 KiB per testo) con vista di dettaglio (parametri, prompt come lo vede il modello, risposta, copia). **Non fatti:** "riapri nel playground", collegamento alle righe di log
+- [x] **M16e — Config, slot, hardware:** Config (`GET /api/config`, motore, gauge, `/props`); **stato degli slot esposto dallo scheduler** (`Telemetry::slots`: occupato/prefill/decode, `n_past`, richiesta, priorità, checkpoint) → `GET /slots` (forma llama.cpp + campi extra) e pagina **Slot** con barra di contesto e salva/ripristina/cancella; **throttling**: `hw.rs` campiona ogni 2 s frequenze e temperature CPU (`/sys`) e GPU NVIDIA (`nvidia-smi`: clock, potenza, motivi di throttle) e **Intel Arc/Battlemage** (driver `xe`: hwmon per temperature pkg/VRAM e ventola, energia della scheda → potenza, `freq0` per clock e motivi di throttle, `gtidle` → utilizzo); la scheda elenca tutte le GPU e marca quella su cui gira il motore (`backend` nello snapshot) → `GET /api/hardware` e scheda Hardware nella Dashboard con avviso (CPU: frequenza media < 60% del limite oltre 88 °C; GPU: motivi di `clocks_throttle_reasons`). **Aggiornamento regolabile** (Dashboard): periodo 0,5/1/2/5/10/30 s o in pausa, «Refresh now», ora dell'ultimo aggiornamento; vale per tutta la UI (`/api/stats/stream?interval=` in ms, 200–60000, ricordato in `localStorage`). Non fatti: `rustico hw`/piano di memoria nella pagina Config; sensori AMD; gauge di memoria dispositivo per SYCL (la scheda Memoria dice «no memory report from this backend»)
+- [~] **M16f — Rifinitura e prove:** fatti: scorciatoie (`g d|p|l|r|c`, `/` filtro, Esc), test Rust (anello, SSE/filtri, stderr→buffer, registro e cancellazione, file serviti, autenticazione, cattura end to end), prova a mano nel browser sul modello reale (GSQ-RCO-IQ3_XXS, CUDA): invio con Invio, streaming, blocco Thinking, Stop, Log, annullamento e cattura. **Non fatti:** tooltip/intervallo di tempo/pausa sui grafici, soglie evidenziate, `aria-live` curato, prova su telefono, schermate salvate in `docs/`
+
+**Uscita:** da `rustico serve` si vedono i log in diretta e filtrabili dalla dashboard, si conversa nel playground premendo Invio (con stop, rigenera, modifica, storico e markdown), si vedono e si annullano le richieste in corso, tutto servito dal binario senza Node e senza richieste a siti esterni; `cargo test --workspace` e clippy verdi.
 
 ---
 

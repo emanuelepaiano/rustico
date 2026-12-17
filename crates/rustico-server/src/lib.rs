@@ -11,16 +11,21 @@
 
 mod advice;
 pub mod api;
+mod hw;
+mod inflight;
+pub mod logs;
 mod monitor;
 pub mod reasoning;
 pub mod router;
+mod ui;
 pub mod vision;
 
 use std::convert::Infallible;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{FromRequest, Path, Query, Request as HttpRequest, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -72,6 +77,15 @@ pub struct AppState {
     pub vision: Option<Arc<dyn vision::ImageEncoder>>,
     /// Template variables and reasoning settings of chat requests that do not give their own.
     pub chat_defaults: reasoning::ChatDefaults,
+    /// The captured log (see [`logs::install`]); `None`: the log page is empty.
+    pub logs: Option<Arc<logs::LogBuffer>>,
+    /// Running and captured requests (dashboard).
+    pub requests: Arc<inflight::Registry>,
+    /// Serve the dashboard files from this directory instead of the embedded ones.
+    pub ui_dir: Option<std::path::PathBuf>,
+    /// Name of the compute device the engine runs on (e.g. `cuda`, `sycl:Intel(R) Arc(TM) …`),
+    /// so the dashboard can mark that GPU.
+    pub device: String,
 }
 
 impl AppState {
@@ -95,7 +109,29 @@ impl AppState {
             router: None,
             vision: None,
             chat_defaults: reasoning::ChatDefaults::default(),
+            logs: logs::global(),
+            requests: Arc::new(inflight::Registry::new(0)),
+            ui_dir: None,
+            device: String::new(),
         }
+    }
+
+    /// Keeps the prompt, parameters and answer of the last `n` finished requests, for the
+    /// dashboard (`--capture-requests`; 0: off, the default).
+    pub fn with_capture(mut self, n: usize) -> Self {
+        self.requests = Arc::new(inflight::Registry::new(n));
+        self
+    }
+
+    /// Serves the dashboard from `dir` (for working on it without rebuilding).
+    pub fn with_device(mut self, name: &str) -> Self {
+        self.device = name.to_string();
+        self
+    }
+
+    pub fn with_ui_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.ui_dir = Some(dir);
+        self
     }
 
     /// Sets the chat defaults (`--chat-template-kwargs`, `--reasoning-*`).
@@ -175,12 +211,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/props", get(props))
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
+        .route("/slots", get(slots))
         .route("/slots/{id}", post(slot_action))
+        .route("/api/hardware", get(hardware))
         .route("/cache/stats", get(cache_stats))
         .route("/metrics", get(monitor::metrics))
         .route("/api/stats", get(monitor::stats))
         .route("/api/advice", get(monitor::advice))
         .route("/api/stats/stream", get(monitor::stream))
+        .route("/api/logs", get(logs::logs))
+        .route("/api/logs/stream", get(logs::stream))
+        .route("/api/requests", get(inflight::list))
+        .route("/api/requests/{id}", get(inflight::detail))
+        .route("/api/requests/{id}/cancel", post(inflight::cancel))
+        .route("/api/config", get(config))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     let api = if state.router.is_some() {
         api.route("/v1/completions", post(routed_completions))
@@ -193,8 +237,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/health", get(health))
-        .route("/", get(dashboard))
-        .route("/ui", get(dashboard))
+        .route("/", get(ui::index))
+        .route("/ui", get(ui::index))
+        .route("/ui/", get(ui::index))
+        .route("/ui/{*file}", get(ui::file))
         .merge(api)
         .with_state(state)
 }
@@ -211,15 +257,35 @@ pub fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
         if let Some(r) = &state.router {
             r.spawn_health();
         }
-        axum::serve(listener, router(state.clone()))
-            .with_graceful_shutdown(async {
+        // Ctrl-C stops accepting and lets the responses in flight finish, but an SSE stream or a
+        // long generation never would: after `SHUTDOWN_GRACE` (or a second Ctrl-C) the server
+        // stops waiting and the runtime drops what is left.
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stopped = stop.clone();
+        let serving = axum::serve(listener, router(state.clone()))
+            .with_graceful_shutdown(async move { stopped.notified().await })
+            .into_future();
+        tokio::pin!(serving);
+        tokio::select! {
+            r = &mut serving => r,
+            () = async {
                 let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
+                tracing::info!("shutting down (Ctrl-C again to stop at once)");
+                stop.notify_one();
+                tokio::select! {
+                    () = tokio::time::sleep(SHUTDOWN_GRACE) => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            } => Ok(()),
+        }
     });
     state.client.shutdown();
+    rt.shutdown_timeout(Duration::from_secs(1));
     r
 }
+
+/// How long a Ctrl-C waits for the responses in flight before closing them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 async fn auth(
     State(st): State<Arc<AppState>>,
@@ -239,12 +305,57 @@ async fn auth(
     Ok(next.run(req).await)
 }
 
-/// The dashboard and playground: one page, embedded in the binary (no build step). It is public;
-/// its API calls carry the key the user types in.
-async fn dashboard() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        include_str!("ui/index.html"),
+/// `GET /api/config`: what the server runs with, for the dashboard's Config page.
+async fn config(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "model": st.cfg.model_name,
+        "n_ctx": st.cfg.n_ctx,
+        "n_slots": st.cfg.n_slots,
+        "n_vocab": st.tokenizer.n_vocab(),
+        "api_key": st.cfg.api_key.is_some(),
+        "chat_template": st.chat.is_some(),
+        "vision": st.vision.is_some(),
+        "router": st.router.is_some(),
+        "slot_save_path": st.cfg.slot_save_path.as_ref().map(|p| p.display().to_string()),
+        "capture_requests": st.requests.capturing(),
+        "logs": st.logs.is_some(),
+        "ui_dir": st.ui_dir.as_ref().map(|p| p.display().to_string()),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// `GET /slots` (llama.cpp shape, plus `n_past`, `prompt_tokens`, `generated`, `checkpoint`,
+/// `priority`): what every slot holds.
+async fn slots(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let t = st.client.telemetry();
+    Json(Value::Array(
+        t.slots
+            .iter()
+            .map(|s| {
+                let r = s.request;
+                json!({
+                    "id": s.id,
+                    "n_ctx": t.n_ctx,
+                    "is_processing": s.busy,
+                    "state": if !s.busy { "idle" } else if s.prefilling { "prefill" } else { "decode" },
+                    "n_past": s.n_past,
+                    "id_task": r.map(|r| r.0),
+                    "prompt_tokens": r.map(|r| r.1),
+                    "generated": r.map(|r| r.2),
+                    "priority": r.map(|r| r.3),
+                    "checkpoint": s.checkpoint,
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// `GET /api/hardware`: CPU/GPU clocks, temperatures and throttling reasons.
+async fn hardware() -> Json<Value> {
+    Json(
+        tokio::task::spawn_blocking(hw::sample)
+            .await
+            .unwrap_or(Value::Null),
     )
 }
 
@@ -495,6 +606,7 @@ fn start(
     media: Vec<rustico_engine::scheduler::Media>,
     think: &Think,
     p: &GenParams,
+    kind: &'static str,
 ) -> Result<UnboundedReceiver<Piece>, ApiError> {
     let n_vocab = st.tokenizer.n_vocab();
     if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab) {
@@ -524,15 +636,28 @@ fn start(
         SubmitError::Stopped => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     })?;
     let (tx, rx) = unbounded_channel();
+    let capture = st.requests.capturing();
+    let guard = st.requests.begin(
+        h.id,
+        kind,
+        p.stream,
+        n_prompt,
+        h.cancel_flag(),
+        capture.then(|| json!({"sampler": format!("{:?}", p.sampler), "max_tokens": p.max_tokens, "stream": p.stream, "stop": p.stop, "priority": p.priority})),
+        capture.then(|| st.tokenizer.decode(&req.prompt, true)),
+    );
     let st = st.clone();
     let stops = p.stop.clone();
     let watch = think.budget.map(|b| (b, think.message.clone()));
-    tokio::task::spawn_blocking(move || read_events(&st, h, req, n_prompt, stops, watch, tx));
+    tokio::task::spawn_blocking(move || {
+        read_events(&st, h, req, n_prompt, stops, watch, tx, guard)
+    });
     Ok(rx)
 }
 
 /// Runs on a blocking thread until the request ends or the handler goes away (dropping `h`
 /// cancels the request).
+#[allow(clippy::too_many_arguments)] // one request's whole context; a struct would only rename them
 fn read_events(
     st: &AppState,
     h: rustico_engine::RequestHandle,
@@ -541,6 +666,7 @@ fn read_events(
     stops: Vec<String>,
     budget: Option<(usize, String)>,
     tx: UnboundedSender<Piece>,
+    guard: inflight::Guard,
 ) {
     let tok = &st.tokenizer;
     let mut stop = StopMatcher::new(stops);
@@ -585,6 +711,7 @@ fn read_events(
                 }
                 Event::Token(t) => {
                     generated += 1;
+                    guard.live.set_generated(generated);
                     ids.push(t);
                     first.get_or_insert_with(std::time::Instant::now);
                     if st.eog.binary_search(&t).is_ok() {
@@ -600,6 +727,7 @@ fn read_events(
                         pending.drain(..valid);
                         let r = stop.push(&text);
                         watch.push(&r.text);
+                        guard.live.push_text(&r.text);
                         if !r.text.is_empty() && tx.send(Piece::Text(r.text)).is_err() {
                             return;
                         }
@@ -610,6 +738,7 @@ fn read_events(
                             let f = first.unwrap_or(now);
                             let timings =
                                 timings(cached, n_prompt, f - started, now - f, generated);
+                            guard.live.finish_with("stop");
                             let _ = tx.send(Piece::Done {
                                 reason: "stop",
                                 usage: Usage {
@@ -638,6 +767,7 @@ fn read_events(
                     if r.stop.is_none() {
                         rest.push_str(&stop.finish());
                     }
+                    guard.live.push_text(&rest);
                     if !rest.is_empty() && tx.send(Piece::Text(rest)).is_err() {
                         return;
                     }
@@ -645,6 +775,7 @@ fn read_events(
                         (Some(_), _) | (None, FinishReason::Stop) => "stop",
                         (None, _) => "length",
                     };
+                    guard.live.finish_with(reason);
                     let (usage, timings) = if staged {
                         let now = std::time::Instant::now();
                         let fi = first.unwrap_or(now);
@@ -688,6 +819,7 @@ fn read_events(
         // The loop ended: either the budget ran out (continue from the text so far with the
         // block closed) or the scheduler stopped.
         let Some(forced) = force else { break };
+        guard.live.push_text(&forced);
         if tx.send(Piece::Text(forced.clone())).is_err() {
             return;
         }
@@ -719,7 +851,10 @@ fn read_events(
         }
         // Dropping the old handle cancels it; the new request extends its slot's tokens.
         match st.client.submit(req) {
-            Ok(nh) => h = nh,
+            Ok(nh) => {
+                guard.live.set_flag(nh.cancel_flag());
+                h = nh
+            }
             Err(e) => {
                 let _ = tx.send(Piece::Error(e.to_string()));
                 return;
@@ -772,6 +907,13 @@ enum Kind {
 }
 
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Completion => "completion",
+            Kind::Chat => "chat",
+        }
+    }
+
     fn id(self, st: &AppState) -> String {
         let n = st.next_id.fetch_add(1, Ordering::Relaxed);
         match self {
@@ -1046,7 +1188,7 @@ async fn respond(
     think: Think,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, media, &think, &p)?;
+    let mut rx = start(&st, prompt, media, &think, &p, kind.name())?;
     let mut splitter =
         (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
     let id = kind.id(&st);

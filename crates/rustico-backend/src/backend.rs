@@ -349,6 +349,55 @@ pub trait Backend {
         s: &mut Self::AttentionState,
         m: &AttentionMark,
     ) -> Result<(), Self::Error>;
+    // ---- per-position snapshots (fast speculative rollback) ---------------------------------------
+    //
+    // A verification pass over `n` tokens may keep only the first `m + 1`. A backend that can
+    // store the recurrent states after every token of a pass (`*_capture`) lets the caller go to
+    // the state after token `m` with a copy (`*_restore`) instead of running the kept tokens
+    // again. All default to "not supported": `restore` / `truncate` then return `false` and the
+    // caller rolls back and re-runs.
+
+    /// Whether the capture / restore / truncate methods below work.
+    fn snapshots_supported(&self) -> bool {
+        false
+    }
+    /// While on, every [`Self::delta_net`] call on `s` also keeps its state after each token.
+    fn delta_net_capture(
+        &self,
+        _s: &mut Self::DeltaNetState,
+        _on: bool,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    /// Sets `s` to its state after token `j` of the last captured pass; `false` if there is none.
+    fn delta_net_restore(
+        &self,
+        _s: &mut Self::DeltaNetState,
+        _j: usize,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+    /// Like [`Self::delta_net_capture`] for the Engram state.
+    fn engram_capture(&self, _s: &mut Self::EngramState, _on: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    /// Like [`Self::delta_net_restore`] for the Engram state.
+    fn engram_restore(&self, _s: &mut Self::EngramState, _j: usize) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+    /// Forgets the positions after `len` (≤ the current length) of an attention layer, as
+    /// [`Self::rewind_attention`] does but without a mark: possible when the backend keeps the
+    /// raw indexer keys of every position (so those of the incomplete block at `len` are still
+    /// there); `false` if not supported.
+    fn truncate_attention(
+        &self,
+        _d: &QsaDims,
+        _s: &mut Self::AttentionState,
+        _len: usize,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Rows `from..to` of the layer's cache (K, V, the pooled indexer keys of the complete
     /// blocks and, for a `to` that is not a block boundary, the raw keys of the incomplete one)
     /// as opaque backend bytes, to [`Self::import_attention`] into another sequence of the

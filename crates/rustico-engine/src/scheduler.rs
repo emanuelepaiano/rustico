@@ -109,6 +109,17 @@ pub trait Forward {
     ) -> Result<(), Self::Error> {
         unreachable!("mtp_supported is false")
     }
+    /// After a [`Self::verify`] pass over `tokens` of which only the first `m + 1` are kept: goes
+    /// to the state after them without running them again. `false` (nothing changed): not
+    /// possible this time; the caller does [`Self::spec_rollback`] and runs the kept tokens.
+    fn spec_restore(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _m: usize,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     /// Tells the draft head that the last [`Self::verify`] pass over `tokens` was kept whole
     /// (a [`Self::forward`] keeps it up to date by itself).
     fn spec_advance(&mut self, _st: &mut Self::State, _tokens: &[u32]) -> Result<(), Self::Error> {
@@ -326,6 +337,10 @@ impl Default for SpecConfig {
     }
 }
 
+/// Opportunities skipped as unprofitable between two probes of a short draft: a probe costs
+/// about one extra token of a pass, so looking often is cheap and lets the costs recover.
+const PROBE_EVERY: u32 = 16;
+
 /// What speculation costs here, measured as the scheduler runs (milliseconds).
 ///
 /// On a MoE with the experts partly on the CPU a pass of `n` tokens reads about `n` times the
@@ -338,6 +353,9 @@ pub struct SpecCosts {
     pub decode_ms: Option<f64>,
     /// A verification pass, per token it evaluates.
     pub verify_ms_per_token: Option<f64>,
+    /// What each token beyond the first adds to a verification pass (a pass of `n` tokens takes
+    /// about `decode_ms + (n - 1) × verify_extra_ms` where the weights are read once per pass).
+    pub verify_extra_ms: Option<f64>,
     /// A step of the MTP draft head.
     pub draft_ms: Option<f64>,
     /// A rollback (restore and re-run of the kept tokens).
@@ -361,11 +379,16 @@ impl SpecCosts {
             return self.decode_ms.map(|_| k.min(2));
         };
         let roll = self.rollback_ms.unwrap_or(cv);
+        let extra = self.verify_extra_ms;
         let p = self.accept.clamp(0.0, 0.99);
         let (mut best, mut best_gain) = (None, 1.05);
         for kk in 1..=k {
             let tokens: f64 = (0..=kk).map(|j| p.powi(j as i32)).sum();
-            let ms = cv * (kk + 1) as f64 + draft_ms * kk as f64 + (1.0 - p.powi(kk as i32)) * roll;
+            let pass = match extra {
+                Some(e) => t1 + e * kk as f64,
+                None => cv * (kk + 1) as f64,
+            };
+            let ms = pass + draft_ms * kk as f64 + (1.0 - p.powi(kk as i32)) * roll;
             let gain = tokens / ms * t1;
             if gain > best_gain {
                 (best, best_gain) = (Some(kk), gain);
@@ -375,7 +398,7 @@ impl SpecCosts {
             // Costs and acceptance change (experts get cached, the text turns repetitive): look
             // again now and then with a short draft.
             self.skipped += 1;
-            if self.skipped >= 128 {
+            if self.skipped >= PROBE_EVERY {
                 self.skipped = 0;
                 return Some(1);
             }
@@ -407,6 +430,24 @@ pub struct Telemetry {
     pub uptime_s: f64,
     pub n_slots: usize,
     pub n_ctx: usize,
+    /// One entry per slot.
+    pub slots: Vec<SlotStatus>,
+}
+
+/// What a slot holds right now (for `/slots` and the dashboard).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotStatus {
+    pub id: usize,
+    /// A request is running in it.
+    pub busy: bool,
+    /// Prefill (prompt not fully evaluated) rather than decode, when busy.
+    pub prefilling: bool,
+    /// Tokens evaluated into the slot's state.
+    pub n_past: usize,
+    /// The running request: id, prompt tokens, tokens generated, priority.
+    pub request: Option<(u64, usize, usize, i32)>,
+    /// Position of the slot's prompt checkpoint, if it has one.
+    pub checkpoint: Option<usize>,
 }
 
 /// Requests kept in [`Telemetry::recent`].
@@ -1003,6 +1044,29 @@ impl<F: Forward> Scheduler<F> {
             uptime_s: self.started.elapsed().as_secs_f64(),
             n_slots: self.cfg.n_slots,
             n_ctx: self.cfg.n_ctx,
+            slots: self
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(id, sl)| SlotStatus {
+                    id,
+                    busy: sl.active.is_some(),
+                    prefilling: sl
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| matches!(a.phase, Phase::Prefill { .. })),
+                    n_past: sl.tokens.len(),
+                    request: sl.active.as_ref().map(|a| {
+                        (
+                            a.job.id,
+                            a.job.req.prompt.len(),
+                            a.generated,
+                            a.job.req.priority,
+                        )
+                    }),
+                    checkpoint: sl.mark.as_ref().map(|m| m.pos),
+                })
+                .collect(),
         };
         *self
             .client
@@ -1869,6 +1933,14 @@ impl<F: Forward> Scheduler<F> {
             &mut self.spec_costs.verify_ms_per_token,
             took.as_secs_f64() * 1e3 / tokens.len() as f64,
         );
+        if let Some(t1) = self.spec_costs.decode_ms
+            && tokens.len() > 1
+        {
+            let extra = (took.as_secs_f64() * 1e3 - t1) / (tokens.len() - 1) as f64;
+            let slot = &mut self.spec_costs.verify_extra_ms;
+            // the first passes are cold (kernels compiled on first use): forget them fast
+            *slot = Some(slot.map_or(extra, |o| 0.5 * o + 0.5 * extra.max(0.1)));
+        }
         if let Err(e) = r {
             self.spec_logits = lg;
             self.fail(i, format!("verify: {e}"));
@@ -1898,10 +1970,14 @@ impl<F: Forward> Scheduler<F> {
             let t_back = Instant::now();
             // The pass advanced past the kept tokens: back, then re-run the kept ones.
             let st = slot.state.as_mut().expect("busy slot has a state");
-            let fixed = self
-                .model
-                .spec_rollback(st)
-                .and_then(|()| self.model.forward(st, &tokens[..=m], None));
+            let fixed = match self.model.spec_restore(st, &tokens, m) {
+                Ok(true) => Ok(()),
+                Ok(false) => self
+                    .model
+                    .spec_rollback(st)
+                    .and_then(|()| self.model.forward(st, &tokens[..=m], None)),
+                Err(e) => Err(e),
+            };
             self.stats.spec_rollback_time += t_back.elapsed();
             SpecCosts::ema(
                 &mut self.spec_costs.rollback_ms,

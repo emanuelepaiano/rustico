@@ -102,4 +102,4 @@ if [ "$install" = 1 ]; then
   install -m 755 "$bin" "$HOME/.local/bin/rustico"
   ok "installato in ~/.local/bin/rustico (controlla che sia nel PATH)"
 fi
-echo "Prossimo passo: $bin hw   e poi   $bin serve --model <file.gguf> --profile coding   (vedi docs/GUIDA.md)"
+echo "Prossimo passo: $bin hw   e poi   $bin serve --model <file.gguf> --profile coding   (vedi docs/GUIDA.it.md)"

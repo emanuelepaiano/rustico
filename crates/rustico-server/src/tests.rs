@@ -162,7 +162,8 @@ fn with_server_chat<R>(
                 slot_save_path: None,
             },
         )
-        .with_chat_defaults(defaults);
+        .with_chat_defaults(defaults)
+        .with_capture(8);
         if let Some(t) = routing {
             let cfg = crate::router::RouterConfig::parse(t).unwrap();
             state = state.with_router(Arc::new(crate::router::Router::new(
@@ -417,6 +418,12 @@ fn monitoring_endpoints_report_requests() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(v["stats"]["requests_done"], 1, "{v}");
+        // The dashboard reads `device` as the gauges object and `backend` as the device name.
+        assert!(v["device"]["gauges"].is_object(), "{v}");
+        assert!(
+            v["backend"].is_string() && v["hw"]["gpus"].is_array(),
+            "{v}"
+        );
         assert_eq!(v["stats"]["generated_tokens"], 5);
         assert_eq!(v["n_slots"], 2);
         let r = &v["recent"][0];
@@ -455,13 +462,139 @@ fn monitoring_requires_the_api_key() {
 #[test]
 fn dashboard_is_public_and_self_contained() {
     with_server(Some("k"), async |app| {
-        for uri in ["/", "/ui"] {
+        for uri in ["/", "/ui", "/ui/"] {
             let (s, body) = call(&app, "GET", uri, json!(null)).await;
             assert_eq!(s, StatusCode::OK, "{uri}");
             assert!(body.contains("<title>rustico</title>"));
-            // No external resources: it must work offline.
-            assert!(!body.contains("src=\"http") && !body.contains("href=\"http"));
         }
+        // Every embedded file is served; none points at an external site (it must work offline).
+        for (name, src) in crate::ui::ASSETS {
+            let (s, body) = call(&app, "GET", &format!("/ui/{name}"), json!(null)).await;
+            assert_eq!(s, StatusCode::OK, "{name}");
+            assert_eq!(&body, src);
+            assert!(
+                !body.contains("src=\"http") && !body.contains("href=\"http"),
+                "{name}"
+            );
+        }
+        let (s, _) = call(&app, "GET", "/ui/js/missing.js", json!(null)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    });
+}
+
+#[test]
+fn dashboard_api_requires_the_key_and_unknown_cancels_are_404() {
+    with_server(Some("k"), async |app| {
+        for uri in [
+            "/api/logs",
+            "/api/logs/stream",
+            "/api/requests",
+            "/api/requests/1",
+            "/api/config",
+        ] {
+            let (s, _) = call(&app, "GET", uri, json!(null)).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let (s, _) = call(&app, "POST", "/api/requests/1/cancel", json!(null)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    });
+    with_server(None, async |app| {
+        let (s, _) = call(&app, "POST", "/api/requests/99/cancel", json!(null)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, body) = call(&app, "GET", "/api/config", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["model"], "toy");
+        assert_eq!(v["capture_requests"], true);
+        let (s, body) = call(&app, "GET", "/api/logs?tail=5", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["lines"].is_array());
+    });
+}
+
+#[test]
+fn finished_requests_are_captured_with_their_texts_and_nothing_stays_running() {
+    with_server(None, async |app| {
+        let (s, _) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 4, "temperature": 0}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // The reader thread ends just after the response: give it a moment.
+        let mut cap = Value::Null;
+        for _ in 0..50 {
+            let (_, body) = call(&app, "GET", "/api/requests", json!(null)).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            if v["running"].as_array().unwrap().is_empty()
+                && !v["captured"].as_array().unwrap().is_empty()
+            {
+                cap = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(cap["capture"], true);
+        let c = &cap["captured"][0];
+        assert_eq!(c["prompt_tokens"], 3);
+        assert!(c["answer"].is_null(), "the list carries no texts");
+        let (s, body) = call(
+            &app,
+            "GET",
+            &format!("/api/requests/{}", c["id"]),
+            json!(null),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let d: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(d["answer"], expected(3, 4));
+        assert_eq!(d["state"], "length");
+    });
+}
+
+#[test]
+fn slots_endpoint_lists_every_slot_and_keeps_the_last_sequence() {
+    with_server(None, async |app| {
+        let (s, body) = call(&app, "GET", "/slots", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["state"], "idle");
+        assert_eq!(v[0]["n_ctx"], 64);
+        let (_, _) = call(
+            &app,
+            "POST",
+            "/v1/completions",
+            json!({"prompt": [1, 2, 3], "max_tokens": 4, "temperature": 0}),
+        )
+        .await;
+        let mut kept = 0;
+        for _ in 0..50 {
+            let (_, body) = call(&app, "GET", "/slots", json!(null)).await;
+            let v: Value = serde_json::from_str(&body).unwrap();
+            kept = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["n_past"].as_u64().unwrap())
+                .max()
+                .unwrap();
+            if kept > 0 && v.as_array().unwrap().iter().all(|s| s["state"] == "idle") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(kept >= 3, "the slot keeps its tokens, got {kept}");
+        let (s, body) = call(&app, "GET", "/api/hardware", json!(null)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            serde_json::from_str::<Value>(&body)
+                .unwrap()
+                .get("cpu")
+                .is_some()
+        );
     });
 }
 

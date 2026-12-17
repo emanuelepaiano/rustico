@@ -1,6 +1,8 @@
 # 2026-12-11 — `rustico tune --profile coding --quick`
 
-Macchina di riferimento (RTX 3060 Laptop, ventole in automatico). Primo uso reale: 3 avvii del server (profilo, batch-1024, profilo di nuovo), ~100 s in tutto. Il rumore tra le due misure del profilo è 7.8%: il +7.1% di batch-1024 non basta, l'esito è «tieni il profilo».
+*[Italiano](2026-12-11-tune-coding-quick.it.md) · English*
+
+Reference machine (RTX 3060 Laptop, fans on automatic). First real use: 3 server starts (profile, batch-1024, profile again), ~100 s in total. The noise between the two profile measurements is 7.8%: batch-1024's +7.1% is not enough, the outcome is "keep the profile".
 
 
 Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (quick)
@@ -18,4 +20,3 @@ rustico serve --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --profil
 ```
 
 The workload is synthetic (repeated code-like text): it measures speed and cache behaviour, not answer quality. A laptop that throttles makes small differences meaningless; the margin above already includes the drift seen between the two baseline runs.
-

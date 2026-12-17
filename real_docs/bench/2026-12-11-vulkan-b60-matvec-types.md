@@ -1,9 +1,11 @@
-# Vulkan su Arc Pro B60 — matvec per tipo e kernel base (M12) — 2026-12-11
+# Vulkan on Arc Pro B60 — matvec per type and base kernels (M12) — 2026-12-11
 
-Stessa macchina e metodo di `2026-12-11-vulkan-b60-matvec-q8_0.md`. Matrice 16384×8192, 30 dispatch consecutivi, timestamp GPU; subgroup fissato a 32.
-Shader in `crates/rustico-vulkan/shaders/matvec_*.comp` (layout GGUF originale, una workgroup da 32 lane per riga, letture a byte).
+*[Italiano](2026-12-11-vulkan-b60-matvec-types.it.md) · English*
 
-| tipo | pesi | tempo | banda | Gpesi/s |
+Same machine and method as `2026-12-11-vulkan-b60-matvec-q8_0.md`. 16384×8192 matrix, 30 consecutive dispatches, GPU timestamps; subgroup fixed at 32.
+Shaders in `crates/rustico-vulkan/shaders/matvec_*.comp` (original GGUF layout, one 32-lane workgroup per row, byte reads).
+
+| type | weights | time | bandwidth | Gweights/s |
 |---|---|---|---|---|
 | q8_0 | 142.6 MB | 400 µs | 356 GB/s | 335 |
 | q4_k | 75.5 MB | 270 µs | 279 GB/s | 497 |
@@ -13,22 +15,22 @@ Shader in `crates/rustico-vulkan/shaders/matvec_*.comp` (layout GGUF originale, 
 | bf16 | 268.4 MB | 831 µs | 323 GB/s | 162 |
 | f32 | 536.9 MB | 1250 µs | **430 GB/s** | 107 |
 
-Il f32 (letture allineate a 32 bit) dà il tetto misurabile della scheda con questo schema di accesso: **430 GB/s**. I tipi quantizzati stanno al 37–83% del tetto:
-sono limitati dalle istruzioni (estrazione di campi da byte, `u8`/`u16` composti), non dalla banda. Prima ottimizzazione da provare: letture `uint` a 32 bit e
-più valori per lane (IQ4_XS e Q6_K i più indietro). Nessun confronto ancora con llama.cpp sulla stessa scheda.
+f32 (32-bit aligned reads) gives the card's measurable ceiling with this access pattern: **430 GB/s**. The quantized types sit at 37–83% of the ceiling:
+they are instruction-bound (extracting fields from bytes, composed `u8`/`u16`), not bandwidth-bound. First optimization to try: 32-bit `uint` reads and
+more values per lane (IQ4_XS and Q6_K furthest behind). No comparison yet with llama.cpp on the same card.
 
-## Correttezza
+## Correctness
 
-`cargo test --release -p rustico-vulkan -- --ignored --nocapture`: ogni matvec contro `rustico_quant::dequantize` (somma f64) su 5 forme ciascuno, errore relativo massimo 2.8e-7.
-Kernel base contro riferimenti f64: rms_norm (con/senza peso condiviso tra gruppi di righe) ≤ 1.3e-7, softmax ≤ 2e-9, swiglu ≤ 1.4e-7, add_assign esatto,
-RoPE (NeoX, M-RoPE interleaved e contiguo) ≤ 1.6e-5 — sin/cos della GPU non sono correttamente arrotondati; tolleranza documentata nel test: 2e-4.
-Non coperti: IQ3_S, IQ3_XXS, IQ2_*, IQ1_M, Q4_0 (servono le tabelle delle griglie), gather degli embedding.
+`cargo test --release -p rustico-vulkan -- --ignored --nocapture`: each matvec against `rustico_quant::dequantize` (f64 sum) on 5 shapes each, maximum relative error 2.8e-7.
+Base kernels against f64 references: rms_norm (with/without weight shared across groups of rows) ≤ 1.3e-7, softmax ≤ 2e-9, swiglu ≤ 1.4e-7, add_assign exact,
+RoPE (NeoX, interleaved and contiguous M-RoPE) ≤ 1.6e-5 — the GPU's sin/cos are not correctly rounded; tolerance documented in the test: 2e-4.
+Not covered: IQ3_S, IQ3_XXS, IQ2_*, IQ1_M, Q4_0 (they need the grid tables), embedding gather.
 
-## Ottimizzazione: letture a 32 bit (stessa sessione)
+## Optimization: 32-bit reads (same session)
 
-Riscritti Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS con pesi letti come `uint` e x come `vec4` (`shaders/mv32_head.glsl`), blocchi sviluppati 4 alla volta. Stessi test, errore ≤ 3.8e-7.
+Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS rewritten with weights read as `uint` and x as `vec4` (`shaders/mv32_head.glsl`), blocks unrolled 4 at a time. Same tests, error ≤ 3.8e-7.
 
-| tipo | prima | dopo |
+| type | before | after |
 |---|---|---|
 | q8_0 | 356 GB/s (400 µs) | **412 GB/s** (346 µs) |
 | q4_k | 279 (270 µs)¹ | 225 GB/s (336 µs)¹ |
@@ -36,7 +38,7 @@ Riscritti Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS con pesi letti come `uint` e x come `ve
 | q6_k | 241 (456 µs) | 268 GB/s (411 µs) |
 | iq4_xs | 165 (432 µs) | 174 GB/s (410 µs) |
 
-¹ Q4_K/Q5_K sono **più lenti** di prima (la versione a byte aveva più parallelismo per riga): il guadagno vale solo per Q8_0 (+16%, ormai al 96% del tetto di 430 GB/s), Q6_K (+11%) e IQ4_XS (+6%). Da non considerare chiusa l'ottimizzazione: per Q4_K/Q5_K conviene tornare alla versione a byte o fare una variante con più lane per blocco.
-Provato e scartato: prodotto intero (`dotPacked4x8EXT`, via WGSL/naga perché glslang di shaderc non ha l'estensione) su Q8_0: 419 contro 412 GB/s, non vale la dipendenza.
+¹ Q4_K/Q5_K are **slower** than before (the byte version had more parallelism per row): the gain only holds for Q8_0 (+16%, now at 96% of the 430 GB/s ceiling), Q6_K (+11%) and IQ4_XS (+6%). The optimization should not be considered closed: for Q4_K/Q5_K it is better to go back to the byte version or build a variant with more lanes per block.
+Tried and discarded: integer product (`dotPacked4x8EXT`, via WGSL/naga because shaderc's glslang lacks the extension) on Q8_0: 419 versus 412 GB/s, not worth the dependency.
 
-**Esito finale:** Q4_K e Q5_K ripristinati alla versione a byte (274 e 253 GB/s, test verdi); le letture a 32 bit restano per Q8_0, Q6_K e IQ4_XS. `mv32_head.glsl` serve solo a questi tre.
+**Final outcome:** Q4_K and Q5_K restored to the byte version (274 and 253 GB/s, tests green); the 32-bit reads stay for Q8_0, Q6_K and IQ4_XS. `mv32_head.glsl` serves only these three.

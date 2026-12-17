@@ -19,6 +19,7 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "macros", "time"] }
 tokio-stream = "0.1"
 tracing = "0.1"
+libc = "0.2"
 
 rustico-gguf = { path = "../rustico-gguf" }
 tower = { version = "0.5", features = ["util"] }

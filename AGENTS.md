@@ -99,6 +99,8 @@ Aggiorna anche **Stato corrente** e, se serve, **Decisioni** e **Problemi noti**
   (`feat(gguf): parse tensor info`, `perf(cuda): …`, `test(moe): …`).
 - Non committare modelli, cache, file `.env` o output di benchmark grezzi pesanti.
 - Non fare push / tag senza richiesta esplicita dell'utente.
+- **Nuove feature**: staccare un branch da `develop` con nome `feature/NOME_FEATURE`, fare gli
+  sviluppi lì e, a lavoro finito, mergiare tutto in `develop`.
 
 ## 10. Cosa NON fare
 

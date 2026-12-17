@@ -56,7 +56,7 @@ svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--mut)}sv
 <main>
 <h1>rustico — documentazione tecnica</h1>
 <p class="lead">Motore di inferenza in Rust per Qwen4-35B-A3B (MoE) su GPU con poca VRAM. Questo documento descrive
-come è fatto e perché; per installare e usare vedi <a href="GUIDA.md">GUIDA.md</a>. Le specifiche di
+come è fatto e perché; per installare e usare vedi <a href="GUIDA.it.md">GUIDA.it.md</a>. Le specifiche di
 progetto sono in <code>APP.md</code>, le decisioni in <code>docs/adr/</code> e <code>PROGRESS.md</code>.</p>
 
 <h2 id="panoramica">1. Panoramica</h2>
@@ -216,7 +216,7 @@ Gli upstream ricevono la loro chiave, mai quella del client. Solo <code>http://<
 (<code>embed</code>, <code>matmul</code>, <code>rms_norm</code>, <code>hc_*</code>, <code>delta_net</code>, <code>sparse_attention</code>, <code>moe_ffn</code>, <code>engram</code>)
 su lotti di <code>n</code> token, più salvataggio/ripristino/riavvolgimento degli stati e <code>report()</code> per le gauge. Il grafo in
 <code>rustico-model</code> è generico su <code>B: Backend</code> e gira identico su CPU e CUDA. Per un nuovo backend vedi §19 e
-<a href="adr/ADR-004-second-backend.md">ADR-004</a> (Vulkan scelto come secondo backend) e <a href="adr/ADR-005-intel-stack.md">ADR-005</a> (Intel).</p>
+<a href="adr/ADR-004-second-backend.it.md">ADR-004</a> (Vulkan scelto come secondo backend) e <a href="adr/ADR-005-intel-stack.it.md">ADR-005</a> (Intel).</p>
 
 <h2 id="kernel">14. Kernel</h2>
 <ul>

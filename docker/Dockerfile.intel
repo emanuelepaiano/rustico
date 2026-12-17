@@ -1,0 +1,79 @@
+# syntax=docker/dockerfile:1.7
+# rustico per GPU Intel (Arc / Battlemage): backend SYCL (Level Zero) e Vulkan.
+# Builder con il compilatore oneAPI (icpx), runtime Ubuntu con il runtime Level Zero/OpenCL di Intel.
+#
+#   docker build -f docker/Dockerfile.intel -t rustico:intel .
+#   docker run --rm --device /dev/dri --group-add video --group-add render \
+#       -v ~/Modelli:/models:ro -v rustico-cache:/cache -p 8080:8080 \
+#       rustico:intel serve --model /models/x.gguf --sycl 0 --host 0.0.0.0
+#
+# Sull'host servono ReBAR e Above 4G Decoding attivi nel BIOS (senza, il runtime Level Zero abortisce)
+# e un driver `xe`/`i915` recente; il compute-runtime sta dentro l'immagine, non sull'host.
+# Scelta del dispositivo: `--sycl <indice>` / `--vulkan <indice>` (vedi `rustico hw`),
+# RUSTICO_SYCL_DEVICE per i test.
+#
+# NON ancora costruita né provata: scritta sulla base della build locale (docs/sycl-setup.md).
+
+ARG ONEAPI_TAG=2025.2.0-0-devel-ubuntu24.04
+ARG UBUNTU=ubuntu24.04
+
+# ---- chef: oneAPI + cargo + cmake (shaderc per i shader Vulkan) ----
+FROM intel/oneapi-basekit:${ONEAPI_TAG} AS chef
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config \
+        cmake python3 libstdc++-13-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
+    && cargo install cargo-chef --locked
+WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# ---- builder: icpx dall'ambiente di setvars.sh ----
+FROM chef AS builder
+# AOT per Battlemage al posto del JIT da SPIR-V (avvio più rapido): intel_gpu_bmg_g21 = B60.
+ARG SYCL_TARGETS=
+ENV RUSTICO_SYCL_TARGETS=${SYCL_TARGETS}
+COPY --from=planner /src/recipe.json recipe.json
+RUN . /opt/intel/oneapi/setvars.sh && cargo chef cook --release --recipe-path recipe.json \
+        -p rustico-cli --no-default-features --features "zstd sycl vulkan"
+COPY . .
+RUN . /opt/intel/oneapi/setvars.sh \
+    && cargo build --release -p rustico-cli --no-default-features --features "zstd sycl vulkan" \
+    && strip target/release/rustico \
+    # librsycl.so (con i kernel) e le librerie oneAPI che carica: il RUNPATH del binario punta alla
+    # build tree, nel runtime vanno in /opt/rustico/lib (LD_LIBRARY_PATH).
+    && mkdir -p /out/lib \
+    && cp "$(find target/release/build -name librsycl.so | head -1)" /out/lib/ \
+    && for l in libsycl.so libur_loader.so libur_adapter_level_zero.so libur_adapter_level_zero_v2.so \
+                libur_adapter_opencl.so libumf.so libhwloc.so libsvml.so libimf.so libintlc.so libirng.so \
+                libsycl-preview.so; do \
+         for d in /opt/intel/oneapi/compiler/latest/lib /opt/intel/oneapi/umf/latest/lib /opt/intel/oneapi/tcm/latest/lib; do \
+           for f in $d/$l*; do [ -e "$f" ] && cp -a "$f" /out/lib/; done; \
+         done; \
+       done \
+    && cp target/release/rustico /out/rustico
+
+# ---- runtime ----
+FROM ubuntu:${UBUNTU} AS runtime
+# Runtime GPU di Intel: l'Ubuntu 24.04 ha un compute-runtime troppo vecchio per Battlemage, serve il PPA.
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates software-properties-common \
+    && add-apt-repository -y ppa:kobuk-team/intel-graphics \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends libze1 libze-intel-gpu1 intel-opencl-icd libvulkan1 mesa-vulkan-drivers libstdc++6 \
+    && apt-get purge -y software-properties-common && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd --system --uid 10001 --home-dir /cache --shell /usr/sbin/nologin --groups video,render rustico \
+    && mkdir -p /models /cache /opt/rustico/lib && chown rustico /cache
+COPY --from=builder /out/lib/ /opt/rustico/lib/
+COPY --from=builder /out/rustico /usr/local/bin/rustico
+USER rustico
+ENV LD_LIBRARY_PATH=/opt/rustico/lib RUSTICO_MODELS=/models
+VOLUME ["/models", "/cache"]
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/health || exit 1
+ENTRYPOINT ["rustico"]
+CMD ["--help"]

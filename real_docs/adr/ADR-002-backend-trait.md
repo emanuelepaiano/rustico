@@ -1,70 +1,72 @@
-# ADR-002 — Trait `Backend`: viste dei pesi comuni, op a livello di blocco, grafo in `rustico-model`
+# ADR-002 — `Backend` trait: common weight views, block-level ops, graph in `rustico-model`
 
-- Stato: accettata (2026-12-09), da rivedere quando esiste il backend CUDA (M3) e l'ibrido (M4)
-- Riferimenti: APP.md §4.1–4.2, MILESTONES M3, ADR-001
+*[Italiano](ADR-002-backend-trait.it.md) · English*
 
-## Contesto
+- Status: accepted (2026-12-09), to be revisited once the CUDA backend (M3) and the hybrid (M4) exist
+- References: APP.md §4.1–4.2, MILESTONES M3, ADR-001
 
-In M2 il modello esiste solo come riferimento CPU (`rustico_cpu::reference`): strutture dei pesi,
-nomi dei tensori, controlli di forma e calcolo stanno insieme, per blocco. M3 introduce il trait
-`Backend` e un grafo di produzione in `rustico-model` che deve girare uguale su CPU e su CUDA (e in
-M4 su entrambi insieme: esperti freddi su CPU, il resto su GPU).
+## Context
 
-Tre cose vanno separate, ognuna in un solo posto:
-1. **dove sono i pesi** (nomi GGUF, forme, controlli): conoscenza dell'architettura;
-2. **come si calcola un blocco**: diversa per backend (riferimento f32, kernel AVX2, kernel CUDA fusi);
-3. **in che ordine si compongono i blocchi** (il grafo): uguale per tutti i backend.
+In M2 the model exists only as a CPU reference (`rustico_cpu::reference`): weight structures,
+tensor names, shape checks and computation live together, per block. M3 introduces the
+`Backend` trait and a production graph in `rustico-model` that must run identically on CPU and on CUDA (and in
+M4 on both together: cold experts on the CPU, the rest on the GPU).
 
-## Decisione
+Three things must be separated, each in a single place:
+1. **where the weights are** (GGUF names, shapes, checks): knowledge of the architecture;
+2. **how a block is computed**: different per backend (f32 reference, AVX2 kernels, fused CUDA kernels);
+3. **in what order the blocks are composed** (the graph): the same for all backends.
 
-1. **`rustico-backend` definisce i contratti dei blocchi**, senza calcolo:
-   - `QTensor<'m>`: vista di un tensore GGUF (tipo, forma, byte presi dal mmap, zero-copy);
-   - `blocks`: le dimensioni di ogni blocco (`HcDims`, `DeltaNetDims`, `QsaDims` con `Rope`,
-     `MoeDims`, `EngramParams`, `MtpDims`) e le **viste dei pesi** per blocco (`HcMixViews`,
-     `DeltaNetViews`, `QsaViews`, `MoeViews`, `EngramViews`, `MtpViews`), fatte di `QTensor`;
-   - il trait `Backend`: buffer di attivazioni, stati per sequenza e
-     **op a livello di blocco** (`hc_mix`, `hc_combine`, `delta_net`, `sparse_attention`, `moe_ffn`,
-     `engram`, più `embed`, `rms_norm`, `matmul`), con lotti di `n` token. Ogni backend
-     "prepara" le viste nel proprio formato (`prepare_*`: dequantizza i vettori piccoli, carica in
-     VRAM, riordina se serve) con tipi associati; le op ricevono i pesi preparati.
-2. **`rustico-model` sa dove sono i pesi**: `qwen4exp::load_*` costruisce le viste per nome dal
-   `GgufModel` e controlla le forme contro `ModelConfig`; `Dims::from_config` ricava le dimensioni.
-   In seguito vi abita il grafo di produzione generico su `B: Backend`.
-3. **Il riferimento CPU usa le stesse viste e dimensioni** (`from_views` al posto di `from_model`):
-   nomi e forme non sono più duplicati, e il backend CPU (sotto-voce successiva) sarà il riferimento
-   stesso dietro il trait, quindi confrontabile bit a bit con il grafo di M2.
-4. Pesi con un lifetime `'m` (prestito dal mmap del `GgufModel`): tipi associati generici
-   (`type Weight<'m>`), niente `unsafe` né `Arc` per tenere vivo il mmap.
-5. Stream, eventi e memoria pinned di APP.md §4.2 entrano nel trait con il backend CUDA, quando
-   c'è un uso reale da cui disegnarli.
+## Decision
 
-## Conseguenze
+1. **`rustico-backend` defines the block contracts**, with no computation:
+   - `QTensor<'m>`: a view of a GGUF tensor (type, shape, bytes taken from the mmap, zero-copy);
+   - `blocks`: the dimensions of every block (`HcDims`, `DeltaNetDims`, `QsaDims` with `Rope`,
+     `MoeDims`, `EngramParams`, `MtpDims`) and the **weight views** per block (`HcMixViews`,
+     `DeltaNetViews`, `QsaViews`, `MoeViews`, `EngramViews`, `MtpViews`), made of `QTensor`s;
+   - the `Backend` trait: activation buffers, per-sequence states and
+     **block-level ops** (`hc_mix`, `hc_combine`, `delta_net`, `sparse_attention`, `moe_ffn`,
+     `engram`, plus `embed`, `rms_norm`, `matmul`), with batches of `n` tokens. Each backend
+     "prepares" the views in its own format (`prepare_*`: dequantizes small vectors, loads into
+     VRAM, reorders if needed) with associated types; the ops receive the prepared weights.
+2. **`rustico-model` knows where the weights are**: `qwen4exp::load_*` builds the views by name from the
+   `GgufModel` and checks the shapes against `ModelConfig`; `Dims::from_config` derives the dimensions.
+   Later, the generic production graph over `B: Backend` will live there.
+3. **The CPU reference uses the same views and dimensions** (`from_views` in place of `from_model`):
+   names and shapes are no longer duplicated, and the CPU backend (next sub-item) will be the reference
+   itself behind the trait, so it is comparable bit for bit with the M2 graph.
+4. Weights with a lifetime `'m` (borrowed from the `GgufModel` mmap): generic associated types
+   (`type Weight<'m>`), no `unsafe` or `Arc` to keep the mmap alive.
+5. Streams, events and pinned memory from APP.md §4.2 enter the trait with the CUDA backend, when
+   there is a real use to design them from.
 
-- Le op a livello di blocco lasciano al backend CUDA la libertà di fondere (MILESTONES M3:
-  "kernel fusi hyper-connections + RMSNorm + residual") senza cambiare il grafo.
-- Un'architettura nuova aggiunge viste e op in `rustico-backend`: accettabile, le op sono comunque
-  specifiche (DeltaNet, sparse attention).
-- `rustico-cpu` e `rustico-model` dipendono da `rustico-backend`; `rustico-cpu` dipende già da
-  `rustico-model` (D-016) per i caricatori: nessun ciclo, perché `rustico-model` non dipende da
+## Consequences
+
+- Block-level ops leave the CUDA backend free to fuse (MILESTONES M3:
+  "fused hyper-connection + RMSNorm + residual kernels") without changing the graph.
+- A new architecture adds views and ops in `rustico-backend`: acceptable, since the ops are specific anyway
+  (DeltaNet, sparse attention).
+- `rustico-cpu` and `rustico-model` depend on `rustico-backend`; `rustico-cpu` already depends on
+  `rustico-model` (D-016) for the loaders: no cycle, because `rustico-model` does not depend on
   `rustico-cpu`.
 
-## Alternative scartate
+## Rejected alternatives
 
-- **Op elementari** (matmul, norm, rope, softmax…) composte nel grafo: centinaia di lanci di kernel
-  per token su GPU e niente fusione; contraddice APP.md §4.2 ("op layer-friendly").
-- **Il backend carica i pesi per nome**: duplicherebbe i nomi GGUF in ogni backend.
-- **Strutture di pesi generiche su `W` riempite con tensori del backend**: obbliga ogni backend a
-  esporre un tipo tensore uniforme e sposta la preparazione (dequant dei vettori, upload) nel grafo.
+- **Elementary ops** (matmul, norm, rope, softmax…) composed in the graph: hundreds of kernel launches
+  per token on the GPU and no fusion; contradicts APP.md §4.2 ("layer-friendly ops").
+- **The backend loads weights by name**: would duplicate the GGUF names in every backend.
+- **Weight structures generic over `W`, filled with backend tensors**: forces every backend to
+  expose a uniform tensor type and moves preparation (vector dequantization, upload) into the graph.
 
-## Note di implementazione (2026-12-09)
+## Implementation notes (2026-12-09)
 
-- Op del trait: `embed`, `matmul`, `rms_norm`, `hc_init`, `hc_mix` (con `inject` opzionale),
-  `hc_combine`, `delta_net`, `sparse_attention`, `moe_ffn`, `engram`; buffer `n × larghezza`
-  token dopo token; le op con stato avanzano la sequenza di `n` posizioni consecutive.
-- `CpuBackend` (`rustico_cpu::CpuBackend`) delega al riferimento token per token: è la base di
-  correttezza, non il backend CPU veloce (che arriva con l'offload MoE in M4).
-- Il grafo (`rustico_model::qwen4exp::Model<'m, B>`) possiede il backend e i pesi preparati;
-  `State<B>` è una sequenza, `Workspace<B>` i buffer per lotti fino a `max_batch` token.
-  `forward(state, workspace, tokens, Logits::{None, Last, All}, out)`: per `Last` l'ultima riga del
-  residuo passa da `copy_rows` (op aggiunta al trait) così il mixer finale e `output` girano su un
-  token solo.
+- Trait ops: `embed`, `matmul`, `rms_norm`, `hc_init`, `hc_mix` (with optional `inject`),
+  `hc_combine`, `delta_net`, `sparse_attention`, `moe_ffn`, `engram`; `n × width` buffers,
+  token after token; stateful ops advance the sequence by `n` consecutive positions.
+- `CpuBackend` (`rustico_cpu::CpuBackend`) delegates to the reference token by token: it is the
+  correctness baseline, not the fast CPU backend (which arrives with MoE offload in M4).
+- The graph (`rustico_model::qwen4exp::Model<'m, B>`) owns the backend and the prepared weights;
+  `State<B>` is a sequence, `Workspace<B>` the buffers for batches of up to `max_batch` tokens.
+  `forward(state, workspace, tokens, Logits::{None, Last, All}, out)`: for `Last` the last row of the
+  residual goes through `copy_rows` (an op added to the trait) so that the final mixer and `output` run on a
+  single token.

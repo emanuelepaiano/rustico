@@ -1,77 +1,79 @@
-# ADR-005 — Stack Intel (piano futuro)
+# ADR-005 — Intel stack (future plan)
 
-- Stato: **proposta**, rivista il 2026-12-11 dopo che l'utente ha detto di avere una Arc Pro B60 e di voler usare anche SYCL; nessun codice Intel-specifico scritto
-- Riferimenti: ADR-004 (Vulkan come secondo backend), MILESTONES M11/M12
+*[Italiano](ADR-005-intel-stack.it.md) · English*
 
-## Contesto
+- Status: **proposal**, revised on 2026-12-11 after the user said they have an Arc Pro B60 and want to use SYCL as well; no Intel-specific code written
+- References: ADR-004 (Vulkan as the second backend), MILESTONES M11/M12
 
-Sul computer di sviluppo c'è una iGPU Intel UHD (TGL GT1) con driver Mesa ANV e loader Vulkan; non ci
-sono oneAPI, `icpx`, Level Zero né una GPU Arc. Lo spike di M11 ha già eseguito un matvec Q8_0 su
-quella iGPU via Vulkan. Quello che segue è un piano, non una misura: le prestazioni su Arc non sono
-state provate da nessuna parte.
+## Context
 
-## Aggiornamento: hardware disponibile
+The development computer has an Intel UHD iGPU (TGL GT1) with the Mesa ANV driver and a Vulkan loader; there
+is no oneAPI, `icpx`, Level Zero or Arc GPU. The M11 spike already ran a Q8_0 matvec on
+that iGPU via Vulkan. What follows is a plan, not a measurement: performance on Arc has not been
+tried anywhere.
 
-L'utente possiede una **Intel Arc Pro B60** (Battlemage / Xe2, XMX, 24 GB; non è montata nel computer
-di sviluppo attuale, dove `lspci` mostra solo l'iGPU Intel e la RTX 3060). Ho letto "BattleImage/XE
-SYCL" come *Battlemage / Xe con SYCL*: se intendeva altro, correggere questa riga. Conseguenze:
-l'hardware per misurare c'è, quindi la soglia della decisione 4 non è più un cancello ma un
-confronto da fare; SYCL entra nel piano come secondo percorso Intel, accanto a Vulkan. L'ordine
-voluto dall'utente: backend Intel **prima** di ROCm.
+## Update: available hardware
 
-## Aggiornamento 2026-12-11: B60 collegata, prime misure
+The user owns an **Intel Arc Pro B60** (Battlemage / Xe2, XMX, 24 GB; it is not installed in the current
+development computer, where `lspci` shows only the Intel iGPU and the RTX 3060). I read "BattleImage/XE
+SYCL" as *Battlemage / Xe with SYCL*: if something else was meant, correct this line. Consequences:
+the hardware to measure on exists, so the threshold in decision 4 is no longer a gate but a
+comparison to be made; SYCL enters the plan as a second Intel path, next to Vulkan. The order
+the user wants: Intel backend **before** ROCm.
 
-La B60 è ora nella macchina di sviluppo (driver `xe`, Mesa 26.1.6 ANV, Vulkan 1.3): 24 GB, subgroup 16..32, fp16/int8/dot product, 6 forme di cooperative matrix
-(fp16 e sint8). Un matvec Q8_0 scritto a mano in GLSL, nel layout GGUF originale e senza ottimizzazioni, raggiunge 335–371 GB/s di pesi
-(`docs/bench/2026-12-11-vulkan-b60-matvec-q8_0.md`): Vulkan è un percorso credibile sulla B60, quindi si procede con M12. SYCL (M13) resta da decidere col confronto
-della decisione 3. Strumenti non presenti: oneAPI, Level Zero, `glslc`; GLSL si compila con `shaderc` (crate Rust).
+## Update 2026-12-11: B60 connected, first measurements
 
-## Fasce hardware
+The B60 is now in the development machine (`xe` driver, Mesa 26.1.6 ANV, Vulkan 1.3): 24 GB, subgroup 16..32, fp16/int8/dot product, 6 cooperative matrix shapes
+(fp16 and sint8). A hand-written Q8_0 matvec in GLSL, in the original GGUF layout and without optimizations, reaches 335–371 GB/s of weights
+(`docs/bench/2026-12-11-vulkan-b60-matvec-q8_0.md`): Vulkan is a credible path on the B60, so we proceed with M12. SYCL (M13) is still to be decided with the comparison
+in decision 3. Tools not present: oneAPI, Level Zero, `glslc`; GLSL is compiled with `shaderc` (a Rust crate).
 
-| Fascia | Memoria | Matrici | Note per rustico |
-|--------|---------|---------|------------------|
-| iGPU (UHD, Iris Xe) | condivisa con la RAM di sistema | niente XMX; `dp4a` sì | gli esperti MoE sono già in RAM: zero-copy, ma la banda è quella della CPU |
-| Arc discrete (Alchemist, Battlemage) | 8–16 GB dedicati | XMX | il caso interessante: più VRAM della 3060 da 6 GB |
-| Data Center GPU / Gaudi | — | — | fuori ambito |
+## Hardware tiers
 
-## Opzioni di stack
+| Tier | Memory | Matrices | Notes for rustico |
+|------|--------|----------|-------------------|
+| iGPU (UHD, Iris Xe) | shared with system RAM | no XMX; `dp4a` yes | MoE experts are already in RAM: zero-copy, but the bandwidth is the CPU's |
+| Discrete Arc (Alchemist, Battlemage) | 8–16 GB dedicated | XMX | the interesting case: more VRAM than the 6 GB 3060 |
+| Data Center GPU / Gaudi | — | — | out of scope |
 
-| Opzione | Pro | Contro |
-|---------|-----|--------|
-| **Vulkan** (già scelto in ADR-004) | un solo backend per AMD/Intel/NVIDIA; funziona oggi sull'iGPU di sviluppo; `VK_KHR_shader_integer_dot_product` (dp4a) e `VK_KHR_cooperative_matrix` (XMX) dove il driver li espone | prestazioni dipendenti dal driver; ottimizzare per XMX richiede il codice per matrici cooperative |
-| **SYCL / oneAPI (DPC++, oneMKL)** | stack ufficiale Intel, llama.cpp ha un backend SYCL come riferimento di confronto | toolchain pesante (oneAPI) come dipendenza di build; il Rust ci parla solo via libreria C++ + FFI; un terzo insieme di kernel |
-| **Level Zero diretto** | controllo di memoria e code come CUDA driver API | niente compilatore di kernel incluso (SPIR-V da produrre altrove); ancora un backend a sé |
-| **OpenVINO** | ottimo per modelli interi | lavora sul grafo del modello, non su kernel scritti a mano su GGUF/MoE con offloading: non si adatta |
-| **OpenCL** | portabile | in declino sui driver Intel recenti; niente vantaggi sul Vulkan |
+## Stack options
 
-## Decisione proposta
+| Option | Pros | Cons |
+|--------|------|------|
+| **Vulkan** (already chosen in ADR-004) | a single backend for AMD/Intel/NVIDIA; works today on the development iGPU; `VK_KHR_shader_integer_dot_product` (dp4a) and `VK_KHR_cooperative_matrix` (XMX) where the driver exposes them | performance depends on the driver; optimizing for XMX requires cooperative-matrix code |
+| **SYCL / oneAPI (DPC++, oneMKL)** | Intel's official stack, llama.cpp has a SYCL backend as a comparison reference | heavy toolchain (oneAPI) as a build dependency; Rust talks to it only via a C++ library + FFI; a third set of kernels |
+| **Level Zero directly** | memory and queue control like the CUDA driver API | no kernel compiler included (SPIR-V to be produced elsewhere); yet another backend of its own |
+| **OpenVINO** | great for whole models | works on the model graph, not on hand-written kernels over GGUF/MoE with offloading: it does not fit |
+| **OpenCL** | portable | declining on recent Intel drivers; no advantages over Vulkan |
 
-1. **Due percorsi su Intel, in quest'ordine**, entrambi dietro il trait `Backend`:
-   1. **Vulkan** (ADR-004): backend portabile, il primo da portare a "correttezza = riferimento CPU".
-   2. **SYCL/oneAPI** (DPC++, `joint_matrix` per XMX, oneMKL per le matmul dense): backend solo-Intel,
-      pensato per sfruttare Xe2 al massimo; riferimento di confronto è il backend SYCL di llama.cpp.
-2. **Integrazione di SYCL con Rust**: i kernel si compilano con `icpx` in una libreria condivisa C++
-   con un'interfaccia C piatta (alloc, upload, un entry point per op/blocco), chiamata da un crate
-   `rustico-sycl` via FFI; `build.rs` la costruisce se trova oneAPI (feature `sycl`, spenta di
-   default, come `cuda`). Nessun tipo SYCL fuori da quel crate (regola 5 di AGENTS.md, estesa).
-3. **Condivisione del lavoro**: la parametrizzazione di `plan.rs`, i golden test dei blocchi e il
-   riferimento CPU sono comuni; i kernel no. Prima di scrivere il secondo percorso si fa un
-   confronto per decidere quanto investire: stesso modello, stessa B60, Vulkan contro SYCL, in
-   `docs/bench/`. Se uno dei due è chiaramente dietro (proposta: < 70% dell'altro in decode e
-   prefill) si ferma lì e si tiene il più veloce come percorso Intel di riferimento.
-4. Ottimizzazioni Intel dentro Vulkan: `dp4a`, matrici cooperative, subgroup richiesto, scelti a
-   runtime dalle capacità del dispositivo. Dentro SYCL: `joint_matrix` e `reqd_sub_group_size`.
-5. **Memoria**: la B60 ha 24 GB, molto più della 3060 da 6 GB: il planner deve poter tenere in VRAM
-   molti più esperti (e forse quasi tutto un modello quantizzato piccolo), quindi la strategia di
-   offload cambia per backend, non solo i numeri. L'iGPU resta il caso a memoria unificata.
-6. **ROCm viene dopo** Intel, come da richiesta; vale ADR-004 per i suoi prerequisiti.
+## Proposed decision
 
-## Rischi
+1. **Two paths on Intel, in this order**, both behind the `Backend` trait:
+   1. **Vulkan** (ADR-004): the portable backend, the first to be brought to "correctness = CPU reference".
+   2. **SYCL/oneAPI** (DPC++, `joint_matrix` for XMX, oneMKL for dense matmuls): an Intel-only backend,
+      meant to exploit Xe2 to the fullest; the comparison reference is llama.cpp's SYCL backend.
+2. **Integrating SYCL with Rust**: kernels are compiled with `icpx` into a C++ shared library
+   with a flat C interface (alloc, upload, one entry point per op/block), called from a
+   `rustico-sycl` crate via FFI; `build.rs` builds it if it finds oneAPI (`sycl` feature, off by
+   default, like `cuda`). No SYCL types outside that crate (rule 5 of AGENTS.md, extended).
+3. **Sharing work**: the parametrization of `plan.rs`, the block golden tests and the CPU
+   reference are common; the kernels are not. Before writing the second path we do a
+   comparison to decide how much to invest: same model, same B60, Vulkan against SYCL, in
+   `docs/bench/`. If one of the two is clearly behind (proposal: < 70% of the other in decode and
+   prefill) we stop there and keep the faster one as the reference Intel path.
+4. Intel optimizations inside Vulkan: `dp4a`, cooperative matrices, required subgroup size, chosen at
+   runtime from the device's capabilities. Inside SYCL: `joint_matrix` and `reqd_sub_group_size`.
+5. **Memory**: the B60 has 24 GB, far more than the 6 GB 3060: the planner must be able to keep many
+   more experts in VRAM (and maybe almost all of a small quantized model), so the offload strategy
+   changes per backend, not just the numbers. The iGPU remains the unified-memory case.
+6. **ROCm comes after** Intel, as requested; ADR-004 applies for its prerequisites.
 
-- L'iGPU condivide la banda con la CPU che già serve gli esperti freddi: potrebbe non battere la CPU.
-  Il primo test è questo, prima di ottimizzare qualunque kernel.
-- Le matrici cooperative su ANV dipendono dalla versione di Mesa e dalla generazione della GPU.
-- Più backend = più superficie da mantenere: il vincolo è di tenere i kernel Intel in due soli posti
-  (`rustico-vulkan`, `rustico-sycl`) e di avere golden test identici per entrambi.
-- Il decode di questo modello è limitato dalla banda, non dal calcolo (vedi D-040): XMX conta
-  soprattutto per il prefill.
+## Risks
+
+- The iGPU shares bandwidth with the CPU that already serves the cold experts: it may not beat the CPU.
+  The first test is this one, before optimizing any kernel.
+- Cooperative matrices on ANV depend on the Mesa version and on the GPU generation.
+- More backends = more surface to maintain: the constraint is to keep the Intel kernels in just two places
+  (`rustico-vulkan`, `rustico-sycl`) and to have identical golden tests for both.
+- Decode for this model is bandwidth-bound, not compute-bound (see D-040): XMX matters
+  mostly for prefill.

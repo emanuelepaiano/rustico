@@ -62,8 +62,8 @@ pub struct Args {
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
     #[arg(long, value_name = "INDEX")]
     vulkan: Option<usize>,
-    /// Run on the SYCL device with this index (`rustico hw`); needs the `sycl` feature (M13: dense
-    /// matrix products on the device, the other blocks on the CPU).
+    /// Run on the SYCL device with this index (`rustico hw`); needs the `sycl` feature (M13: the whole
+    /// model on the device).
     #[arg(long, value_name = "INDEX")]
     sycl: Option<usize>,
     #[command(flatten)]

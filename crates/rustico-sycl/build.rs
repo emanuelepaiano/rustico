@@ -24,57 +24,118 @@ fn find_icpx() -> Option<PathBuf> {
     cands.into_iter().find(ok)
 }
 
+/// The newest GCC installation that has the libstdc++ headers: clang (so `icpx`) picks the newest
+/// GCC directory, and on Ubuntu 24.04 that is GCC 14 even when only `libstdc++-13-dev` is
+/// installed ("C++ header location not resolved"). `RUSTICO_SYCL_GCC` overrides.
+fn gcc_install_dir() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("RUSTICO_SYCL_GCC") {
+        return Some(p.into());
+    }
+    let mut best: Option<(u32, PathBuf)> = None;
+    for entry in std::fs::read_dir("/usr/lib/gcc/x86_64-linux-gnu")
+        .ok()?
+        .flatten()
+    {
+        let name = entry.file_name();
+        let Some(v) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if PathBuf::from(format!("/usr/include/c++/{v}")).is_dir()
+            && best.as_ref().is_none_or(|(b, _)| v > *b)
+        {
+            best = Some((v, entry.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// `<oneapi>/compiler/<ver>/bin/icpx` -> `<oneapi>/compiler/<ver>/lib` (libsycl).
+fn oneapi_lib(icpx: &std::path::Path) -> Option<PathBuf> {
+    // Found through `PATH` it is a bare name: look it up there.
+    let full = if icpx.components().count() > 1 {
+        icpx.to_path_buf()
+    } else {
+        env::split_paths(&env::var_os("PATH")?)
+            .map(|d| d.join(icpx))
+            .find(|p| p.is_file())?
+    };
+    let root = full.canonicalize().ok()?.parent()?.parent()?.to_path_buf();
+    Some(root.join("lib"))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=cpp/rsycl.cpp");
+    println!("cargo:rerun-if-changed=cpp/blocks.cpp");
+    println!("cargo:rerun-if-changed=cpp/gemm.cpp");
+    println!("cargo:rerun-if-changed=cpp/ctx.h");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
     println!("cargo:rerun-if-changed=cpp/dequant.h");
     println!("cargo:rerun-if-env-changed=ICPX");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_STUB");
+    println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_GCC");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_TARGETS");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let obj = out.join("rsycl.o");
-    let icpx = find_icpx();
-    let mut cmd;
-    if let Some(icpx) = &icpx {
-        cmd = Command::new(icpx);
-        cmd.args(["-fsycl", "-O2", "-fPIC", "-std=c++17"]);
-        if let Ok(t) = env::var("RUSTICO_SYCL_TARGETS") {
-            cmd.arg(format!("-fsycl-targets={t}"));
-        }
-    } else {
-        cmd = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()));
-        cmd.args(["-O2", "-fPIC", "-std=c++17", "-DRSYCL_STUB"]);
+    let Some(icpx) = find_icpx() else {
+        // Host stub: a plain static library of the same C interface.
         println!("cargo:warning=rustico-sycl: no oneAPI (icpx) found, building the host stub");
+        let mut objs = Vec::new();
+        for src in ["rsycl", "blocks", "gemm"] {
+            let obj = out.join(format!("{src}.o"));
+            let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
+                .args(["-O2", "-fPIC", "-std=c++17", "-DRSYCL_STUB", "-c"])
+                .arg(format!("cpp/{src}.cpp"))
+                .arg("-o")
+                .arg(&obj)
+                .status()
+                .expect("C++ compiler");
+            assert!(st.success(), "compiling cpp/{src}.cpp failed");
+            objs.push(obj);
+        }
+        let st = Command::new("ar")
+            .arg("crs")
+            .arg(out.join("librsycl.a"))
+            .args(&objs)
+            .status()
+            .expect("ar");
+        assert!(st.success(), "ar failed");
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=rsycl");
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+        return;
+    };
+
+    // SYCL: the device code is embedded and finalized only by `icpx -fsycl` at link time, so the
+    // library is linked by icpx into a shared object (an object linked by rustc's linker would
+    // have no kernels and crash at the first launch).
+    let mut cmd = Command::new(&icpx);
+    cmd.args(["-fsycl", "-O2", "-fPIC", "-shared", "-std=c++17"]);
+    if let Some(g) = gcc_install_dir() {
+        cmd.arg(format!("--gcc-install-dir={}", g.display()));
+    }
+    if let Ok(t) = env::var("RUSTICO_SYCL_TARGETS") {
+        cmd.arg(format!("-fsycl-targets={t}"));
+    }
+    // librsycl.so finds libsycl through its own RUNPATH (the one of the executable does not
+    // apply to the libraries it loads).
+    if let Some(lib) = oneapi_lib(&icpx) {
+        cmd.arg(format!("-Wl,-rpath,{}", lib.display()));
     }
     let st = cmd
-        .args(["-c", "cpp/rsycl.cpp", "-o"])
-        .arg(&obj)
+        .args(["cpp/rsycl.cpp", "cpp/blocks.cpp", "cpp/gemm.cpp", "-o"])
+        .arg(out.join("librsycl.so"))
         .status()
-        .expect("C++ compiler");
-    assert!(st.success(), "compiling cpp/rsycl.cpp failed");
-    let lib = out.join("librsycl.a");
-    let st = Command::new("ar")
-        .arg("crs")
-        .arg(&lib)
-        .arg(&obj)
-        .status()
-        .expect("ar");
-    assert!(st.success(), "ar failed");
+        .expect("icpx");
+    assert!(st.success(), "compiling cpp/rsycl.cpp with icpx failed");
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=rsycl");
-    if let Some(icpx) = icpx {
-        // <oneapi>/compiler/<ver>/bin/icpx -> <oneapi>/compiler/<ver>/lib
-        if let Some(root) = icpx
-            .canonicalize()
-            .ok()
-            .and_then(|p| p.parent()?.parent().map(|p| p.to_path_buf()))
-        {
-            println!(
-                "cargo:rustc-link-search=native={}",
-                root.join("lib").display()
-            );
-        }
-        println!("cargo:rustc-link-lib=dylib=sycl");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out.display());
+    // For the crates that depend on this one: `DEP_RSYCL_RPATH` (colon-separated).
+    let mut rpath = out.display().to_string();
+    println!("cargo:rustc-link-lib=dylib=rsycl");
+    if let Some(lib) = oneapi_lib(&icpx) {
+        println!("cargo:rustc-link-search=native={}", lib.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+        rpath = format!("{rpath}:{}", lib.display());
     }
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rpath={rpath}");
+    println!("cargo:rustc-link-lib=dylib=sycl");
 }

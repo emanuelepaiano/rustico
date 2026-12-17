@@ -17,7 +17,9 @@ int rsycl_device_count(void);
 // Name of device `i` (static storage), or NULL.
 const char* rsycl_device_name(int i);
 
-rsycl_ctx* rsycl_ctx_new(int device);
+// flags: RSYCL_PROFILE = queue with device timestamps (see rsycl_prof_*).
+#define RSYCL_PROFILE 1
+rsycl_ctx* rsycl_ctx_new(int device, int flags);
 void rsycl_ctx_free(rsycl_ctx*);
 
 // Device (USM) memory. Return NULL on failure.
@@ -26,14 +28,87 @@ void rsycl_free(rsycl_ctx*, void*);
 int rsycl_upload(rsycl_ctx*, void* dst, const void* src, size_t bytes);
 int rsycl_download(rsycl_ctx*, void* dst, const void* src, size_t bytes);
 int rsycl_wait(rsycl_ctx*);
+// Enqueues a copy of `bytes` host bytes to `dst` and returns without waiting: the bytes go first to a
+// pinned staging ring (so `src` may be freed at once); the device copy runs in queue order. Copies
+// larger than a quarter of the ring (RSYCL_STAGE_BYTES) are blocking, like rsycl_upload.
+#define RSYCL_STAGE_BYTES (8u << 20)
+int rsycl_upload_async(rsycl_ctx*, void* dst, const void* src, size_t bytes);
+// Times the staging ring wrapped (each wrap drains the queue once).
+uint64_t rsycl_stage_wraps(rsycl_ctx*);
+// Device-timestamp profile (contexts made with RSYCL_PROFILE; no-ops otherwise). prof_tag gives `tag`
+// to the commands enqueued since the previous tag and returns how many events are kept;
+// prof_collect waits for the queue, then writes up to `max` records of 4 words (tag, submit, start,
+// end; device ns) in queue order, drops them and returns how many it wrote.
+size_t rsycl_prof_tag(rsycl_ctx*, int32_t tag);
+size_t rsycl_prof_collect(rsycl_ctx*, uint64_t* out, size_t max);
 
 // y[t * rows + r] = sum_c W[r][c] * x[t * cols + c] for `tokens` rows of x. `type` is the
 // rd::Type of cpp/dequant.h (0 f32, 1 f16, 2 bf16, 3 q8_0, 4 q4_k, 5 q5_k, 6 q6_k, 7 iq4_xs,
 // 8 iq2_xxs, 9 iq2_xs, 10 iq2_s, 11 iq3_xxs, 12 iq3_s, 13 iq1_s, 14 iq1_m), W in the GGUF layout,
 // `tables` the device copy of rustico_quant::iq_buffer (8480 words; may be NULL for non-IQ types).
 // cols must be a multiple of the type's block values. Returns 0 on success.
+// One token on a matrix with few rows splits each row over several sub-groups (split-K) so that about
+// RSYCL_SPLITK_TARGET sub-groups run; env RUSTICO_SYCL_SPLITK overrides the target (0: off).
+#define RSYCL_SPLITK_TARGET 1024
 int rsycl_matvec(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols,
                  int tokens, const uint32_t* tables);
+
+
+// ---- kernels of the model blocks (cpp/blocks.cpp; ports of crates/rustico-vulkan/shaders) --------
+// All take device (USM) pointers, enqueue on the in-order queue and return immediately (0 = ok);
+// with the host stub they return 3. f32 activations unless noted.
+int rsycl_copy(rsycl_ctx*, void* dst, const void* src, size_t bytes);
+int rsycl_zero(rsycl_ctx*, void* dst, size_t bytes);
+// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w[r % w_rows]; w_rows == 0: no scale. One row = ncols.
+int rsycl_rms_norm(rsycl_ctx*, const float* x, const float* w, float* y, int rows, int ncols, int w_rows, float eps);
+int rsycl_swiglu(rsycl_ctx*, const float* g, const float* u, float* o, int n);
+// NeoX / M-RoPE in place on x (tokens x heads x head_dim); pos = 4 int32 per token.
+int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, int head_dim, int n_dims,
+               float theta_scale, int s0, int s1, int s2, int s3, int interleaved);
+// Elementwise parts of the hyper-connections (see hc.comp for the modes).
+int rsycl_hc(rsycl_ctx*, int mode, int n, int ne, int count, int low_rank, int down_rows, const float* x,
+             const float* y, float* o, float* o2);
+// `snap` (or null): the state after every token (n x state size), for the speculative rollback.
+int rsycl_dn_conv(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k,
+                  float* snap);
+int rsycl_dn_l2(rsycl_ctx*, float* x, int heads, int hd, int ch, float eps, int n);
+int rsycl_dn_delta(rsycl_ctx*, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, float* snap);
+int rsycl_dn_gate(rsycl_ctx*, float* y, const float* z, int n, int vd, int stride, int off);
+int rsycl_qsa_split(rsycl_ctx*, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n);
+int rsycl_qsa_pool(rsycl_ctx*, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks);
+int rsycl_qsa_scores(rsycl_ctx*, const float* q, const float* pooled, float* scores, int pos0, int idx_heads, int ihd,
+                     int kpool, int nbmax, int n);
+int rsycl_qsa_select(rsycl_ctx*, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
+                     int nbmax, int stride, int n);
+int rsycl_qsa_attend(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* cells,
+                     const uint32_t* count, const float* gate, float* o, int n_head, int n_kv, int hd, int stride, int n);
+int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n);
+// Expert-indexed matvec: slot s uses expert ids[s] of `rows x cols` matrices stacked in w, and x row s / xdiv.
+int rsycl_matvec_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
+                     int cols, int slots, int xdiv, const uint32_t* tables);
+int rsycl_moe_combine(rsycl_ctx*, const float* o, const float* wts, const float* sh, const float* gl, float* y,
+                      int n_embd, int n_used, int has_shared, int n);
+int rsycl_eg_gate(rsycl_ctx*, const float* key, const float* res, const float* wk, const float* wq, float* gate,
+                  int ne, int count, float eps, int n);
+int rsycl_eg_mul(rsycl_ctx*, const float* value, const float* gate, float* o, int n, int ne, int count);
+int rsycl_eg_conv(rsycl_ctx*, const float* x, const float* gated, const float* w, float* hist, float* res, int n,
+                  int width, int k, int h, int dil, float* snap);
+
+
+// ---- tiled products for the prefill (cpp/gemm.cpp) ------------------------------------------------
+// Same result as rsycl_matvec for many tokens, much faster: cols must be a multiple of 32 and of the
+// type's block values. Returns 0 on success.
+int rsycl_gemm(rsycl_ctx*, int type, const void* w, const float* x, float* y, int rows, int cols, int tokens,
+               const uint32_t* tables);
+// Expert-indexed product on tokens grouped by expert (rsycl_moe_sort): expert e owns the slots
+// perm[offs[e]..offs[e+1]); slot s reads x row s / xdiv and writes y row s. `max_count` bounds the slots of
+// one expert (the batch size).
+int rsycl_gemm_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* perm,
+                   const uint32_t* offs, int rows, int cols, int max_count, int xdiv, int n_expert,
+                   const uint32_t* tables);
+// Counting sort of `slots` expert ids (< n_expert <= 1024): perm = slots grouped by expert, offs[n_expert + 1].
+int rsycl_moe_sort(rsycl_ctx*, const uint32_t* ids, uint32_t* perm, uint32_t* offs, int slots, int n_expert);
 
 #ifdef __cplusplus
 }

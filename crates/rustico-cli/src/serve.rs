@@ -80,6 +80,17 @@ pub struct Args {
     /// actions answer 501. `erase` always works.
     #[arg(long)]
     slot_save_path: Option<PathBuf>,
+    /// Lines of the log kept for the dashboard's Logs page (a copy of stderr); 0: off.
+    #[arg(long, default_value_t = 5000)]
+    log_lines: usize,
+    /// Keep the prompt, parameters and answer of the last N finished requests for the dashboard
+    /// (private data, in memory only; 0: off, the default).
+    #[arg(long, default_value_t = 0)]
+    capture_requests: usize,
+    /// Serve the dashboard from this directory (the repository's `web/`) instead of the embedded
+    /// files, to edit it without rebuilding.
+    #[arg(long, value_name = "DIR")]
+    ui_dir: Option<PathBuf>,
     /// File of the persisted Engram access statistics: the hottest rows are loaded into the RAM
     /// row cache at start-up and the file is rewritten at shutdown (default with
     /// `--kv-disk-cache`: `engram.stats` in that directory's model subfolder).
@@ -137,6 +148,9 @@ pub struct Args {
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
     #[arg(long, value_name = "INDEX")]
     vulkan: Option<usize>,
+    /// Run on the SYCL device with this index (see `rustico hw`); needs the `sycl` feature.
+    #[arg(long, value_name = "INDEX")]
+    sycl: Option<usize>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -175,6 +189,10 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<()> {
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     apply_profile(&mut args, matches)?;
     let a = &args;
+    if a.log_lines > 0 {
+        // Before anything is printed: the Logs page shows the loading messages too.
+        rustico_server::logs::install(a.log_lines)?;
+    }
     let threads = match a.threads {
         Some(n) => n,
         None => std::thread::available_parallelism()?.get(),
@@ -200,6 +218,18 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let mut model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
+            if a.spec.iter().any(|s| s == "mtp") {
+                model.load_mtp(&m)?;
+            }
+            return serve(a, &m, &model, t_load);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
@@ -326,7 +356,14 @@ where
             slot_save_path: a.slot_save_path.clone(),
         },
     );
-    let state = state.with_chat_defaults(chat_defaults);
+    let state = state
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(model.backend().name());
+    let state = match &a.ui_dir {
+        Some(d) => state.with_ui_dir(d.clone()),
+        None => state,
+    };
     let state = match &a.mmproj {
         Some(p) => {
             let t = std::time::Instant::now();
