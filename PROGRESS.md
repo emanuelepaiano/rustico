@@ -33,6 +33,23 @@
 
 ## Log sessioni
 
+### 2026-12-17 — `--ram-budget` e `--vram-budget auto`
+
+- Nuovo `--ram-budget <SIZE|auto>` (default `auto` = nessun limite) su `serve`, `run`, `bench`,
+  `describe`, `inspect`. Il piano (`rustico-moe::plan`) somma ciò che sta in RAM (esperti e embedding
+  mappati, K/V pinned, righe Engram): se supera il budget l'avvio fallisce con
+  `RamBudgetTooSmall` (nomina le parti più grandi); la cache righe Engram viene ridotta a ciò che
+  resta; in `serve` anche `--prefix-cache-ram` viene ridotta al residuo.
+- `--vram-budget` ora ha default `auto` (prima `5.8G`): usa la VRAM libera del device all'avvio
+  (`device_summary`); senza build CUDA `auto` dà errore chiaro. `parse_budget` accetta
+  `auto|none|unlimited`.
+- Limiti: il budget RAM è una regola del piano, non un limite imposto dal kernel (le pagine mmap
+  del modello restano nella page cache); non conta il resto dell'heap (tokenizer, scheduler).
+  Con `auto` la VRAM libera dipende da chi altro usa la GPU (un altro `serve` attivo → KV in RAM).
+- Test: 2 nuovi in `rustico-moe` (taglio Engram/errore, parsing `auto`); clippy `-D warnings` pulito;
+  verificato con `inspect` sul modello reale. Fallisce `rustico-sycl --test matvec
+  split_k_several_tokens_match_one_token_bit_for_bit` (non toccato qui: da indagare a parte).
+
 ### 2026-12-17 — `serve`: Ctrl-C chiude anche con connessioni aperte
 
 - Problema (segnalato dall'utente): `Ctrl-C` non chiudeva `rustico serve`, serviva `kill`. Riprodotto: senza client il processo esce in 0,4 s; con **una sola** connessione in streaming aperta (un `curl` su `/api/stats/stream`, una risposta SSE di un agente, una generazione lunga) non esce mai, perché `axum::serve(...).with_graceful_shutdown` aspetta la fine di tutte le risposte in corso. Non dipende dalla dashboard v2: vale per qualunque client che tenga uno stream aperto.

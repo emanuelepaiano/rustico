@@ -205,7 +205,7 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        return serve(a, &m, &model, t_load);
+        return serve(a, &m, &model, t_load, a.gpu.ram_bytes()?);
     }
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
@@ -214,7 +214,7 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
             if a.spec.iter().any(|s| s == "mtp") {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load);
+            return serve(a, &m, &model, t_load, a.gpu.ram_bytes()?);
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
@@ -226,18 +226,23 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
             if a.spec.iter().any(|s| s == "mtp") {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load);
+            return serve(a, &m, &model, t_load, a.gpu.ram_bytes()?);
         }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
-        let (mut model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let (mut model, plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        let r = serve(a, &m, &model, t_load);
+        // What the plan keeps in RAM (experts, embedding, K/V, Engram rows) comes off the budget.
+        let ram_left = a
+            .gpu
+            .ram_bytes()?
+            .map(|b| b.saturating_sub(plan.bytes_in(rustico_moe::Place::Ram)));
+        let r = serve(a, &m, &model, t_load, ram_left);
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r
     }
@@ -250,6 +255,7 @@ fn serve<B: Backend>(
     m: &rustico_gguf::GgufModel,
     model: &Model<'_, B>,
     t_load: Instant,
+    ram_left: Option<u64>,
 ) -> Result<()>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -271,7 +277,18 @@ where
         max_queue: a.max_queue,
     };
     let mut sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
-    let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    let mut prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    if let Some(left) = ram_left
+        && prefix_ram > left
+    {
+        eprintln!(
+            "ram budget: prefix cache cut from {} MiB to {} MiB (--ram-budget {})",
+            prefix_ram >> 20,
+            left >> 20,
+            a.gpu.ram_budget
+        );
+        prefix_ram = left;
+    }
     if prefix_ram > 0 {
         sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
         if let Some(dir) = &a.kv_disk_cache {

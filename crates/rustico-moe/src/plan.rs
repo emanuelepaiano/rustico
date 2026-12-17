@@ -68,6 +68,10 @@ pub struct PlanOptions {
     pub kv_cache_blocks: usize,
     /// Load the MTP block (speculative decoding).
     pub mtp: bool,
+    /// Most RAM rustico may keep resident (`--ram-budget`: the routed experts and embedding it
+    /// maps, the pinned K/V rows, the Engram row cache); `None` = no limit. The Engram row cache
+    /// is cut to what is left; if the rest does not fit the plan fails.
+    pub ram_budget: Option<u64>,
     /// Upper bound of the expert cache (`--expert-cache`); `None` = everything left.
     pub expert_cache: Option<u64>,
     /// CUDA context, cuBLAS handles and fragmentation, outside the pool.
@@ -92,6 +96,7 @@ impl PlanOptions {
             kv_ram: false,
             kv_cache_blocks: 4096,
             mtp: false,
+            ram_budget: None,
             expert_cache: None,
             reserve: 650 * MIB,
             layers: None,
@@ -106,6 +111,15 @@ pub enum PlanError {
          (largest parts: {detail})"
     )]
     BudgetTooSmall {
+        need_mib: u64,
+        budget_mib: u64,
+        detail: String,
+    },
+    #[error(
+        "RAM budget too small: {need_mib} MiB needed without the Engram row cache, budget \
+         {budget_mib} MiB (largest parts: {detail})"
+    )]
+    RamBudgetTooSmall {
         need_mib: u64,
         budget_mib: u64,
         detail: String,
@@ -225,9 +239,12 @@ impl Plan {
         let mib = |b: u64| format!("{:.1}", b as f64 / MIB as f64);
         let o = &self.options;
         let mut s = format!(
-            "## Piano di memoria\n\nBudget VRAM {} MiB, contesto {} token × {} sequenze, batch {}, \
+            "## Piano di memoria\n\nBudget VRAM {} MiB{}, contesto {} token × {} sequenze, batch {}, \
              KV {}/{}{}.\n\n",
             mib(o.vram_budget),
+            o.ram_budget
+                .map(|b| format!(", budget RAM {} MiB", mib(b)))
+                .unwrap_or_default(),
             o.ctx,
             o.n_seq,
             o.max_batch,
@@ -669,7 +686,31 @@ pub fn plan<'a>(
             },
         );
     }
-    if d.engram.is_some() && o.engram_cache > 0 {
+    let mut engram_cache = o.engram_cache;
+    if let Some(budget) = o.ram_budget {
+        let ram_fixed: u64 = lines
+            .iter()
+            .filter(|l| l.place == Place::Ram)
+            .map(|l| l.bytes)
+            .sum();
+        if ram_fixed > budget {
+            let mut big: Vec<&Line> = lines.iter().filter(|l| l.place == Place::Ram).collect();
+            big.sort_by_key(|l| std::cmp::Reverse(l.bytes));
+            let detail = big
+                .iter()
+                .take(3)
+                .map(|l| format!("{} {} MiB", l.what, l.bytes / MIB))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PlanError::RamBudgetTooSmall {
+                need_mib: ram_fixed.div_ceil(MIB),
+                budget_mib: budget / MIB,
+                detail,
+            });
+        }
+        engram_cache = engram_cache.min(budget - ram_fixed);
+    }
+    if d.engram.is_some() && engram_cache > 0 {
         let at = lines
             .iter()
             .position(|l| matches!(l.place, Place::Disk | Place::Unused))
@@ -679,7 +720,7 @@ pub fn plan<'a>(
             Line {
                 what: "cache righe Engram".to_string(),
                 place: Place::Ram,
-                bytes: o.engram_cache,
+                bytes: engram_cache,
             },
         );
     }
@@ -715,14 +756,25 @@ pub fn plan<'a>(
         Some(want) => want,
         None => free.min(experts.total),
     };
+    let mut options = o.clone();
+    options.engram_cache = engram_cache;
     Ok(Plan {
-        options: o.clone(),
+        options,
         lines,
         dynamic,
         experts,
         vram_fixed,
         expert_cache,
     })
+}
+
+/// A budget flag: `auto` (also `none`, `unlimited`) means no limit, otherwise a size as in
+/// [`parse_size`].
+pub fn parse_budget(s: &str) -> Result<Option<u64>, PlanError> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" | "none" | "unlimited" => Ok(None),
+        _ => parse_size(s).map(Some),
+    }
 }
 
 /// Parses a size like `5.5G`, `512M`, `2048K` or a plain number of bytes (binary units).
@@ -912,6 +964,63 @@ mod tests {
         let p = plan(&tensors(), &d, &o).unwrap();
         assert_eq!(p.experts.per_layer.len(), 1);
         assert_eq!(p.dynamic.kv, 0);
+    }
+
+    #[test]
+    fn the_ram_budget_cuts_the_engram_cache_and_can_fail() {
+        let mut d = dims();
+        d.engram = Some((
+            1,
+            rustico_backend::blocks::EngramParams {
+                n_embd: 64,
+                count: 2,
+                eps: 1e-6,
+                ngram_size: 2,
+                heads_per_ngram: 1,
+                head_dim: 8,
+                conv_kernel: 4,
+                eos: 0,
+                multipliers: vec![1],
+                offsets: vec![0],
+                vocab_sizes: vec![10],
+            },
+        ));
+        let engram = |p: &Plan| {
+            p.lines
+                .iter()
+                .find(|l| l.what == "cache righe Engram")
+                .map(|l| l.bytes)
+        };
+        let free = plan(&tensors(), &d, &PlanOptions::new(BUDGET, 100)).unwrap();
+        assert_eq!(engram(&free), Some(256 * MIB));
+        let fixed = free.bytes_in(Place::Ram) - 256 * MIB;
+        // 10 MiB over what the mapped weights need: the row cache gets exactly that
+        let mut o = PlanOptions::new(BUDGET, 100);
+        o.ram_budget = Some(fixed + 10 * MIB);
+        let p = plan(&tensors(), &d, &o).unwrap();
+        assert_eq!(engram(&p), Some(10 * MIB));
+        assert_eq!(p.options.engram_cache, 10 * MIB);
+        assert_eq!(p.bytes_in(Place::Ram), fixed + 10 * MIB);
+        // exactly the fixed part: no row cache line at all
+        o.ram_budget = Some(fixed);
+        assert_eq!(engram(&plan(&tensors(), &d, &o).unwrap()), None);
+        // less than the fixed part: the plan fails and names the biggest parts
+        o.ram_budget = Some(fixed - 1);
+        match plan(&tensors(), &d, &o).unwrap_err() {
+            PlanError::RamBudgetTooSmall { detail, .. } => {
+                assert!(detail.contains("routed experts"), "{detail}")
+            }
+            e => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn budgets_parse_auto_as_no_limit() {
+        for s in ["auto", "AUTO", " unlimited ", "none"] {
+            assert_eq!(parse_budget(s).unwrap(), None, "{s}");
+        }
+        assert_eq!(parse_budget("8G").unwrap(), Some(8 << 30));
+        assert!(parse_budget("lots").is_err());
     }
 
     #[test]
