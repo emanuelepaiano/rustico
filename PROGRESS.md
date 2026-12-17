@@ -46,14 +46,16 @@
 - Verificato su **Vulkan** (device 0, build `--features sycl,vulkan`): `--hardware auto` rileva 29.2
   GiB → workstation; stima 14580 MiB (ctx 8192) accettata; con `--vram-budget 6G` errore chiaro
   prima del caricamento. 4 test unitari nuovi in `gpu.rs`; clippy pulito con e senza feature.
-- **Non verificato su SYCL**: la B60 non è utilizzabile ora: `lspci` mostra BAR 2 da 256M (Resizable
-  BAR spento, di nuovo) e il runtime Level Zero abortisce in `drm_neo.cpp:1693` (anche i test
-  matvec già esistenti, senza le mie modifiche). Va riattivato Resizable BAR / Above 4G nel BIOS
-  (`docs/sycl-setup.md`). Il test `the_device_memory_is_reported` è scritto ma non ha mai girato.
-- Da misurare quando la B60 torna: totale/libero riportati da OpenCL e Level Zero, e la stima di
-  P10 contro la memoria realmente allocata (margine di 650 MiB è una prima ipotesi).
-- Dubbio: il device Vulkan 0 riporta 29.2 GiB, più dei 24 GiB della B60: potrebbe essere la iGPU
-  (memoria condivisa); da controllare con `rustico hw` quale scheda è.
+- **Verificato su SYCL (B60) dopo la riattivazione di Resizable BAR (BAR 2 = 32G)**: `rustico-sycl
+  --test matvec` 4/4 ok (anche `split_k_several_tokens…`: il fallimento precedente era il BAR spento).
+  `device_memory`: OpenCL idx 0 = B60 totale 25.16 GB, libero non riportato (0); Level Zero (idx 2
+  con setvars) totale 25.67 GB, libero 25.0 GB; altri due device (38.8 GB) sono la iGPU. `serve --sycl
+  0 --hardware auto` → «workstation, 23.4 GiB», stima 14580 MiB su 23990, avvio in 17.1 s; con
+  `--vram-budget 6G` errore prima del caricamento. Gli indici SYCL nel binario e nei test con
+  `setvars.sh` differiscono (il binario vede 2 device): usare l'indice di `rustico hw`.
+- Da misurare: la stima di P10 contro la memoria realmente allocata (margine di 650 MiB = ipotesi).
+- Vulkan 0 riportava 29.2 GiB (probabile iGPU a memoria condivisa, non la B60): `--hardware auto`
+  su `--vulkan 0` può sbagliare fascia; da controllare con `rustico hw`.
 
 ### 2026-12-17 — `serve --hardware auto|laptop|desktop|workstation|max`
 
