@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0 fatto, batch SYCL identico (D-049); prossimo F1 (verifica multi-riga economica). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), convertitore DFlash2 fatto; prossimo F2 (drafter vero, feature tap) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,69 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
+
+- `crates/rustico-sycl/cpp/rsycl.cpp`: modo `MV_SORTED` di `mmvq` (un work-group legge le righe di un
+  esperto una volta per fino a 8 dei suoi slot, stessi bit per slot della forma per slot); forme
+  `*_pre`/`*_dotp` anche per IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_M, Q6_K, Q8_0 (tolto `MvRaw`);
+  `rsycl_mmvq_sorted`. `cpp/gemm.cpp`: `moe_sort` con somme prefisse parallele e lista `act` degli esperti
+  usati (28 → 3,4 µs). `src/backend.rs`: esperti ordinati da `SORTED_MIN_TOKENS` = 3, `GEMM_MIN_TOKENS`
+  16 → 192 (quindi `uniform_rows` 191). `src/kernels.rs`: `matvec_sorted`, `moe_sort(.., act, ..)`;
+  `prof::tagged`. `rustico-cli/src/bench.rs`: `--verify-text` (token di un testo vero, in ordine);
+  `scripts/data/verify_text.txt`.
+- Misure (`docs/bench/2026-12-17-f1-verify.md`): passo da 8 token 40,2 → 36,46 ms (2,75× → 2,46× su testo;
+  casuale 2,45×; 16k 2,82× → 2,52×); 16 token 261 → 63 ms; 32 token 335 → 122 ms; prefill per lotto
+  96/128 token 246/297 → 360/364 tok/s; tg 66,4 / 61,6, pp512 509,5 / 429,9 invariati; server 4 utenti
+  86,6 → ~98 tok/s totali, 1 utente ~61.
+- Trovato: i token casuali del bench non condividono esperti (64 distinti su 64 slot a 8 token), il testo sì
+  (20 token: 31–48 su 160): per gli esperti la curva va misurata con `--verify-text`. Raggruppare gli esperti
+  senza decodificare le griglie IQ una volta era più lento (166 contro 134 µs a chiamata).
+- Test: md5 greedy identico; identità dello speculative via server (nessuna spec, ngram, ngram+force,
+  ngram+mtp+force) identica; matvec 7/7 (nuovo `sorted_expert_slots_match_matvec_ids_bit_for_bit`); golden
+  SYCL su Level Zero 5/5, multi_seq, graph probe; perplexity interi −0,09% dal float, top-1 94,0%. Clippy
+  pulito.
+- **Test modificato**: `sparse_selection_on_sycl_matches_cpu` / `truncated_model_on_sycl_matches_cpu`, controllo
+  del matvec a interi sul modello troncato: soglia del top-1 uguale 90% → 85%. Prima le 40 righe del lotto
+  grande andavano nel GEMM float e quasi solo 8 righe misuravano gli interi; ora tutte e 48 passano dagli
+  interi. Sul modello intero il percorso a interi coincide col float nel 94% dei top-1, cioè ~45 ± 1,6 su 48
+  righe; misurati 45 (denso) e 42 (sparso). La precisione vera resta controllata da
+  `integer_matvec_keeps_the_perplexity` (−0,09%).
+- Obiettivo di F1 (≤ 2×) non raggiunto: D-050. Prossimo: F2 (scaricare e convertire il drafter DFlash2 vero,
+  feature tap) oppure F3.
+
+### 2026-12-17 — Piano B-Line F2, passo 1: convertitore DFlash2 → GGUF (D-046)
+
+- `crates/rustico-cli/src/convert_dflash.rs`, comando `rustico convert-dflash --src <cartella HF> --out
+  <file.gguf> [--type bf16|q8_0]`. Legge `config.json` con gli stessi controlli di `DFlashConfig::load` di
+  B-Line (solo `DFlash2DraftModel`; sink bias, Gemma norm, softcapping, output_multiplier, FoPE, rotary
+  parziale/interleaved, attention_mode ≠ gqa rifiutati se non neutri), uno o più safetensors (anche con
+  indice), e scrive arch `dflash2` con i metadati (layer, teste, finestra, block_size, target layer,
+  mask token, conv, selettore). Ogni tensore deve essere noto e della forma attesa dal config: un tensore
+  sconosciuto o mancante è un errore. `--type q8_0` quantizza le proiezioni 2-D come `quantize_row_q8_0`;
+  norme, kernel base delle conv e codebook restano come salvati. Nomi GGUF: `fc`, `hidden_norm`,
+  `output_norm`, `selector.{proj,pred_codebook,succ_codebook}`, `blk.N.{attn_q,attn_k,attn_v,attn_output,
+  ffn_gate,ffn_up,ffn_down,attn_norm,ffn_norm,attn_q_norm,attn_k_norm,attn_conv_proj,attn_conv_base,
+  ffn_conv_proj,ffn_conv_base}`.
+- `rustico-cpu`: `ggml_round::f32_to_f16` reso pubblico (scala f16 di Q8_0). `rustico-cli` dipende ora da
+  `rustico-quant` e `memmap2` (già nel workspace).
+- Test: 3 unit test (config e controlli; cartella sintetica → GGUF con valori BF16 identici e Q8_0 entro
+  mezzo passo; tensori sconosciuti o mancanti rifiutati). Clippy pulito.
+- **Non provato sui pesi veri**: il drafter di RadixArk (`Qwen4-35B-A3B-Dflash2`, ~0,8 GB BF16) non è sul
+  disco. Prossimo: scaricarlo, convertirlo, `rustico inspect`; poi feature tap e passata del drafter.
+
+### 2026-12-17 — Piano B-Line F1, passo 1: matvec multi-token che decodifica i pesi una volta
+
+- Branch `feature/f1-verify` da `develop`. `crates/rustico-sycl/cpp/rsycl.cpp`: interfaccia `pre`/`dotp` per
+  tipo nel matvec a interi; Q4_K, Q5_K, IQ4_XS decodificano ogni parte del blocco una volta per tutti i token
+  del work-group (prima una volta per token). Aritmetica invariata.
+- Misure (`docs/bench/2026-12-17-f1-iq4xs.md`): IQ4_XS 12288×2048 a 8 token 473 → 118 µs; verifica k=8
+  46,96 → 41,51 ms (3,13× → 2,80× un decode), k=15 98,4 → 70,4; tg 67,0–67,4; pp invariato.
+- Test: testo greedy identico (md5), matvec 6/6 (più token = un token per ogni tipo), golden SYCL su Level
+  Zero tutti verdi.
+- Resta in F1 (obiettivo 8 token ≤ 2×): esperti letti una volta per esperto invece che per slot (IQ3_S ~9 ms
+  per passo), Q4_K/Q5_K multi-token a ~100 GB/s, copia dei logit (2,75 ms), soglia del GEMM a 16 token.
+- Prossimo: convertitore DFlash2 → GGUF (D-046), poi il resto di F1.
 
 ### 2026-12-17 — Batch SYCL non identico in greedy: trovato e corretto
 
@@ -2020,6 +2083,13 @@
   righe. Garantisce che ogni sequenza abbia esattamente i logit della sua esecuzione da sola (identità del greedy
   in batch e base per la verifica dello speculative di più utenti). Costo: una passata in più sui pesi quando
   decode e prefill si mescolano. Da superare con kernel identici per riga su tutti i percorsi (F1/F3).
+- **D-050 (2026-12-17)** — F1 del piano B-Line chiusa a **2,46×** (passo da 8 token rispetto a un decode)
+  invece dell'obiettivo 2×. Fatti: decodifica una volta per tutti i tipi, esperti per esperto da 3 token,
+  soglia del GEMM a 192 (il GEMM f32 perde col matvec fino a ~192 righe). Il resto passa ad altre fasi: i
+  matvec densi multi-token a ~100 GB/s non migliorano senza cambiare le lane per riga, che devono restare
+  quelle di un token da solo per l'identità dei bit → kernel DPAS in F3; la copia dei logit (2,8 ms a 8 token)
+  → campionamento sul dispositivo in F4. Con la soglia a 192 tutte le righe sotto 192 usano i prodotti a
+  interi su q8_1 (come llama.cpp), non più il GEMM float da 16: perplexity sul modello intero −0,09% dal float.
 ## Problemi noti / domande aperte
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte

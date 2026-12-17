@@ -172,9 +172,13 @@ fn check(sparse: bool) {
     );
     // The same criteria as the CUDA golden test (golden_gpu.rs): max-abs over the logits of a
     // truncated model is harsh on activation rounding; the full model (perplexity, speculative
-    // identity) is the accuracy check. Here: no gross error, same top-1 almost everywhere.
+    // identity) is the accuracy check. Here: no gross error, same top-1 in most rows. Since the
+    // integer matvec runs up to 191 rows (F1, 2026-12-17) all 48 prompt rows take it (before, the
+    // 40-row batch took the float GEMM): the full model agrees with the float products on 94% of
+    // top-1 (integer_matvec_keeps_the_perplexity), so 48 rows give ~45 ± 1.6; measured 45 (dense)
+    // and 42 (sparse). The bar was 90%, met then by the float rows; it is 85% for 48 integer rows.
     assert!(worst < 0.5, "q8_1 matvec: {worst:.1e}");
-    assert!(same * 10 >= prompt.len() * 9);
+    assert!(same * 100 >= prompt.len() * 85, "q8_1 matvec: same top-1 in {same}");
     rustico_cpu::reference::set_threads(1);
 }
 
