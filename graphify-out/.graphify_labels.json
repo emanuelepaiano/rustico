@@ -84,7 +84,6 @@
   "116": "prefix.rs",
   "117": "api.rs",
   "118": "ngram.rs",
-  "119": "RouterConfig",
   "120": "quant.cu",
   "121": "rsycl.cpp",
   "124": "rustico-sycl/src/kernels.rs",
