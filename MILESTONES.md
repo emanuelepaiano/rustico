@@ -262,6 +262,16 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] P7b Compilazione AOT per la B60 (`RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64`, opzionale): primo avvio a freddo 16–18 → 6,6 s, velocità e output invariati, build +28 s; ripiego SPIR-V provato sulla UHD (`docs/bench/2026-12-17-sycl-aot.md`)
   - [x] Grafo SYCL del decode: misurato con un probe (`tests/graph_probe.rs`), solo Level Zero: 15,59 → 15,02 ms/token (~ OpenCL senza grafo), non adottato (D-045)
   - [x] Input q8_1 condiviso fra i matvec di un blocco (`keep_q8`, 1978 → 1858 comandi/token) e logit copiati senza vettori temporanei: tg OpenCL **67,2 / 61,8** a 0 / 16k, Level Zero 63,5 / 58,7 (`docs/bench/2026-12-17-sycl-graph-probe.md`)
+  - Piano B-Line (`docs/piano-b-line.md`, decisioni D-046–D-048):
+    - [x] F0 Roofline del decode e curva di costo della verifica (`--verify`, colonne GB/s, `scripts/stream_bench.py`): 2,29 GB/token a 213 GB/s; k=8 = 3,1× un decode (`docs/bench/2026-12-17-roofline-b60.md`)
+    - [ ] Batch SYCL non identico in greedy (Problemi noti), prima di F1
+    - [ ] F1 Verifica multi-riga economica (obiettivo: 8 token ≤ 2× un decode)
+    - [ ] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
+    - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
+    - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
+    - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)
+    - [ ] F6 Prefill con XMX (≥ 3.000 tok/s)
+    - [ ] F7 Throughput con più utenti (≥ 300 tok/s a 4 utenti)
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 

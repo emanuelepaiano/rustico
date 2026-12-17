@@ -259,8 +259,10 @@ impl SyclDevice {
             return Err(SyclError::Shape("buffer too small".into()));
         }
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        let name = prof::shaped(ty.kernel_names().0, rows, cols);
+        prof::weights(name, rows * cols / vals * bytes);
         // SAFETY: sizes checked above; all buffers belong to this context.
-        chk(prof::shaped(ty.kernel_names().0, rows, cols), unsafe {
+        chk(name, unsafe {
             rsycl_matvec(
                 self.ctx.0,
                 ty as c_int,
@@ -511,6 +513,8 @@ pub(crate) mod prof {
         calls: u64,
         commands: u64,
         device_ns: u64,
+        /// Weight bytes the kernel reads (`weights`), for the bandwidth column.
+        bytes: u64,
         seconds: f64, // drain mode
     }
 
@@ -533,6 +537,8 @@ pub(crate) mod prof {
         wall: Option<Instant>,
         wraps0: u64,
         frees0: u64,
+        /// Tokens of the window (`set_tokens`), for the per-token roofline; 0 = unknown.
+        per_token: u64,
     }
 
     impl State {
@@ -621,6 +627,17 @@ pub(crate) mod prof {
         }
     }
 
+    /// Charges `bytes` of weights read to the next call of `name` (device mode only), so the report
+    /// can show the bandwidth each kernel reaches.
+    pub fn weights(name: &'static str, bytes: usize) {
+        if mode() != Mode::Device || CTX.load(Ordering::Relaxed).is_null() {
+            return;
+        }
+        let mut g = STATE.lock().expect("profile");
+        let i = g.idx(name);
+        g.calls[i as usize].bytes += bytes as u64;
+    }
+
     /// `name` with the matrix shape (`name RxC`) in the device profile, so that the calls of one
     /// kernel on matrices of different shapes are told apart; `name` itself otherwise.
     pub fn shaped(name: &'static str, rows: usize, cols: usize) -> &'static str {
@@ -632,6 +649,11 @@ pub(crate) mod prof {
         let mut m = NAMES.lock().expect("profile names");
         m.entry((name, rows, cols))
             .or_insert_with(|| Box::leak(format!("{name} {rows}x{cols}").into_boxed_str()))
+    }
+
+    /// The number of tokens of the current window, for the per-token roofline line.
+    pub fn set_tokens(n: usize) {
+        STATE.lock().expect("profile").per_token = n as u64;
     }
 
     /// Drops what was measured so far (e.g. the model load).
@@ -739,18 +761,50 @@ pub(crate) mod prof {
                     .filter(|x| x.1.calls > 0)
                     .collect();
                 v.sort_by_key(|x| std::cmp::Reverse(x.1.device_ns));
+                // `RUSTICO_SYCL_PEAK_GBS`: the card's memory bandwidth, for the % of peak column
+                let peak = std::env::var("RUSTICO_SYCL_PEAK_GBS")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|&p| p > 0.0);
+                let per = g.per_token.max(1) as f64;
+                let (wbytes, wns): (u64, u64) = v
+                    .iter()
+                    .filter(|x| x.1.bytes > 0)
+                    .fold((0, 0), |a, x| (a.0 + x.1.bytes, a.1 + x.1.device_ns));
+                if wbytes > 0 {
+                    let gb = wbytes as f64 / 1e9 / per;
+                    let mut line = format!(
+                        "  roofline: {:.3} GB of weights per token in matvecs, {:.2} ms of device \
+                         time per token on them ({:.0} GB/s)",
+                        gb,
+                        ms(wns) / per,
+                        wbytes as f64 / wns.max(1) as f64,
+                    );
+                    if let Some(p) = peak {
+                        line += &format!(
+                            ", at {p:.0} GB/s they would take {:.2} ms (ceiling {:.0} tok/s on them alone)",
+                            gb / p * 1e3,
+                            p / gb
+                        );
+                    }
+                    eprintln!("{line}");
+                }
                 eprintln!(
-                    "  {:<14} {:>8} {:>9} {:>10} {:>9} {:>6}",
-                    "call", "calls", "commands", "device ms", "us/call", "%busy"
+                    "  {:<30} {:>8} {:>9} {:>10} {:>9} {:>6} {:>7} {:>6}",
+                    "call", "calls", "commands", "device ms", "us/call", "%busy", "GB/s", "%peak"
                 );
                 for (n, k) in v {
+                    let gbs = (k.bytes > 0).then(|| k.bytes as f64 / k.device_ns.max(1) as f64);
+                    let col = |x: Option<f64>| x.map_or("-".to_string(), |x| format!("{x:.0}"));
                     eprintln!(
-                        "  {n:<14} {:>8} {:>9} {:>10.2} {:>9.1} {:>5.1}%",
+                        "  {n:<30} {:>8} {:>9} {:>10.2} {:>9.1} {:>5.1}% {:>7} {:>6}",
                         k.calls,
                         k.commands,
                         ms(k.device_ns),
                         k.device_ns as f64 / 1e3 / k.calls.max(1) as f64,
                         100.0 * k.device_ns as f64 / g.busy_ns.max(1) as f64,
+                        col(gbs),
+                        col(gbs.zip(peak).map(|(b, p)| 100.0 * b / p)),
                     );
                 }
             }
@@ -771,6 +825,13 @@ pub fn profile_window(title: &str) {
     if prof::mode() != prof::Mode::Off {
         prof::report(title);
         prof::reset();
+    }
+}
+
+/// Tells the profile how many tokens the current window holds (per-token roofline figures).
+pub fn profile_tokens(n: usize) {
+    if prof::mode() != prof::Mode::Off {
+        prof::set_tokens(n);
     }
 }
 
