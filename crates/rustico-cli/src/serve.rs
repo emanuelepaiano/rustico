@@ -216,14 +216,45 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<Vec<&'static str>
 
 /// Total VRAM of the device the model runs on, when it can be told.
 fn device_vram(a: &Args) -> Option<u64> {
-    if a.cpu || a.vulkan.is_some() || a.sycl.is_some() {
+    device_memory(a).map(|(total, _)| total)
+}
+
+/// `(total, free)` memory in bytes of the device the model runs on; `free` is 0 when the driver
+/// does not report it. `None` on the CPU or when the device cannot be queried.
+fn device_memory(a: &Args) -> Option<(u64, u64)> {
+    if a.cpu {
         return None;
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            return rustico_vulkan::enumerate()
+                .ok()?
+                .get(idx)
+                .map(|d| (d.vram_bytes, 0));
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = idx;
+            return None;
+        }
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            return rustico_sycl::device_memory(idx);
+        }
+        #[cfg(not(feature = "sycl"))]
+        {
+            let _ = idx;
+            return None;
+        }
     }
     #[cfg(feature = "cuda")]
     {
         rustico_cuda::hwbench::device_summary(0)
             .ok()
-            .map(|d| d.total_mem as u64)
+            .map(|d| (d.total_mem as u64, d.free_mem as u64))
     }
     #[cfg(not(feature = "cuda"))]
     None
@@ -286,11 +317,14 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
+            let mtp = a.spec.iter().any(|s| s == "mtp");
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
+            let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
             let mut model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
-            if a.spec.iter().any(|s| s == "mtp") {
+            if mtp {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load, a.gpu.ram_bytes()?);
+            return serve(a, &m, &model, t_load, ram_left);
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
@@ -298,11 +332,14 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     if let Some(idx) = a.sycl {
         #[cfg(feature = "sycl")]
         {
+            let mtp = a.spec.iter().any(|s| s == "mtp");
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
+            let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
             let mut model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
-            if a.spec.iter().any(|s| s == "mtp") {
+            if mtp {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load, a.gpu.ram_bytes()?);
+            return serve(a, &m, &model, t_load, ram_left);
         }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");

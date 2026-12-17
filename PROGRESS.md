@@ -33,6 +33,28 @@
 
 ## Log sessioni
 
+### 2026-12-17 — Memoria del dispositivo e budget su SYCL/Vulkan (P9, P10)
+
+- **P9**: `rustico_sycl::device_memory(i)` (nuova `rsycl_device_mem`: `global_mem_size` e, se il driver
+  la offre, `ext_intel_free_memory`; 0 nello stub); Vulkan usa `DeviceInfo::vram_bytes`. `serve` lo usa
+  in `device_memory(a)` per `--hardware auto|max` (prima: «VRAM unknown»).
+- **P10**: `gpu::device_need` stima i byte sul dispositivo dal piano senza limite (stessi numeri di
+  `rustico inspect`); `gpu::check_device` rifiuta prima di allocare se non entra in `--vram-budget`
+  (o nella memoria libera/totale del device) con le tre parti più grandi, e restituisce la RAM
+  residua sotto `--ram-budget` (tolti embedding e righe Engram) per ridurre `--prefix-cache-ram`.
+  Solo `serve`; `run`/`bench` non controllano ancora.
+- Verificato su **Vulkan** (device 0, build `--features sycl,vulkan`): `--hardware auto` rileva 29.2
+  GiB → workstation; stima 14580 MiB (ctx 8192) accettata; con `--vram-budget 6G` errore chiaro
+  prima del caricamento. 4 test unitari nuovi in `gpu.rs`; clippy pulito con e senza feature.
+- **Non verificato su SYCL**: la B60 non è utilizzabile ora: `lspci` mostra BAR 2 da 256M (Resizable
+  BAR spento, di nuovo) e il runtime Level Zero abortisce in `drm_neo.cpp:1693` (anche i test
+  matvec già esistenti, senza le mie modifiche). Va riattivato Resizable BAR / Above 4G nel BIOS
+  (`docs/sycl-setup.md`). Il test `the_device_memory_is_reported` è scritto ma non ha mai girato.
+- Da misurare quando la B60 torna: totale/libero riportati da OpenCL e Level Zero, e la stima di
+  P10 contro la memoria realmente allocata (margine di 650 MiB è una prima ipotesi).
+- Dubbio: il device Vulkan 0 riporta 29.2 GiB, più dei 24 GiB della B60: potrebbe essere la iGPU
+  (memoria condivisa); da controllare con `rustico hw` quale scheda è.
+
 ### 2026-12-17 — `serve --hardware auto|laptop|desktop|workstation|max`
 
 - Nuovo `crates/rustico-cli/src/hardware.rs` + flag `--hardware` (default `auto`) su `serve`:

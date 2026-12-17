@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn rsycl_is_stub() -> c_int;
     fn rsycl_device_count() -> c_int;
     fn rsycl_device_name(i: c_int) -> *const c_char;
+    fn rsycl_device_mem(i: c_int, total: *mut u64, free: *mut u64) -> c_int;
     fn rsycl_ctx_new(device: c_int, flags: c_int) -> *mut RawCtx;
     fn rsycl_ctx_free(c: *mut RawCtx);
     fn rsycl_alloc(c: *mut RawCtx, bytes: usize) -> *mut c_void;
@@ -79,6 +80,15 @@ pub fn devices() -> Vec<String> {
             })
             .collect()
     }
+}
+
+/// Total and free memory of SYCL device `index` in bytes; `free` is 0 when the driver does not
+/// report it. `None` for an unknown device or the host stub.
+pub fn device_memory(index: usize) -> Option<(u64, u64)> {
+    let (mut total, mut free) = (0u64, 0u64);
+    // SAFETY: both pointers are valid for one u64 write; the C++ side only writes through them.
+    let rc = unsafe { rsycl_device_mem(index as c_int, &mut total, &mut free) };
+    (rc == 0 && total > 0).then_some((total, free))
 }
 
 /// Owner of the C++ context (queue); shared by the device handle and its buffers.

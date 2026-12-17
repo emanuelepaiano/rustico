@@ -95,6 +95,169 @@ impl GpuArgs {
     }
 }
 
+/// What a model needs on a backend that keeps every weight on the device (SYCL, Vulkan).
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+#[derive(Debug)]
+pub struct DeviceNeed {
+    /// Device bytes: the non-expert parts, K/V, activations, and all the routed experts.
+    pub bytes: u64,
+    /// Host RAM the model keeps resident besides the mapped experts (embedding, Engram rows).
+    pub ram: u64,
+    /// The biggest device parts, for the error message.
+    pub parts: String,
+}
+
+/// Estimates [`DeviceNeed`] from the memory plan with no VRAM limit (the plan then caches every
+/// expert), so the numbers match `rustico inspect --vram-budget`.
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+pub fn device_need(
+    a: &GpuArgs,
+    m: &rustico_gguf::GgufModel,
+    cfg: &rustico_model::ModelConfig,
+    mtp: bool,
+) -> anyhow::Result<DeviceNeed> {
+    use rustico_moe::{Place, PlanOptions};
+    let d = rustico_model::qwen4exp::Dims::from_config(cfg);
+    let mut o = PlanOptions::new(u64::MAX / 4, a.slot_ctx());
+    o.n_seq = a.parallel.max(1);
+    o.engram_cache = rustico_moe::parse_size(&a.engram_cache)?;
+    o.cache_k = crate::inspect::cache_type(&a.cache_type_k)?;
+    o.cache_v = crate::inspect::cache_type(&a.cache_type_v)?;
+    o.mtp = mtp;
+    let p = rustico_moe::plan(m.tensors(), &d, &o)?;
+    let mut big: Vec<(String, u64)> = p
+        .lines
+        .iter()
+        .filter(|l| l.place == Place::Vram)
+        .map(|l| (l.what.clone(), l.bytes))
+        .collect();
+    big.push(("routed experts".into(), p.experts.total));
+    big.sort_by_key(|b| std::cmp::Reverse(b.1));
+    let parts = big
+        .iter()
+        .take(3)
+        .map(|(w, b)| format!("{w} {} MiB", b >> 20))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ram = p
+        .lines
+        .iter()
+        .filter(|l| l.place == Place::Ram && l.what != "routed experts")
+        .map(|l| l.bytes)
+        .sum();
+    Ok(DeviceNeed {
+        bytes: p.vram_fixed + p.experts.total,
+        ram,
+        parts,
+    })
+}
+
+/// The limit for a device that holds everything: `--vram-budget` if given, else the free memory
+/// (the total when the driver does not report the free one); `None` when nothing is known.
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+pub fn device_limit(budget: Option<u64>, mem: Option<(u64, u64)>) -> Option<u64> {
+    budget.or_else(|| mem.map(|(total, free)| if free > 0 { free } else { total }))
+}
+
+/// Refuses to load a model that does not fit the device, before anything is allocated. Returns
+/// the RAM left under `--ram-budget` (`None`: no budget).
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+pub fn check_device(
+    a: &GpuArgs,
+    need: &DeviceNeed,
+    mem: Option<(u64, u64)>,
+) -> anyhow::Result<Option<u64>> {
+    let budget = rustico_moe::parse_budget(&a.vram_budget)?;
+    let mib = |b: u64| b >> 20;
+    match device_limit(budget, mem) {
+        Some(limit) if need.bytes > limit => anyhow::bail!(
+            "the model needs about {} MiB on the device, the limit is {} MiB ({}; largest parts: \
+             {}). Lower --ctx, use q4_0 for --cache-type-v, a smaller quant, or raise --vram-budget",
+            mib(need.bytes),
+            mib(limit),
+            if budget.is_some() {
+                "--vram-budget"
+            } else {
+                "memory free on the device"
+            },
+            need.parts
+        ),
+        Some(limit) => eprintln!(
+            "device memory: about {} MiB needed of {} MiB",
+            mib(need.bytes),
+            mib(limit)
+        ),
+        None => eprintln!(
+            "device memory: about {} MiB needed (the device did not report its memory)",
+            mib(need.bytes)
+        ),
+    }
+    Ok(a.ram_bytes()?.map(|b| b.saturating_sub(need.ram)))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn args(vram: &str, ram: &str) -> GpuArgs {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct W {
+            #[command(flatten)]
+            g: GpuArgs,
+        }
+        W::parse_from(["x", "--vram-budget", vram, "--ram-budget", ram]).g
+    }
+
+    fn need(bytes: u64) -> DeviceNeed {
+        DeviceNeed {
+            bytes,
+            ram: 1 << 30,
+            parts: "routed experts 1 MiB".into(),
+        }
+    }
+
+    const G: u64 = 1 << 30;
+
+    #[test]
+    fn the_limit_is_the_budget_then_the_free_then_the_total_memory() {
+        assert_eq!(device_limit(Some(5), Some((24, 10))), Some(5));
+        assert_eq!(device_limit(None, Some((24, 10))), Some(10));
+        assert_eq!(device_limit(None, Some((24, 0))), Some(24));
+        assert_eq!(device_limit(None, None), None);
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_is_refused_with_the_biggest_parts() {
+        let e = check_device(&args("auto", "auto"), &need(20 * G), Some((16 * G, 0)))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("20480 MiB") && e.contains("16384 MiB"), "{e}");
+        assert!(e.contains("routed experts"), "{e}");
+        let e = check_device(&args("8G", "auto"), &need(10 * G), Some((24 * G, 24 * G)))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--vram-budget"), "{e}");
+    }
+
+    #[test]
+    fn a_model_that_fits_or_an_unknown_device_is_accepted() {
+        assert_eq!(
+            check_device(&args("auto", "auto"), &need(10 * G), Some((24 * G, 0))).unwrap(),
+            None
+        );
+        assert!(check_device(&args("auto", "auto"), &need(99 * G), None).is_ok());
+    }
+
+    #[test]
+    fn the_ram_budget_loses_what_the_model_keeps_in_ram() {
+        let left = check_device(&args("auto", "10G"), &need(G), None).unwrap();
+        assert_eq!(left, Some(9 * G));
+        let left = check_device(&args("auto", "512M"), &need(G), None).unwrap();
+        assert_eq!(left, Some(0));
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub use imp::*;
 

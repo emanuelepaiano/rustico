@@ -24,6 +24,21 @@ const char* rsycl_device_name(int i) {
         for (auto& d : gpus()) names.push_back(d.get_info<sycl::info::device::name>());
     return i >= 0 && i < (int)names.size() ? names[i].c_str() : nullptr;
 }
+int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free) {
+    auto g = gpus();
+    if (i < 0 || i >= (int)g.size()) return 1;
+    try {
+        *total = g[i].get_info<sycl::info::device::global_mem_size>();
+        *free = 0;
+#if defined(SYCL_EXT_INTEL_DEVICE_INFO) && SYCL_EXT_INTEL_DEVICE_INFO >= 5
+        if (g[i].has(sycl::aspect::ext_intel_free_memory))
+            *free = g[i].get_info<sycl::ext::intel::info::device::free_memory>();
+#endif
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
 rsycl_ctx* rsycl_ctx_new(int device, int flags) {
     auto g = gpus();
     if (device < 0 || device >= (int)g.size()) return nullptr;
@@ -286,6 +301,7 @@ struct rsycl_ctx {};
 int rsycl_is_stub(void) { return 1; }
 int rsycl_device_count(void) { return 0; }
 const char* rsycl_device_name(int i) { return i == 0 ? "host stub (no oneAPI)" : nullptr; }
+int rsycl_device_mem(int, unsigned long long*, unsigned long long*) { return 1; }
 rsycl_ctx* rsycl_ctx_new(int device, int) { return device == 0 ? new rsycl_ctx{} : nullptr; }
 void rsycl_ctx_free(rsycl_ctx* c) { delete c; }
 void* rsycl_alloc(rsycl_ctx*, size_t n) { return std::malloc(n ? n : 1); }
