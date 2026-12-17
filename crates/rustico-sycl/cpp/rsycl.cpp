@@ -72,12 +72,14 @@ void rsycl_ctx_free(rsycl_ctx* c) {
         c->q.wait();
         if (c->stage) sycl::free(c->stage, c->q);
         if (c->q8) sycl::free(c->q8, c->q);
+        if (c->q8k) sycl::free(c->q8k, c->q);
     } catch (...) {
     }
     delete c;
 }
 void* rsycl_alloc(rsycl_ctx* c, size_t n) {
     try {
+        if (c->recording) c->rec_allocs++;
         return sycl::malloc_device(n ? n : 1, c->q);
     } catch (...) {
         return nullptr;
@@ -85,6 +87,7 @@ void* rsycl_alloc(rsycl_ctx* c, size_t n) {
 }
 void rsycl_free(rsycl_ctx* c, void* p) {
     // queued kernels may still read the block: wait before releasing it
+    if (c->recording) c->rec_frees++;
     try {
         c->q.wait();
     } catch (...) {
@@ -95,7 +98,7 @@ int rsycl_upload(rsycl_ctx* c, void* dst, const void* src, size_t n) {
     try {
         auto e = c->q.memcpy(dst, src, n);
         rsycl_rec(c, e);
-        e.wait();
+        if (!c->recording) e.wait();
         return 0;
     } catch (...) {
         return 1;
@@ -117,6 +120,7 @@ int rsycl_upload_async(rsycl_ctx* c, void* dst, const void* src, size_t n) {
         const size_t at = (c->stage_head + 63) & ~(size_t)63;
         if (at + n > c->stage_len) {
             // every queued copy out of the ring must be done before its bytes are overwritten
+            if (c->recording) c->rec_wraps++;
             c->q.wait();
             c->stage_head = 0;
             c->stage_wraps++;
@@ -158,7 +162,70 @@ size_t rsycl_prof_collect(rsycl_ctx* c, uint64_t* out, size_t max) {
         return 0;
     }
 }
+// ---- graph probe ---------------------------------------------------------------------------------
+namespace sexp = sycl::ext::oneapi::experimental;
+using mgraph = sexp::command_graph<sexp::graph_state::modifiable>;
+using xgraph = sexp::command_graph<sexp::graph_state::executable>;
+void rsycl_graph_cut(rsycl_ctx* c) {
+    if (++c->rec_cmds == c->rec_limit) {
+        static_cast<mgraph*>(c->graph)->end_recording(c->q);
+        c->recording = false;
+        c->rec_cut = true;
+    }
+}
+int rsycl_graph_begin(rsycl_ctx* c, int limit) {
+    try {
+        c->rec_limit = limit;
+        c->rec_cmds = 0;
+        c->rec_cut = false;
+        c->q.wait();
+        delete static_cast<mgraph*>(c->graph);
+        c->graph = new mgraph(c->q.get_context(), c->q.get_device());
+        static_cast<mgraph*>(c->graph)->begin_recording(c->q);
+        c->recording = true;
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "rsycl_graph_begin: %s\n", e.what());
+        return 1;
+    }
+}
+int rsycl_graph_end(rsycl_ctx* c) {
+    try {
+        auto* g = static_cast<mgraph*>(c->graph);
+        if (!c->rec_cut) g->end_recording(c->q);
+        c->recording = false;
+        c->q.wait();  // the commands after the cut ran eagerly
+        if (c->rec_allocs || c->rec_frees || c->rec_waits || c->rec_wraps)
+            fprintf(stderr, "graph probe: %d allocs, %d frees, %d waits, %d ring wraps while recording\n",
+                    c->rec_allocs, c->rec_frees, c->rec_waits, c->rec_wraps);
+        delete static_cast<xgraph*>(c->exec);
+        c->exec = new xgraph(g->finalize());
+        return (int)g->get_nodes().size();
+    } catch (const std::exception& e) {
+        c->recording = false;
+        fprintf(stderr, "rsycl_graph_end: %s\n", e.what());
+        return -1;
+    }
+}
+int rsycl_graph_replay(rsycl_ctx* c, int n, int wait_each) {
+    try {
+        auto* x = static_cast<xgraph*>(c->exec);
+        for (int i = 0; i < n; i++) {
+            c->q.ext_oneapi_graph(*x);
+            if (wait_each) c->q.wait();
+        }
+        c->q.wait_and_throw();
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "rsycl_graph_replay: %s\n", e.what());
+        return 1;
+    }
+}
 int rsycl_wait(rsycl_ctx* c) {
+    if (c->recording) {
+        c->rec_waits++;
+        return 0;
+    }
     try {
         c->q.wait_and_throw();
         return 0;
@@ -535,23 +602,41 @@ constexpr int lane_floor(int t) { return (t == rd::IQ4_XS || t == rd::Q4_K) ? 32
 }  // namespace mv
 
 // x (tokens × cols f32, cols a multiple of 32) → q8_1 blocks in c->q8: a sub-group per block.
+// The kept input (rsycl_q8_keep): quantized once into c->q8k, then reused by every matvec of the
+// same x, rows and cols until rsycl_q8_release.
+static int quantize_into(rsycl_ctx* c, const float* x, int tokens, int cols, uint8_t*& buf, size_t& cap);
 static int quantize_q8_1(rsycl_ctx* c, const float* x, int tokens, int cols, uint8_t** out) {
-    const size_t nblk = (size_t)tokens * cols / 32, bytes = nblk * Q8_1_BYTES;
-    if (bytes > c->q8_cap) {
-        if (c->q8) {
-            c->q.wait();
-            sycl::free(c->q8, c->q);
+    if (x == c->keep_x && tokens == c->keep_rows && cols == c->keep_cols) {
+        if (!c->keep_ready) {
+            if (quantize_into(c, x, tokens, cols, c->q8k, c->q8k_cap)) return 1;
+            c->keep_ready = true;
+        } else {
+            c->q8_reused++;
         }
-        const size_t cap = std::max(bytes, 2 * c->q8_cap);
-        c->q8 = sycl::malloc_device<uint8_t>(cap, c->q);
-        if (!c->q8) {
-            c->q8_cap = 0;
+        *out = c->q8k;
+        return 0;
+    }
+    if (quantize_into(c, x, tokens, cols, c->q8, c->q8_cap)) return 1;
+    *out = c->q8;
+    return 0;
+}
+static int quantize_into(rsycl_ctx* c, const float* x, int tokens, int cols, uint8_t*& buf, size_t& cap) {
+    const size_t nblk = (size_t)tokens * cols / 32, bytes = nblk * Q8_1_BYTES;
+    c->q8_quantized++;
+    if (bytes > cap) {
+        if (buf) {
+            c->q.wait();
+            sycl::free(buf, c->q);
+        }
+        const size_t ncap = std::max(bytes, 2 * cap);
+        buf = sycl::malloc_device<uint8_t>(ncap, c->q);
+        if (!buf) {
+            cap = 0;
             return 1;
         }
-        c->q8_cap = cap;
+        cap = ncap;
     }
-    uint8_t* y = c->q8;
-    *out = y;
+    uint8_t* y = buf;
     rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>(nblk * 32), sycl::range<1>(32)),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -710,6 +795,20 @@ static int mmvq_dispatch(rsycl_ctx* c, int type, const void* w, const float* x, 
     }
 }
 
+void rsycl_q8_keep(rsycl_ctx* c, const float* x, int rows, int cols) {
+    c->keep_x = x;
+    c->keep_rows = rows;
+    c->keep_cols = cols;
+    c->keep_ready = false;
+}
+void rsycl_q8_release(rsycl_ctx* c) {
+    c->keep_x = nullptr;
+    c->keep_ready = false;
+}
+void rsycl_q8_stats(rsycl_ctx* c, uint64_t* quantized, uint64_t* reused) {
+    *quantized = c->q8_quantized;
+    *reused = c->q8_reused;
+}
 int rsycl_mmvq_ids(rsycl_ctx* c, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
                    int cols, int slots, int xdiv, const uint32_t* tables) {
     return mmvq_dispatch(c, type, w, x, y, ids, rows, cols, slots, xdiv, tables);
@@ -853,6 +952,12 @@ const char* rsycl_device_backend(int i) { return i == 0 ? "host" : nullptr; }
 int rsycl_device_mem(int, unsigned long long*, unsigned long long*) { return 1; }
 rsycl_ctx* rsycl_ctx_new(int device, int) { return device == 0 ? new rsycl_ctx{} : nullptr; }
 void rsycl_set_mmvq(rsycl_ctx*, int) {}
+int rsycl_graph_begin(rsycl_ctx*, int) { return 1; }
+void rsycl_q8_keep(rsycl_ctx*, const float*, int, int) {}
+void rsycl_q8_release(rsycl_ctx*) {}
+void rsycl_q8_stats(rsycl_ctx*, uint64_t* a, uint64_t* b) { *a = *b = 0; }
+int rsycl_graph_end(rsycl_ctx*) { return -1; }
+int rsycl_graph_replay(rsycl_ctx*, int, int) { return 1; }
 void rsycl_ctx_free(rsycl_ctx* c) { delete c; }
 void* rsycl_alloc(rsycl_ctx*, size_t n) { return std::malloc(n ? n : 1); }
 void rsycl_free(rsycl_ctx*, void* p) { std::free(p); }

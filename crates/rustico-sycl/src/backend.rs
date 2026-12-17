@@ -227,7 +227,26 @@ fn bytes_f32(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// Shares the q8_1 copy of a block's input among its matvecs while alive (SyclDevice::keep_q8);
+/// released on drop, also when the block returns early with an error.
+struct KeptQ8<'a>(&'a SyclDevice);
+
+impl Drop for KeptQ8<'_> {
+    fn drop(&mut self) {
+        self.0.release_q8();
+    }
+}
+
 impl SyclBackend {
+    /// Keeps the q8_1 copy of `x` (`n` rows of `w`'s columns) for the matvecs of `w`-shaped inputs
+    /// that follow, until the guard is dropped. `x` must not be written while the guard lives.
+    fn keep_q8<'a>(&'a self, w: &SyclMatrix<'_>, x: &DeviceBuf, n: usize) -> KeptQ8<'a> {
+        if let SyclMatrix::Device { cols, .. } = w {
+            self.dev.keep_q8(x, n, *cols);
+        }
+        KeptQ8(&self.dev)
+    }
+
     pub fn new(device: usize) -> Result<Self> {
         let dev = SyclDevice::new(device)?;
         let t = rustico_quant::iq_buffer::iq_tables();
@@ -565,7 +584,21 @@ impl Backend for SyclBackend {
     }
 
     fn download(&self, src: &SyclBuf, dst: &mut [f32]) -> Result<()> {
-        dst.copy_from_slice(&self.host(src, dst.len())?);
+        // Straight into `dst` (the logits of every decoded token: no temporary vectors).
+        let n = dst.len().min(src.len);
+        if n > 0 {
+            // SAFETY: the byte view covers exactly dst[..n]; any bytes are a valid f32.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), 4 * n) };
+            src.buf.read(bytes)?;
+            // the device stores little-endian f32
+            if cfg!(target_endian = "big") {
+                for v in &mut dst[..n] {
+                    *v = f32::from_bits(v.to_bits().swap_bytes());
+                }
+            }
+        }
+        dst[n..].fill(0.0);
         Ok(())
     }
 
@@ -893,8 +926,11 @@ impl Backend for SyclBackend {
             b(3, n * vd)?,
             b(4, n * vd)?,
         );
-        self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
-        self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
+        {
+            let _kept = self.keep_q8(&w.qkvz, &x.buf, n);
+            self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
+            self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
+        }
         if state.capture {
             let fresh = state.snap.as_ref().is_none_or(|s| s.cap < n);
             if fresh {
@@ -992,7 +1028,8 @@ impl Backend for SyclBackend {
         };
         let pb: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
         pos_buf.write_async(&pb)?;
-        // projections
+        // projections; x is only read until the indexer query
+        let kept = self.keep_q8(&w.q, &x.buf, n);
         self.matmul_raw(&w.q, &x.buf, &qg, n)?;
         self.dev
             .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
@@ -1036,6 +1073,7 @@ impl Backend for SyclBackend {
         }
         // indexer query and block scores
         self.matmul_raw(&w.idx_q, &x.buf, &iq, n)?;
+        drop(kept);
         self.dev.rms_norm(
             &iq,
             Some((&w.idx_q_norm, 1)),
@@ -1122,6 +1160,8 @@ impl Backend for SyclBackend {
             b(5, slots * ffn)?,
             b(6, slots * ne)?,
         );
+        // x is only read until the shared expert's gate
+        let kept = self.keep_q8(&g.router, &x.buf, n);
         self.matmul_raw(&g.router, &x.buf, &logits, n)?;
         self.dev.moe_route(&logits, &ids, &wts, ne_x, nu, n)?;
         // a batch: group the slots by expert and run one tiled product per expert
@@ -1173,6 +1213,7 @@ impl Backend for SyclBackend {
             self.matmul_raw(&s.down, &shh, &sh, n)?;
             self.matmul_raw(&s.gate_inp, &x.buf, &gl, n)?;
         }
+        drop(kept);
         self.dev
             .moe_combine(&out, &wts, &sh, &gl, &y.buf, ne, nu, g.shared.is_some(), n)?;
         Ok(())
@@ -1233,8 +1274,11 @@ impl Backend for SyclBackend {
             b(5, n * width)?,
         );
         self.write_f32(&emb, &embb)?;
-        self.matmul_raw(&w.key, &embb, &key, n)?;
-        self.matmul_raw(&w.value, &embb, &value, n)?;
+        {
+            let _kept = self.keep_q8(&w.key, &embb, n);
+            self.matmul_raw(&w.key, &embb, &key, n)?;
+            self.matmul_raw(&w.value, &embb, &value, n)?;
+        }
         self.dev.eg_gate(
             &key,
             &res.buf,

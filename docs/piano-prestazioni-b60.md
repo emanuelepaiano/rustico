@@ -283,9 +283,10 @@ Basta una stima e un confronto.
 
 ## Da non fare ora
 
-- **Grafo SYCL del decode / fusione dei kernel piccoli**: la GPU è già occupata ~95% a profondità 0; un
-  grafo (1.1 µs per kernel contro ~4) risparmierebbe al massimo ~1 ms per token. Da rivalutare dopo P1–P6,
-  quando i kernel saranno più corti.
+- **Grafo SYCL del decode**: rivalutato dopo P1–P7 (2026-12-17, `docs/bench/2026-12-17-sycl-graph-probe.md`).
+  Solo Level Zero ha i grafi; un probe che riesegue un passo registrato dà 15,59 → 15,02 ms/token, cioè
+  Level Zero circa alla pari con OpenCL senza grafo. Non adottato (D-045). Nella stessa occasione: input
+  q8_1 condiviso fra i matvec di un blocco e logit copiati senza vettori temporanei, tg OpenCL 65,3 → 67,2.
 - **XMX (`joint_matrix`)** per il prefill: provato e scartato (D-043).
 - Gli esperimenti di matvec già scartati in `docs/bench/2026-12-16-sycl-vulkan-opt.md`.
 

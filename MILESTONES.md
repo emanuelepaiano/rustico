@@ -260,7 +260,8 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] P6 Matvec Q4_K / Q5_K / IQ4_XS a prodotti interi: −1,46 ms per token; Q4_K 250–303 GB/s, Q5_K 262–297, IQ4_XS 132–169 (soglia 300 non raggiunta per IQ4_XS); tg OpenCL **65,3 / 60,3** a 0 / 16k, Level Zero 62,2 / 57,2; corretta la quantizzazione q8_1 (divisione non IEEE sul dispositivo) (`docs/bench/2026-12-17-sycl-kquants.md`)
   - [x] P7a `rustico hw` e il nome del dispositivo mostrano backend (OpenCL / Level Zero) e memoria; scelta documentata in `docs/sycl-setup.md` §5 (OpenCL +5% decode, Level Zero +2% prefill); JIT: la cache del driver (`~/.cache/neo_compiler_cache`) toglie già ~11 s dai run dopo il primo (17,6 → 6,4 s)
   - [x] P7b Compilazione AOT per la B60 (`RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64`, opzionale): primo avvio a freddo 16–18 → 6,6 s, velocità e output invariati, build +28 s; ripiego SPIR-V provato sulla UHD (`docs/bench/2026-12-17-sycl-aot.md`)
-  - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata; dopo P1–P6
+  - [x] Grafo SYCL del decode: misurato con un probe (`tests/graph_probe.rs`), solo Level Zero: 15,59 → 15,02 ms/token (~ OpenCL senza grafo), non adottato (D-045)
+  - [x] Input q8_1 condiviso fra i matvec di un blocco (`keep_q8`, 1978 → 1858 comandi/token) e logit copiati senza vettori temporanei: tg OpenCL **67,2 / 61,8** a 0 / 16k, Level Zero 63,5 / 58,7 (`docs/bench/2026-12-17-sycl-graph-probe.md`)
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 

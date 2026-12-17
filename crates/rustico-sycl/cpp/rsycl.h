@@ -19,6 +19,17 @@ const char* rsycl_device_name(int i);
 // Runtime backend of device `i` ("OpenCL", "Level Zero", "other"; "host" for the stub), or NULL.
 // The same card shows up once per backend: with oneAPI's environment the B60 is listed twice.
 const char* rsycl_device_backend(int i);
+// Shared q8_1 input: the caller promises that x (rows × cols floats) is not written until
+// rsycl_q8_release; the integer-dot matvecs that read it then quantize it once. Counters for tests.
+void rsycl_q8_keep(rsycl_ctx* c, const float* x, int rows, int cols);
+void rsycl_q8_release(rsycl_ctx* c);
+void rsycl_q8_stats(rsycl_ctx* c, uint64_t* quantized, uint64_t* reused);
+// Graph probe (measurement only): the commands enqueued after begin are recorded into a SYCL graph
+// instead of running, up to `limit` of them (0: all until end; the rest then runs eagerly); end
+// finalizes it and returns its node count (-1 on error); replay runs it n times. Level Zero only.
+int rsycl_graph_begin(rsycl_ctx* c, int limit);
+int rsycl_graph_end(rsycl_ctx* c);
+int rsycl_graph_replay(rsycl_ctx* c, int n, int wait_each);
 // Total and free device memory in bytes (free is 0 when the driver does not report it).
 // Returns 0 on success, non-zero for an unknown device.
 int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free);
