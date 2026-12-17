@@ -1,0 +1,77 @@
+//! How much a SYCL graph of the decode step could save (`--ignored`, a measurement, not a check):
+//! the whole model on a Level Zero device, one decode step recorded into a graph and replayed,
+//! against the same steps run eagerly. The replay repeats the same step (same position, same
+//! token): a timing, not a correct decode. The last command of the step (the logits download into
+//! pageable host memory) crashes the replay on the B60 (compute-runtime 26.44): it is left out of
+//! the graph and timed eagerly after each replay, as a real graph decode would do.
+//! `RUSTICO_SYCL_DEVICE` (default 2, the B60 on Level Zero with oneAPI's environment).
+//! Results: docs/bench/2026-12-17-sycl-graph-probe.md.
+#![cfg(feature = "golden")]
+
+use std::path::Path;
+use std::time::Instant;
+
+use rustico_gguf::GgufModel;
+use rustico_model::ModelConfig;
+use rustico_model::qwen4exp::{self, Logits, Model};
+use rustico_sycl::SyclBackend;
+
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a Level Zero SYCL device"]
+fn graph_replay_against_eager_decode() {
+    let dir = std::env::var("RUSTICO_MODELS").expect("RUSTICO_MODELS not set");
+    let p = format!("{dir}/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    let m = GgufModel::open(Path::new(&p)).unwrap();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let v = qwen4exp::load(&m, &cfg).unwrap();
+    let idx = std::env::var("RUSTICO_SYCL_DEVICE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let g = Model::new(SyclBackend::new(idx).unwrap(), &v).unwrap();
+    let dev = g.backend().device();
+    let nv = g.dims.n_vocab;
+    let mut st = g.new_state().unwrap();
+    let mut ws = g.workspace(64).unwrap();
+    let prompt: Vec<u32> = (0..64u32).map(|i| 1000 + 37 * i).collect();
+    let mut out = vec![0.0f32; nv];
+    g.forward(&mut st, &mut ws, &prompt, Logits::Last, &mut out)
+        .unwrap();
+    let n = 64;
+    let mut eager = f64::MAX;
+    for _ in 0..2 {
+        let t = Instant::now();
+        for i in 0..n {
+            g.forward(&mut st, &mut ws, &[2000 + i as u32], Logits::Last, &mut out)
+                .unwrap();
+        }
+        eager = eager.min(t.elapsed().as_secs_f64() * 1e3 / n as f64);
+    }
+    // the size of a step, then the step without its last command
+    dev.graph_begin(0).unwrap();
+    g.forward(&mut st, &mut ws, &[3000], Logits::Last, &mut out)
+        .unwrap();
+    let all = dev.graph_end().unwrap();
+    dev.graph_begin(all - 1).unwrap();
+    g.forward(&mut st, &mut ws, &[3000], Logits::Last, &mut out)
+        .unwrap();
+    let nodes = dev.graph_end().unwrap();
+    let logits = dev.alloc(4 * nv).unwrap();
+    let mut host = vec![0u8; 4 * nv];
+    let (mut with_logits, mut bare) = (f64::MAX, f64::MAX);
+    for _ in 0..2 {
+        let t = Instant::now();
+        for _ in 0..n {
+            dev.graph_replay(1, false).unwrap();
+            logits.read(&mut host).unwrap();
+        }
+        with_logits = with_logits.min(t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        let t = Instant::now();
+        dev.graph_replay(n, false).unwrap();
+        bare = bare.min(t.elapsed().as_secs_f64() * 1e3 / n as f64);
+    }
+    eprintln!(
+        "{all} commands per decode step; eager {eager:.2} ms/token; graph of {nodes} + logits \
+         download {with_logits:.2} ms/token; graph alone {bare:.2} ms/token"
+    );
+}

@@ -26,12 +26,49 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati): **tg 65,3 / 60,3 tok/s a 0 / 16k** (OpenCL), 62,2 / 57,2 (Level Zero); P7 (`rustico hw` col backend, AOT opzionale: primo avvio 16–18 → 6,6 s); manca il grafo SYCL del decode, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati) e input q8_1 condiviso: **tg 67,2 / 61,8 tok/s a 0 / 16k** (OpenCL), 63,5 / 58,7 (Level Zero); P7 (`rustico hw` col backend, AOT opzionale: primo avvio 16–18 → 6,6 s); grafo SYCL misurato e non adottato (D-045); P8: decode 1,55–1,7 volte llama.cpp, prefill 0,53 volte llama.cpp Vulkan (XMX); manca la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-17 — M13 / piano B60 P8: confronto con llama.cpp sulla B60
+
+- Pacchetti installati dall'utente: `spirv-headers`, `intel-oneapi-mkl-devel` (porta il runtime del
+  compilatore 2026.3 senza `icpx` e sposta `compiler/latest`: `build.rs` ora cerca `icpx` in ogni
+  versione e avvisa invece di ricadere in silenzio sullo stub; con il runtime 2026.3 l'ordine dei
+  dispositivi cambia, Level Zero prima di OpenCL; `docs/sycl-setup.md` §5–6).
+- llama.cpp `5c28615b8`: build Vulkan; build SYCL con icpx 2026.2 e `-DGGML_SYCL_DNN=OFF` (oneDNN non
+  installato).
+- Risultati (`docs/bench/2026-12-17-llamacpp-b60.md`), pp512 / tg128 a 0 / 4k / 16k:
+  - llama.cpp Vulkan 957 / 790 / 541, 43,3 / 35,9 / 36,4;
+  - llama.cpp SYCL 537 / 530 / 480, 9,0 / 12,1 / 12,0;
+  - rustico SYCL OpenCL 507 / 447 / 429, **66,8 / 63,9 / 61,6**; Level Zero 509 / 453 / 435,
+    63,3 / 60,5 / 58,7.
+- Decode: rustico 1,55–1,7 volte llama.cpp. Prefill: llama.cpp Vulkan 1,9 volte rustico a profondità 0
+  (matrici cooperative XMX).
+- Prossimo: prefill con XMX (rivedere D-043 prendendo come riferimento gli shader coopmat di llama.cpp);
+  eventualmente oneDNN per un confronto SYCL completo (`sudo apt install intel-oneapi-dnnl-devel`).
+
+### 2026-12-17 — M13 / piano B60: grafo SYCL del decode (probe), input q8_1 condiviso
+
+- Grafo: solo Level Zero ha `ext_oneapi_graph` (OpenCL no, su B60 e UHD). Probe `tests/graph_probe.rs`
+  (API `graph_begin/graph_end/graph_replay`, solo misura): passo di 1858 comandi, nessuna allocazione /
+  free / attesa durante la registrazione; la copia finale dei logit in memoria paginabile manda in crash
+  la riesecuzione (compute-runtime 26.44) ed è lasciata fuori. Decode normale 15,59, grafo + logit
+  15,02, solo grafo 14,47 ms/token. Non adottato (D-045).
+- `keep_q8` (`cpp/rsycl.cpp`, `src/backend.rs`): DeltaNet, attenzione, MoE ed Engram quantizzano una
+  volta l'input condiviso dai loro matvec (guardia `KeptQ8`, rilasciata anche negli errori). 1978 → 1858
+  comandi per token. Test `a_kept_input_gives_the_same_bits`. A/B OpenCL tg256: 66,3–66,7 contro
+  63,0–65,2 tok/s.
+- `download` scrive direttamente nella slice (prima: due vettori temporanei da 1 MB per token). Provato un
+  buffer pinned per la copia: nessuna differenza, scartato.
+- Bench (`docs/bench/2026-12-17-sycl-graph-probe.md`): tg OpenCL **67,21 / 64,19 / 61,77** a 0/4k/16k (era
+  65,27 / 62,29 / 60,25), Level Zero 63,50 / 60,62 / 58,73; pp invariato.
+- Test: matvec 6/6, qsa 2/2, stub, golden 5/5 (perplexity +0,44%, invariata), clippy pulito, identità
+  dello speculative (e stessi testi di P6).
+- Prossimo: P8 (llama.cpp sulla B60) dopo `sudo apt install spirv-headers intel-oneapi-mkl-devel`.
 
 ### 2026-12-17 — M13 / piano B60 P7: backend in `rustico hw`, JIT e AOT
 
@@ -1895,6 +1932,7 @@
 - **D-042 (2026-12-16)** — I kernel dei blocchi SYCL (`cpp/blocks.cpp`) non hanno uno stub host: con `RSYCL_STUB` ogni funzione restituisce 3 e il backend dà un errore, invece di eseguire una copia host dell'algoritmo. Motivo: lo stub del matvec provava la logica di decodifica condivisa (`dequant.h`), ma una seconda implementazione host di DeltaNet/attenzione/MoE/Engram sarebbe codice parallelo da mantenere che non prova nulla sul codice SYCL; la correttezza si verifica sulla B60 contro `CpuBackend`. Conseguenza: i golden test e `rustico run --sycl` richiedono un dispositivo SYCL reale (i test saltano se `devices()` è vuoto).
 - **D-043 (2026-12-16)** — Il prefill SYCL usa un GEMM f32 a tile, non XMX. `joint_matrix` con operandi f16 funziona sulla B60 ma, misurato con lo stesso tile, è più lento (250 contro 281 tok/s: il collo è la decodifica dei pesi in memoria locale) e sposta il top-1 nel golden del modello (errore di prodotto ~3e-4). Da riprovare solo se la decodifica diventa abbastanza economica da lasciare le moltiplicazioni come collo, e con una verifica del top-1 prima di adottarlo.
 - **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); solo SYCL lo implementa. L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
+- **D-045 (2026-12-17)** — Niente grafo SYCL del decode per ora. I grafi esistono solo su Level Zero; un probe che riesegue un passo registrato porta Level Zero da 15,59 a 15,02 ms/token, circa quanto OpenCL dà senza grafo. Un decode a grafo vero richiederebbe posizione, lunghezza KV e griglia dell'attenzione come dati sul dispositivo, buffer host stabili per gli upload e una nuova registrazione a ogni cambio di struttura del passo: troppo per l'1–2%. Il probe (`tests/graph_probe.rs`) resta per rimisurare.
 ## Problemi noti / domande aperte
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.

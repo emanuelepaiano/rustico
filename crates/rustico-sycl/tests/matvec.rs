@@ -470,3 +470,82 @@ fn matvec_ids_matches_the_reference_for_every_type() {
         }
     }
 }
+
+/// A block's input shared by several integer-dot matvecs (`keep_q8`: quantized once) gives the
+/// same bits as quantizing it for each, also with a matvec of another input in between and with
+/// the expert-indexed form; the copy is made once and reused.
+#[test]
+fn a_kept_input_gives_the_same_bits() {
+    if is_stub() {
+        eprintln!("host stub: no integer-dot matvec, skipped");
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let tabs_bytes = rustico_quant::iq_buffer::iq_tables();
+    let tabs = dev.alloc(tabs_bytes.len()).unwrap();
+    tabs.write(&tabs_bytes).unwrap();
+    let mut rng = Rng(0x0dd5_eed5_ab12_cd34);
+    for (name, q, g) in cases() {
+        if !integer_dot(g) {
+            continue;
+        }
+        let (rows, n_exp, tokens, nu) = (40usize, 3usize, 3usize, 2usize);
+        let cols = q.block().1.max(32) * 4;
+        let (w1, _, _) = random_weights(name, rows, cols, &mut rng);
+        let (w2, _, _) = random_weights(name, n_exp * rows, cols, &mut rng);
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.f32()).collect();
+        let x2: Vec<f32> = (0..tokens * cols).map(|_| rng.f32()).collect();
+        let ids: Vec<u32> = (0..tokens * nu).map(|s| (s % n_exp) as u32).collect();
+        let (bw1, bw2, bx, bx2) = (
+            dev.alloc(w1.len() + 8).unwrap(),
+            dev.alloc(w2.len() + 8).unwrap(),
+            upload_f32(&dev, &x),
+            upload_f32(&dev, &x2),
+        );
+        bw1.write(&w1).unwrap();
+        bw2.write(&w2).unwrap();
+        let bids = dev.alloc(4 * ids.len()).unwrap();
+        bids.write(
+            &ids.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let ys: Vec<_> = (0..4)
+            .map(|_| dev.alloc(4 * tokens * nu * rows).unwrap())
+            .collect();
+        let run = |keep: bool| -> Vec<Vec<f32>> {
+            if keep {
+                dev.keep_q8(&bx, tokens, cols);
+            }
+            let t = Some(&tabs);
+            dev.matvec(q, &bw1, &bx, &ys[0], rows, cols, tokens, t)
+                .unwrap();
+            dev.matvec(q, &bw1, &bx2, &ys[1], rows, cols, tokens, t)
+                .unwrap();
+            dev.matvec_ids(q, &bw2, &bx, &ys[2], &bids, rows, cols, tokens * nu, nu, t)
+                .unwrap();
+            dev.matvec(q, &bw1, &bx, &ys[3], rows, cols, tokens, t)
+                .unwrap();
+            dev.release_q8();
+            dev.wait().unwrap();
+            let n = [
+                tokens * rows,
+                tokens * rows,
+                tokens * nu * rows,
+                tokens * rows,
+            ];
+            ys.iter().zip(n).map(|(b, n)| read_f32(b, n)).collect()
+        };
+        let plain = run(false);
+        let (q0, r0) = dev.q8_stats();
+        let kept = run(true);
+        let (q1, r1) = dev.q8_stats();
+        assert_eq!(plain, kept, "{name}: a kept input changes the result");
+        assert_eq!(
+            (q1 - q0, r1 - r0),
+            (2, 2),
+            "{name}: quantizations made / reused"
+        );
+    }
+}

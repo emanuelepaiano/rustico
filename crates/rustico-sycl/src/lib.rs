@@ -28,6 +28,12 @@ unsafe extern "C" {
     fn rsycl_ctx_new(device: c_int, flags: c_int) -> *mut RawCtx;
     fn rsycl_ctx_free(c: *mut RawCtx);
     fn rsycl_set_mmvq(c: *mut RawCtx, on: c_int);
+    fn rsycl_q8_keep(c: *mut RawCtx, x: *const c_void, rows: c_int, cols: c_int);
+    fn rsycl_q8_release(c: *mut RawCtx);
+    fn rsycl_q8_stats(c: *mut RawCtx, quantized: *mut u64, reused: *mut u64);
+    fn rsycl_graph_begin(c: *mut RawCtx, limit: c_int) -> c_int;
+    fn rsycl_graph_end(c: *mut RawCtx) -> c_int;
+    fn rsycl_graph_replay(c: *mut RawCtx, n: c_int, wait_each: c_int) -> c_int;
     fn rsycl_alloc(c: *mut RawCtx, bytes: usize) -> *mut c_void;
     fn rsycl_free(c: *mut RawCtx, p: *mut c_void);
     fn rsycl_upload(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
@@ -162,11 +168,59 @@ impl SyclDevice {
     }
 
     /// Integer-dot matvec (activations quantized to q8_1, `dp4a`, as on CUDA and in llama.cpp) for
-    /// the types that have one (Q6_K, Q8_0). On by default (off with `RUSTICO_SYCL_NO_MMVQ`); off gives
+    /// the types that have one (every quantized type but IQ1_S). On by default (off with `RUSTICO_SYCL_NO_MMVQ`); off gives
     /// the exact float products, which the golden test compares with the CPU at 1e-3.
     pub fn set_integer_matvec(&self, on: bool) {
         // SAFETY: `ctx` is live; a plain flag store.
         unsafe { rsycl_set_mmvq(self.ctx.0, on as c_int) }
+    }
+
+    /// Shares one q8_1 copy of `x` (`rows` × `cols` floats) among the integer-dot matvecs that read
+    /// it, until [`Self::release_q8`]. The caller must not write `x` (no command may) in between:
+    /// the copy is made once, by the first matvec of `x`.
+    pub fn keep_q8(&self, x: &DeviceBuf, rows: usize, cols: usize) {
+        // SAFETY: `ctx` is live; the pointer is only compared and read by later matvecs while `x`
+        // lives (the caller releases before dropping it).
+        unsafe { rsycl_q8_keep(self.ctx.0, x.ptr, rows as c_int, cols as c_int) }
+    }
+
+    pub fn release_q8(&self) {
+        // SAFETY: `ctx` is live.
+        unsafe { rsycl_q8_release(self.ctx.0) }
+    }
+
+    /// (activation quantizations made, quantizations saved by [`Self::keep_q8`]) since the start.
+    pub fn q8_stats(&self) -> (u64, u64) {
+        let (mut a, mut b) = (0u64, 0u64);
+        // SAFETY: `ctx` is live; two plain out-pointers.
+        unsafe { rsycl_q8_stats(self.ctx.0, &mut a, &mut b) };
+        (a, b)
+    }
+
+    /// Graph probe (measurements, `tests/graph_probe.rs`): the commands enqueued from here are
+    /// recorded into a SYCL graph instead of running, up to `limit` of them (0: all until
+    /// [`Self::graph_end`]; the rest runs eagerly). The recorded commands keep their arguments, so
+    /// a replay repeats the same step. Level Zero only.
+    pub fn graph_begin(&self, limit: usize) -> Result<()> {
+        // SAFETY: `ctx` is live.
+        chk("graph_begin", unsafe {
+            rsycl_graph_begin(self.ctx.0, limit as c_int)
+        })
+    }
+
+    /// Finalizes the recorded graph; its number of nodes.
+    pub fn graph_end(&self) -> Result<usize> {
+        // SAFETY: `ctx` is live.
+        let n = unsafe { rsycl_graph_end(self.ctx.0) };
+        usize::try_from(n).map_err(|_| SyclError::Call("graph_end", 1))
+    }
+
+    /// Runs the recorded graph `n` times (draining the queue after each when `wait_each`).
+    pub fn graph_replay(&self, n: usize, wait_each: bool) -> Result<()> {
+        // SAFETY: `ctx` is live; the graph was finalized by graph_end.
+        chk("graph_replay", unsafe {
+            rsycl_graph_replay(self.ctx.0, n as c_int, wait_each as c_int)
+        })
     }
 
     pub fn wait(&self) -> Result<()> {

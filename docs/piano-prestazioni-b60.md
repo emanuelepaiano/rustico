@@ -225,12 +225,17 @@ Corretta anche la quantizzazione q8_1 (divisione non arrotondata correttamente s
   libreria +28 s; ripiego SPIR-V provato sulla UHD (golden). Resta opzionale: con la cache del driver il
   guadagno c'è solo al primo avvio dopo una build. `docs/bench/2026-12-17-sycl-aot.md`.
 
-## P8 — Confronto con llama.cpp sulla stessa scheda (richiede l'utente)
+## P8 — Confronto con llama.cpp sulla stessa scheda — fatto 2026-12-17
 
 `../llama.cpp/build-vulkan` è configurato ma la build si ferma: manca `SPIRV-Headers`
 (`sudo apt install spirv-headers`, da fare a cura dell'utente). La build SYCL richiede oneMKL. Quando
 sono disponibili: `llama-bench` con lo stesso GGUF a profondità 0/4096/16384, risultati in `docs/bench/`
 (chiude la voce aperta di M13).
+
+**Fatto (2026-12-17)**, `docs/bench/2026-12-17-llamacpp-b60.md`: decode rustico SYCL (OpenCL) 66,8 / 63,9 /
+61,6 tok/s contro llama.cpp Vulkan 43,3 / 35,9 / 36,4 e llama.cpp SYCL 9,0 / 12,1 / 12,0 (senza oneDNN);
+prefill llama.cpp Vulkan 957 / 790 / 541 contro rustico 507 / 447 / 429. Il prefill (XMX) è il prossimo
+obiettivo.
 
 ## P9 — Leggere la memoria del dispositivo su SYCL e Vulkan (piccola, serve a `--hardware auto`) — fatto 2026-12-17, SYCL non verificato (Resizable BAR spento)
 
@@ -283,9 +288,10 @@ Basta una stima e un confronto.
 
 ## Da non fare ora
 
-- **Grafo SYCL del decode / fusione dei kernel piccoli**: la GPU è già occupata ~95% a profondità 0; un
-  grafo (1.1 µs per kernel contro ~4) risparmierebbe al massimo ~1 ms per token. Da rivalutare dopo P1–P6,
-  quando i kernel saranno più corti.
+- **Grafo SYCL del decode**: rivalutato dopo P1–P7 (2026-12-17, `docs/bench/2026-12-17-sycl-graph-probe.md`).
+  Solo Level Zero ha i grafi; un probe che riesegue un passo registrato dà 15,59 → 15,02 ms/token, cioè
+  Level Zero circa alla pari con OpenCL senza grafo. Non adottato (D-045). Nella stessa occasione: input
+  q8_1 condiviso fra i matvec di un blocco e logit copiati senza vettori temporanei, tg OpenCL 65,3 → 67,2.
 - **XMX (`joint_matrix`)** per il prefill: provato e scartato (D-043).
 - Gli esperimenti di matvec già scartati in `docs/bench/2026-12-16-sycl-vulkan-opt.md`.
 
