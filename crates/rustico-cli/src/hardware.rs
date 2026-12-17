@@ -165,6 +165,42 @@ pub fn plan(
     (tier, out)
 }
 
+/// Which device the model runs on, as the command line says.
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub cpu: bool,
+    pub vulkan: Option<usize>,
+    pub sycl: Option<usize>,
+}
+
+/// Plans `hw` for the device of `t`, skipping the flags typed on the command line (`m`) and those
+/// in `done`; prints the tier and returns the flags to set.
+pub fn changes_for(
+    hw: Hardware,
+    t: Target,
+    m: &clap::ArgMatches,
+    done: &[&'static str],
+    dir: &Path,
+) -> Vec<Change> {
+    let typed = |f: &str| {
+        done.contains(&f)
+            || m.value_source(&f.replace('-', "_"))
+                .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
+    };
+    let vram = crate::gpu::device_memory(t.cpu, t.vulkan, t.sycl).map(|(total, _)| total);
+    let (tier, changes) = plan(hw, vram, &typed, crate::profile::mem_available(), dir);
+    let how = match (hw, vram) {
+        (Hardware::Auto | Hardware::Max, Some(v)) => {
+            format!("detected from {:.1} GiB of VRAM", v as f64 / GIB as f64)
+        }
+        (Hardware::Auto | Hardware::Max, None) => "VRAM unknown, middle tier".to_string(),
+        _ => "as requested".to_string(),
+    };
+    let mode = if hw == Hardware::Max { " (max)" } else { "" };
+    eprintln!("hardware {}{mode}: {how}", tier.name());
+    changes
+}
+
 /// The table printed by `rustico profiles`.
 pub fn table() -> String {
     let mut o = String::from(
