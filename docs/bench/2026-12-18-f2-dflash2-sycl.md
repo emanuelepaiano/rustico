@@ -51,6 +51,29 @@ the speed stays at the baseline: 61.0 / 60.0 / 59.0 / 54.8 tok/s (code / maths /
   bring it to a few ms; with ~5 ms of drafting and today's verify, the break-even drops to ~3 tokens per pass.
 - The plan's ≥ 150 tok/s needs both (and F3).
 
+## Second round: grouped products, attention and top-k on a pool (same day)
+
+Profile of one drafter pass before (temporary timers, chat prompt): 17.5 ms = products 7.2 (~57 blocking
+round trips), target head on 7 rows 4.8 (one matvec + 7 × 248k logits down), host attention 2.9
+(single-threaded, grows with the context up to the 2048 window), selector top-k 1.2, the rest ~1.3.
+
+Changes (`crates/rustico-cpu/src/reference/dflash.rs`): `DraftDevice::matmul_many` (products sharing their
+input: q/k/v, gate/up, the context's k/v — one upload, every product queued, then the downloads); the
+attention, one (row, head) per task, and the top-k of the draft rows on the drafter's own `ThreadPool`
+(8 unpinned workers). Same arithmetic per element: the bit-exact tests still pass.
+
+| Prompt | tg without drafter | tg with drafter | × | Drafter ms per pass | Verify ms per pass |
+|---|--:|--:|--:|--:|--:|
+| code | 62.8 | **116.9** | 1.86 | 14.2 | 40.2 |
+| maths | 62.8 | **70.2** | 1.12 | 14.5 | 39.4 |
+| chat | 62.8 | 42.5 | 0.68 | 15.5 | 40.1 |
+| prose | 62.8 | 37.5 | 0.60 | 15.6 | 38.6 |
+
+Same drafts and acceptance as above (`--spec-force`, 128 tokens); greedy ids identical on all four, md5 of
+the printing-press run unchanged. The baseline of this run is 62.8 tok/s (58 in the first round: the card
+was warmer). A pass now costs ~55 ms ≈ 3.4 decodes. What is left in the drafter: the target's head (~5 ms,
+a device top-k would avoid the logits download) and ~35 products.
+
 ## Tests (B60)
 
 - `cargo test -p rustico-sycl --release` (`RUSTICO_SYCL_DEVICE=0`, Level Zero): matvec 7 ok (1 ignored), qsa 2 ok.

@@ -31,19 +31,32 @@ use rustico_model::dflash::{DFlashConfig, DFlashViews};
 use rustico_spec::block::{BlockDrafter, Draft, DraftContext, DraftError, DraftTarget};
 
 use super::{Matrix, WeightError, rms_norm, silu, threads};
+use crate::threads::{ThreadPool, part};
 
 /// Where the drafter's matrices live and how `y = W x` runs on them (`x`, `y` on the host).
 pub trait DraftDevice<'a> {
     type Mat;
     fn prepare(&self, t: &QTensor<'a>) -> Result<Self::Mat, DraftError>;
-    /// `y[r] = W · x[r]` for `rows` rows (`x`: `rows × cols`, `y`: `rows × W.rows`).
+    /// `ys[i][r] = ws[i] · x[r]` for `rows` rows (`x`: `rows × cols`, `ys[i]`: `rows × ws[i].rows`):
+    /// products sharing their input.
+    fn matmul_many(
+        &self,
+        ws: &[&Self::Mat],
+        x: &[f32],
+        rows: usize,
+        ys: &mut [&mut [f32]],
+    ) -> Result<(), DraftError>;
+
+    /// `y[r] = W · x[r]` for `rows` rows.
     fn matmul(
         &self,
         w: &Self::Mat,
         x: &[f32],
         rows: usize,
         y: &mut [f32],
-    ) -> Result<(), DraftError>;
+    ) -> Result<(), DraftError> {
+        self.matmul_many(&[w], x, rows, &mut [y])
+    }
 }
 
 /// The f32 reference: matrices read from the mapping, products by [`matmul`].
@@ -56,45 +69,62 @@ impl<'a> DraftDevice<'a> for Host {
         Matrix::from_view(t).map_err(werr)
     }
 
-    fn matmul(
+    fn matmul_many(
         &self,
-        w: &Matrix<'a>,
+        ws: &[&Matrix<'a>],
         x: &[f32],
         rows: usize,
-        y: &mut [f32],
+        ys: &mut [&mut [f32]],
     ) -> Result<(), DraftError> {
-        matmul(w, x, rows, y).map_err(werr)
+        for (w, y) in ws.iter().zip(ys.iter_mut()) {
+            matmul(w, x, rows, y).map_err(werr)?;
+        }
+        Ok(())
     }
 }
 
-/// Matrices prepared by a [`Backend`] (on its device): each product uploads `x`, runs
-/// [`Backend::matmul`] and downloads `y`. Everything else of the pass (norms, convolutions,
-/// attention over at most a block of rows, the selector) stays on the host.
+/// Matrices prepared by a [`Backend`] (on its device): a group of products uploads `x` once,
+/// queues every [`Backend::matmul`], then downloads each `y`. Everything else of the pass (norms,
+/// convolutions, attention over at most a block of rows, the selector) stays on the host.
 pub struct OnBackend<B: Backend> {
     pub backend: B,
     /// Input and output buffers, grown on demand.
-    bufs: Mutex<Option<Bufs<B::Buffer>>>,
+    bufs: Mutex<Bufs<B::Buffer>>,
 }
 
-/// A product's input `x` and output `y` with their sizes in f32.
+/// A group's input and outputs, each with its size in f32.
 struct Bufs<T> {
-    x: T,
-    nx: usize,
-    y: T,
-    ny: usize,
+    x: Option<(T, usize)>,
+    ys: Vec<Option<(T, usize)>>,
 }
 
 impl<B: Backend> OnBackend<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
-            bufs: Mutex::new(None),
+            bufs: Mutex::new(Bufs {
+                x: None,
+                ys: Vec::new(),
+            }),
         }
     }
 }
 
 fn berr<E: std::fmt::Display>(e: E) -> DraftError {
     DraftError(format!("drafter device: {e}"))
+}
+
+/// `slot` holding at least `len` f32 (power-of-two sizes: few reallocations).
+fn ensure<B: Backend>(
+    b: &B,
+    slot: &mut Option<(B::Buffer, usize)>,
+    len: usize,
+) -> Result<(), DraftError> {
+    if slot.as_ref().is_none_or(|(_, n)| *n < len) {
+        let n = len.next_power_of_two();
+        *slot = Some((b.alloc(n).map_err(berr)?, n));
+    }
+    Ok(())
 }
 
 impl<'a, B: Backend + 'a> DraftDevice<'a> for OnBackend<B> {
@@ -104,36 +134,35 @@ impl<'a, B: Backend + 'a> DraftDevice<'a> for OnBackend<B> {
         self.backend.prepare_matrix(t).map_err(berr)
     }
 
-    fn matmul(
+    fn matmul_many(
         &self,
-        w: &B::Matrix<'a>,
+        ws: &[&B::Matrix<'a>],
         x: &[f32],
         rows: usize,
-        y: &mut [f32],
+        ys: &mut [&mut [f32]],
     ) -> Result<(), DraftError> {
-        if rows == 0 {
+        if rows == 0 || ws.is_empty() {
             return Ok(());
         }
         let b = &self.backend;
         let mut g = self.bufs.lock().map_err(berr)?;
-        let (nx, ny) = (x.len(), y.len());
-        if g.as_ref().is_none_or(|u| u.nx < nx || u.ny < ny) {
-            let (ox, oy) = g.as_ref().map_or((0, 0), |u| (u.nx, u.ny));
-            let (nx, ny) = (
-                nx.next_power_of_two().max(ox),
-                ny.next_power_of_two().max(oy),
-            );
-            *g = Some(Bufs {
-                x: b.alloc(nx).map_err(berr)?,
-                nx,
-                y: b.alloc(ny).map_err(berr)?,
-                ny,
-            });
+        let Bufs { x: xs, ys: yb } = &mut *g;
+        ensure(b, xs, x.len())?;
+        let (xb, _) = xs.as_mut().expect("drafter input");
+        b.upload(x, xb).map_err(berr)?;
+        if yb.len() < ws.len() {
+            yb.resize_with(ws.len(), || None);
         }
-        let u = g.as_mut().expect("drafter buffers");
-        b.upload(x, &mut u.x).map_err(berr)?;
-        b.matmul(w, &u.x, &mut u.y, rows).map_err(berr)?;
-        b.download(&u.y, y).map_err(berr)
+        for ((w, y), slot) in ws.iter().zip(ys.iter()).zip(yb.iter_mut()) {
+            ensure(b, slot, y.len())?;
+            let (yd, _) = slot.as_mut().expect("drafter output");
+            b.matmul(w, xb, yd, rows).map_err(berr)?;
+        }
+        for (y, slot) in ys.iter_mut().zip(yb.iter()) {
+            let (yd, _) = slot.as_ref().expect("drafter output");
+            b.download(yd, y).map_err(berr)?;
+        }
+        Ok(())
     }
 }
 
@@ -151,6 +180,8 @@ pub struct DFlash<'a, D: DraftDevice<'a> = Host> {
     layers: Vec<Layer<D::Mat>>,
     /// `inv_freq[i] = θ^(−2i / head_dim)`.
     inv_freq: Vec<f64>,
+    /// Workers of the attention and of the selector's top-k (unpinned, at most 8).
+    pool: ThreadPool,
 }
 
 struct Layer<M> {
@@ -349,6 +380,7 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
             inv_freq,
             cfg,
             dev,
+            pool: ThreadPool::new(threads().clamp(1, 8), None),
         })
     }
 
@@ -413,8 +445,8 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
         }
         let (mut k, mut v) = (vec![0.0; n * kv], vec![0.0; n * kv]);
         for (l, lw) in self.layers.iter().enumerate() {
-            self.dev.matmul(&lw.k, &tn, n, &mut k)?;
-            self.dev.matmul(&lw.v, &tn, n, &mut v)?;
+            self.dev
+                .matmul_many(&[&lw.k, &lw.v], &tn, n, &mut [&mut k, &mut v])?;
             for (r, kr) in k.chunks_mut(kv).enumerate() {
                 self.norm_rope(kr, &lw.k_norm, pos0 + r);
             }
@@ -502,25 +534,36 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
             }
             self.dev.matmul(&lw.attn_proj, &xn, b, &mut dynk)?;
             self.conv(&xn, &dynk, &lw.attn_base, 0, &mut xc);
-            self.dev.matmul(&lw.q, &xc, b, &mut q)?;
-            self.dev.matmul(&lw.k, &xc, b, &mut k)?;
-            self.dev.matmul(&lw.v, &xc, b, &mut v)?;
+            self.dev.matmul_many(
+                &[&lw.q, &lw.k, &lw.v],
+                &xc,
+                b,
+                &mut [&mut q, &mut k, &mut v],
+            )?;
             for j in 0..b {
                 self.norm_rope(&mut q[j * qd..(j + 1) * qd], &lw.q_norm, start + j);
                 self.norm_rope(&mut k[j * kv..(j + 1) * kv], &lw.k_norm, start + j);
             }
             let (ck, cv) = (&ctx.k[l], &ctx.v[l]);
-            let mut s = Vec::new();
-            for j in 0..b {
-                let (lo, hi) = ctx_rows(j);
-                let bh = if c.causal { j + 1 } else { b };
-                for hh in 0..hq {
+            let spans: Vec<(usize, usize)> = (0..b).map(ctx_rows).collect();
+            let cstart = ctx.start;
+            // one (row, head) per task, rows of `att` written by their task only
+            let parts = Mutex::new(Vec::new());
+            let (q, k, v) = (&q, &k, &v);
+            self.pool.run(&|i, n| {
+                let tasks = part(b * hq, i, n);
+                let mut out = vec![0.0f32; tasks.len() * d];
+                let mut s = Vec::new();
+                for (t, o) in tasks.clone().zip(out.chunks_mut(d)) {
+                    let (j, hh) = (t / hq, t % hq);
+                    let (lo, hi) = spans[j];
+                    let bh = if c.causal { j + 1 } else { b };
                     let kh = hh / grp;
                     let qr = &q[j * qd + hh * d..j * qd + (hh + 1) * d];
                     let key = |i: usize| -> (&[f32], &[f32]) {
                         let o = kh * d;
                         if i < hi - lo {
-                            let r = lo + i - ctx.start;
+                            let r = lo + i - cstart;
                             (
                                 &ck[r * kv + o..r * kv + o + d],
                                 &cv[r * kv + o..r * kv + o + d],
@@ -542,14 +585,19 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
                         *x = (*x - m).exp();
                         sum += *x;
                     }
-                    let out = &mut att[j * qd + hh * d..j * qd + (hh + 1) * d];
-                    out.fill(0.0);
                     for (i, &p) in s.iter().enumerate() {
                         let vr = key(i).1;
                         let p = p / sum;
-                        out.iter_mut().zip(vr).for_each(|(o, &x)| *o += p * x);
+                        o.iter_mut().zip(vr).for_each(|(o, &x)| *o += p * x);
                     }
                 }
+                parts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((tasks.start, out));
+            });
+            for (t0, out) in parts.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                att[t0 * d..t0 * d + out.len()].copy_from_slice(&out);
             }
             self.dev.matmul(&lw.o, &att, b, &mut mix)?;
             self.conv(&mix, &dynk, &lw.attn_base, 1, &mut xc);
@@ -560,8 +608,8 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
             }
             self.dev.matmul(&lw.ffn_proj, &xn, b, &mut dynk)?;
             self.conv(&xn, &dynk, &lw.ffn_base, 0, &mut xc);
-            self.dev.matmul(&lw.gate, &xc, b, &mut gate)?;
-            self.dev.matmul(&lw.up, &xc, b, &mut up)?;
+            self.dev
+                .matmul_many(&[&lw.gate, &lw.up], &xc, b, &mut [&mut gate, &mut up])?;
             gate.iter_mut()
                 .zip(&up)
                 .for_each(|(g, u)| *g = silu(*g) * u);
@@ -589,8 +637,15 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
         let mut pred = ids[0];
         let mut drafts = Vec::with_capacity(rows);
         let mut candidates = Vec::with_capacity(rows);
-        for j in 0..rows {
-            let top = top_k(&logits[j * c.vocab..(j + 1) * c.vocab], c.sel_topk);
+        let tops = Mutex::new(vec![Vec::new(); rows]);
+        self.pool.run(&|i, n| {
+            for j in part(rows, i, n) {
+                let t = top_k(&logits[j * c.vocab..(j + 1) * c.vocab], c.sel_topk);
+                tops.lock().unwrap_or_else(|e| e.into_inner())[j] = t;
+            }
+        });
+        let tops = tops.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (j, top) in tops.iter().enumerate() {
             self.pred_cb.row(pred as usize, &mut pr).map_err(werr)?;
             let hj = &hp[j * r..(j + 1) * r];
             let ph: Vec<f32> = pr.iter().zip(hj).map(|(a, b)| a * b).collect();

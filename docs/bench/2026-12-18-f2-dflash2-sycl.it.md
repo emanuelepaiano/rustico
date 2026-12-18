@@ -53,6 +53,29 @@ prosa).
   token per passo.
 - I ≥ 150 tok/s del piano richiedono entrambe le cose (e F3).
 
+## Secondo giro: prodotti raggruppati, attenzione e top-k su un pool (stesso giorno)
+
+Profilo di una passata del drafter prima (timer temporanei, prompt chat): 17,5 ms = prodotti 7,2 (~57 giri
+bloccanti), testa del target su 7 righe 4,8 (un matvec + 7 × 248k logit scaricati), attenzione sull'host 2,9
+(a thread singolo, cresce col contesto fino alla finestra di 2048), top-k del selettore 1,2, il resto ~1,3.
+
+Modifiche (`crates/rustico-cpu/src/reference/dflash.rs`): `DraftDevice::matmul_many` (prodotti con lo stesso
+input: q/k/v, gate/up, k/v del contesto — un upload, tutti i prodotti in coda, poi i download); l'attenzione,
+una (riga, testa) per task, e il top-k delle righe di bozza sul `ThreadPool` del drafter (8 worker non
+pinnati). Stessa aritmetica per elemento: i test bit per bit passano ancora.
+
+| Prompt | tg senza drafter | tg con drafter | × | Drafter ms per passo | Verifica ms per passo |
+|---|--:|--:|--:|--:|--:|
+| codice | 62,8 | **116,9** | 1,86 | 14,2 | 40,2 |
+| matematica | 62,8 | **70,2** | 1,12 | 14,5 | 39,4 |
+| chat | 62,8 | 42,5 | 0,68 | 15,5 | 40,1 |
+| prosa | 62,8 | 37,5 | 0,60 | 15,6 | 38,6 |
+
+Stesse bozze e accettazione di sopra (`--spec-force`, 128 token); id greedy identici su tutti e quattro, md5
+del run sulla stampa invariato. La baseline di questo run è 62,8 tok/s (58 nel primo giro: la scheda era più
+calda). Un passo costa ora ~55 ms ≈ 3,4 decode. Cosa resta nel drafter: la testa del target (~5 ms, un top-k
+sul dispositivo eviterebbe di scaricare i logit) e ~35 prodotti.
+
 ## Test (B60)
 
 - `cargo test -p rustico-sycl --release` (`RUSTICO_SYCL_DEVICE=0`, Level Zero): matvec 7 ok (1 ignorato), qsa 2 ok.
