@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), convertitore DFlash2 fatto; prossimo F2 (drafter vero, feature tap) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), convertitore DFlash2 fatto; prossimo F2 (drafter vero, feature tap) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035). CUDA: piano `docs/piano-cuda.md` (C0–C9, da Strata) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,16 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-18 — Piano CUDA dal confronto con Strata (solo analisi)
+
+- `docs/piano-cuda.md`: piano C0–C9 per CUDA (RTX 3060 6 GB qui, 12 GB su seldon) dalla lettura di Strata
+  (`../Strata`, MIT), che ha la stessa architettura ibrida e la stessa famiglia di modelli: prefill a pezzi
+  grandi e quota CPU per gli esperti con pochi token, PCIe share degli esperti mancanti nel decode, verifica a
+  più token economica (esperti raggruppati come F1, matvec interlacciati, QSA con query nei registri), MTP con
+  soglia di confidenza, DFlash2 su CUDA, profilo della cache esperti, CUDA graphs con doorbell, interruttori sm_86.
+- Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
+- Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
