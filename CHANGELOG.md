@@ -15,6 +15,7 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 - `rustico serve --profile chat|coding|agent|batch` and `rustico profiles`.
 - Online suggestions (`/api/advice`, dashboard card) from real requests.
 - `rustico tune`: candidates from the planner, measurement on a synthetic workload of the profile, verdict with a noise margin.
+- OpenAI `tool_calls` from the model's native tool syntax (Qwen4 emits <function=name> blocks with the arguments, closed by </function>): chat requests carrying `tools` return structured calls (`message.tool_calls`, streaming `delta.tool_calls`, `finish_reason: "tool_calls"`) instead of the raw syntax inside `content` (ADR-007).
 
 ## [0.1.0] — 2026-12-11
 

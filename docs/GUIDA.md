@@ -315,6 +315,32 @@ From the harness (client) the same controls go in the body of `/v1/chat/completi
 
 The response carries `message.reasoning_content` (and, when streaming, `delta.reasoning_content`) separate from `content`. When you send the history back, the `reasoning_content` field of the model's messages is read by the template. The budget counts the generated thinking tokens; thinking forced to close counts as completion in `usage`.
 
+### 4.7 Tool calls
+
+Send `tools` in a `/v1/chat/completions` request and the template renders them into the prompt; the model answers with its native call syntax (Qwen4: a <function=name> block, the arguments, </function>) and the server parses it into the OpenAI shape. Calls leave `content` — the prose around them stays — `finish_reason` becomes `tool_calls`, and streaming sends `delta.tool_calls` chunks (`index`, an `id` like `call_0`, `function.name`, `function.arguments` as the model wrote them).
+
+```json
+{"messages": [{"role": "user", "content": "Weather in Rome?"}],
+ "tools": [{"type": "function",
+            "function": {"name": "get_weather",
+                         "parameters": {"type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]}}}],
+ "max_tokens": 200}
+```
+
+The answer comes back as:
+
+```json
+{"role": "assistant", "content": "Sure!",
+ "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
+```
+
+Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
+
+Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are not JSON-validated, so the harness must tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
+
 ## 4b. Usage profiles (`--profile`)
 
 A profile sets the flags that depend on **how** you use the server. The flags you write always win.

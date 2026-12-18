@@ -33,6 +33,33 @@
 
 ## Log sessioni
 
+### 2026-12-18 — Tool calling nel server: OpenAI `tool_calls` dalla sintassi nativa (branch `feature/tool-calls`)
+
+- Richiesta dell'utente: far girare l'eval agent (executive-assistant) su rustico; lo smoke test è
+  fallito perché il modello emette le chiamate come testo grezzo (<function=name> … </function> dentro
+  `content`) e i client OpenAI non ricevono `tool_calls`. Costruito il supporto — APP.md §8.1 lo
+  prometteva già.
+- `crates/rustico-server/src/toolcalls.rs` (nuovo, ~290 righe): parser incrementale (stati
+  Scan/Name/Args, come `reasoning::Splitter`; i tag parziali a bordo di chunk sono trattenuti con
+  `reasoning::partial_suffix`, ora `pub(crate)`); eventi `Content`/`Call`; `delta_call`/`tool_calls`
+  (id sequenziali `call_N`, argomenti vuoti → `{}`); 8 test unitari (byte per byte, prose tra le
+  chiamate, chiamata non chiusa → testo letterale, tag che solo sembrano, inline, forma JSON).
+- `crates/rustico-server/src/lib.rs`: `respond(…, tools: bool, …)`; i pezzi Text sono instradati
+  splitter → parser tool → content; non-streaming: `message.tool_calls` e `finish_reason:
+  "tool_calls"`; streaming: chunk `delta.tool_calls` + chunk finale; le chiamate escono da
+  `content`.
+- Verifica in dev container `rust:1-slim` (nessuna CUDA serve: le dipendenze del server sono Rust
+  puro — engine → backend/gguf/kv/spec/model): `cargo test -p rustico-server` **67/67 verdi**;
+  `clippy --all-targets -D warnings` pulito; `cargo fmt -p rustico-server --check` pulito.
+  Correzioni alla build: doc comment su parametro → commento di riga, due `mut` tolti, closure
+  ridondante → `Parser::new`.
+- Docs: ADR-007 (EN/IT), CHANGELOG (EN/IT), GUIDA §4.7 (EN/IT).
+- Problemi noti: v1 senza `tool_choice`, argomenti non validati come JSON (ADR-007); drift `fmt`
+  preesistente in `rustico-sycl/tests/golden_sycl.rs` — la riformattazione è stata revertata per
+  tenere il diff atomico (da sistemare in un chore separato).
+- Prossimo passo: rebuild immagine laptop (CUDA_ARCHS=89) + riavvio container, prova `tool_calls`
+  via curl, eval agent su laptop e DGX; push/PR solo su richiesta esplicita.
+
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
 - `crates/rustico-sycl/cpp/rsycl.cpp`: modo `MV_SORTED` di `mmvq` (un work-group legge le righe di un

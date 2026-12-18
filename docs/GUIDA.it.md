@@ -315,6 +315,32 @@ Dall'harness (client) gli stessi controlli stanno nel corpo di `/v1/chat/complet
 
 La risposta porta `message.reasoning_content` (e, in streaming, `delta.reasoning_content`) separato da `content`. Rimandando la cronologia, il campo `reasoning_content` dei messaggi del modello è letto dal template. Il budget conta i token di pensiero generati; il pensiero forzato a chiudere conta come completamento nell'`usage`.
 
+### 4.7 Tool calling
+
+Manda `tools` in una richiesta `/v1/chat/completions`: il template le renderizza nel prompt, il modello risponde con la sua sintassi nativa (Qwen4: un blocco <function=name>, gli argomenti, </function>) e il server la convierte in forma OpenAI. Le chiamate escono da `content` — la prosa intorno resta — `finish_reason` diventa `tool_calls` e lo streaming invia chunk `delta.tool_calls` (`index`, un `id` tipo `call_0`, `function.name`, `function.arguments` come li ha scritti il modello).
+
+```json
+{"messages": [{"role": "user", "content": "Weather in Rome?"}],
+ "tools": [{"type": "function",
+            "function": {"name": "get_weather",
+                         "parameters": {"type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]}}}],
+ "max_tokens": 200}
+```
+
+La risposta torna così:
+
+```json
+{"role": "assistant", "content": "Sure!",
+ "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
+```
+
+Continua la conversazione con un messaggio `role: "tool"` che porta il risultato, come vuole la convenzione OpenAI.
+
+Limiti (v1, ADR-007): `tool_choice` è ignorato — il parsing è attivo quando `tools` è presente; `arguments` non sono validati come JSON, quindi l'harness deve tollerare quello che ha scritto il modello; una chiamata non chiusa a fine stream resta testo letterale in `content`. `/v1/completions` non fa mai parsing dei tool.
+
 ## 4b. Profili d'uso (`--profile`)
 
 Un profilo imposta i flag che dipendono da **come** usi il server. I flag che scrivi tu vincono sempre.
