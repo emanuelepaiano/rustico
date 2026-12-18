@@ -57,8 +57,23 @@ Old = the previous commit of this branch, new = this one, alternating; GPU ~74 �
   identical to plain decoding.
 - Golden CUDA: golden_full 459/491 top-1, KL mean 2.66e-2 (as before), golden_gpu 6/6, multi_seq 2/2.
 
-## Left
+## Second round: what is left, and three tries that did not pay
 
-`rms_norm_f32` (81 per token, 5 µs on 4 blocks), the router (still 178 GB/s), `quantize_q8_1` (120 per token) and
-the Q6_K output head (1.3 ms, at bandwidth) are what remains of the dense part; the CPU experts are still ~half of
-the token.
+Where a decode token goes now (nsys, second half of `bench --tg 64`, ~24.6 ms): GPU kernels 12.5 ms, waiting for the
+CPU experts 7.7 ms, the router round trip (logits to the host, routing, next launches) 1.8 ms (45 µs per layer),
+other gaps ~1 ms. The shared expert and the cached experts run **while** the CPU computes the missed ones, so making
+them faster does not shorten the token; only the work before the routing does.
+
+| try | result |
+|--|--|
+| `rms_norm_f32` loop unrolled (8 loads in flight, same order of additions) | 5.1 → 5.1 µs: latency-bound (4 rows on 4 SMs). Reverted. |
+| f32 matvec with fewer warps per block when few rows (router: 32 blocks on 30 SMs) | slower (router 11.8 → 15.8 µs, BF16 64 rows 5.9 → 19.2): with fewer threads a block stages `x` into shared memory more slowly. Reverted. |
+| router readback: token and logits copied into page-locked memory, one stream wait instead of two blocking copies | tg @0 40.2 / 39.0 / 36.3 vs 39.8 / 36.7 / 36.7, @4096 52.0 / 48.1 / 49.8 vs 51.7 / 49.9 / 50.8: no gain. Reverted. |
+
+A trap found on the way: after `DeviceBuf::download_pinned`, `PinnedBuf::as_slice` returned **stale** data when the
+copy was queued behind a kernel (logits and token from earlier layers; the decode "ran" at 47–54 tok/s on wrong
+routing, caught because the greedy text changed from the first tokens). The docs of both said the read waits; they
+now say to synchronize the stream, and the `device` test does. No production path relied on it.
+
+What remains of the dense part is small (the Q6_K output head, 1.3 ms, is at bandwidth); the CPU experts (31% of the
+token waiting) and the router round trip are the rest.

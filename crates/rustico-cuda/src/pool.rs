@@ -314,7 +314,9 @@ impl DeviceBuf {
         stream.synchronize()
     }
 
-    /// Asynchronous copy of the start of the buffer into all of `dst`; reading `dst` waits for it.
+    /// Asynchronous copy of the start of the buffer into all of `dst`. Synchronize `stream`
+    /// before reading `dst`: `PinnedBuf::as_slice` alone was measured to return stale data when
+    /// the copy was queued behind a kernel (2026-12-18).
     pub fn download_pinned<T: Scalar>(
         &self,
         dst: &mut PinnedBuf<T>,

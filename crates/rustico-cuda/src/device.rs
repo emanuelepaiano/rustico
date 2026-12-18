@@ -368,12 +368,14 @@ impl<T: Scalar> PinnedBuf<T> {
         self.inner.is_empty()
     }
 
-    /// The data, after any queued transfer that uses this buffer has finished.
+    /// The data. After a device-to-host copy into this buffer, synchronize the copy's stream
+    /// first (see `DeviceBuf::download_pinned`).
     pub fn as_slice(&self) -> Result<&[T]> {
         Ok(self.inner.as_slice()?)
     }
 
-    /// The data, after any queued transfer that uses this buffer has finished.
+    /// The data, for writing. Copies from this buffer to the device must have finished (the
+    /// staging users wait on their own events).
     pub fn as_mut_slice(&mut self) -> Result<&mut [T]> {
         Ok(self.inner.as_mut_slice()?)
     }
