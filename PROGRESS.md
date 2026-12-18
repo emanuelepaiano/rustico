@@ -58,10 +58,10 @@
 - Test: 5 unit test del drafter (contro un'implementazione f64 indipendente su un drafter GGUF casuale:
   hidden < 2·10⁻⁴, stesse bozze; causalità bit per bit; contesto; trait; config rifiutate), 2 dello
   scheduler (identità greedy con un drafter a blocchi finto, 1 e 2 slot). `cargo test --workspace` (esclusi
-  `rustico-cuda/sycl/vulkan`, non eseguibili qui) verde; clippy -D warnings pulito (workspace e
+  `rustico-cuda/sycl/vulkan`, che usano la GPU) verde; clippy -D warnings pulito (workspace e
   `rustico-cli --features sycl` in compilazione). **GPU non usata** (B60 occupata da F3).
-- `cargo test --workspace` completo: interrotto `rustico-cuda` `backend_ops` in debug dopo 35 min (senza GPU
-  NVIDIA; non toccato da questa sessione).
+- `cargo test --workspace` completo: interrotto `rustico-cuda` `backend_ops` in debug dopo 35 min (la RTX 3060
+  c'è: erano i test CUDA che giravano davvero, lenti in debug; non toccato da questa sessione).
 - Prossimo: passata del drafter sul dispositivo (SYCL; la testa del target già passa da `Backend::matmul`),
   feature tap anche in `forward_group` (più utenti), alberi (7 nodi), poi misura tok/s sulla B60.
 
