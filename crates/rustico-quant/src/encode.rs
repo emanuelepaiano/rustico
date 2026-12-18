@@ -198,7 +198,13 @@ fn make_qkx2_quants(
 
 /// Scales and mins of a Q4_K / Q5_K super-block (the part the two formats share). Fills `l`
 /// with the quantized values (0..=`nmax`) and returns `(scales[12], d, dmin)`.
-fn kquant_block(x: &[f32], nmax: i32, rmin: f32, nstep: i32, l: &mut [u8; QK_K]) -> ([u8; 12], u16, u16) {
+fn kquant_block(
+    x: &[f32],
+    nmax: i32,
+    rmin: f32,
+    nstep: i32,
+    l: &mut [u8; QK_K],
+) -> ([u8; 12], u16, u16) {
     let mut laux = [0u8; 32];
     let mut weights = [0f32; 32];
     let mut mins = [0f32; 8];
@@ -233,7 +239,11 @@ fn kquant_block(x: &[f32], nmax: i32, rmin: f32, nstep: i32, l: &mut [u8; QK_K])
             max_min = mins[j];
         }
     }
-    let inv_scale = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 };
+    let inv_scale = if max_scale > 0.0 {
+        63.0 / max_scale
+    } else {
+        0.0
+    };
     let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
     let mut sc = [0u8; 12];
     for j in 0..8 {
@@ -348,7 +358,8 @@ fn block_q6_k(x: &[f32], out: &mut Vec<u8>) {
             let q = |k: usize| l[j + i + k] as u8;
             ql[64 * n + i] = (q(0) & 0xF) | ((q(64) & 0xF) << 4);
             ql[64 * n + i + 32] = (q(32) & 0xF) | ((q(96) & 0xF) << 4);
-            qh[32 * n + i] = (q(0) >> 4) | ((q(32) >> 4) << 2) | ((q(64) >> 4) << 4) | ((q(96) >> 4) << 6);
+            qh[32 * n + i] =
+                (q(0) >> 4) | ((q(32) >> 4) << 2) | ((q(64) >> 4) << 4) | ((q(96) >> 4) << 6);
         }
     }
     out.extend_from_slice(&ql);
@@ -365,6 +376,8 @@ fn block_q8_0(x: &[f32], out: &mut Vec<u8>) {
     out.extend(x.iter().map(|&v| (v * id).round() as i8 as u8));
 }
 
+type BlockFn = fn(&[f32], &mut Vec<u8>);
+
 /// Types `quantize` can write.
 pub fn can_quantize(ty: GgmlType) -> bool {
     matches!(
@@ -375,7 +388,7 @@ pub fn can_quantize(ty: GgmlType) -> bool {
 
 /// Quantizes `x` (a whole number of blocks of `ty`) and returns the blocks as stored in GGUF.
 pub fn quantize(ty: GgmlType, x: &[f32]) -> Result<Vec<u8>, QuantError> {
-    let (bs, f): (usize, fn(&[f32], &mut Vec<u8>)) = match ty {
+    let (bs, f): (usize, BlockFn) = match ty {
         GgmlType::Q8_0 => (32, block_q8_0),
         GgmlType::Q4_K => (QK_K, block_q4_k),
         GgmlType::Q5_K => (QK_K, block_q5_k),
@@ -383,7 +396,11 @@ pub fn quantize(ty: GgmlType, x: &[f32]) -> Result<Vec<u8>, QuantError> {
         t => return Err(QuantError::Unsupported(t)),
     };
     if x.len() % bs != 0 {
-        return Err(QuantError::SizeMismatch { ty, src: x.len(), dst: bs });
+        return Err(QuantError::SizeMismatch {
+            ty,
+            src: x.len(),
+            dst: bs,
+        });
     }
     let row = ty.row_bytes(bs as u64).unwrap_or(0) as usize;
     let mut out = Vec::with_capacity(x.len() / bs * row);

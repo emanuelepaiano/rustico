@@ -109,7 +109,9 @@ fn quantizers_match_ggml() {
         let want = std::fs::read(format!("{dir}/ref_{id}.bin")).unwrap();
         let got = encode::quantize(ty, &x).unwrap();
         assert_eq!(got.len(), want.len(), "{ty}: size");
-        let bs = ty.row_bytes(if ty == GgmlType::Q8_0 { 32 } else { 256 }).unwrap() as usize;
+        let bs = ty
+            .row_bytes(if ty == GgmlType::Q8_0 { 32 } else { 256 })
+            .unwrap() as usize;
         let bad: Vec<usize> = got
             .chunks(bs)
             .zip(want.chunks(bs))
@@ -141,7 +143,8 @@ fn quantize_then_dequantize_is_close() {
         let q = encode::quantize(ty, &x).unwrap();
         let mut y = vec![0f32; x.len()];
         dequantize(ty, &q, &mut y).unwrap();
-        let rms = (x.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / x.len() as f32).sqrt();
+        let rms =
+            (x.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / x.len() as f32).sqrt();
         let ref_rms = (x.iter().map(|a| a * a).sum::<f32>() / x.len() as f32).sqrt();
         assert!(rms / ref_rms < tol, "{ty}: relative rmse {}", rms / ref_rms);
     }

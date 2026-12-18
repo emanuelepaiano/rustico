@@ -1,0 +1,857 @@
+//! `rustico quantize`: BF16 safetensors checkpoint → GGUF, quantized for a chosen backend.
+//!
+//! The GGUF of an existing model (the *template*) says which tensors the file has, their names,
+//! shapes and order, and carries the metadata (tokenizer, hyper-parameters). Each tensor is
+//! rebuilt from the checkpoint by a recipe (renames, concatenations of fused projections, the
+//! per-expert split of `gate_up_proj`), then quantized with the type chosen by the preset and the
+//! `--type` rules. `--verify` compares every recipe with the template's own values, which is how
+//! the recipes were checked: tensors stored exactly (BF16, F32) must match bit for bit, the
+//! quantized ones to within the template's quantization error.
+
+use crate::safetensors::StDir;
+use anyhow::{Context, Result, bail};
+use rustico_gguf::{GgmlType, GgufFile, TensorInfo, Value, writer::StreamWriter};
+use rustico_quant::{dequantize, encode};
+use std::path::PathBuf;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Folder of the BF16 checkpoint (config.json, model-*.safetensors).
+    #[arg(long)]
+    src: PathBuf,
+    /// First GGUF file of an existing quantization of the same model: names, shapes, metadata.
+    #[arg(long)]
+    template: PathBuf,
+    /// Output .gguf (the first split; the second one of the template is used as is).
+    #[arg(long, required_unless_present = "verify")]
+    out: Option<PathBuf>,
+    /// Which types to use: `b60` (Q4_K experts, Q5_K trunk, Q6_K output: the types the Intel Arc
+    /// Pro B60 reads fastest), `keep` (the template's types where the quantizer supports them).
+    #[arg(long, default_value = "b60")]
+    preset: String,
+    /// Overrides, first match wins: `NAME_PART=TYPE`, e.g. `ffn_down_exps=q5_k` or `blk.0.=q6_k`.
+    #[arg(long = "type")]
+    rules: Vec<String>,
+    /// Do not write anything: compare each recipe with the template's values and report.
+    #[arg(long)]
+    verify: bool,
+    /// Only the tensors whose name contains this text (with --verify, for a quick look).
+    #[arg(long)]
+    only: Option<String>,
+    /// Where the MTP head (`blk.40`) comes from: `template` (copied unchanged: its weights differ
+    /// from the checkpoint's, so the recipes cannot be checked) or `checkpoint` (unverified).
+    #[arg(long, default_value = "template")]
+    mtp: String,
+    /// Worker threads (default: all).
+    #[arg(long)]
+    threads: Option<usize>,
+}
+
+// ---- recipes ----------------------------------------------------------------------------------
+
+/// A tensor as an array of f32 values and its HF shape.
+struct Arr {
+    data: Vec<f32>,
+    shape: Vec<usize>,
+}
+
+/// How a GGUF tensor is built from the checkpoint.
+#[derive(Debug, Clone)]
+enum Op {
+    /// One tensor, unchanged.
+    Whole(String),
+    /// Rows `[a, b)` of the outermost dimension of a 2-D tensor.
+    Rows(String, usize, usize),
+    /// Several tensors one after the other along the outermost dimension.
+    CatRows(Vec<Op>),
+    /// Several 2-D tensors side by side (along the innermost dimension).
+    CatCols(Vec<Op>),
+    /// `[experts, 2·m, k]` → the `which`-th half of the `2·m` rows of every expert (0 gate, 1 up).
+    ExpertHalf(String, usize),
+    /// `-exp(x)`, the form in which the GGUF stores the state decay `A_log`.
+    NegExp(String),
+    /// `x + 1`: the GGUF stores RMS-norm weights as `1 + w`.
+    AddOne(Box<Op>),
+    /// Reorders the 32 value heads of `unit` rows each, starting at row `start`: the checkpoint
+    /// groups them by key head (`i·2 + j`), the GGUF as `j·16 + i` (llama.cpp's `_reorder_v_heads`).
+    HeadRows {
+        inner: Box<Op>,
+        start: usize,
+        unit: usize,
+    },
+    /// The same reordering applied to the columns (`out_proj`: heads along the input side).
+    HeadCols { inner: Box<Op>, unit: usize },
+}
+
+/// Index in the checkpoint's head order of head `new` of the GGUF order (16 key heads × 2).
+fn old_head(new: usize) -> usize {
+    (new % 16) * 2 + new / 16
+}
+
+impl Op {
+    fn eval(&self, st: &StDir) -> Result<Arr> {
+        Ok(match self {
+            Op::Whole(n) => {
+                let t = st
+                    .get(n)
+                    .with_context(|| format!("{n} is not in the checkpoint"))?;
+                Arr {
+                    data: st.f32(n)?,
+                    shape: t.shape.iter().map(|&d| d as usize).collect(),
+                }
+            }
+            Op::Rows(n, a, b) => {
+                let w = Op::Whole(n.clone()).eval(st)?;
+                let cols: usize = w.shape[1..].iter().product();
+                Arr {
+                    data: w.data[a * cols..b * cols].to_vec(),
+                    shape: [vec![b - a], w.shape[1..].to_vec()].concat(),
+                }
+            }
+            Op::CatRows(ops) => {
+                let mut data = Vec::new();
+                let mut rows = 0;
+                let mut rest = Vec::new();
+                for o in ops {
+                    let a = o.eval(st)?;
+                    rows += a.shape[0];
+                    rest = a.shape[1..].to_vec();
+                    data.extend(a.data);
+                }
+                Arr {
+                    data,
+                    shape: [vec![rows], rest].concat(),
+                }
+            }
+            Op::CatCols(ops) => {
+                let parts: Vec<Arr> = ops.iter().map(|o| o.eval(st)).collect::<Result<_>>()?;
+                let rows = parts[0].shape[0];
+                let widths: Vec<usize> = parts.iter().map(|p| p.shape[1]).collect();
+                if parts
+                    .iter()
+                    .any(|p| p.shape.len() != 2 || p.shape[0] != rows)
+                {
+                    bail!("CatCols: parts are not 2-D with the same number of rows");
+                }
+                let mut data = Vec::with_capacity(rows * widths.iter().sum::<usize>());
+                for r in 0..rows {
+                    for (p, &w) in parts.iter().zip(&widths) {
+                        data.extend_from_slice(&p.data[r * w..(r + 1) * w]);
+                    }
+                }
+                Arr {
+                    data,
+                    shape: vec![rows, widths.iter().sum()],
+                }
+            }
+            Op::ExpertHalf(n, which) => {
+                let w = Op::Whole(n.clone()).eval(st)?;
+                let (e, m2, k) = (w.shape[0], w.shape[1], w.shape[2]);
+                let m = m2 / 2;
+                let mut data = Vec::with_capacity(e * m * k);
+                for x in 0..e {
+                    let base = (x * m2 + which * m) * k;
+                    data.extend_from_slice(&w.data[base..base + m * k]);
+                }
+                Arr {
+                    data,
+                    shape: vec![e, m, k],
+                }
+            }
+            Op::AddOne(inner) => {
+                let mut a = inner.eval(st)?;
+                for v in &mut a.data {
+                    *v += 1.0;
+                }
+                a
+            }
+            Op::HeadRows { inner, start, unit } => {
+                let a = inner.eval(st)?;
+                let cols: usize = a.shape[1..].iter().product();
+                let mut data = a.data.clone();
+                for new in 0..32 {
+                    let (dst, src) = (
+                        (start + new * unit) * cols,
+                        (start + old_head(new) * unit) * cols,
+                    );
+                    data[dst..dst + unit * cols].copy_from_slice(&a.data[src..src + unit * cols]);
+                }
+                Arr {
+                    data,
+                    shape: a.shape,
+                }
+            }
+            Op::HeadCols { inner, unit } => {
+                let a = inner.eval(st)?;
+                let (rows, cols) = (a.shape[0], a.shape[1]);
+                let mut data = a.data.clone();
+                for r in 0..rows {
+                    for new in 0..32 {
+                        let (dst, src) = (r * cols + new * unit, r * cols + old_head(new) * unit);
+                        data[dst..dst + unit].copy_from_slice(&a.data[src..src + unit]);
+                    }
+                }
+                Arr {
+                    data,
+                    shape: a.shape,
+                }
+            }
+            Op::NegExp(n) => {
+                let mut w = Op::Whole(n.clone()).eval(st)?;
+                for v in &mut w.data {
+                    *v = -(*v as f64).exp() as f32;
+                }
+                w
+            }
+        })
+    }
+}
+
+fn whole(s: String) -> Op {
+    Op::Whole(s)
+}
+
+fn head_rows(inner: Op, start: usize, unit: usize) -> Op {
+    Op::HeadRows {
+        inner: Box::new(inner),
+        start,
+        unit,
+    }
+}
+
+/// The recipe of a GGUF tensor, or `None` for the ones that are copied from the template.
+fn recipe(name: &str, mtp: bool) -> Option<Op> {
+    if !mtp && name.starts_with("blk.40.") {
+        return None;
+    }
+    let op = recipe_plain(name)?;
+    let plus_one = name.contains("_norm") && !name.contains("ssm_norm");
+    Some(if plus_one {
+        Op::AddOne(Box::new(op))
+    } else {
+        op
+    })
+}
+
+fn recipe_plain(name: &str) -> Option<Op> {
+    const LM: &str = "model.language_model.";
+    match name {
+        "token_embd.weight" => return Some(whole(format!("{LM}embed_tokens.weight"))),
+        "output.weight" => return Some(whole("lm_head.weight".into())),
+        "output_hc_down.weight" => {
+            return Some(whole(format!(
+                "{LM}hyper_connection_mixer.input_mix_weight_down.weight"
+            )));
+        }
+        "output_hc_up.weight" => {
+            return Some(whole(format!(
+                "{LM}hyper_connection_mixer.input_mix_weight_up.weight"
+            )));
+        }
+        "output_hc_norm.weight" => {
+            return Some(whole(format!("{LM}hyper_connection_mixer.hc_norm.weight")));
+        }
+        _ => {}
+    }
+    let rest = name.strip_prefix("blk.")?;
+    let (n, tail) = rest.split_once('.')?;
+    let n: usize = n.parse().ok()?;
+    let mtp = n == 40;
+    let p = if mtp {
+        "mtp.layers.0.".to_string()
+    } else {
+        format!("{LM}layers.{n}.")
+    };
+    let w = |s: &str| whole(format!("{p}{s}"));
+    Some(match tail {
+        "attn_q.weight" => w("self_attn.q_proj.weight"),
+        "attn_k.weight" => w("self_attn.k_proj.weight"),
+        "attn_v.weight" => w("self_attn.v_proj.weight"),
+        "attn_output.weight" => w("self_attn.o_proj.weight"),
+        "attn_q_norm.weight" => w("self_attn.q_norm.weight"),
+        "attn_k_norm.weight" => w("self_attn.k_norm.weight"),
+        "indexer.q_proj.weight" => {
+            Op::Rows(format!("{p}self_attn.indexer.index_qk_proj.weight"), 0, 512)
+        }
+        "indexer.k_proj.weight" => Op::Rows(
+            format!("{p}self_attn.indexer.index_qk_proj.weight"),
+            512,
+            640,
+        ),
+        "indexer.q_norm.weight" => w("self_attn.indexer.q_layernorm.weight"),
+        "indexer.k_norm.weight" => w("self_attn.indexer.k_layernorm.weight"),
+        "attn_qkv_gate.weight" => Op::CatRows(vec![
+            head_rows(w("linear_attn.in_proj_qkv.weight"), 4096, 128),
+            head_rows(w("linear_attn.in_proj_z.weight"), 0, 128),
+        ]),
+        "ssm_beta_alpha.weight" => Op::CatRows(vec![
+            head_rows(w("linear_attn.in_proj_b.weight"), 0, 1),
+            head_rows(w("linear_attn.in_proj_a.weight"), 0, 1),
+        ]),
+        "ssm_conv1d.weight" => head_rows(w("linear_attn.conv1d.weight"), 4096, 128),
+        "ssm_a" => head_rows(Op::NegExp(format!("{p}linear_attn.A_log")), 0, 1),
+        "ssm_dt.bias" => head_rows(w("linear_attn.dt_bias"), 0, 1),
+        "ssm_norm.weight" => w("linear_attn.norm.weight"),
+        "ssm_out.weight" => Op::HeadCols {
+            inner: Box::new(w("linear_attn.out_proj.weight")),
+            unit: 128,
+        },
+        "ffn_gate_inp.weight" => w("mlp.gate.weight"),
+        "ffn_gate_inp_shexp.weight" => w("mlp.shared_expert_gate.weight"),
+        "ffn_gate_shexp.weight" => w("mlp.shared_expert.gate_proj.weight"),
+        "ffn_up_shexp.weight" => w("mlp.shared_expert.up_proj.weight"),
+        "ffn_down_shexp.weight" => w("mlp.shared_expert.down_proj.weight"),
+        "ffn_gate_exps.weight" => Op::ExpertHalf(format!("{p}mlp.experts.gate_up_proj"), 0),
+        "ffn_up_exps.weight" => Op::ExpertHalf(format!("{p}mlp.experts.gate_up_proj"), 1),
+        "ffn_down_exps.weight" => w("mlp.experts.down_proj"),
+        "hc_attn_down_inject.weight" => Op::CatRows(vec![
+            w("attn_hyper_connection.input_mix_weight_down.weight"),
+            w("attn_hyper_connection.block_inject_weight.weight"),
+        ]),
+        "hc_attn_up.weight" => w("attn_hyper_connection.input_mix_weight_up.weight"),
+        "hc_attn_norm.weight" => w("attn_hyper_connection.hc_norm.weight"),
+        "hc_ffn_down_inject.weight" => Op::CatRows(vec![
+            w("mlp_hyper_connection.input_mix_weight_down.weight"),
+            w("mlp_hyper_connection.block_inject_weight.weight"),
+        ]),
+        "hc_ffn_up.weight" => w("mlp_hyper_connection.input_mix_weight_up.weight"),
+        "hc_ffn_norm.weight" => w("mlp_hyper_connection.hc_norm.weight"),
+        "ple_key.weight" => w("ple.key_proj.weight"),
+        "ple_value.weight" => w("ple.value_proj.weight"),
+        "ple_conv1d.weight" => w("ple.conv1d.weight"),
+        "ple_norm_conv.weight" => w("ple.norm_conv.weight"),
+        "ple_norm_key.weight" => w("ple.norm_key.weight"),
+        "ple_norm_query.weight" => w("ple.norm_query.weight"),
+        "nextn.eh_proj.weight" if mtp => Op::CatCols(vec![
+            whole("mtp.fc_embedding.weight".into()),
+            whole("mtp.fc_hidden.weight".into()),
+        ]),
+        "nextn.enorm.weight" if mtp => whole("mtp.pre_fc_norm_embedding.weight".into()),
+        "nextn.hnorm.weight" if mtp => whole("mtp.pre_fc_norm_hidden.weight".into()),
+        "nextn.hc_head_down.weight" if mtp => {
+            whole("mtp.hyper_connection_mixer.input_mix_weight_down.weight".into())
+        }
+        "nextn.hc_head_up.weight" if mtp => {
+            whole("mtp.hyper_connection_mixer.input_mix_weight_up.weight".into())
+        }
+        "nextn.hc_head_norm.weight" if mtp => {
+            whole("mtp.hyper_connection_mixer.hc_norm.weight".into())
+        }
+        _ => return None,
+    })
+}
+
+// ---- types ------------------------------------------------------------------------------------
+
+fn parse_type(s: &str) -> Result<GgmlType> {
+    let t = match s.to_ascii_lowercase().as_str() {
+        "q8_0" => GgmlType::Q8_0,
+        "q4_k" => GgmlType::Q4_K,
+        "q5_k" => GgmlType::Q5_K,
+        "q6_k" => GgmlType::Q6_K,
+        "bf16" => GgmlType::BF16,
+        "f16" => GgmlType::F16,
+        "f32" => GgmlType::F32,
+        o => bail!("type {o}: q8_0, q4_k, q5_k, q6_k, bf16, f16 or f32"),
+    };
+    Ok(t)
+}
+
+struct Policy {
+    preset: String,
+    rules: Vec<(String, GgmlType)>,
+}
+
+impl Policy {
+    fn new(preset: &str, rules: &[String]) -> Result<Self> {
+        if !matches!(preset, "b60" | "keep") {
+            bail!("--preset {preset}: b60 or keep");
+        }
+        let rules = rules
+            .iter()
+            .map(|r| {
+                let (k, t) = r
+                    .split_once('=')
+                    .with_context(|| format!("--type {r}: NAME_PART=TYPE"))?;
+                Ok((k.to_string(), parse_type(t)?))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            preset: preset.into(),
+            rules,
+        })
+    }
+
+    /// The type to write for a tensor the template stores as `from`.
+    fn choose(&self, name: &str, dims: &[u64], from: GgmlType) -> GgmlType {
+        let row = dims[0];
+        let fits = |t: GgmlType| row % t.block_size() == 0;
+        if let Some((_, t)) = self.rules.iter().find(|(k, _)| name.contains(k.as_str())) {
+            if fits(*t) {
+                return *t;
+            }
+        }
+        // Tensors kept in full precision stay so: norms, router, state parameters, small tables.
+        if matches!(from, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16) {
+            return from;
+        }
+        let want = if self.preset == "keep" {
+            if encode::can_quantize(from) {
+                from
+            } else {
+                GgmlType::Q5_K
+            }
+        } else if name.contains("_exps") {
+            GgmlType::Q4_K
+        } else if name == "output.weight" {
+            GgmlType::Q6_K
+        } else {
+            GgmlType::Q5_K
+        };
+        if fits(want) {
+            want
+        } else if fits(GgmlType::Q8_0) {
+            GgmlType::Q8_0
+        } else {
+            GgmlType::BF16
+        }
+    }
+}
+
+// ---- encoding ---------------------------------------------------------------------------------
+
+fn to_bf16(x: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(x.len() * 2);
+    for &v in x {
+        let u = v.to_bits();
+        let b = if v.is_nan() {
+            (u >> 16) | 0x40
+        } else {
+            (u + (0x7fff + ((u >> 16) & 1))) >> 16
+        };
+        out.extend_from_slice(&(b as u16).to_le_bytes());
+    }
+    out
+}
+
+fn encode_tensor(ty: GgmlType, x: &[f32], threads: usize) -> Result<Vec<u8>> {
+    match ty {
+        GgmlType::F32 => Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        GgmlType::BF16 => Ok(to_bf16(x)),
+        GgmlType::F16 => Ok(x
+            .iter()
+            .flat_map(|&v| encode::f32_to_f16(v).to_le_bytes())
+            .collect()),
+        t if encode::can_quantize(t) => {
+            let bs = t.block_size() as usize;
+            let blocks = x.len() / bs;
+            let per = blocks.div_ceil(threads).max(1);
+            let parts: Vec<Result<Vec<u8>>> = std::thread::scope(|s| {
+                let hs: Vec<_> = x
+                    .chunks(per * bs)
+                    .map(|c| s.spawn(move || encode::quantize(t, c).map_err(anyhow::Error::from)))
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().expect("quantizer thread"))
+                    .collect()
+            });
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend(p?);
+            }
+            Ok(out)
+        }
+        t => bail!("cannot write {t}"),
+    }
+}
+
+/// A tensor of the template as f32 (every type rustico can read).
+fn template_f32(f: &GgufFile, t: &TensorInfo) -> Result<Vec<f32>> {
+    let raw = f.tensor_data(t);
+    let n = t.n_elements() as usize;
+    Ok(match t.ty {
+        GgmlType::F32 => raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        GgmlType::BF16 => raw
+            .chunks_exact(2)
+            .map(|c| rustico_quant::bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect(),
+        GgmlType::F16 => raw
+            .chunks_exact(2)
+            .map(|c| rustico_quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect(),
+        ty => {
+            let mut y = vec![0f32; n];
+            dequantize(ty, raw, &mut y).map_err(|e| anyhow::anyhow!("{}: {e}", t.name))?;
+            y
+        }
+    })
+}
+
+// ---- the command ------------------------------------------------------------------------------
+
+pub fn run(a: &Args) -> Result<()> {
+    let threads = a
+        .threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let tpl = GgufFile::open(&a.template)?;
+    let st = StDir::open(&a.src, a.verify)?;
+    let policy = Policy::new(&a.preset, &a.rules)?;
+    let mtp = match a.mtp.as_str() {
+        "template" => false,
+        "checkpoint" => true,
+        o => bail!("--mtp {o}: template or checkpoint"),
+    };
+    let infos: Vec<&TensorInfo> = tpl
+        .header
+        .tensors()
+        .iter()
+        .filter(|t| a.only.as_ref().is_none_or(|o| t.name.contains(o.as_str())))
+        .collect();
+    if a.verify {
+        return verify(&tpl, &st, &infos, mtp);
+    }
+    let out = a.out.as_ref().expect("--out");
+    let plan: Vec<(String, Vec<u64>, GgmlType)> = infos
+        .iter()
+        .map(|t| {
+            (
+                t.name.clone(),
+                t.dims.clone(),
+                if recipe(&t.name, mtp).is_some() {
+                    policy.choose(&t.name, &t.dims, t.ty)
+                } else {
+                    t.ty
+                },
+            )
+        })
+        .collect();
+    let mut kv: Vec<(String, Value)> = tpl
+        .header
+        .metadata()
+        .iter()
+        .filter(|(k, _)| !k.starts_with("quantize.imatrix."))
+        .cloned()
+        .collect();
+    for (k, v) in &mut kv {
+        if k == "general.file_type" {
+            *v = Value::U32(if a.preset == "b60" { 15 } else { 7 });
+        }
+    }
+    let file = std::io::BufWriter::with_capacity(
+        8 << 20,
+        std::fs::File::create(out).with_context(|| out.display().to_string())?,
+    );
+    let mut w = StreamWriter::new(file, &kv, &plan)?;
+    let t0 = std::time::Instant::now();
+    let (mut bytes, mut copied) = (0u64, 0usize);
+    for (i, (t, (name, dims, ty))) in infos.iter().zip(&plan).enumerate() {
+        let data = match recipe(name, mtp) {
+            Some(op) => {
+                let arr = op.eval(&st)?;
+                let want: Vec<usize> = dims.iter().rev().map(|&d| d as usize).collect();
+                let got: Vec<usize> = arr.shape.iter().copied().filter(|&d| d != 1).collect();
+                let want_f: Vec<usize> = want.iter().copied().filter(|&d| d != 1).collect();
+                if got != want_f {
+                    bail!(
+                        "{name}: the recipe gives shape {:?}, the template has {:?}",
+                        arr.shape,
+                        want
+                    );
+                }
+                encode_tensor(*ty, &arr.data, threads)?
+            }
+            None => {
+                copied += 1;
+                tpl.tensor_data(t).to_vec()
+            }
+        };
+        bytes += data.len() as u64;
+        w.write_tensor(&data)?;
+        if data_is_big(dims) || i % 25 == 0 || i + 1 == plan.len() {
+            eprintln!(
+                "[{:>3}%] {}/{} {name} → {ty}  ({:.1} GB written, {:.0}s)",
+                (i + 1) * 100 / plan.len(),
+                i + 1,
+                plan.len(),
+                bytes as f64 / 1e9,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    w.finish()?;
+    println!(
+        "wrote {} ({:.2} GB, {} tensors copied from the template)",
+        out.display(),
+        bytes as f64 / 1e9,
+        copied
+    );
+    Ok(())
+}
+
+/// Relative error the template's own quantization may have, per type (a wrong recipe gives ≥ 1).
+fn tolerance(ty: GgmlType) -> f64 {
+    match ty {
+        GgmlType::Q8_0 => 0.02,
+        GgmlType::Q6_K => 0.06,
+        GgmlType::Q5_K => 0.12,
+        GgmlType::Q4_K | GgmlType::IQ4_XS => 0.2,
+        GgmlType::IQ3_S | GgmlType::IQ3_XXS => 0.3,
+        GgmlType::IQ2_S | GgmlType::IQ2_XS | GgmlType::IQ2_XXS => 0.5,
+        _ => 0.65,
+    }
+}
+
+/// Tensors worth a progress line of their own (the routed experts).
+fn data_is_big(dims: &[u64]) -> bool {
+    dims.iter().product::<u64>() > 100_000_000
+}
+
+fn verify(tpl: &GgufFile, st: &StDir, infos: &[&TensorInfo], mtp: bool) -> Result<()> {
+    let (mut exact, mut close, mut bad, mut missing, mut norecipe) = (0, 0, 0, 0, Vec::new());
+    for t in infos {
+        let Some(op) = recipe(&t.name, mtp) else {
+            norecipe.push(t.name.clone());
+            continue;
+        };
+        let arr = match op.eval(st) {
+            Ok(a) => a,
+            Err(_) => {
+                missing += 1;
+                continue;
+            }
+        };
+        let want = template_f32(tpl, t)?;
+        if arr.data.len() != want.len() {
+            println!(
+                "SHAPE  {:<44} recipe {:?} ({}) vs template {:?} ({})",
+                t.name,
+                arr.shape,
+                arr.data.len(),
+                t.dims,
+                want.len()
+            );
+            bad += 1;
+            continue;
+        }
+        let (mut se, mut sw, mut mx) = (0f64, 0f64, 0f32);
+        for (&a, &b) in arr.data.iter().zip(&want) {
+            let d = a - b;
+            se += (d as f64).powi(2);
+            sw += (b as f64).powi(2);
+            mx = mx.max(d.abs());
+        }
+        let rel = (se / sw.max(1e-30)).sqrt();
+        let stored_exactly = matches!(t.ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16);
+        let verdict = if mx == 0.0 {
+            exact += 1;
+            "exact"
+        } else if !stored_exactly && rel < tolerance(t.ty) {
+            close += 1;
+            "close"
+        } else {
+            bad += 1;
+            "DIFFERS"
+        };
+        if verdict != "exact" || t.name.starts_with("blk.0.") || !t.name.starts_with("blk.") {
+            println!(
+                "{verdict:<8} {:<44} {:<8} rel-rmse {rel:.4}  max|Δ| {mx:.3e}",
+                t.name,
+                t.ty.name()
+            );
+            if verdict == "DIFFERS" {
+                let head = |v: &[f32]| {
+                    v.iter()
+                        .take(6)
+                        .map(|x| format!("{x:.4}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                println!(
+                    "           source   {}\n           template {}",
+                    head(&arr.data),
+                    head(&want)
+                );
+            }
+        }
+    }
+    println!(
+        "\nexact {exact}, close {close}, DIFFER/SHAPE {bad}, source not available {missing}, no recipe {}",
+        norecipe.len()
+    );
+    for n in norecipe.iter().take(40) {
+        println!("  no recipe: {n}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checkpoint folder with one safetensors file of F32 tensors counting 0, 1, 2…
+    fn checkpoint(tensors: &[(&str, &[usize])]) -> (std::path::PathBuf, StDir) {
+        let dir = std::env::temp_dir().join(format!(
+            "rustico-quantize-{}-{}",
+            std::process::id(),
+            tensors.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut head = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape) in tensors {
+            let n: usize = shape.iter().product();
+            let a = data.len();
+            for i in 0..n {
+                data.extend_from_slice(&(i as f32).to_le_bytes());
+            }
+            head.insert(
+                name.to_string(),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [a, data.len()]}),
+            );
+        }
+        let h = serde_json::to_vec(&head).unwrap();
+        let mut f = (h.len() as u64).to_le_bytes().to_vec();
+        f.extend(h);
+        f.extend(data);
+        std::fs::write(dir.join("model.safetensors"), f).unwrap();
+        let st = StDir::open(&dir, false).unwrap();
+        (dir, st)
+    }
+
+    #[test]
+    fn head_order_is_a_permutation_with_the_expected_ends() {
+        let mut seen: Vec<usize> = (0..32).map(old_head).collect();
+        assert_eq!(
+            (old_head(0), old_head(1), old_head(16), old_head(31)),
+            (0, 2, 1, 31)
+        );
+        seen.sort();
+        assert_eq!(seen, (0..32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ops_build_fused_tensors() {
+        let (dir, st) = checkpoint(&[
+            ("a", &[2, 3]),
+            ("b", &[1, 3]),
+            ("c", &[2, 2]),
+            ("e", &[2, 4, 2]),
+        ]);
+        let rows = Op::CatRows(vec![Op::Whole("a".into()), Op::Whole("b".into())])
+            .eval(&st)
+            .unwrap();
+        assert_eq!(rows.shape, vec![3, 3]);
+        assert_eq!(rows.data, [0., 1., 2., 3., 4., 5., 0., 1., 2.]);
+        let cols = Op::CatCols(vec![Op::Whole("a".into()), Op::Whole("c".into())])
+            .eval(&st)
+            .unwrap();
+        assert_eq!(cols.shape, vec![2, 5]);
+        assert_eq!(cols.data, [0., 1., 2., 0., 1., 3., 4., 5., 2., 3.]);
+        let up = Op::ExpertHalf("e".into(), 1).eval(&st).unwrap();
+        assert_eq!(up.shape, vec![2, 2, 2]);
+        assert_eq!(up.data, [4., 5., 6., 7., 12., 13., 14., 15.]);
+        let one = Op::AddOne(Box::new(Op::Whole("b".into())))
+            .eval(&st)
+            .unwrap();
+        assert_eq!(one.data, [1., 2., 3.]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn value_heads_are_regrouped() {
+        // 32 heads of one row each, value = head index in the checkpoint's order.
+        let (dir, st) = checkpoint(&[("h", &[32])]);
+        let r = head_rows(Op::Whole("h".into()), 0, 1).eval(&st).unwrap();
+        assert_eq!(&r.data[..4], &[0., 2., 4., 6.]);
+        assert_eq!(&r.data[16..20], &[1., 3., 5., 7.]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn types_follow_the_preset_and_the_rules() {
+        let p = Policy::new("b60", &[]).unwrap();
+        assert_eq!(
+            p.choose(
+                "blk.3.ffn_down_exps.weight",
+                &[512, 2048, 256],
+                GgmlType::IQ3_S
+            ),
+            GgmlType::Q4_K
+        );
+        assert_eq!(
+            p.choose("output.weight", &[2048, 248320], GgmlType::Q6_K),
+            GgmlType::Q6_K
+        );
+        assert_eq!(
+            p.choose("blk.3.attn_q.weight", &[2048, 8192], GgmlType::IQ4_XS),
+            GgmlType::Q5_K
+        );
+        // full precision stays, and so does anything the template keeps in F32/BF16
+        assert_eq!(
+            p.choose("blk.3.attn_q_norm.weight", &[256], GgmlType::F32),
+            GgmlType::F32
+        );
+        assert_eq!(
+            p.choose("blk.1.ple_key.weight", &[2048, 8192], GgmlType::BF16),
+            GgmlType::BF16
+        );
+        // a row that is not a whole number of blocks falls back
+        assert_eq!(
+            p.choose("x.weight", &[96, 4], GgmlType::Q4_K),
+            GgmlType::Q8_0
+        );
+        assert_eq!(
+            p.choose("x.weight", &[10, 4], GgmlType::Q4_K),
+            GgmlType::BF16
+        );
+        let r = Policy::new("b60", &["ffn_down_exps=q5_k".into(), "blk.0.=q6_k".into()]).unwrap();
+        assert_eq!(
+            r.choose(
+                "blk.3.ffn_down_exps.weight",
+                &[512, 2048, 256],
+                GgmlType::IQ3_S
+            ),
+            GgmlType::Q5_K
+        );
+        assert_eq!(
+            r.choose("blk.0.attn_qkv_gate.weight", &[2048, 12288], GgmlType::Q4_K),
+            GgmlType::Q6_K
+        );
+        assert!(Policy::new("fast", &[]).is_err());
+        assert!(Policy::new("b60", &["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn recipes_cover_the_names_of_the_model() {
+        for n in [
+            "token_embd.weight",
+            "output.weight",
+            "blk.0.attn_qkv_gate.weight",
+            "blk.3.attn_q.weight",
+            "blk.7.ffn_gate_exps.weight",
+            "blk.39.ssm_out.weight",
+            "blk.2.hc_ffn_down_inject.weight",
+        ] {
+            assert!(recipe(n, false).is_some(), "{n}");
+        }
+        assert!(
+            recipe("blk.40.attn_q.weight", false).is_none(),
+            "the MTP head is copied by default"
+        );
+        assert!(recipe("blk.40.attn_q.weight", true).is_some());
+        assert!(recipe("blk.3.unknown.weight", true).is_none());
+    }
+
+    #[test]
+    fn bf16_rounds_to_nearest_even() {
+        // 1.0 + 2^-8 is a tie between two bf16 values: the even one (1.0) wins
+        assert_eq!(to_bf16(&[1.0 + 2f32.powi(-8)]), 0x3f80u16.to_le_bytes());
+        assert_eq!(
+            to_bf16(&[1.0 + 3.0 * 2f32.powi(-9)]),
+            0x3f81u16.to_le_bytes()
+        );
+    }
+}
