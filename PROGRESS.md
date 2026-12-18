@@ -43,6 +43,15 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C8 e C9: misurati, non costruiti
+
+- C8 (`docs/bench/2026-12-18-c8-cuda-graphs.md`): nsys sul decode: kernel 47% dello span, attese degli esperti CPU 39%,
+  vuoti di lancio 14% (~4,7 ms/token). I grafi recuperebbero al più ~2 ms su 33 (6%) e vogliono workspace a indirizzi
+  stabili (D-041) su tutte le operazioni: non costruiti, D-035 resta aperta.
+- C9 (`docs/bench/2026-12-18-c9-sm86-switches.md`): GU_SWIGLU e QSA_SPLIT_ATTN esistono già; ATTN_DAILY non si applica
+  (niente verifica sui 6 GB); SIDE_MIXER e CPU_IQ_ALL_EXACT1 non misurabili col rumore termico attuale (±20%).
+- Proposta: voce nuova con micro-benchmark CPU del kernel i-quant a un token (gli esperti CPU sono il blocco maggiore).
+
 ### 2026-12-18 — Piano CUDA C7: profilo della cache esperti, nessun guadagno robusto
 
 - Il meccanismo c'è già (`--expert-stats FILE`: carica, riempie, salva a SIGINT). Misurato (`docs/bench/2026-12-18-c7-expert-profile.md`):
