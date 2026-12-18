@@ -33,6 +33,22 @@
 
 ## Log sessioni
 
+### 2026-12-18 — Piano B-Line F3, primo giro: profilo del decode e idee scartate
+
+- Branch `feature/f3-esimd` (da develop e33de1f). Misure in `docs/bench/2026-12-18-f3-explore.md`.
+- Profilo k=1: 14,1 ms di dispositivo per token; matvec 10,8 ms a 212 GB/s. Esperti IQ ~2,9 ms al
+  21–33% del picco, HC Q8_0 ~1,9 ms al ~40%, tronco ~3,3 ms, `output` 1,0 ms al 91%, resto ~3 ms.
+- Provate e tolte: srotolamento del ciclo delle parti (con 8 token per work-group il JIT non finisce in
+  3 h 46 min; solo `MV_IDS`: nessun guadagno), lane per riga degli esperti ×2/×4/÷2 (peggio o uguale),
+  gate+up in un lancio (`mmvq_ids2`, stessi bit, 47,5 µs contro 2 × 24,4: nessun guadagno reale), load
+  da 32 bit non allineati (corretti ma IQ3_S 565 → 1065 µs).
+- Conclusione: i kernel IQ sono limitati dai load sul layout GGUF (blocchi allineati a 2 byte) e dai
+  gather della griglia; l'aritmetica pesa al più ~25%. Prossimo passo proposto: repacking allineato
+  dei blocchi degli esperti al caricamento (stessi valori, stessi bit) in tutti i kernel che li leggono.
+- F2 (sessione separata, branch `feature/f2-dflash2`): drafter sulla CPU fatto, identità greedy su 4
+  prompt, 2,84 token per passata; manca la passata sul dispositivo (serve la GPU).
+- Test: matvec 7/7 a ogni prova; md5 greedy `d2425e3e…` invariato nelle prove bit-identiche.
+
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
 - `crates/rustico-sycl/cpp/rsycl.cpp`: modo `MV_SORTED` di `mmvq` (un work-group legge le righe di un
