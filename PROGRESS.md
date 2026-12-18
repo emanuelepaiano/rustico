@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); prossimo F2 sul dispositivo (SYCL) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); F2 sulla B60: matrici del drafter sul dispositivo, greedy identico, codice 58,7 → 98,5 tok/s ma chat/prosa più lente (passo = 3,8 decode); prossimo: attivazioni del drafter sul dispositivo (passata 20 → ~5 ms) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,26 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 sulla B60 (SYCL)
+
+- **Fatto**: `DFlash` generico su `DraftDevice` (`crates/rustico-cpu/src/reference/dflash.rs`): `Host` è il
+  riferimento f32 di prima, `OnBackend<B>` prepara le matrici con un `Backend` e fa ogni prodotto con
+  `Backend::matmul` (upload di x, download di y); il resto della passata resta sull'host. `run`/`serve --sycl N
+  --spec dflash2` mettono il drafter su un secondo `SyclBackend` della stessa scheda
+  (`crates/rustico-cli/src/drafter.rs`). `scripts/dflash_check.sh` accetta `FORCE=""` (politica predefinita).
+- **Test**: nuovo `a_backend_device_matches_the_host_pass` (CPU), drafter 6/6; clippy -D warnings ok con e senza
+  `sycl`. Sulla B60 (dato il via dall'utente): `rustico-sycl --release` matvec 7 + qsa 2 ok; golden SYCL 5 ok e
+  `multi_seq` ok (Level Zero, dispositivo 0).
+- **Identità**: md5 `d2425e3e…` della baseline uguale con e senza drafter (anche `--spec-force`); 4 prompt × 128
+  token identici, forzato e no.
+- **Bench** (`docs/bench/2026-12-18-f2-dflash2-sycl.md`, `--sycl 2`, forzato): codice 58,7 → **98,5** tok/s
+  (7,06 token per passo), matematica 58,2 → 57,3 (4,10), chat 57,4 → 36,4 (2,32), prosa 57,4 → 32,2 (1,90);
+  accettazione complessiva 32,4 %, 3,22 token per passo. Passata del drafter 20 ms (era 2–4 s su CPU),
+  verifica di 8 righe 46 ms, decode 17 ms: si guadagna solo sopra ~3,8 token per passo. Senza forzare il
+  modello di costo specula poco e resta alla baseline (55–61 tok/s).
+- **Aperti**: drafter con attivazioni sul dispositivo (ogni prodotto oggi sincronizza); verifica multi-riga più
+  economica (F1/F3); tap con più utenti; alberi. L'obiettivo ≥ 150 tok/s non è raggiunto.
 
 ### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 su CPU (feature tap, passata f32, catena), identità verificata
 

@@ -26,7 +26,7 @@ for k in "${!prompts[@]}"; do
   p=${prompts[$k]}
   common=(run $BACKEND --model "$MODEL" --chat --reasoning off --temp 0 -n "$N" --ids -p "$p")
   "$BIN" "${common[@]}" >"$OUT/$k-base.out" 2>"$OUT/$k-base.log"
-  "$BIN" "${common[@]}" --spec dflash2 --drafter "$DRAFTER" --spec-force \
+  "$BIN" "${common[@]}" --spec dflash2 --drafter "$DRAFTER" ${FORCE-"--spec-force"} \
     >"$OUT/$k-spec.out" 2>"$OUT/$k-spec.log"
   a=$(grep -o 'ids: .*' "$OUT/$k-base.log")
   b=$(grep -o 'ids: .*' "$OUT/$k-spec.log")

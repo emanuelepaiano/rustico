@@ -118,6 +118,11 @@ riferimento CPU (4 prompt × 48 token): greedy identico con e senza drafter, **2
 6,71, matematica 2,56, chat 2,44, prosa 1,88; `docs/bench/2026-12-17-f2-dflash2-cpu.md`). Restano la passata
 sul dispositivo, il tap con più utenti, gli alberi e la misura dei tok/s sulla B60.
 
+**Sulla B60 (2026-12-18)**: matrici del drafter sul dispositivo (`OnBackend<SyclBackend>`), greedy identico;
+passata 20 ms, verifica 46 ms, decode 17 ms. Codice 58,7 → 98,5 tok/s, chat e prosa più lente (sotto i
+3,8 token per passo del pareggio; `docs/bench/2026-12-18-f2-dflash2-sycl.md`). Restano le attivazioni sul
+dispositivo, il tap con più utenti e gli alberi.
+
 ## F3 — Kernel di decode per Xe2 (ESIMD + DPAS, fusioni)
 
 **Prerequisito**: DQ-3. Obiettivo: ogni matvec pesante ≥ 70% della banda (oggi 40–190 GB/s).

@@ -1,0 +1,62 @@
+# 2026-12-18 — F2: drafter DFlash 2 sulla B60 (SYCL), tok/s e accettazione
+
+*Italiano · [English](2026-12-18-f2-dflash2-sycl.md)*
+
+Target Qwen4-35B-A3B GSQ-RCO-IQ3_XXS, `run --sycl 2` (Arc Pro B60, OpenCL), drafter `qwen4-dflash2-bf16.gguf`
+(lo stesso di `2026-12-17-f2-dflash2-cpu.it.md`). Branch `feature/f2-dflash2`, commit `aacb9ac`. Build release
+nuova (`--features sycl`); prima un'esecuzione non cronometrata (JIT).
+
+## Cosa gira sul dispositivo
+
+`DFlash<'a, OnBackend<SyclBackend>>` (`rustico_cpu::reference::dflash`): le matrici del drafter (fc, q/k/v/o,
+gate/up/down, le due proiezioni conv per layer, `sel_proj`; BF16) sono preparate da un secondo `SyclBackend`
+sulla stessa scheda; ogni prodotto è upload di `x` → `Backend::matmul` → download di `y`. Norme, convoluzioni a
+due tap, RoPE, l'attenzione di ≤ 8 righe sulla finestra di contesto e il selettore a codebook restano
+sull'host. La testa `output` del target gira nel workspace del modello sul dispositivo. `run`/`serve --sycl N
+--spec dflash2 --drafter <gguf>` scelgono questa via; senza `--sycl` il drafter è il riferimento f32 su CPU.
+
+## Identità greedy
+
+- `rustico run --sycl 2 --temp 0 -n 64 -p "The history of the printing press"`: md5
+  `d2425e3e23243ad3243549025270bf73` senza drafter, con `--spec dflash2` e con `--spec dflash2 --spec-force`
+  (uguale alla baseline della sessione principale).
+- `scripts/dflash_check.sh` (4 prompt chat × 128 token, `BACKEND="--sycl 2"`): id identici su tutti i prompt,
+  con `--spec-force` e con la politica predefinita (`FORCE=""`).
+
+## Velocità e accettazione (128 token, contesto corto, `--spec-force`: catena di 7, tutte verificate)
+
+| Prompt | tg senza drafter | tg con drafter | Passi | Proposti | Accettati | Token per passo | Tenuti in posizione 1 / 2 / 3 / 4 |
+|---|--:|--:|--:|--:|--:|--:|---|
+| codice (`is_prime`) | 58,7 | **98,5** (×1,68) | 18 | 120 | 109 (90,8 %) | **7,06** | 100 / 100 / 89 / 83 % |
+| matematica (somma 1..100) | 58,2 | 57,3 (×0,98) | 29 | 195 | 90 (46,2 %) | 4,10 | 86 / 59 / 48 / 38 % |
+| chat (cielo blu) | 57,4 | 36,4 (×0,63) | 31 | 217 | 41 (18,9 %) | 2,32 | 71 / 45 / 16 % |
+| prosa (racconto) | 57,4 | 32,2 (×0,56) | 51 | 350 | 46 (13,1 %) | 1,90 | 71 / 14 / 4 / 2 % |
+| **tutti** | | | 129 | 882 | 286 (32,4 %) | **3,22** | |
+
+tok/s = il "generation … after the first" del run. Senza drafter la stessa build fa 64,3 tok/s sul prompt
+della stampa (senza template chat).
+
+**Costo di un passo**: drafter 19,6–21,3 ms (sul riferimento CPU erano 2 250–3 715 ms), verifica di 8 righe
+42,7–47,6 ms, un decode ~17,2 ms. Un passo costa ~66 ms ≈ 3,8 decode: la speculazione conviene solo sopra
+~3,8 token per passo. Codice (7,06) sì, matematica (4,10) in pari, chat e prosa no.
+
+**Politica predefinita** (senza `--spec-force`): il modello di costo propone di rado (6–8 passi per prompt,
+1–2 bozze) e la velocità resta quella base: 61,0 / 60,0 / 59,0 / 54,8 tok/s (codice / matematica / chat /
+prosa).
+
+## Dove va il tempo, prossimi passi
+
+- Verifica: 8 righe costano 2,7 decode (F0 aveva misurato 2,46×): lavoro di F1/F3.
+- Drafter: ~45 prodotti, ognuno con un giro upload / download bloccante, più la testa del target su 7 righe.
+  Tenere le attivazioni sul dispositivo (una coda, niente sync per prodotto) e fondere il lavoro piccolo per
+  riga dovrebbe portarlo a pochi ms; con ~5 ms di drafter e la verifica di oggi il pareggio scende a ~3
+  token per passo.
+- I ≥ 150 tok/s del piano richiedono entrambe le cose (e F3).
+
+## Test (B60)
+
+- `cargo test -p rustico-sycl --release` (`RUSTICO_SYCL_DEVICE=0`, Level Zero): matvec 7 ok (1 ignorato), qsa 2 ok.
+- `--features golden --test golden_sycl --test multi_seq -- --ignored` (`RUSTICO_MODELS=~/Modelli`): golden 5
+  ok (perplexity compresa, 104 s), `forward_multi_matches_single` ok.
+- `rustico-cpu` `reference::dflash::tests::a_backend_device_matches_the_host_pass`: `OnBackend<CpuBackend>`
+  contro il riferimento (hidden < 10⁻⁴, stesse bozze, buffer riusati).
