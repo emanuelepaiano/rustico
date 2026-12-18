@@ -100,9 +100,10 @@ where
         st: &mut State<B>,
         last: u32,
         k: usize,
+        min_p: f32,
         out: &mut Vec<u32>,
     ) -> Result<(), Self::Error> {
-        self.model.mtp_draft(st, &mut self.ws, last, k, out)
+        self.model.mtp_draft(st, &mut self.ws, last, k, min_p, out)
     }
 
     fn spec_advance(&mut self, st: &mut State<B>, tokens: &[u32]) -> Result<(), Self::Error> {

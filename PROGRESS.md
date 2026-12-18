@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), convertitore DFlash2 fatto; prossimo F2 (drafter vero, feature tap) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), convertitore DFlash2 fatto; prossimo F2 (drafter vero, feature tap) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035). CUDA: piano `docs/piano-cuda.md` (C0–C9, da Strata) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,159 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-18 — Piano CUDA dal confronto con Strata (solo analisi)
+
+- `docs/piano-cuda.md`: piano C0–C9 per CUDA (RTX 3060 6 GB qui, 12 GB su seldon) dalla lettura di Strata
+  (`../Strata`, MIT), che ha la stessa architettura ibrida e la stessa famiglia di modelli: prefill a pezzi
+  grandi e quota CPU per gli esperti con pochi token, PCIe share degli esperti mancanti nel decode, verifica a
+  più token economica (esperti raggruppati come F1, matvec interlacciati, QSA con query nei registri), MTP con
+  soglia di confidenza, DFlash2 su CUDA, profilo della cache esperti, CUDA graphs con doorbell, interruttori sm_86.
+- Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
+- Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
+
+### 2026-12-18 — Kernel densi lenti del decode: +17–24% di decode, stessi bit
+
+- Dal profilo di C8: matvec F32/BF16/F16 con letture valore per valore (BF16 byte per byte) e mmvq su righe corte
+  (Q8_0 a 256 colonne, esperti down a 512, gate/up a 2048) con 2–3 warp su 4 fermi. Ora `dq32` legge a 16 byte e i
+  nuovi kernel `mmvq_*_1w/_1w2`, `mmvq_grouped_*_w/_w2` danno 4 o 2 righe per blocco con lo stesso ordine delle somme
+  (`crates/rustico-cuda/kernels/{quant,mmvq}.cu`, `src/quant.rs`). Bench: `docs/bench/2026-12-18-dense-kernels.md`.
+- Micro: Q8_0 256→8192 26,5 → 12,5 µs, router F32 29 → 11,8, BF16 2048→512 42 → 9,2. GPU per token 16,7 → 12,6 ms.
+- A/B decode (3 coppie alternate): tg @0 32,2–34,0 → 38,1–40,9 tok/s (+17%), @4096 40,8–41,7 → 50,0–51,9 (+24%).
+- Stessi bit: due test nuovi in `quant_kernels.rs`; `serve` vecchio contro nuovo con cache accesa e percorsi fissati
+  dà testo identico; MTP con `--expert-cache 0` identico al decode; golden_full 459/491 come prima, golden_gpu,
+  multi_seq verdi; clippy pulito.
+- Prossimo: `rms_norm_f32` (81 per token su 4 blocchi), router (178 GB/s), fusione di `quantize_q8_1`.
+
+### 2026-12-18 — Revisione del piano CUDA; calibrazione CPU dalla RAM; identità speculative verificata
+
+- Revisione delle voci C0–C9 (codice di C1b/C2/C7 riletto, fmt/clippy/test verdi). Scelte confermate su C1, C1b, C2,
+  C3, C8. Corretto C5 (`docs/bench/2026-12-18-calibration.md`): i suoi server avevano calibrato 236–590 µs per coppia
+  (macchina carica, soglia 2); «base contro base diverso» veniva da percorsi calibrati diversi. Con percorsi fissati
+  due server danno testo identico, e con `--expert-cache 0` MTP forzato è **identico** al decode (§6 rispettato);
+  con la cache il testo cambia per l'arrotondamento GPU contro CPU dello stesso esperto. Rimisurato a freddo: base
+  37,3 / 39,8 / 30,9 tok/s, MTP 20,1 / 21,5 / 11,7: D-040 resta.
+- La soglia GPU non conta a macchina scarica (verifica k=4 98 contro 95–99 ms); sotto carico l'upload vince (160
+  contro 233 ms): le scelte della calibrazione sono giuste, il problema era solo la riproducibilità delle misure.
+- `time_decode` misura esperti letti dalla RAM (insieme di 4·n_used per layer) con la mediana di ≥ 50 ms: più vicina
+  al costo vero, non molto più stabile (69–91 µs a macchina scarica). C2 invariato (pp128 126 contro 88 tok/s).
+- `docs/piano-cuda.md`: verifiche 4 e 5 fissano i percorsi calibrati; identità con `--expert-cache 0`.
+- Prossimo: kernel densi lenti visti nel profilo di C8 (`hc_*_up` Q8_0 a 256 colonne ~96 GB/s, router f32 94 GB/s,
+  matvec bf16 19–66 GB/s, 400 `quantize_q8_1` per token): ~2 ms su ~23 per token stimati.
+
+### 2026-12-18 — Piano CUDA C8 e C9: misurati, non costruiti
+
+- C8 (`docs/bench/2026-12-18-c8-cuda-graphs.md`): nsys sul decode: kernel 47% dello span, attese degli esperti CPU 39%,
+  vuoti di lancio 14% (~4,7 ms/token). I grafi recuperebbero al più ~2 ms su 33 (6%) e vogliono workspace a indirizzi
+  stabili (D-041) su tutte le operazioni: non costruiti, D-035 resta aperta.
+- C9 (`docs/bench/2026-12-18-c9-sm86-switches.md`): GU_SWIGLU e QSA_SPLIT_ATTN esistono già; ATTN_DAILY non si applica
+  (niente verifica sui 6 GB); SIDE_MIXER e CPU_IQ_ALL_EXACT1 non misurabili col rumore termico attuale (±20%).
+- Proposta: voce nuova con micro-benchmark CPU del kernel i-quant a un token (gli esperti CPU sono il blocco maggiore).
+
+### 2026-12-18 — Piano CUDA C7: profilo della cache esperti, nessun guadagno robusto
+
+- Il meccanismo c'è già (`--expert-stats FILE`: carica, riempie, salva a SIGINT). Misurato (`docs/bench/2026-12-18-c7-expert-profile.md`):
+  avvio a caldo dal profilo contro a freddo, 3 richieste su prompt nuovi: la prima a volte +11…+30%, le successive
+  peggio; nessun guadagno coerente (rumore da throttling e dalla calibrazione CPU, 4–8 thread da un avvio all'altro).
+- Corretto: `warm_up_experts` non riempie più tutto il budget (lascia 384 MiB al pool).
+- Non fatto: profilo per tipo di prompt, ricarica in blocco dopo il prestito.
+
+### 2026-12-18 — Piano CUDA C5: MTP con soglia, nessun guadagno; golden CUDA; regressione C1b corretta
+
+- `--spec-min-p` (`SpecConfig::mtp_min_p`, `Model::mtp_draft`): la catena MTP si ferma sotto la soglia. Misure
+  (`docs/bench/2026-12-18-c5-mtp-min-p.md`): decode puro 19,8 / 22,2 / 9,7 tok/s, MTP forzato 7,2 / 4,5 / 3,1,
+  con soglia 0,5 / 0,7 4–6, modello di costo 14 / 6,6 / 6,9: **nessun guadagno sui 6 GB** (r ≈ 0,9), D-040 resta.
+- Il testo greedy del server ibrido **non è riproducibile** nemmeno senza speculazione (base contro base differisce:
+  esperti su CPU o GPU secondo la cache): l'identità speculative (§6) non è verificabile byte per byte qui.
+- Golden CUDA completi tutti verdi (golden_full 93,5% top-1, golden_gpu 6/6, multi_seq, sampler); il golden della
+  visione richiede `RUSTICO_MMPROJ`, assente.
+- Bug di C1b trovato da `spec_check.py` e corretto: le ammissioni nella cache esperti consumavano tutto il budget e
+  il prefill successivo falliva. Ora le ammissioni in slot liberi lasciano lo scratch dei passi piccoli
+  (`small_reserve` per classe di righe) e `prepare_rows` presta slot anche ai passi piccoli. A/B contro `develop`:
+  decode alla pari.
+- Nota: la calibrazione della CPU all'avvio varia molto (60–270 µs per coppia secondo il carico): influenza la
+  quota CPU del prefill (C2) e la soglia GPU; da rendere più stabile.
+- Prossimo: C8/C9 (CUDA graphs, interruttori sm_86) o C7 (profilo iniziale della cache); C4/C6 per i 12 GB.
+
+### 2026-12-18 — Piano CUDA C1b: la cache esperti presta VRAM ai grandi passi
+
+- Bug trovato in C1: con cache calda il pezzo da 4096 falliva (budget superato / OOM). Corretto con
+  `Backend::prepare_rows` (hook prima del forward; `rustico-backend`, `graph.rs`), implementato in `CudaBackend`
+  con prova di allocazione e prestito degli slot più freddi (`CachePolicy::evict_coldest`,
+  `MemPool::take_window_peak`, gauge `expert_cache_slots_lent`).
+- Misure (`docs/bench/2026-12-18-c1b-lend.md`): pp8192 dopo decode: errore → 624,5 tok/s (auto) e 605,5 (4.8G);
+  server con cache calda: prompt da 7123 token accettato, decode 37 → 23 → 32 tok/s mentre la cache si ricarica.
+  Test: nuovo `evict_coldest_…`, rustico-moe/model/engine/cuda verdi, clippy pulito.
+- Non fatto: ricarica in blocco degli esperti caldi dopo il prestito; piano di memoria esatto per il pezzo grande;
+  golden CUDA non rieseguiti.
+- Prossimo: C5 (MTP con soglia) oppure C8/C9; C4 per i 12 GB.
+
+### 2026-12-18 — Piano CUDA C3: quota PCIe nel decode, risultato negativo
+
+- `--decode-pcie-share F` (`CudaOptions::decode_pcie_share`, `moe_ffn`): `round(F × mancanti)` esperti per layer
+  copiati con `stream_group` e calcolati sulla GPU nel matvec raggruppato; **default 0 (spento)**.
+- Misure (`docs/bench/2026-12-18-c3-decode-pcie-share.md`): decode 33,4 / 32,9 con F = 0, 30,1–30,5 con 0,2, 28,4
+  con 0,5: **−6…−22%**. Causa: copia con thread creati per layer, attesa dello staging e copia RAM → pinned
+  sul thread dell'host, non sovrapposti agli esperti CPU. Una versione sovrapposta (thread di copia persistente +
+  due passate raggruppate) varrebbe ≤ 10%: non fatta.
+- Test: clippy pulito; con F = 0 il percorso è invariato. Non rieseguiti i test golden (non toccati).
+- Prossimo: C1b (cache che presta VRAM al prompt), C5 (MTP con soglia) o C8/C9; C4 resta per i 12 GB.
+
+### 2026-12-18 — Piano CUDA C2: la CPU aiuta con gli esperti poco usati nel prefill
+
+- `crates/rustico-cuda/src/backend.rs` (`prefill_cpu_split`, `PREFILL_CPU_SHARE_MAX_TOKENS` = 768),
+  `experts.rs` (`CudaOptions::prefill_cpu_share`), `rustico-cli/src/gpu.rs` (calibrazione sempre fatta;
+  `--no-prefill-cpu-share`), `tests/golden_full.rs` (`RUSTICO_PREFILL_CPU_SHARE=1`).
+- Misure (`docs/bench/2026-12-18-c2-prefill-cpu-share.md`): pp128 86 → 129 tok/s (+43%), pp256 +29%, pp512 +7%,
+  pp768 +1%, pp1024 −3%, pp2048 −21% (da qui il tetto). Golden CUDA in lotto: top-1 93,5% contro 93,7%, KL medio
+  1,96e-2 contro 2,11e-2. Test rustico-cuda verdi, clippy pulito.
+- Limite: con i pezzi da 4096 di C1 la quota è spenta; serve per prompt brevi e pezzi da 512 con decode in corso.
+  Calibrazione statica (non online per layer); bit diversi da GPU pura, come nel decode.
+- Prossimo: C3 (esperti mancanti nel decode in parte sul PCIe) o C1b (cache che presta VRAM al prompt).
+
+### 2026-12-18 — Piano CUDA C1 (parte): pezzo di prefill più grande quando nessuno genera
+
+- `SchedulerConfig::idle_chunk` (`rustico-engine/src/scheduler.rs`), `serve --idle-batch` (default 4096 su
+  CUDA, ripiega su `--batch` se i buffer non entrano; `rustico-cli/src/serve.rs`). Test nuovo
+  `idle_chunk_is_used_only_while_nothing_generates`; clippy e test engine/server/cli verdi.
+- Misure (`docs/bench/2026-12-18-c1-prefill-chunk.md`): pp4096 per pezzo 512/1024/2048/4096 =
+  250 / 403 / 532 / 645 tok/s (2,6×, VRAM usata 2,6 → 3,9 GB); pp8192: 257 → 556 (4096) → 589 (8192, 5,4 GB).
+  Server, prompt da 7120 token: 31,8 → 23,4 s nella prima coppia, poi rumore da throttling (85 °C).
+- Non fatto: piano di memoria che conta il pezzo grande (costerebbe cache esperti 23,4% → 15,4%), cache che
+  presta slot al prompt (C1b), anello in byte (C1c), golden CUDA, ripetizione a freddo con governor
+  `performance`. Il testo greedy può cambiare su quasi-pareggi con un altro pezzo (D-049).
+- Prossimo: C2 (esperti con pochi token alla CPU nel prefill) o C1b.
+
+### 2026-12-18 — Piano CUDA C4, analisi: la verifica è limitata dagli esperti su CPU (nessun codice)
+
+- Letti `CudaBackend::moe_ffn` (`crates/rustico-cuda/src/backend.rs`) e `CpuExperts::run`
+  (`crates/rustico-cpu/src/kernels/experts.rs`). Con `n` < soglia di prefill (23–38 token qui) gli esperti non
+  in cache (77% sui 6 GB) vanno alla CPU; la CPU li raggruppa già per esperto (riga letta una volta) ma esegue
+  un prodotto scalare per coppia (esperto, token).
+- Misura isolata (`bench --pp 0 --tg 0 --verify k --verify-reps 16 --verify-text`, cache fredda): tempo CPU per
+  chiamata di layer 0,69 / 1,41 / 2,99 ms per k = 1 / 2 / 4 (**lineare in k**); passata 49 / 82 / 157 ms. Su
+  ~49 ms di decode, ~28 ms sono esperti su CPU: ogni riga in più ne aggiunge altrettanti.
+- Conseguenza: portare su CUDA il raggruppamento per esperto di F1 (C4.1) tocca solo il 23% di esperti in
+  cache; la CPU condivide la lettura ma non il calcolo, e tra 7 token vicini pochi esperti coincidono (F1: 20
+  token → 31–48 distinti su 160 slot). **r ≤ 0,6 non è raggiungibile sui 6 GB con C4.1/C4.2**; su 12 GB (2/3
+  in cache) sì, ma non è misurabile qui.
+- Anomalia da chiarire: in C0 il passo k=1→2 costava ~90 ms, in isolamento solo ~33 ms (1,7×). Dipende dallo
+  stato della cache esperti (hit 86% dopo pp/tg contro 15–23% a freddo) e dal numero di thread CPU scelti dal
+  piano (6–8, varia tra i run).
+- Proposta: lasciare C4 per i 12 GB; sui 6 GB passare a C1/C2 (prefill, GPU ferma metà del tempo) e C3 (quota
+  PCIe, un esperto con ≥ 3 token conviene caricarlo invece di calcolarlo su CPU).
+
+### 2026-12-18 — Piano CUDA C0: baseline e costo della verifica
+
+- Nessun codice. `docs/bench/2026-12-18-c0-baseline.md` (+ `.it.md`): `rustico bench` con `--verify 1..7
+  --verify-text` su RTX 3060 6 GB, IQ3_XXS, depth 0 e 4096, 3 run (il primo a freddo, scartato).
+- Numeri: pp512 370,7 / 338,2 (d0), 390,0 / 382,6 (d4096); tg 29,0 / 27,9 (d0), 37,9 / 34,3 (d4096). Verifica:
+  k=1 ≈ 44–50 ms, k=2 138, k=3 184, k=7 347–355 ms. **r ≈ 0,85–0,95**: la passata è lineare in k, e il passo
+  k=1 → 2 costa ~90 ms (due decode).
+- Misure **sporche**: governor `powersave`, GPU a 84–86 °C con throttling `0x24` (D-029). Da ripetere con
+  governor `performance` (serve root) prima di dichiarare speedup.
+- Prossimo: C4 (profilare k=1 → 2 con `nsys`, esperti raggruppati per esperto come F1 su SYCL, matvec
+  interlacciati), poi C1/C2 per il prefill.
 
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 

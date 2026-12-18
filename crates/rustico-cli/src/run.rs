@@ -208,6 +208,7 @@ where
         n_slots,
         n_ctx: a.gpu.slot_ctx(),
         prefill_chunk: chunk,
+        idle_chunk: 0,
         prompt_checkpoints: false,
         max_queue: 0,
     };

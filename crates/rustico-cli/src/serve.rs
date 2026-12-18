@@ -54,6 +54,12 @@ pub struct Args {
     /// between chunks).
     #[arg(long, default_value_t = 512)]
     batch: usize,
+    /// Prompt tokens per prefill pass while no request is generating (CUDA: a bigger piece
+    /// shares each expert upload among more tokens, pp512 → pp4096 ≈ 2.2×; it also sizes the
+    /// activation buffers, ~1.5 GB of VRAM at 4096). 0: as `--batch`. Default: 4096 on CUDA (falls
+    /// back to `--batch` if the buffers do not fit), `--batch` elsewhere.
+    #[arg(long)]
+    idle_batch: Option<usize>,
     /// Do not checkpoint each slot at the end of its prompt (a later prompt starting with it
     /// would then be read again; the checkpoint is a ~63 MB host copy per request).
     #[arg(long)]
@@ -132,6 +138,10 @@ pub struct Args {
     /// usually is).
     #[arg(long)]
     spec_force: bool,
+    /// MTP: keep a drafted token only if the head gives it at least this probability (the chain
+    /// stops before the first one below; 0: off).
+    #[arg(long, default_value_t = 0.0)]
+    spec_min_p: f32,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -300,6 +310,9 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     bail!("built without CUDA: use --cpu")
 }
 
+/// Prompt tokens per pass on CUDA while nothing is generating (`docs/bench/2026-12-18-c1-prefill-chunk.md`).
+const IDLE_BATCH_CUDA: usize = 4096;
+
 fn serve<B: Backend>(
     a: &Args,
     m: &rustico_gguf::GgufModel,
@@ -316,6 +329,10 @@ where
     if a.batch == 0 {
         bail!("--batch must be at least 1");
     }
+    let cuda = !a.cpu && a.vulkan.is_none() && a.sycl.is_none();
+    let mut idle = a
+        .idle_batch
+        .unwrap_or(if cuda { IDLE_BATCH_CUDA } else { 0 });
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
     let chat_defaults = a.chat_opts.defaults()?;
@@ -323,10 +340,27 @@ where
         n_slots: a.gpu.parallel.max(1),
         n_ctx: a.gpu.slot_ctx(),
         prefill_chunk: a.batch,
+        idle_chunk: 0,
         prompt_checkpoints: !a.no_prompt_checkpoints,
         max_queue: a.max_queue,
     };
-    let mut sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
+    let runner = match ModelRunner::new(model, a.batch.max(idle)) {
+        Ok(r) => r,
+        Err(e) if idle > a.batch && a.idle_batch.is_none() => {
+            eprintln!(
+                "idle prefill batch {idle}: buffers do not fit ({e}); using --batch {}",
+                a.batch
+            );
+            idle = a.batch;
+            ModelRunner::new(model, a.batch)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let cfg = SchedulerConfig {
+        idle_chunk: idle,
+        ..cfg
+    };
+    let mut sched = Scheduler::new(runner, cfg)?;
     let mut prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
     if let Some(left) = ram_left
         && prefix_ram > left
@@ -387,6 +421,7 @@ where
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
+            mtp_min_p: a.spec_min_p,
             ..Default::default()
         })?;
     }

@@ -326,10 +326,17 @@ fn lock_range(b: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Seconds per decode step of `layers` (`n_used` random experts each, one token) with `threads`
-/// pinned workers, best of `reps` steps after one warm-up step. Every step routes to the same
-/// experts, so the warm-up faults their pages in: a cold page cache (right after boot) would
-/// otherwise time the disk instead of the kernels and push decode onto the upload path.
+/// Seconds per decode step of `layers` (`n_used` experts each, one token) with `threads` pinned
+/// workers: the median of at least `reps` steps, and of as many more as fill
+/// [`TIME_DECODE_MIN_SECS`] (at most [`TIME_DECODE_MAX_STEPS`]).
+///
+/// Like a real decode, the steps read their experts from RAM: each layer cycles through a pool of
+/// `4 · n_used` experts, `n_used` new ones per step, so with 4 sample layers the working set
+/// (~120 MiB for Qwen4-35B-A3B) is well above the last-level cache. A warm-up pass over the whole
+/// pool faults its pages in (a cold page cache, right after boot, would otherwise time the disk
+/// instead of the kernels and push decode onto the upload path) and lets the clocks ramp up. A
+/// short best-of-two of the same 8 experts, as before, swung 60–600 µs per pair with the
+/// governor and the load (`docs/bench/2026-12-18-calibration.md`).
 pub fn time_decode(layers: &[ExpertLayer<'_>], n_used: usize, threads: usize, reps: usize) -> f64 {
     let cores = crate::threads::physical_cores();
     let pin = (threads <= cores.len()).then_some(&cores[..]);
@@ -339,34 +346,73 @@ pub fn time_decode(layers: &[ExpertLayer<'_>], n_used: usize, threads: usize, re
         .map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0)
         .collect();
     let mut out = vec![0f32; n_used * ne];
-    let mut best = f64::INFINITY;
-    for rep in 0..=reps {
-        let mut seed = 0x9e37_79b9u64;
-        let t0 = std::time::Instant::now();
-        for l in layers {
+    // Per layer, a pool of distinct experts (a fixed pseudo-random draw).
+    let mut seed = 0x9e37_79b9u64;
+    let pools: Vec<Vec<u32>> = layers
+        .iter()
+        .map(|l| {
             let n_expert = l.up.data.len() / l.up.expert_bytes();
-            let mut pairs: Vec<Pair> = Vec::with_capacity(n_used);
-            while pairs.len() < n_used.min(n_expert) {
+            let want = (4 * n_used).min(n_expert);
+            let mut pool: Vec<u32> = Vec::with_capacity(want);
+            while pool.len() < want {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
                 let e = (seed % n_expert as u64) as u32;
-                if pairs.iter().all(|p| p.expert != e) {
-                    let slot = pairs.len() as u32;
-                    pairs.push(Pair {
-                        expert: e,
-                        token: 0,
-                        slot,
-                    });
+                if !pool.contains(&e) {
+                    pool.push(e);
                 }
+            }
+            pool
+        })
+        .collect();
+    let mut pairs: Vec<Pair> = Vec::with_capacity(n_used);
+    let mut step = |k: usize| {
+        for (l, pool) in layers.iter().zip(&pools) {
+            pairs.clear();
+            let m = n_used.min(pool.len());
+            for j in 0..m {
+                pairs.push(Pair {
+                    expert: pool[(k * m + j) % pool.len()],
+                    token: 0,
+                    slot: j as u32,
+                });
             }
             cpu.run(l, &x, &pairs, &mut out);
         }
-        if rep > 0 {
-            best = best.min(t0.elapsed().as_secs_f64());
-        }
+    };
+    // Warm-up: every expert of every pool once.
+    for k in 0..4 {
+        step(k);
     }
-    best
+    let mut times = Vec::new();
+    let t_all = std::time::Instant::now();
+    while times.len() < TIME_DECODE_MAX_STEPS
+        && (times.len() < reps.max(1) || t_all.elapsed().as_secs_f64() < TIME_DECODE_MIN_SECS)
+    {
+        let t0 = std::time::Instant::now();
+        step(times.len());
+        times.push(t0.elapsed().as_secs_f64());
+    }
+    median(&mut times)
+}
+
+/// Least measuring time of [`time_decode`] (seconds).
+pub const TIME_DECODE_MIN_SECS: f64 = 0.05;
+/// Most steps [`time_decode`] times.
+pub const TIME_DECODE_MAX_STEPS: usize = 256;
+
+fn median(v: &mut [f64]) -> f64 {
+    if v.is_empty() {
+        return f64::INFINITY;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
 }
 
 /// The fewest threads among `candidates` whose decode time is within `tolerance` (e.g. 0.05) of
@@ -390,4 +436,16 @@ pub fn calibrate_threads(
         .min()
         .unwrap_or(1);
     (pick, times)
+}
+
+#[cfg(test)]
+mod median_tests {
+    use super::median;
+
+    #[test]
+    fn median_of_odd_even_and_empty() {
+        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
+        assert_eq!(median(&mut []), f64::INFINITY);
+    }
 }

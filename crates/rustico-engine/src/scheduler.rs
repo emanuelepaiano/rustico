@@ -105,6 +105,7 @@ pub trait Forward {
         _st: &mut Self::State,
         _last: u32,
         _k: usize,
+        _min_p: f32,
         _out: &mut Vec<u32>,
     ) -> Result<(), Self::Error> {
         unreachable!("mtp_supported is false")
@@ -296,6 +297,10 @@ pub struct SchedulerConfig {
     pub n_ctx: usize,
     /// Prompt tokens per prefill forward pass (capped by [`Forward::max_batch`]).
     pub prefill_chunk: usize,
+    /// Prompt tokens per prefill pass while no sequence is generating (nothing to stall): larger
+    /// pieces share each expert upload among more tokens. 0 or below `prefill_chunk`: the same
+    /// as `prefill_chunk`. Capped by [`Forward::max_batch`].
+    pub idle_chunk: usize,
     /// Checkpoint each slot at the end of its prompt (with the logits there): a later prompt
     /// that starts with it (the same prompt again, a chat whose last answer was changed) goes
     /// back to it instead of starting over. Costs a host copy of the recurrent states per
@@ -322,6 +327,10 @@ pub struct SpecConfig {
     pub force: bool,
     /// Also draft with the model's MTP block when the n-gram caches have nothing.
     pub mtp: bool,
+    /// MTP: a drafted token is kept only if the head gives it at least this probability; the
+    /// chain stops before the first one below (0: no threshold). A row of the verification pass
+    /// costs about a decode here, so rows unlikely to be accepted are not worth running.
+    pub mtp_min_p: f32,
 }
 
 impl Default for SpecConfig {
@@ -333,6 +342,7 @@ impl Default for SpecConfig {
             ngram_n: 4,
             force: false,
             mtp: false,
+            mtp_min_p: 0.0,
         }
     }
 }
@@ -1241,7 +1251,12 @@ impl<F: Forward> Scheduler<F> {
                     max
                 }
             };
-            let mut budget = self.cfg.prefill_chunk.min(room);
+            let chunk = if decoding.is_empty() {
+                self.cfg.prefill_chunk.max(self.cfg.idle_chunk)
+            } else {
+                self.cfg.prefill_chunk
+            };
+            let mut budget = chunk.min(room);
             let last = batches.last_mut().expect("pushed above");
             for (slot, next, len) in pre {
                 if budget == 0 {
@@ -1902,7 +1917,10 @@ impl<F: Forward> Scheduler<F> {
             };
             let st = slot.state.as_mut().expect("busy slot has a state");
             let t_draft = Instant::now();
-            if let Err(e) = self.model.mtp_draft(st, last, kk, &mut draft) {
+            if let Err(e) = self
+                .model
+                .mtp_draft(st, last, kk, cfg.mtp_min_p, &mut draft)
+            {
                 self.fail(i, format!("mtp draft: {e}"));
                 return true;
             }

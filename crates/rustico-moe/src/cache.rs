@@ -207,6 +207,24 @@ impl CachePolicy {
         }
     }
 
+    /// Empties the `n` lowest-scoring occupied slots of `layer` (fewer if it has fewer) and
+    /// returns them: memory lent to something else, the experts come back through `admit`.
+    pub fn evict_coldest(&mut self, layer: usize, n: usize) -> Vec<u32> {
+        let mut occ: Vec<(u32, f32)> = (0..self.slots(layer) as u32)
+            .filter_map(|s| {
+                let e = self.layers[layer].in_slot[s as usize]?;
+                Some((s, self.score_now(layer, e)))
+            })
+            .collect();
+        occ.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        occ.truncate(n);
+        let freed: Vec<u32> = occ.into_iter().map(|(s, _)| s).collect();
+        for &s in &freed {
+            self.release(layer, s);
+        }
+        freed
+    }
+
     /// The experts of `layer` by decreasing current score (ties: lower index first), at most
     /// `n`: the warm-up order.
     pub fn hottest(&self, layer: usize, n: usize) -> Vec<u32> {
@@ -268,6 +286,27 @@ impl CachePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evict_coldest_empties_the_lowest_scores_first() {
+        let mut p = CachePolicy::new(8, &[3], &[100], 4.0);
+        for (e, uses) in [(2u32, 1), (3, 3), (1, 5)] {
+            for _ in 0..uses {
+                p.step(0);
+                p.touch(0, e);
+            }
+            assert!(p.admit(0, e, 0.0).is_some());
+        }
+        // Used last and most, 1 is the hottest; 2 (once, longest ago) the coldest, then 3.
+        let freed = p.evict_coldest(0, 2);
+        assert_eq!(freed.len(), 2);
+        assert_eq!(p.lookup(0, 2), None);
+        assert_eq!(p.lookup(0, 3), None);
+        assert!(p.lookup(0, 1).is_some());
+        // Asking for more than is resident frees what there is; slots can be admitted again.
+        assert_eq!(p.evict_coldest(0, 9).len(), 1);
+        assert!(p.admit(0, 2, 0.0).is_some());
+    }
 
     #[test]
     fn lfu_with_decay_admits_and_evicts() {

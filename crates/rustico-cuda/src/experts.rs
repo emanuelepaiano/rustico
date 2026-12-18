@@ -39,6 +39,15 @@ pub struct CudaOptions {
     pub host: HostOptions,
     /// From this batch size on, the experts of a layer are uploaded and run on the GPU.
     pub prefill_gpu_min_tokens: usize,
+    /// Prefill: `(CPU seconds per expert-token pair, upload seconds per byte)`. When set, the
+    /// uncached experts of a layer that few tokens use are computed by the CPU while the rest
+    /// are uploaded, split so both sides finish together (`docs/piano-cuda.md` C2). `None`: all
+    /// uncached experts are uploaded.
+    pub prefill_cpu_share: Option<(f64, f64)>,
+    /// Decode: this fraction of the layer's missing experts (rounded, at least 0) is copied to the
+    /// GPU and computed there instead of on the CPU, in parallel with the CPU ones
+    /// (`docs/piano-cuda.md` C3). Deterministic: depends only on how many experts are missing.
+    pub decode_pcie_share: f32,
     /// Half-life of the cache scores, in tokens.
     pub half_life: f32,
     /// Score margin a missed expert needs over the weakest resident to replace it.
@@ -87,6 +96,8 @@ impl CudaOptions {
             cpu_threads: 8,
             host: HostOptions::default(),
             prefill_gpu_min_tokens: 32,
+            prefill_cpu_share: None,
+            decode_pcie_share: 0.0,
             half_life: 256.0,
             admit_margin: 1.0,
             max_uploads_per_layer: 1,

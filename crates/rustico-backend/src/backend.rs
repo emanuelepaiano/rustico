@@ -103,6 +103,13 @@ pub trait Backend {
         usize::MAX
     }
 
+    /// Called before a forward pass of `rows` rows: the backend may free memory it can spare
+    /// (e.g. expert-cache slots) so that the pass fits, or fail now, before any state changes
+    /// (default: nothing to do).
+    fn prepare_rows(&self, _rows: usize) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Memory and cache gauges (default: nothing).
     fn report(&self) -> DeviceReport {
         DeviceReport::default()

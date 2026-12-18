@@ -908,13 +908,15 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
 
     /// Up to `k` draft tokens after `last`, the token that `st` has not run yet: the block is
     /// applied step by step, each step on its own previous residual and greedy token. The
-    /// block's cache is left as it was.
+    /// block's cache is left as it was. With `min_p > 0` the chain stops before the first token
+    /// the head gives less than that probability (that token is not kept).
     pub fn mtp_draft(
         &self,
         st: &mut State<B>,
         ws: &mut Workspace<B>,
         last: u32,
         k: usize,
+        min_p: f32,
         out: &mut Vec<u32>,
     ) -> Result<(), GraphError<B::Error>> {
         out.clear();
@@ -938,15 +940,22 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 .map_err(be)?;
             b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
             b.download(logits, &mut w.host).map_err(be)?;
-            tok = w
-                .host
-                .iter()
-                .enumerate()
-                .fold(
-                    (0, f32::NEG_INFINITY),
-                    |a, (i, &v)| if v > a.1 { (i, v) } else { a },
-                )
-                .0 as u32;
+            let (best, top) =
+                w.host
+                    .iter()
+                    .enumerate()
+                    .fold(
+                        (0, f32::NEG_INFINITY),
+                        |a, (i, &v)| if v > a.1 { (i, v) } else { a },
+                    );
+            tok = best as u32;
+            if min_p > 0.0 {
+                // softmax probability of the top token: 1 / Σ exp(logit − top)
+                let z: f32 = w.host.iter().map(|&v| (v - top).exp()).sum();
+                if 1.0 / z < min_p {
+                    break;
+                }
+            }
             out.push(tok);
             b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
         }
@@ -1134,6 +1143,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             )));
         }
         let be = GraphError::Backend;
+        b.prepare_rows(n).map_err(be)?;
         let hc = &d.hc;
         if ws.seq.is_none() {
             let alloc = |len| b.alloc(len).map_err(be);
@@ -1257,6 +1267,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 ws.max_batch
             )));
         }
+        b.prepare_rows(n).map_err(GraphError::Backend)?;
         let want = match logits {
             Logits::None => 0,
             Logits::Last => d.n_vocab,
