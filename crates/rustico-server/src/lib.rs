@@ -17,6 +17,7 @@ pub mod logs;
 mod monitor;
 pub mod reasoning;
 pub mod router;
+pub mod toolcalls;
 mod ui;
 pub mod vision;
 
@@ -1082,7 +1083,16 @@ async fn completions(
         Prompt::Texts(v) if v.len() == 1 => st.tokenizer.encode(&v[0], true, true),
         Prompt::Texts(_) => return Err(ApiError::bad("only one prompt per request")),
     };
-    respond(st, Kind::Completion, prompt, Vec::new(), Think::off(), p).await
+    respond(
+        st,
+        Kind::Completion,
+        prompt,
+        Vec::new(),
+        Think::off(),
+        false,
+        p,
+    )
+    .await
 }
 
 async fn chat_completions(
@@ -1127,6 +1137,7 @@ async fn chat_completions(
         None => d.budget,
     };
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
+    let has_tools = r.tools.is_some();
     if let Some(t) = r.tools {
         vars["tools"] = t;
     }
@@ -1177,7 +1188,7 @@ async fn chat_completions(
             })
             .collect();
     }
-    respond(st, Kind::Chat, prompt, media, think, p).await
+    respond(st, Kind::Chat, prompt, media, think, has_tools, p).await
 }
 
 async fn respond(
@@ -1186,11 +1197,15 @@ async fn respond(
     prompt: Vec<u32>,
     media: Vec<rustico_engine::scheduler::Media>,
     think: Think,
+    // The request carried `tools`: parse the model's native call syntax out of the answer.
+    tools: bool,
     p: GenParams,
 ) -> Result<Response, ApiError> {
     let mut rx = start(&st, prompt, media, &think, &p, kind.name())?;
     let mut splitter =
         (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
+    let mut tool_parser = (tools && kind == Kind::Chat).then(toolcalls::Parser::new);
+    let mut calls: Vec<(String, String)> = Vec::new();
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
     if !p.stream {
@@ -1198,10 +1213,19 @@ async fn respond(
         let mut thinking = String::new();
         while let Some(piece) = rx.recv().await {
             match piece {
-                Piece::Text(t) => match &mut splitter {
-                    Some(sp) => collect(sp.push(&t), &mut thinking, &mut text),
-                    None => text.push_str(&t),
-                },
+                Piece::Text(t) => {
+                    let parts = match &mut splitter {
+                        Some(sp) => sp.push(&t),
+                        None => vec![(reasoning::Part::Content, t)],
+                    };
+                    route(
+                        parts,
+                        &mut thinking,
+                        &mut text,
+                        &mut calls,
+                        &mut tool_parser,
+                    );
+                }
                 Piece::Probs { .. } => {}
                 Piece::Done {
                     reason,
@@ -1209,9 +1233,27 @@ async fn respond(
                     timings,
                 } => {
                     if let Some(sp) = &mut splitter {
-                        collect(sp.finish(), &mut thinking, &mut text);
+                        route(
+                            sp.finish(),
+                            &mut thinking,
+                            &mut text,
+                            &mut calls,
+                            &mut tool_parser,
+                        );
                     }
+                    if let Some(tp) = &mut tool_parser {
+                        tool_events(tp.finish(), &mut text, &mut calls);
+                    }
+                    let reason = if calls.is_empty() {
+                        reason
+                    } else {
+                        "tool_calls"
+                    };
                     let mut v = kind.full(&id, &model, text, reason, usage, timings);
+                    if !calls.is_empty() {
+                        v["choices"][0]["message"]["tool_calls"] =
+                            toolcalls::tool_calls(calls).into();
+                    }
                     if splitter.is_some() && !thinking.is_empty() {
                         v["choices"][0]["message"]["reasoning_content"] = thinking.trim().into();
                     }
@@ -1248,12 +1290,23 @@ async fn respond(
                         None => vec![(reasoning::Part::Content, t)],
                     };
                     for (part, t) in parts {
-                        let mut c = kind.chunk(&id, &model, Some(&t), None);
                         if part == reasoning::Part::Reasoning {
+                            let mut c = kind.chunk(&id, &model, Some(&t), None);
                             c["choices"][0]["delta"] = json!({"reasoning_content": t});
-                        }
-                        if !send(c) {
-                            return;
+                            if !send(c) {
+                                return;
+                            }
+                        } else if let Some(tp) = &mut tool_parser {
+                            for ev in tp.push(&t) {
+                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let c = kind.chunk(&id, &model, Some(&t), None);
+                            if !send(c) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1276,15 +1329,39 @@ async fn respond(
                     usage,
                     timings,
                 } => {
-                    for (part, t) in splitter.as_mut().map(|s| s.finish()).unwrap_or_default() {
-                        let mut c = kind.chunk(&id, &model, Some(&t), None);
+                    let parts = splitter.as_mut().map(|s| s.finish()).unwrap_or_default();
+                    for (part, t) in parts {
                         if part == reasoning::Part::Reasoning {
+                            let mut c = kind.chunk(&id, &model, Some(&t), None);
                             c["choices"][0]["delta"] = json!({"reasoning_content": t});
-                        }
-                        if !send(c) {
-                            return;
+                            if !send(c) {
+                                return;
+                            }
+                        } else if let Some(tp) = &mut tool_parser {
+                            for ev in tp.push(&t) {
+                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let c = kind.chunk(&id, &model, Some(&t), None);
+                            if !send(c) {
+                                return;
+                            }
                         }
                     }
+                    if let Some(tp) = &mut tool_parser {
+                        for ev in tp.finish() {
+                            if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                return;
+                            }
+                        }
+                    }
+                    let reason = if calls.is_empty() {
+                        reason
+                    } else {
+                        "tool_calls"
+                    };
                     let mut last = kind.chunk(&id, &model, None, Some(reason));
                     last["timings"] = json!(timings);
                     if !send(last) {
@@ -1313,11 +1390,52 @@ async fn respond(
         .into_response())
 }
 
-fn collect(parts: Vec<(reasoning::Part, String)>, thinking: &mut String, text: &mut String) {
-    for (p, t) in parts {
-        match p {
-            reasoning::Part::Reasoning => thinking.push_str(&t),
-            reasoning::Part::Content => text.push_str(&t),
+/// Routes think-split parts into the accumulators, through the tool parser when there is one.
+fn route(
+    parts: Vec<(reasoning::Part, String)>,
+    thinking: &mut String,
+    text: &mut String,
+    calls: &mut Vec<(String, String)>,
+    tp: &mut Option<toolcalls::Parser>,
+) {
+    for (part, s) in parts {
+        match part {
+            reasoning::Part::Reasoning => thinking.push_str(&s),
+            reasoning::Part::Content => match tp {
+                Some(p) => tool_events(p.push(&s), text, calls),
+                None => text.push_str(&s),
+            },
+        }
+    }
+}
+
+/// Routes tool-parser events into the accumulators (non-streaming path).
+fn tool_events(ves: Vec<toolcalls::Event>, text: &mut String, calls: &mut Vec<(String, String)>) {
+    for ev in ves {
+        match ev {
+            toolcalls::Event::Content(c) => text.push_str(&c),
+            toolcalls::Event::Call { name, arguments } => calls.push((name, arguments)),
+        }
+    }
+}
+
+/// Emits one tool-parser event as an SSE chunk (streaming path). `false` = the client is gone.
+fn emit_one(
+    send: &dyn Fn(Value) -> bool,
+    kind: Kind,
+    id: &str,
+    model: &str,
+    ev: toolcalls::Event,
+    calls: &mut Vec<(String, String)>,
+) -> bool {
+    match ev {
+        toolcalls::Event::Content(c) => send(kind.chunk(id, model, Some(&c), None)),
+        toolcalls::Event::Call { name, arguments } => {
+            calls.push((name.clone(), arguments.clone()));
+            let tc = toolcalls::delta_call(calls.len() - 1, &name, &arguments);
+            let mut ch = kind.chunk(id, model, None, None);
+            ch["choices"][0]["delta"] = json!({"tool_calls": [tc]});
+            send(ch)
         }
     }
 }
