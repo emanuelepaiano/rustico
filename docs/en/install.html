@@ -29,14 +29,14 @@
       <a href="#modello">Download the model</a>
       <a href="#avvio">First run</a>
       <a href="#docker">Docker</a>
-      <a href="#altre-gpu">Intel / Vulkan</a>
+      <a href="#altre-gpu">Intel / SYCL / Vulkan</a>
       <a href="#problemi">If something goes wrong</a>
     </nav>
   </aside>
 
   <article class="prose-r min-w-0">
     <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Install</h1>
-    <p class="text-lg">From zero to a local OpenAI-compatible server. You need Linux, an NVIDIA GPU and a bit of patience to download 35&nbsp;GB of model.</p>
+    <p class="text-lg">From zero to a local OpenAI-compatible server. You need Linux, an NVIDIA GPU (or an Intel Arc Pro B60) and a bit of patience to download 35&nbsp;GB of model. Step-by-step guides: <a href="tutorial-nvidia.html">NVIDIA</a> · <a href="tutorial-b60.html">Intel Arc Pro B60</a>.</p>
 
     <h2 id="requisiti">1. Requirements</h2>
     <table>
@@ -111,11 +111,11 @@ docker run --rm --gpus all -p 8080:8080 \
     <div class="note">Mount the <strong>real</strong> models folder: if the <code class="i">.gguf</code> files are symlinks pointing elsewhere, inside the container the links point to paths that do not exist.
        Status: the image builds (verified); starting with a GPU still has to be confirmed with <code class="i">docker run --gpus all</code>.</div>
 
-    <h2 id="altre-gpu">6. Intel and Vulkan (experimental)</h2>
-    <p>The code is organized so that no CUDA type leaves <code class="i">rustico-cuda</code>. Today there are two alternative backends, both under development:</p>
+    <h2 id="altre-gpu">6. Intel, SYCL and Vulkan</h2>
+    <p>No CUDA type leaves <code class="i">rustico-cuda</code>, so other backends plug in. Today there are two:</p>
     <ul>
-      <li><strong>Vulkan</strong>: whole model tested on an Intel Arc Pro B60 (29.7&nbsp;tok/s decode). <code class="i">cargo build --release --features vulkan</code>, then <code class="i">--vulkan &lt;index&gt;</code>; <code class="i">rustico hw</code> lists the devices.</li>
-      <li><strong>SYCL</strong> (Intel oneAPI): only the dense matrix-vector products run on the GPU, the rest on the CPU; correctness is verified on the host stub, not yet on real SYCL. See <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/sycl-setup.md">docs/sycl-setup.md</a>.</li>
+      <li><strong>SYCL</strong> (Intel oneAPI, <code class="i">--features sycl</code>, <code class="i">--sycl N</code>): the whole model runs on an Intel Arc / Xe2 card. On an Arc Pro B60 (24&nbsp;GB) about 66&nbsp;tok/s decode and 510&nbsp;tok/s prefill with the IQ3_XXS file, and about 71&nbsp;tok/s decode with a Q4_K-experts file made by <code class="i">rustico quantize</code>. Complete guide: <a href="tutorial-b60.html">Intel Arc Pro B60 tutorial</a>.</li>
+      <li><strong>Vulkan</strong> (in development): <code class="i">cargo build --release --features vulkan</code>, then <code class="i">--vulkan &lt;index&gt;</code>; slower than SYCL on the B60 (about 30&nbsp;tok/s). <code class="i">rustico hw</code> lists the devices.</li>
     </ul>
 
     <h2 id="problemi">7. If something goes wrong</h2>

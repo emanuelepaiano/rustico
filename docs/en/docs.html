@@ -95,6 +95,8 @@
       <tr><td><code class="i">rustico router</code></td><td>only the router towards other engines, without a model</td></tr>
       <tr><td><code class="i">rustico describe</code></td><td>describes an image (vision, experimental)</td></tr>
       <tr><td><code class="i">rustico tokenize</code>, <code class="i">perplexity</code></td><td>verification tools (tokenization, perplexity like <code class="i">llama-perplexity</code>)</td></tr>
+      <tr><td><code class="i">rustico quantize</code></td><td>makes a GGUF from the BF16 safetensors checkpoint (<code class="i">--preset b60</code>: Q4_K experts, the fastest on the Intel B60); <code class="i">--verify</code> compares it with a template</td></tr>
+      <tr><td><code class="i">rustico convert-dflash</code></td><td>DFlash 2 drafter from safetensors to GGUF</td></tr>
     </table>
 
     <h2 id="flag">Main flags</h2>
@@ -114,6 +116,9 @@
       <tr><td><code class="i">--engram-cache</code></td><td>RAM for the Engram rows read from disk (default 256M)</td></tr>
       <tr><td><code class="i">--api-key</code>, <code class="i">--host</code>, <code class="i">--port</code></td><td>network and authentication (or <code class="i">RUSTICO_API_KEY</code>)</td></tr>
       <tr><td><code class="i">--spec ngram|mtp</code></td><td>speculative decoding, greedy only. On this hardware it does not speed things up: leave it off.</td></tr>
+      <tr><td><code class="i">--idle-unload SECONDS</code></td><td>drops the model (RAM and device memory) after that long without work; the next request loads it again and waits. The dashboard has a button for it too.</td></tr>
+      <tr><td><code class="i">--sycl N</code></td><td>runs on the Intel SYCL device <code class="i">N</code> (see <code class="i">rustico hw</code>); needs a build with <code class="i">--features sycl</code></td></tr>
+      <tr><td><code class="i">--spec dflash2 --drafter FILE</code></td><td>DFlash 2 drafter (GGUF from <code class="i">rustico convert-dflash</code>): about ×1.9 on code with <code class="i">--spec-force</code>, slower on chat and prose.</td></tr>
     </table>
     <p>Useful environment variables: <code class="i">RUSTICO_MODELS</code>, <code class="i">RUSTICO_SPLIT</code>, <code class="i">RUSTICO_CACHE</code> (default <code class="i">~/.cache/rustico</code>), <code class="i">RUSTICO_API_KEY</code>.</p>
 
@@ -146,6 +151,8 @@ rustico tune --model $M --profile coding               <span class="c"># up to 4
       <tr><td><code class="i">/tokenize</code>, <code class="i">/detokenize</code></td><td>the model's tokenizer</td></tr>
       <tr><td><code class="i">/slots</code>, <code class="i">/cache/stats</code></td><td>active slots, save/restore, cache statistics</td></tr>
       <tr><td><code class="i">/metrics</code>, <code class="i">/api/stats</code>, <code class="i">/api/stats/stream</code></td><td>Prometheus, JSON, SSE for the dashboard</td></tr>
+      <tr><td><code class="i">/api/requests</code> (+ <code class="i">/{id}</code>, <code class="i">POST /{id}/cancel</code>, <code class="i">/{id}/live</code>)</td><td>running requests, cancel, captured texts (<code class="i">--capture-requests N</code>), and an SSE that follows a running one</td></tr>
+      <tr><td><code class="i">GET /api/model</code>, <code class="i">POST /api/model/load</code>, <code class="i">POST /api/model/unload</code></td><td>state of the model (loaded, loading, unloading, unloaded) and manual load / unload</td></tr>
     </table>
     <p>With <code class="i">--api-key</code> requests must carry <code class="i">Authorization: Bearer &lt;key&gt;</code>. With too many queued requests (<code class="i">--max-queue</code>, default 64) the server answers 429.</p>
 
@@ -181,7 +188,7 @@ rustico router --config router.toml --port 8081                 <span class="c">
     <p>It supports priorities, weights, fallback, retries, health checks and circuit breakers (commented in <code class="i">router.example.toml</code>). Upstreams must be <code class="i">http://</code>.</p>
 
     <h2 id="osservabilita">Dashboard and metrics</h2>
-    <p>Opening <code class="i">http://127.0.0.1:8080/</code> you get live charts of decode and prefill, memory, cache hit rates, a map of the cached experts, requests, and a playground with token probabilities. The dashboard is served by the binary itself: no Node build. <code class="i">/metrics</code> exposes the same data in Prometheus format.</p>
+    <p>Opening <code class="i">http://127.0.0.1:8080/</code> you get live charts of decode and prefill, memory, cache hit rates, a map of the cached experts, requests, and a playground with token probabilities. The dashboard is served by the binary itself: no Node build. <code class="i">/metrics</code> exposes the same data in Prometheus format. The top bar has the <strong>Unload model / Load model</strong> button (RAM and device memory are released; the next request loads it again), and the playground follows a generation that was started by another page or client, with a Stop button.</p>
 
     <h2 id="hardware">Other hardware</h2>
     <p>Method: <code class="i">rustico hw</code> → <code class="i">rustico inspect</code> → <code class="i">rustico bench</code> → change <em>one</em> thing at a time, alternating A/B.</p>
@@ -190,6 +197,7 @@ rustico router --config router.toml --port 8081                 <span class="c">
       <tr><td>6&nbsp;GB VRAM, 32–38&nbsp;GB RAM</td><td>measured reference: <code class="i">--vram-budget 5.8G --ctx 16384</code>, decode 34–38&nbsp;tok/s</td></tr>
       <tr><td>8–12&nbsp;GB VRAM</td><td><code class="i">--vram-budget</code> = VRAM − 0.5G: bigger expert cache, less CPU work. <a href="examples.html#12gb">Plan for 12&nbsp;GB</a></td></tr>
       <tr><td>24&nbsp;GB VRAM</td><td>budget ~23G; consider <code class="i">--cache-type-k f16</code> and large contexts</td></tr>
+      <tr><td>Intel Arc Pro B60 (24&nbsp;GB)</td><td>SYCL build, <code class="i">--sycl N</code>; the whole model fits: about 66&nbsp;tok/s with IQ3_XXS, about 71 with Q4_K experts. <a href="tutorial-b60.html">Tutorial</a></td></tr>
       <tr><td>RAM &lt; 24&nbsp;GB</td><td>small <code class="i">--engram-cache</code> and <code class="i">--prefix-cache-ram</code>, no <code class="i">--hugepages</code>/<code class="i">--mlock</code>; the experts must stay in RAM</td></tr>
       <tr><td>Slow disk</td><td><code class="i">--engram-cache</code> as high as possible; the first tokens of every new context cost Engram reads</td></tr>
       <tr><td>CPU without AVX-512</td><td>nothing to do: the AVX2 path is chosen at runtime</td></tr>

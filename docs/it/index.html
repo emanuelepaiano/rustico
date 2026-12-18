@@ -111,6 +111,21 @@ listening on http://127.0.0.1:8080
         <h3 class="mt-3 font-semibold text-stone-900">Router e Docker</h3>
         <p class="mt-2 text-sm text-stone-600 leading-relaxed">Instrada altri modelli verso llama.cpp, vLLM o Ollama con fallback e circuit breaker. Immagine Docker con utente non root e healthcheck.</p>
       </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🔷</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Intel Arc Pro B60</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Tutto il modello su una scheda da 24&nbsp;GB con SYCL: circa 66&nbsp;tok/s in decode con IQ3_XXS, circa 71 con esperti Q4_K. <a class="underline hover:text-rust-700" href="tutorial-b60.html">Tutorial</a>.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🛠️</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Fai la tua quantizzazione</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed"><code class="i">rustico quantize</code> trasforma il checkpoint BF16 in un GGUF (Q8_0, Q4_K, Q5_K, Q6_K, identici byte per byte a ggml) senza uscire da rustico.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">⏏️</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Scarica e ricarica</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Libera RAM e VRAM dalla dashboard, o in automatico dopo un periodo senza lavoro (<code class="i">--idle-unload</code>); la richiesta successiva ricarica il modello.</p>
+      </div>
     </div>
   </section>
 

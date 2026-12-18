@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tutorial: rustico on NVIDIA — rustico</title>
+<meta name="description" content="Step by step: build rustico, get Qwen4-35B-A3B and run the server on an NVIDIA GPU with 6 GB of VRAM.">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="tutorial-nvidia" data-lang="en" data-assets="../">
+<div id="site-header"></div>
+
+<div class="max-w-6xl mx-auto px-4 pt-12 grid lg:grid-cols-[14rem_1fr] gap-10">
+  <aside class="hidden lg:block">
+    <nav class="toc sticky top-24">
+      <a href="#prima">Before you start</a>
+      <a href="#build">Build</a>
+      <a href="#modello">The model</a>
+      <a href="#piano">Memory plan</a>
+      <a href="#avvio">Start the server</a>
+      <a href="#affinare">Tune it</a>
+      <a href="#problemi">Problems</a>
+    </nav>
+  </aside>
+
+  <article class="prose-r min-w-0">
+    <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Tutorial: rustico on an NVIDIA GPU</h1>
+    <p class="text-lg">From a clean Linux machine to Qwen4-35B-A3B answering on <a href="http://127.0.0.1:8080/">localhost:8080</a>, on a GPU with 6&nbsp;GB of VRAM (reference: RTX&nbsp;3060 Laptop). About 34–38&nbsp;tok/s decode.</p>
+
+    <h2 id="prima">1. Before you start</h2>
+    <ul>
+      <li>Linux x86-64, an NVIDIA GPU with at least 6&nbsp;GB and the proprietary driver (check with <code class="i">nvidia-smi</code>).</li>
+      <li>32&nbsp;GB of RAM is recommended: the experts (~11.8&nbsp;GiB) must stay in RAM, otherwise the system swaps.</li>
+      <li>About 35&nbsp;GB of free disk, NVMe preferred.</li>
+    </ul>
+    <pre class="code"><span class="c"># Ubuntu / Debian</span>
+sudo apt install build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   <span class="c"># then reopen the shell</span>
+<span class="c"># CUDA Toolkit (nvcc) from NVIDIA's site: recommended; without it the kernels compile at startup (NVRTC)</span></pre>
+
+    <h2 id="build">2. Build</h2>
+    <pre class="code">git clone https://github.com/emanuelepaiano/rustico.git
+cd rustico
+make check     <span class="c"># what is missing (cargo, cc, nvcc, GPU, RAM), without building</span>
+make build     <span class="c"># CUDA / NVRTC / CPU-only, chosen by itself → target/release/rustico</span></pre>
+    <p>Other cards: <code class="i">CUDA_ARCHS=86,89 cargo build --release</code> (default <code class="i">86</code>, RTX 30xx). Without <code class="i">nvcc</code>: <code class="i">RUSTICO_NVRTC=1 cargo build --release</code>.</p>
+    <pre class="code">./target/release/rustico --version
+./target/release/rustico hw      <span class="c"># measures RAM, PCIe and VRAM bandwidth</span></pre>
+
+    <h2 id="modello">3. The model</h2>
+    <p>rustico runs one architecture, <strong>Qwen4-35B-A3B</strong> in GGUF. For 6&nbsp;GB the reference file is the IQ3_XXS quant (in two files); the unsloth quants also work (for example <code class="i">UD-Q4_K_M</code>: better quality, ~27–29&nbsp;tok/s).</p>
+    <pre class="code">pip install -U "huggingface_hub[cli]"
+export RUSTICO_MODELS=$HOME/Models/Qwen4-35b-a3b        <span class="c"># never inside the repository</span>
+huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_M*" --local-dir $RUSTICO_MODELS
+M=$(ls $RUSTICO_MODELS/*-00001-of-0000*.gguf | head -1)   <span class="c"># always the FIRST file</span>
+./target/release/rustico inspect --model $M --config     <span class="c"># architecture and shapes: it must say qwen4exp</span></pre>
+
+    <h2 id="piano">4. Does it fit? The memory plan</h2>
+    <p><code class="i">--vram-budget</code> is the VRAM the plan may use (leave ~0.3–0.5&nbsp;GB to driver and desktop); <code class="i">--ctx</code> the context for which the KV cache is reserved. Everything left becomes the cache of hot experts: more cache, more hits, faster.</p>
+    <pre class="code">./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 16384</pre>
+
+    <h2 id="avvio">5. Start the server</h2>
+    <pre class="code">./target/release/rustico serve --model $M \
+    --vram-budget 5.8G --ctx 16384 --prefix-cache-ram 2G --profile coding</pre>
+    <p>When <code class="i">listening on http://127.0.0.1:8080</code> appears, open <a href="http://127.0.0.1:8080/">http://127.0.0.1:8080/</a>: dashboard and playground. The first start is slower (reading the model, calibrating the threads). Test it from the command line:</p>
+    <pre class="code">curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":64,"stream":true}'</pre>
+    <div class="note warn">For other machines you need <code class="i">--host 0.0.0.0</code> <strong>and</strong> <code class="i">--api-key &lt;key&gt;</code>. Never expose the server without a key.</div>
+
+    <h2 id="affinare">6. Tune it for your machine</h2>
+    <table>
+      <tr><th>Goal</th><th>What to do</th></tr>
+      <tr><td>Out of memory in VRAM</td><td>lower <code class="i">--vram-budget</code> by 0.3–0.5&nbsp;G or reduce <code class="i">--ctx</code>.</td></tr>
+      <tr><td>Long contexts (64k)</td><td><code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code> halves the KV; beyond VRAM, <code class="i">--kv-offload ram</code> (slower).</td></tr>
+      <tr><td>12&nbsp;GB of VRAM</td><td><code class="i">--vram-budget 11.5G</code>: bigger expert cache, less work for the CPU. See the <a href="examples.html#12gb">12&nbsp;GB plan</a>.</td></tr>
+      <tr><td>Repeated system prompts</td><td><code class="i">--prefix-cache-ram 2G</code> (and <code class="i">--kv-disk-cache DIR</code> to survive restarts).</td></tr>
+      <tr><td>Let rustico choose</td><td><code class="i">rustico tune</code> measures candidates for a profile (<code class="i">--profile chat|coding|agent|batch</code>).</td></tr>
+      <tr><td>Free RAM and VRAM when idle</td><td><code class="i">--idle-unload 300</code> unloads the model after 5 minutes without work; the next request reloads it (it takes as long as a start). The dashboard has an Unload/Load button too.</td></tr>
+    </table>
+    <div class="note">Speed fluctuates with the laptop's thermal throttling (17 to 31&nbsp;tok/s on the same configuration). For repeatable numbers: <em>Performance</em> power profile and fans at maximum. Speculative decoding (<code class="i">--spec</code>) does not speed up this hardware: leave it off.</div>
+
+    <h2 id="problemi">7. If something goes wrong</h2>
+    <table>
+      <tr><th>Symptom</th><th>What to do</th></tr>
+      <tr><td><code class="i">nvcc not found</code></td><td><code class="i">make check</code> shows it; set <code class="i">NVCC=/path/to/nvcc</code> or <code class="i">RUSTICO_NVRTC=1</code>.</td></tr>
+      <tr><td>Very slow, disk always busy</td><td>not enough RAM: the experts are swapping. Close other processes, reduce <code class="i">--prefix-cache-ram</code>.</td></tr>
+      <tr><td><code class="i">…-00002-of-00002.gguf</code> missing</td><td>the second file has another name: use <code class="i">--split FILE</code>.</td></tr>
+    </table>
+    <p>Next: <a href="examples.html">examples for 6 and 12&nbsp;GB</a> · <a href="docs.html">documentation</a> · <a href="tutorial-b60.html">tutorial for the Intel Arc Pro B60</a>.</p>
+  </article>
+</div>
+
+<div id="site-footer"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

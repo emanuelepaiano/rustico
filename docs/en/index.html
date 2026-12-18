@@ -111,6 +111,21 @@ listening on http://127.0.0.1:8080
         <h3 class="mt-3 font-semibold text-stone-900">Router and Docker</h3>
         <p class="mt-2 text-sm text-stone-600 leading-relaxed">Routes other models to llama.cpp, vLLM or Ollama with fallback and circuit breaker. Docker image with a non-root user and a healthcheck.</p>
       </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🔷</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Intel Arc Pro B60</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">The whole model on a 24&nbsp;GB card through SYCL: about 66&nbsp;tok/s decode with IQ3_XXS, about 71 with Q4_K experts. <a class="underline hover:text-rust-700" href="tutorial-b60.html">Tutorial</a>.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">🛠️</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Make your own quant</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed"><code class="i">rustico quantize</code> turns the BF16 checkpoint into a GGUF (Q8_0, Q4_K, Q5_K, Q6_K, byte-identical to ggml) without leaving rustico.</p>
+      </div>
+      <div class="rounded-xl bg-white border border-lecce-200 p-6">
+        <div class="text-2xl">⏏️</div>
+        <h3 class="mt-3 font-semibold text-stone-900">Unload and load</h3>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Free RAM and VRAM from the dashboard, or automatically after a period without work (<code class="i">--idle-unload</code>); the next request reloads the model.</p>
+      </div>
     </div>
   </section>
 

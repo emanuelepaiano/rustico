@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tutorial: rustico on Intel Arc Pro B60 — rustico</title>
+<meta name="description" content="Step by step: drivers, SYCL build, a Q4_K model made with rustico quantize, and the server on an Intel Arc Pro B60 (24 GB).">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="tutorial-b60" data-lang="en" data-assets="../">
+<div id="site-header"></div>
+
+<div class="max-w-6xl mx-auto px-4 pt-12 grid lg:grid-cols-[14rem_1fr] gap-10">
+  <aside class="hidden lg:block">
+    <nav class="toc sticky top-24">
+      <a href="#bios">BIOS and drivers</a>
+      <a href="#build">Build</a>
+      <a href="#modello">The model</a>
+      <a href="#avvio">Start the server</a>
+      <a href="#affinare">Options</a>
+      <a href="#problemi">Problems</a>
+    </nav>
+  </aside>
+
+  <article class="prose-r min-w-0">
+    <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Tutorial: rustico on the Intel Arc Pro B60</h1>
+    <p class="text-lg">The whole Qwen4-35B-A3B model on a 24&nbsp;GB Intel card, through SYCL. Measured on an Arc Pro B60: about <strong>66&nbsp;tok/s</strong> decode and 510&nbsp;tok/s prefill with the IQ3_XXS file, about <strong>71&nbsp;tok/s</strong> decode with a Q4_K-experts file you make yourself.</p>
+
+    <h2 id="bios">1. BIOS and drivers</h2>
+    <div class="note warn"><strong>Resizable BAR and Above 4G Decoding must be on in the BIOS.</strong> Without them the Level Zero runtime aborts and <code class="i">sycl-ls</code> crashes. Check: <code class="i">lspci -vv -s &lt;bus&gt; | grep 'Region 2'</code> must show a size close to the VRAM (32G), not 256M.</div>
+    <pre class="code"><span class="c"># runtime for Battlemage: Ubuntu's own packages are too old, use Intel's PPA</span>
+sudo add-apt-repository ppa:kobuk-team/intel-graphics
+sudo apt install libze-intel-gpu1 libze1 intel-opencl-icd
+<span class="c"># compiler (oneAPI repository, see Intel's download page: Linux → APT)</span>
+sudo apt install intel-oneapi-compiler-dpcpp-cpp
+sudo usermod -aG render,video $USER           <span class="c"># then log in again</span>
+source /opt/intel/oneapi/setvars.sh
+sycl-ls                                       <span class="c"># must list the B60</span></pre>
+    <p>More on versions, oneMKL and AOT compilation: <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/sycl-setup.md">docs/sycl-setup.md</a>.</p>
+
+    <h2 id="build">2. Build</h2>
+    <pre class="code">sudo apt install build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   <span class="c"># then reopen the shell</span>
+git clone https://github.com/emanuelepaiano/rustico.git &amp;&amp; cd rustico
+source /opt/intel/oneapi/setvars.sh
+cargo build --release --features sycl -p rustico-cli
+./target/release/rustico hw</pre>
+    <p><code class="i">rustico hw</code> lists the SYCL devices. <strong>The same card appears once per runtime</strong> (OpenCL and Level Zero) and the order depends on the runtime loaded, so always read the list in the environment you run in:</p>
+    <pre class="code">- [0] Intel(R) Arc(TM) Pro B60 Graphics — OpenCL, 23.4 GiB
+- [1] Intel(R) UHD Graphics — OpenCL, 36.1 GiB
+- [2] Intel(R) Arc(TM) Pro B60 Graphics — Level Zero, 23.9 GiB</pre>
+    <p>On the B60 OpenCL decodes about 5% faster and Level Zero prefills about 2% faster; the text is the same. Use the index of the B60 in the examples below (<code class="i">--sycl 2</code> is what we used).</p>
+
+    <h2 id="modello">3. The model</h2>
+    <p>You have two options.</p>
+    <h3 class="text-xl font-semibold mt-6">A. An existing GGUF (IQ3_XXS or UD-Q4_K_XL)</h3>
+    <p>Download the files as in the <a href="install.html#modello">install guide</a> and start with <code class="i">--sycl N --model FIRST_FILE</code>. It works at once: about 66&nbsp;tok/s. The IQ types are read slower than the k-quants on this card, which is why the next option is faster.</p>
+    <h3 class="text-xl font-semibold mt-6">B. Make the Q4_K file with <code class="i">rustico quantize</code> (the fastest)</h3>
+    <p>On the B60 the k-quants (Q4_K, Q5_K, Q6_K, Q8_0) are read at 330–400&nbsp;GB/s, the IQ types at 160–210. No published file has Q4_K experts, so rustico builds it from the BF16 checkpoint of <code class="i">Qwen/Qwen4-35B-A3B</code> (about 114&nbsp;GB of safetensors; ~22 minutes on 12 threads, a few GB of RAM):</p>
+    <pre class="code">huggingface-cli download Qwen/Qwen4-35B-A3B --local-dir ~/models/Qwen4-35B-A3B-safetensors
+./target/release/rustico quantize \
+    --src ~/models/Qwen4-35B-A3B-safetensors \
+    --template $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --preset b60 \
+    --out ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf
+<span class="c"># the second file (the n-gram table) is not touched: link or copy it next to the new one</span>
+ln -s $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf \
+      ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00002-of-00002.gguf</pre>
+    <p><code class="i">--template</code> is the first file of any existing quantization of the same model: it supplies names, shapes and metadata. <code class="i">--preset b60</code>: Q4_K experts, Q5_K for the other matrices, Q6_K for the output. Add <code class="i">--verify</code> to check a recipe against the template without writing anything. Result: 21.4&nbsp;GB, 20.2&nbsp;GB of device memory. <em>Quality against IQ3_XXS has not been measured yet.</em></p>
+
+    <h2 id="avvio">4. Start the server</h2>
+    <pre class="code">N=$HOME/models/Qwen4-35B-A3B-B60-Q4_K
+source /opt/intel/oneapi/setvars.sh
+./target/release/rustico serve --sycl 2 --port 8080 \
+    --model $N/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf \
+    --split $N/Qwen4-35B-A3B-B60-Q4_K-00002-of-00002.gguf \
+    --ctx 32768 --cache-type-k q8_0 --cache-type-v q4_0 --prefix-cache-ram 2G</pre>
+    <p>It loads in 9–22 seconds, needs about 20&nbsp;GiB of the 24, and prints <code class="i">listening on http://127.0.0.1:8080</code>. Open <a href="http://127.0.0.1:8080/">http://127.0.0.1:8080/</a> for the dashboard and the playground, or call the OpenAI API:</p>
+    <pre class="code">curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":64,"stream":true}'</pre>
+    <div class="note"><strong>The first start after a build or a driver update</strong> takes ~11&nbsp;s longer: the driver compiles the kernels (SPIR-V) and keeps the result in <code class="i">~/.cache/neo_compiler_cache</code>. For a release build, <code class="i">RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64</code> (needs <code class="i">intel-ocloc</code>) compiles them ahead of time. When you benchmark, throw the first run away.</div>
+
+    <h2 id="affinare">5. Options worth knowing</h2>
+    <table>
+      <tr><th>What</th><th>Flag</th></tr>
+      <tr><td>KV cache in less memory (long contexts)</td><td><code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code>, as above; <code class="i">--ctx</code> sets the size.</td></tr>
+      <tr><td>Reuse repeated prompts</td><td><code class="i">--prefix-cache-ram 2G</code>, <code class="i">--kv-disk-cache DIR</code></td></tr>
+      <tr><td>Free the card when idle</td><td><code class="i">--idle-unload 300</code>: after 5&nbsp;minutes without work the model is unloaded (RAM and VRAM freed); the next request loads it again, in about 20&nbsp;s. The dashboard has an <em>Unload model / Load model</em> button.</td></tr>
+      <tr><td>Code generation</td><td><code class="i">--spec dflash2 --drafter FILE</code> (GGUF from <code class="i">rustico convert-dflash</code>): about ×1.9 on code with <code class="i">--spec-force</code>, <strong>slower</strong> on chat and prose. Leave it off for general use.</td></tr>
+      <tr><td>Other users on the network</td><td><code class="i">--host 0.0.0.0 --api-key &lt;key&gt;</code>. Never without a key.</td></tr>
+    </table>
+    <p>The IQ3_XXS file with the same flags decodes at about 66&nbsp;tok/s and prefills at 511&nbsp;tok/s; the Q4_K file at 70.9 and 463. Q3_K and Q2_K tensors are not supported yet, so files that contain them do not load.</p>
+
+    <h2 id="problemi">6. If something goes wrong</h2>
+    <table>
+      <tr><th>Symptom</th><th>What to do</th></tr>
+      <tr><td><code class="i">sycl-ls</code> crashes, or <em>Resizable BAR not detected</em></td><td>turn on Resizable BAR and Above 4G Decoding in the BIOS (section 1).</td></tr>
+      <tr><td><code class="i">rustico hw</code> says <em>host stub</em></td><td>the build did not find <code class="i">icpx</code>: run <code class="i">source /opt/intel/oneapi/setvars.sh</code> before <code class="i">cargo build</code>. Installing oneMKL can move <code class="i">compiler/latest</code> to a runtime without <code class="i">icpx</code>; see sycl-setup.</td></tr>
+      <tr><td>The card does not appear</td><td>add your user to <code class="i">render</code> and <code class="i">video</code>; use the PPA runtime, not Ubuntu's.</td></tr>
+      <tr><td>Wrong card selected</td><td><code class="i">--sycl N</code>: read the index from <code class="i">rustico hw</code> in the same shell.</td></tr>
+      <tr><td>Out of memory at start</td><td>reduce <code class="i">--ctx</code> or <code class="i">--prefix-cache-ram</code>; the message prints the need against the free memory.</td></tr>
+      <tr><td>A file with Q3_K / Q2_K does not load</td><td>not supported yet: use IQ3_XXS or make a Q4_K file.</td></tr>
+    </table>
+    <p>Next: <a href="docs.html">documentation</a> · <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/GUIDA.md">full guide, §7.5–7.7</a> · <a href="tutorial-nvidia.html">tutorial for NVIDIA</a>.</p>
+  </article>
+</div>
+
+<div id="site-footer"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

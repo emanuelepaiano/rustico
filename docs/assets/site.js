@@ -10,7 +10,7 @@
 
   const T = {
     it: {
-      nav: [["install", "Installazione"], ["docs", "Documentazione"], ["examples", "Esempi RTX 3060"]],
+      nav: [["install", "Installazione"], ["docs", "Documentazione"], ["examples", "Esempi RTX 3060"], ["tutorial-nvidia", "Tutorial NVIDIA"], ["tutorial-b60", "Tutorial Intel B60"]],
       tag: "Motore di inferenza in Rust per modelli MoE su GPU consumer. Software libero, fatto in Salento.",
       site: "Il sito", project: "Progetto",
       ex: "Esempi su RTX 3060 (6 e 12 GB)", tech: "Documentazione tecnica",
@@ -20,7 +20,7 @@
       switchLabel: "English", switchTitle: "Read this page in English",
     },
     en: {
-      nav: [["install", "Install"], ["docs", "Docs"], ["examples", "RTX 3060 examples"]],
+      nav: [["install", "Install"], ["docs", "Docs"], ["examples", "RTX 3060 examples"], ["tutorial-nvidia", "NVIDIA tutorial"], ["tutorial-b60", "Intel B60 tutorial"]],
       tag: "A Rust inference engine for MoE models on consumer GPUs. Free software, made in Salento (Italy).",
       site: "The site", project: "Project",
       ex: "RTX 3060 examples (6 and 12 GB)", tech: "Technical documentation",
@@ -74,6 +74,8 @@
           <li><a class="hover:text-rust-700" href="install.html">${T.nav[0][1]}</a></li>
           <li><a class="hover:text-rust-700" href="docs.html">${T.nav[1][1]}</a></li>
           <li><a class="hover:text-rust-700" href="examples.html">${T.ex}</a></li>
+          <li><a class="hover:text-rust-700" href="tutorial-nvidia.html">${T.nav[3][1]}</a></li>
+          <li><a class="hover:text-rust-700" href="tutorial-b60.html">${T.nav[4][1]}</a></li>
           <li><a class="hover:text-rust-700" href="${REPO}/blob/main/docs/tecnica.html">${T.tech}</a></li>
         </ul>
       </div>

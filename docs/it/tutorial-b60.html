@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tutorial: rustico su Intel Arc Pro B60 — rustico</title>
+<meta name="description" content="Passo passo: driver, build SYCL, un modello Q4_K fatto con rustico quantize e il server su una Intel Arc Pro B60 (24 GB).">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="tutorial-b60" data-lang="it" data-assets="../">
+<div id="site-header"></div>
+
+<div class="max-w-6xl mx-auto px-4 pt-12 grid lg:grid-cols-[14rem_1fr] gap-10">
+  <aside class="hidden lg:block">
+    <nav class="toc sticky top-24">
+      <a href="#bios">BIOS e driver</a>
+      <a href="#build">Compilazione</a>
+      <a href="#modello">Il modello</a>
+      <a href="#avvio">Avvia il server</a>
+      <a href="#affinare">Opzioni</a>
+      <a href="#problemi">Problemi</a>
+    </nav>
+  </aside>
+
+  <article class="prose-r min-w-0">
+    <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Tutorial: rustico sulla Intel Arc Pro B60</h1>
+    <p class="text-lg">Tutto il modello Qwen4-35B-A3B su una scheda Intel da 24&nbsp;GB, tramite SYCL. Misurato su una Arc Pro B60: circa <strong>66&nbsp;tok/s</strong> in decode e 510&nbsp;tok/s in prefill con il file IQ3_XXS, circa <strong>71&nbsp;tok/s</strong> in decode con un file a esperti Q4_K che ti fai da solo.</p>
+
+    <h2 id="bios">1. BIOS e driver</h2>
+    <div class="note warn"><strong>Resizable BAR e Above 4G Decoding devono essere attivi nel BIOS.</strong> Senza, il runtime Level Zero va in abort e <code class="i">sycl-ls</code> si blocca. Verifica: <code class="i">lspci -vv -s &lt;bus&gt; | grep 'Region 2'</code> deve mostrare una dimensione vicina alla VRAM (32G), non 256M.</div>
+    <pre class="code"><span class="c"># runtime per Battlemage: i pacchetti di Ubuntu sono troppo vecchi, usa il PPA di Intel</span>
+sudo add-apt-repository ppa:kobuk-team/intel-graphics
+sudo apt install libze-intel-gpu1 libze1 intel-opencl-icd
+<span class="c"># compilatore (repository oneAPI, vedi la pagina di download di Intel: Linux → APT)</span>
+sudo apt install intel-oneapi-compiler-dpcpp-cpp
+sudo usermod -aG render,video $USER           <span class="c"># poi rientra nella sessione</span>
+source /opt/intel/oneapi/setvars.sh
+sycl-ls                                       <span class="c"># deve elencare la B60</span></pre>
+    <p>Altro su versioni, oneMKL e compilazione AOT: <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/sycl-setup.it.md">docs/sycl-setup.it.md</a>.</p>
+
+    <h2 id="build">2. Compilazione</h2>
+    <pre class="code">sudo apt install build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   <span class="c"># poi riapri la shell</span>
+git clone https://github.com/emanuelepaiano/rustico.git &amp;&amp; cd rustico
+source /opt/intel/oneapi/setvars.sh
+cargo build --release --features sycl -p rustico-cli
+./target/release/rustico hw</pre>
+    <p><code class="i">rustico hw</code> elenca i dispositivi SYCL. <strong>La stessa scheda compare una volta per runtime</strong> (OpenCL e Level Zero) e l'ordine dipende dal runtime caricato: leggi sempre l'elenco nell'ambiente in cui lanci:</p>
+    <pre class="code">- [0] Intel(R) Arc(TM) Pro B60 Graphics — OpenCL, 23.4 GiB
+- [1] Intel(R) UHD Graphics — OpenCL, 36.1 GiB
+- [2] Intel(R) Arc(TM) Pro B60 Graphics — Level Zero, 23.9 GiB</pre>
+    <p>Sulla B60 OpenCL fa decode circa il 5% più veloce e Level Zero prefill circa il 2% più veloce; il testo è lo stesso. Negli esempi usa l'indice della tua B60 (<code class="i">--sycl 2</code> è quello che abbiamo usato noi).</p>
+
+    <h2 id="modello">3. Il modello</h2>
+    <p>Hai due strade.</p>
+    <h3 class="text-xl font-semibold mt-6">A. Un GGUF già pronto (IQ3_XXS o UD-Q4_K_XL)</h3>
+    <p>Scarica i file come nella <a href="install.html#modello">guida all'installazione</a> e avvia con <code class="i">--sycl N --model PRIMO_FILE</code>. Funziona subito: circa 66&nbsp;tok/s. I tipi IQ su questa scheda si leggono più lentamente dei k-quant: per questo la strada seguente è più veloce.</p>
+    <h3 class="text-xl font-semibold mt-6">B. Fai il file Q4_K con <code class="i">rustico quantize</code> (il più veloce)</h3>
+    <p>Sulla B60 i k-quant (Q4_K, Q5_K, Q6_K, Q8_0) si leggono a 330–400&nbsp;GB/s, i tipi IQ a 160–210. Nessun file pubblicato ha esperti Q4_K, quindi rustico lo costruisce dal checkpoint BF16 di <code class="i">Qwen/Qwen4-35B-A3B</code> (circa 114&nbsp;GB di safetensors; ~22 minuti su 12 thread, pochi GB di RAM):</p>
+    <pre class="code">huggingface-cli download Qwen/Qwen4-35B-A3B --local-dir ~/models/Qwen4-35B-A3B-safetensors
+./target/release/rustico quantize \
+    --src ~/models/Qwen4-35B-A3B-safetensors \
+    --template $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --preset b60 \
+    --out ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf
+<span class="c"># il secondo file (tabella n-gram) non si tocca: collegalo o copialo accanto al nuovo</span>
+ln -s $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf \
+      ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00002-of-00002.gguf</pre>
+    <p><code class="i">--template</code> è il primo file di una quantizzazione già esistente dello stesso modello: dà nomi, forme e metadati. <code class="i">--preset b60</code>: esperti Q4_K, Q5_K per le altre matrici, Q6_K per l'output. Aggiungi <code class="i">--verify</code> per controllare una ricetta contro il modello senza scrivere nulla. Risultato: 21,4&nbsp;GB, 20,2&nbsp;GB di memoria del dispositivo. <em>La qualità rispetto a IQ3_XXS non è ancora stata misurata.</em></p>
+
+    <h2 id="avvio">4. Avvia il server</h2>
+    <pre class="code">N=$HOME/models/Qwen4-35B-A3B-B60-Q4_K
+source /opt/intel/oneapi/setvars.sh
+./target/release/rustico serve --sycl 2 --port 8080 \
+    --model $N/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf \
+    --split $N/Qwen4-35B-A3B-B60-Q4_K-00002-of-00002.gguf \
+    --ctx 32768 --cache-type-k q8_0 --cache-type-v q4_0 --prefix-cache-ram 2G</pre>
+    <p>Si carica in 9–22 secondi, occupa circa 20&nbsp;GiB dei 24 e stampa <code class="i">listening on http://127.0.0.1:8080</code>. Apri <a href="http://127.0.0.1:8080/">http://127.0.0.1:8080/</a> per dashboard e playground, oppure chiama l'API OpenAI:</p>
+    <pre class="code">curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Ciao!"}],"max_tokens":64,"stream":true}'</pre>
+    <div class="note"><strong>Il primo avvio dopo una build o un aggiornamento del driver</strong> richiede ~11&nbsp;s in più: il driver compila i kernel (SPIR-V) e conserva il risultato in <code class="i">~/.cache/neo_compiler_cache</code>. Per una build di rilascio, <code class="i">RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64</code> (serve <code class="i">intel-ocloc</code>) li compila in anticipo. Quando fai benchmark, butta la prima esecuzione.</div>
+
+    <h2 id="affinare">5. Opzioni utili</h2>
+    <table>
+      <tr><th>Cosa</th><th>Flag</th></tr>
+      <tr><td>KV cache in meno memoria (contesti lunghi)</td><td><code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code>, come sopra; <code class="i">--ctx</code> ne fissa la dimensione.</td></tr>
+      <tr><td>Riusare prompt ripetuti</td><td><code class="i">--prefix-cache-ram 2G</code>, <code class="i">--kv-disk-cache DIR</code></td></tr>
+      <tr><td>Liberare la scheda quando è ferma</td><td><code class="i">--idle-unload 300</code>: dopo 5&nbsp;minuti senza lavoro il modello viene scaricato (RAM e VRAM liberate); la richiesta successiva lo ricarica, in circa 20&nbsp;s. La dashboard ha il tasto <em>Unload model / Load model</em>.</td></tr>
+      <tr><td>Generazione di codice</td><td><code class="i">--spec dflash2 --drafter FILE</code> (GGUF da <code class="i">rustico convert-dflash</code>): circa ×1,9 sul codice con <code class="i">--spec-force</code>, <strong>più lento</strong> su chat e prosa. Lascialo spento per l'uso generale.</td></tr>
+      <tr><td>Altri utenti in rete</td><td><code class="i">--host 0.0.0.0 --api-key &lt;chiave&gt;</code>. Mai senza chiave.</td></tr>
+    </table>
+    <p>Il file IQ3_XXS con gli stessi flag fa circa 66&nbsp;tok/s in decode e 511&nbsp;tok/s in prefill; il file Q4_K 70,9 e 463. I tensori Q3_K e Q2_K non sono ancora supportati, quindi i file che li contengono non si caricano.</p>
+
+    <h2 id="problemi">6. Se qualcosa va storto</h2>
+    <table>
+      <tr><th>Sintomo</th><th>Cosa fare</th></tr>
+      <tr><td><code class="i">sycl-ls</code> si blocca, o <em>Resizable BAR not detected</em></td><td>attiva Resizable BAR e Above 4G Decoding nel BIOS (sezione 1).</td></tr>
+      <tr><td><code class="i">rustico hw</code> dice <em>host stub</em></td><td>la build non ha trovato <code class="i">icpx</code>: esegui <code class="i">source /opt/intel/oneapi/setvars.sh</code> prima di <code class="i">cargo build</code>. Installare oneMKL può spostare <code class="i">compiler/latest</code> su un runtime senza <code class="i">icpx</code>; vedi sycl-setup.</td></tr>
+      <tr><td>La scheda non compare</td><td>aggiungi il tuo utente a <code class="i">render</code> e <code class="i">video</code>; usa il runtime del PPA, non quello di Ubuntu.</td></tr>
+      <tr><td>Scheda sbagliata</td><td><code class="i">--sycl N</code>: leggi l'indice da <code class="i">rustico hw</code> nella stessa shell.</td></tr>
+      <tr><td>Memoria esaurita all'avvio</td><td>riduci <code class="i">--ctx</code> o <code class="i">--prefix-cache-ram</code>; il messaggio stampa il fabbisogno rispetto alla memoria libera.</td></tr>
+      <tr><td>Un file con Q3_K / Q2_K non si carica</td><td>non ancora supportati: usa IQ3_XXS o fai un file Q4_K.</td></tr>
+    </table>
+    <p>Poi: <a href="docs.html">documentazione</a> · <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/GUIDA.it.md">guida completa, §7.5–7.7</a> · <a href="tutorial-nvidia.html">tutorial per NVIDIA</a>.</p>
+  </article>
+</div>
+
+<div id="site-footer"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

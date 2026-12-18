@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tutorial: rustico su NVIDIA — rustico</title>
+<meta name="description" content="Passo passo: compila rustico, procura Qwen4-35B-A3B e avvia il server su una GPU NVIDIA da 6 GB di VRAM.">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = { theme: { extend: {
+    colors: {
+      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
+      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
+    },
+    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+  } } }
+</script>
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="tutorial-nvidia" data-lang="it" data-assets="../">
+<div id="site-header"></div>
+
+<div class="max-w-6xl mx-auto px-4 pt-12 grid lg:grid-cols-[14rem_1fr] gap-10">
+  <aside class="hidden lg:block">
+    <nav class="toc sticky top-24">
+      <a href="#prima">Prima di cominciare</a>
+      <a href="#build">Compilazione</a>
+      <a href="#modello">Il modello</a>
+      <a href="#piano">Piano di memoria</a>
+      <a href="#avvio">Avvia il server</a>
+      <a href="#affinare">Mettilo a punto</a>
+      <a href="#problemi">Problemi</a>
+    </nav>
+  </aside>
+
+  <article class="prose-r min-w-0">
+    <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Tutorial: rustico su GPU NVIDIA</h1>
+    <p class="text-lg">Da una macchina Linux pulita a Qwen4-35B-A3B che risponde su <a href="http://127.0.0.1:8080/">localhost:8080</a>, su una GPU da 6&nbsp;GB di VRAM (riferimento: RTX&nbsp;3060 Laptop). Circa 34–38&nbsp;tok/s in decode.</p>
+
+    <h2 id="prima">1. Prima di cominciare</h2>
+    <ul>
+      <li>Linux x86-64, una GPU NVIDIA con almeno 6&nbsp;GB e il driver proprietario (verifica con <code class="i">nvidia-smi</code>).</li>
+      <li>Si consigliano 32&nbsp;GB di RAM: gli esperti (~11,8&nbsp;GiB) devono restare in RAM, altrimenti il sistema va in swap.</li>
+      <li>Circa 35&nbsp;GB di disco libero, meglio NVMe.</li>
+    </ul>
+    <pre class="code"><span class="c"># Ubuntu / Debian</span>
+sudo apt install build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   <span class="c"># poi riapri la shell</span>
+<span class="c"># CUDA Toolkit (nvcc) dal sito NVIDIA: consigliato; senza, i kernel si compilano all'avvio (NVRTC)</span></pre>
+
+    <h2 id="build">2. Compilazione</h2>
+    <pre class="code">git clone https://github.com/emanuelepaiano/rustico.git
+cd rustico
+make check     <span class="c"># cosa manca (cargo, cc, nvcc, GPU, RAM), senza compilare</span>
+make build     <span class="c"># CUDA / NVRTC / solo CPU, scelto da solo → target/release/rustico</span></pre>
+    <p>Altre schede: <code class="i">CUDA_ARCHS=86,89 cargo build --release</code> (default <code class="i">86</code>, RTX 30xx). Senza <code class="i">nvcc</code>: <code class="i">RUSTICO_NVRTC=1 cargo build --release</code>.</p>
+    <pre class="code">./target/release/rustico --version
+./target/release/rustico hw      <span class="c"># misura banda di RAM, PCIe e VRAM</span></pre>
+
+    <h2 id="modello">3. Il modello</h2>
+    <p>rustico esegue una sola architettura, <strong>Qwen4-35B-A3B</strong> in GGUF. Per 6&nbsp;GB il file di riferimento è la quant IQ3_XXS (in due file); vanno bene anche le quant di unsloth (per esempio <code class="i">UD-Q4_K_M</code>: qualità migliore, ~27–29&nbsp;tok/s).</p>
+    <pre class="code">pip install -U "huggingface_hub[cli]"
+export RUSTICO_MODELS=$HOME/Models/Qwen4-35b-a3b        <span class="c"># mai dentro il repository</span>
+huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_M*" --local-dir $RUSTICO_MODELS
+M=$(ls $RUSTICO_MODELS/*-00001-of-0000*.gguf | head -1)   <span class="c"># sempre il PRIMO file</span>
+./target/release/rustico inspect --model $M --config     <span class="c"># architettura e forme: deve dire qwen4exp</span></pre>
+
+    <h2 id="piano">4. Ci sta? Il piano di memoria</h2>
+    <p><code class="i">--vram-budget</code> è la VRAM che il piano può usare (lascia ~0,3–0,5&nbsp;GB a driver e desktop); <code class="i">--ctx</code> il contesto per cui si riserva la cache KV. Tutto ciò che avanza diventa la cache degli esperti caldi: più cache, più hit, più veloce.</p>
+    <pre class="code">./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 16384</pre>
+
+    <h2 id="avvio">5. Avvia il server</h2>
+    <pre class="code">./target/release/rustico serve --model $M \
+    --vram-budget 5.8G --ctx 16384 --prefix-cache-ram 2G --profile coding</pre>
+    <p>Quando compare <code class="i">listening on http://127.0.0.1:8080</code> apri <a href="http://127.0.0.1:8080/">http://127.0.0.1:8080/</a>: dashboard e playground. Il primo avvio è più lento (lettura del modello, calibrazione dei thread). Prova da riga di comando:</p>
+    <pre class="code">curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Ciao!"}],"max_tokens":64,"stream":true}'</pre>
+    <div class="note warn">Per altre macchine servono <code class="i">--host 0.0.0.0</code> <strong>e</strong> <code class="i">--api-key &lt;chiave&gt;</code>. Mai esporre il server senza chiave.</div>
+
+    <h2 id="affinare">6. Mettilo a punto sulla tua macchina</h2>
+    <table>
+      <tr><th>Obiettivo</th><th>Cosa fare</th></tr>
+      <tr><td>Memoria esaurita in VRAM</td><td>abbassa <code class="i">--vram-budget</code> di 0,3–0,5&nbsp;G o riduci <code class="i">--ctx</code>.</td></tr>
+      <tr><td>Contesti lunghi (64k)</td><td><code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code> dimezza la KV; oltre la VRAM, <code class="i">--kv-offload ram</code> (più lento).</td></tr>
+      <tr><td>12&nbsp;GB di VRAM</td><td><code class="i">--vram-budget 11.5G</code>: cache degli esperti più grande, meno lavoro per la CPU. Vedi il <a href="examples.html#12gb">piano per 12&nbsp;GB</a>.</td></tr>
+      <tr><td>System prompt ripetuti</td><td><code class="i">--prefix-cache-ram 2G</code> (e <code class="i">--kv-disk-cache DIR</code> per sopravvivere ai riavvii).</td></tr>
+      <tr><td>Lascia scegliere a rustico</td><td><code class="i">rustico tune</code> misura i candidati per un profilo (<code class="i">--profile chat|coding|agent|batch</code>).</td></tr>
+      <tr><td>Liberare RAM e VRAM quando è fermo</td><td><code class="i">--idle-unload 300</code> scarica il modello dopo 5 minuti senza lavoro; la richiesta successiva lo ricarica (ci mette quanto un avvio). Anche la dashboard ha il tasto Unload/Load.</td></tr>
+    </table>
+    <div class="note">La velocità oscilla con il throttling termico del portatile (da 17 a 31&nbsp;tok/s con la stessa configurazione). Per numeri ripetibili: profilo energetico <em>Performance</em> e ventole al massimo. Il decoding speculativo (<code class="i">--spec</code>) su questo hardware non accelera: lascialo spento.</div>
+
+    <h2 id="problemi">7. Se qualcosa va storto</h2>
+    <table>
+      <tr><th>Sintomo</th><th>Cosa fare</th></tr>
+      <tr><td><code class="i">nvcc not found</code></td><td>lo mostra <code class="i">make check</code>; imposta <code class="i">NVCC=/percorso/di/nvcc</code> o <code class="i">RUSTICO_NVRTC=1</code>.</td></tr>
+      <tr><td>Lentissimo, disco sempre occupato</td><td>RAM insufficiente: gli esperti vanno in swap. Chiudi altri processi, riduci <code class="i">--prefix-cache-ram</code>.</td></tr>
+      <tr><td>Manca <code class="i">…-00002-of-00002.gguf</code></td><td>il secondo file ha un altro nome: usa <code class="i">--split FILE</code>.</td></tr>
+    </table>
+    <p>Poi: <a href="examples.html">esempi per 6 e 12&nbsp;GB</a> · <a href="docs.html">documentazione</a> · <a href="tutorial-b60.html">tutorial per la Intel Arc Pro B60</a>.</p>
+  </article>
+</div>
+
+<div id="site-footer"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

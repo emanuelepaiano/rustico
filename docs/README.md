@@ -7,7 +7,7 @@ cd site && python3 -m http.server 8000     # poi http://localhost:8000/ (reindir
 ```
 
 - `index.html`: reindirizza alla lingua del browser (italiano → `it/`, altrimenti `en/`).
-- `it/` e `en/`: le pagine `index.html`, `install.html`, `docs.html`, `examples.html` nelle due lingue (autore → emanuelepaiano.it / emanuelepaiano.com). Vanno tenute allineate; il selettore di lingua in header porta alla stessa pagina nell'altra lingua.
+- `it/` e `en/`: le pagine `index.html`, `install.html`, `docs.html`, `examples.html`, `tutorial-nvidia.html`, `tutorial-b60.html` nelle due lingue (autore → emanuelepaiano.it / emanuelepaiano.com). Vanno tenute allineate; il selettore di lingua in header porta alla stessa pagina nell'altra lingua.
 - `assets/site.js`: header, footer, pulsanti «copia», tab e indice laterale condivisi; i testi dell'interfaccia sono in un dizionario IT/EN scelto da `data-lang` sul `<body>`.
 - `assets/site.css`: stili dei blocchi di codice e della prosa.
 - `assets/logo.svg`: **logo provvisorio**; sostituiscilo con quello definitivo (stesso nome file).
