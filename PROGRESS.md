@@ -33,6 +33,19 @@
 
 ## Log sessioni
 
+### 2026-12-18 — Tipi di quantizzazione sulla B60 e stima di una quantizzazione dedicata
+
+- Misure in `docs/bench/2026-12-18-b60-quant-types.md`. Micro-benchmark per tipo (268 M pesi): Q4_K
+  461 µs, IQ3_XXS 489, Q5_K 505, IQ3_S 565, IQ4_XS 756, Q8_0 779; i k-quant a 330–400 GB/s, i tipi IQ
+  a 160–210 GB/s.
+- UD-Q4_K_M (Unsloth) sulla B60: tg 61,3–61,8 (IQ3_XXS 65,6); 3,18 GB di pesi per token; il tronco
+  Q8_0 costa ~5,4 ms per token, gli esperti ~2,7 ms. Server Q4 a 32k: 23,1 GB di VRAM, 56–57 tok/s;
+  a 64k 23,4 GB.
+- Stima (non costruita): esperti Q4_K + tronco Q5_K/Q6_K + `output` Q6_K ≈ 70–71 tok/s. Servono i
+  pesi BF16 (~70 GB, 37 GB liberi su /mnt/data) o la ri-quantizzazione da UD-Q4_K_M, e un
+  quantizzatore (llama.cpp non installato). Server: il drafter DFlash 2 costa 3–5 tok/s anche
+  quando non propone; il server perde 3–6 tok/s rispetto al bench.
+
 ### 2026-12-18 — Merge di F2 (DFlash 2) e F3 (primo giro) in develop
 
 - `feature/f3-esimd` e `feature/f2-dflash2` mergiati in develop (non pushato), sopra il merge di
