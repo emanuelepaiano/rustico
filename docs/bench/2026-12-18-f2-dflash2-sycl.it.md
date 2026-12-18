@@ -76,6 +76,30 @@ del run sulla stampa invariato. La baseline di questo run è 62,8 tok/s (58 nel 
 calda). Un passo costa ora ~55 ms ≈ 3,4 decode. Cosa resta nel drafter: la testa del target (~5 ms, un top-k
 sul dispositivo eviterebbe di scaricare i logit) e ~35 prodotti.
 
+## Terzo giro: il top-k della testa del target sul dispositivo (stesso giorno)
+
+`Backend::top_k_rows` (default: download e `host::top_k`); `Model::head_rows_top_k`; `DraftTarget::head`
+diventa `head_top_k`, così il drafter non vede più i 7 × 248k logit. Su SYCL, `rsycl_topk_parts`: un
+work-group da 256 per (riga, pezzo di 16 384 colonne), ogni lane tiene i migliori k delle sue colonne
+alternate, un albero di fusioni in memoria locale (valore, poi la colonna più bassa) lascia i migliori k del
+pezzo; l'host fonde 16 × 16 coppie per riga (`host::merge_top_k`). Stessa scelta del `top_k` host, pareggi
+compresi (`device_top_k_matches_the_host` su Level Zero e OpenCL; `merged_parts_give_the_row_top_k`).
+
+Micro-benchmark, 7 × 248 320, k = 16 (OpenCL): top-k sul dispositivo 0,53 ms (pezzi da 2 048: 1,75; 4 096:
+0,93; 65 536: 0,53; una prima versione con una lane per parte alternata e nessuna fusione di gruppo: 4,5 ms)
+contro 2,65 ms di download dei logit più 1,1–1,6 ms di top-k sull'host.
+
+| Prompt | tg senza drafter | tg con drafter | × | Drafter ms per passo | Verifica ms per passo |
+|---|--:|--:|--:|--:|--:|
+| codice | 62,6 | **112,2–119,2** (3 run) | 1,8–1,9 | 12,0–13,4 | 40,4–41,0 |
+| matematica | 63,2 | **70,0** | 1,11 | 13,0 | 39,8 |
+| chat | 62,8 | 45,7 | 0,73 | 12,0 | 39,7 |
+| prosa | 62,4 | 40,2 | 0,64 | 11,9 | 38,2 |
+
+Id greedy identici su tutti e quattro i prompt, md5 del run sulla stampa invariato. La passata del drafter è
+passata da 20 → 14,5 → ~12,5 ms; un passo costa ~52 ms ≈ 3,3 decode. La verifica di 8 righe (~40 ms) ne è
+ora tre quarti.
+
 ## Test (B60)
 
 - `cargo test -p rustico-sycl --release` (`RUSTICO_SYCL_DEVICE=0`, Level Zero): matvec 7 ok (1 ignorato), qsa 2 ok.

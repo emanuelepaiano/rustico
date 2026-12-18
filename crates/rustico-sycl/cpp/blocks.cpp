@@ -26,6 +26,7 @@ int rsycl_qsa_select(rsycl_ctx*, float*, uint32_t*, uint32_t*, int, int, int, in
 int rsycl_qsa_attend(rsycl_ctx*, const float*, const float*, const float*, const uint32_t*, const uint32_t*,
                      const float*, float*, float*, int, int, int, int, int, int) STUB()
 int rsycl_moe_route(rsycl_ctx*, const float*, uint32_t*, float*, int, int, int) STUB()
+int rsycl_topk_parts(rsycl_ctx*, const float*, float*, uint32_t*, int, int, int, int) STUB()
 int rsycl_matvec_ids(rsycl_ctx*, int, const void*, const float*, float*, const uint32_t*, int, int, int, int,
                      const uint32_t*) STUB()
 int rsycl_moe_combine(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, int, int, int,
@@ -753,6 +754,72 @@ int rsycl_eg_conv(rsycl_ctx* c, const float* x, const float* gated, const float*
                 for (int i = 0; i < h; i++) snap[((size_t)t * width + cc) * h + i] = hc[i];
         }
         for (int i = 0; i < h; i++) hist[cc * h + i] = hc[i];
+    });
+}
+
+// `a` before `b`: the larger value, then the lower column.
+inline bool tk_before(float av, uint32_t ai, float bv, uint32_t bi) { return av > bv || (av == bv && ai < bi); }
+
+int rsycl_topk_parts(rsycl_ctx* c, const float* x, float* vals, uint32_t* ids, int cols, int rows, int chunk, int k) {
+    if (k <= 0 || k > 32 || chunk <= 0) return 2;
+    const int groups = (cols + chunk - 1) / chunk;
+    const size_t total = (size_t)rows * groups;
+    return run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lv(range<1>(WG * 32), h);
+        sycl::local_accessor<uint32_t, 1> li(range<1>(WG * 32), h);
+        h.parallel_for(nd_range<1>(range<1>(total * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const size_t g = it.get_group(0);
+            const uint32_t lane = (uint32_t)it.get_local_id(0);
+            const size_t r = g / (size_t)groups;
+            const int c0 = (int)(g % (size_t)groups) * chunk;
+            const int c1 = sycl::min(c0 + chunk, cols);
+            const float* row = x + r * (size_t)cols;
+            float tv[32];
+            uint32_t ti[32];
+            int n = 0;
+            // this lane's columns in ascending order: an equal value never moves ahead of an earlier one
+            for (int i = c0 + (int)lane; i < c1; i += (int)WG) {
+                const float v = row[i];
+                if (n == k && v <= tv[k - 1]) continue;
+                int at = n < k ? n : k - 1;
+                while (at > 0 && tv[at - 1] < v) {
+                    tv[at] = tv[at - 1];
+                    ti[at] = ti[at - 1];
+                    --at;
+                }
+                tv[at] = v;
+                ti[at] = (uint32_t)i;
+                if (n < k) ++n;
+            }
+            const size_t o = (size_t)lane * k;
+            for (int j = 0; j < k; ++j) {
+                lv[o + j] = j < n ? tv[j] : -3.4e38f;
+                li[o + j] = j < n ? ti[j] : 0xffffffffu;
+            }
+            sycl::group_barrier(it.get_group());
+            // tree of merges: list `lane` takes the best k of itself and list `lane + s`
+            for (uint32_t s = 1; s < (uint32_t)WG; s <<= 1) {
+                if (lane % (2 * s) == 0) {
+                    const size_t a = (size_t)lane * k, b = (size_t)(lane + s) * k;
+                    int ia = 0, ib = 0;
+                    for (int j = 0; j < k; ++j) {
+                        const bool takea = tk_before(lv[a + ia], li[a + ia], lv[b + ib], li[b + ib]);
+                        tv[j] = takea ? lv[a + ia] : lv[b + ib];
+                        ti[j] = takea ? li[a + ia] : li[b + ib];
+                        if (takea) ++ia; else ++ib;
+                    }
+                    for (int j = 0; j < k; ++j) {
+                        lv[a + j] = tv[j];
+                        li[a + j] = ti[j];
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            if (lane < (uint32_t)k) {
+                vals[g * k + lane] = lv[lane];
+                ids[g * k + lane] = li[lane];
+            }
+        });
     });
 }
 

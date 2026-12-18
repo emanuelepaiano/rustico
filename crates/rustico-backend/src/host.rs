@@ -65,3 +65,77 @@ pub fn hash_rows(p: &EngramParams, tok: u32, prev: &[Option<u32>]) -> Vec<u32> {
     }
     rows
 }
+
+/// The `k` best of `row` as `(index, value)`, best first; ties go to the lower index.
+pub fn top_k(row: &[f32], k: usize) -> Vec<(u32, f32)> {
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+    if k == 0 {
+        return top;
+    }
+    for (i, &x) in row.iter().enumerate() {
+        if top.len() == k && x <= top[k - 1].1 {
+            continue;
+        }
+        let at = top.partition_point(|&(_, v)| v >= x);
+        top.insert(at, (i as u32, x));
+        top.truncate(k);
+    }
+    top
+}
+
+/// The `k` best of candidate pairs `(index, value)` gathered from parts of one row (each part's own
+/// best, in any order), as [`top_k`] of the whole row orders them: value first, then the lower
+/// index. Pairs with index `u32::MAX` are padding.
+pub fn merge_top_k(cands: &mut Vec<(u32, f32)>, k: usize) {
+    cands.retain(|&(i, _)| i != u32::MAX);
+    cands.sort_unstable_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    cands.truncate(k);
+}
+
+#[cfg(test)]
+mod topk_tests {
+    use super::{merge_top_k, top_k};
+
+    /// The best of each strided part, merged, give the row's own top-k (ties to the lower index).
+    #[test]
+    fn merged_parts_give_the_row_top_k() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for (cols, parts, k) in [
+            (1000, 7, 16),
+            (37, 64, 5),
+            (5, 3, 8),
+            (4096, 512, 32),
+            (300, 1, 1),
+        ] {
+            // few distinct values: many ties
+            let row: Vec<f32> = (0..cols)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s % 23) as f32 - 11.0
+                })
+                .collect();
+            let mut cands = Vec::new();
+            for p in 0..parts {
+                let part: Vec<f32> = (p..cols).step_by(parts).map(|i| row[i]).collect();
+                let mut t: Vec<(u32, f32)> = top_k(&part, k)
+                    .into_iter()
+                    .map(|(i, v)| ((p + i as usize * parts) as u32, v))
+                    .collect();
+                t.resize(k, (u32::MAX, f32::MIN));
+                cands.extend(t);
+            }
+            merge_top_k(&mut cands, k);
+            assert_eq!(
+                cands,
+                top_k(&row, k),
+                "{cols} columns, {parts} parts, k {k}"
+            );
+        }
+    }
+}

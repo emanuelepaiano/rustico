@@ -36,12 +36,17 @@ impl<'m, B: Backend + 'm> DraftTarget for Target<'_, 'm, B> {
         Ok(())
     }
 
-    fn head(&mut self, h: &[f32], out: &mut [f32]) -> Result<(), DraftError> {
-        let (e, v) = (self.model.dims.n_embd, self.model.dims.n_vocab);
+    fn head_top_k(
+        &mut self,
+        h: &[f32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), DraftError> {
+        let e = self.model.dims.n_embd;
         let step = self.ws.max_batch().min(LOGIT_ROWS);
-        for (x, o) in h.chunks(step * e).zip(out.chunks_mut(step * v)) {
+        for (x, o) in h.chunks(step * e).zip(out.chunks_mut(step)) {
             self.model
-                .head_rows(self.ws, x, o)
+                .head_rows_top_k(self.ws, x, k, o)
                 .map_err(|e| DraftError(format!("target head: {e}")))?;
         }
         Ok(())

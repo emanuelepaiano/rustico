@@ -1083,6 +1083,32 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         b.download(&ws.logits, out).map_err(GraphError::Backend)
     }
 
+    /// The `k` best logits of hidden rows `h` (`rows × n_embd`, rows ≤ the workspace's batch and
+    /// [`LOGIT_ROWS`]) into `out[r]`, best first, ties to the lower token
+    /// ([`Backend::top_k_rows`]: the logits stay on the device where the backend can select there).
+    pub fn head_rows_top_k(
+        &self,
+        ws: &mut Workspace<B>,
+        h: &[f32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d) = (&self.backend, &self.dims);
+        let rows = h.len() / d.n_embd;
+        if rows == 0
+            || rows > ws.max_batch.min(LOGIT_ROWS)
+            || h.len() != rows * d.n_embd
+            || out.len() < rows
+        {
+            return Err(GraphError::Usage("head_rows_top_k: sizes".into()));
+        }
+        b.upload(h, &mut ws.x).map_err(GraphError::Backend)?;
+        b.matmul(&self.output, &ws.x, &mut ws.logits, rows)
+            .map_err(GraphError::Backend)?;
+        b.top_k_rows(&ws.logits, rows, d.n_vocab, k, out)
+            .map_err(GraphError::Backend)
+    }
+
     /// Overwrites the embeddings of the image tokens among rows `a .. a + n` of `st`, which sit at
     /// row `row0` of `x`.
     fn inject_media(

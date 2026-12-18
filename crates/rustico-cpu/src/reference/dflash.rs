@@ -180,7 +180,7 @@ pub struct DFlash<'a, D: DraftDevice<'a> = Host> {
     layers: Vec<Layer<D::Mat>>,
     /// `inv_freq[i] = θ^(−2i / head_dim)`.
     inv_freq: Vec<f64>,
-    /// Workers of the attention and of the selector's top-k (unpinned, at most 8).
+    /// Workers of the block attention (unpinned, at most 8).
     pool: ThreadPool,
 }
 
@@ -627,8 +627,8 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
         }
         // the target's head on the draft rows, the selector's projection
         let rows = b - 1;
-        let mut logits = vec![0.0; rows * c.vocab];
-        target.head(&hidden[h..], &mut logits)?;
+        let mut tops = vec![Vec::new(); rows];
+        target.head_top_k(&hidden[h..], c.sel_topk, &mut tops)?;
         let mut hp = vec![0.0; rows * c.sel_rank];
         self.dev
             .matmul(&self.sel_proj, &hidden[h..], rows, &mut hp)?;
@@ -637,14 +637,6 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
         let mut pred = ids[0];
         let mut drafts = Vec::with_capacity(rows);
         let mut candidates = Vec::with_capacity(rows);
-        let tops = Mutex::new(vec![Vec::new(); rows]);
-        self.pool.run(&|i, n| {
-            for j in part(rows, i, n) {
-                let t = top_k(&logits[j * c.vocab..(j + 1) * c.vocab], c.sel_topk);
-                tops.lock().unwrap_or_else(|e| e.into_inner())[j] = t;
-            }
-        });
-        let tops = tops.into_inner().unwrap_or_else(|e| e.into_inner());
         for (j, top) in tops.iter().enumerate() {
             self.pred_cb.row(pred as usize, &mut pr).map_err(werr)?;
             let hj = &hp[j * r..(j + 1) * r];
@@ -671,19 +663,7 @@ impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
     }
 }
 
-/// The `k` best of `row` as `(index, value)`, best first; ties go to the lower index.
-pub fn top_k(row: &[f32], k: usize) -> Vec<(u32, f32)> {
-    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
-    for (i, &x) in row.iter().enumerate() {
-        if top.len() == k && x <= top[k - 1].1 {
-            continue;
-        }
-        let at = top.partition_point(|&(_, v)| v >= x);
-        top.insert(at, (i as u32, x));
-        top.truncate(k);
-    }
-    top
-}
+pub use rustico_backend::host::top_k;
 
 fn ctx_of(ctx: &mut DraftContext) -> Result<&mut Context, DraftError> {
     ctx.downcast_mut::<Context>()

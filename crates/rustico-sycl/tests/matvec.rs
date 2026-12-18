@@ -656,3 +656,41 @@ fn a_kept_input_gives_the_same_bits() {
         );
     }
 }
+
+/// `Backend::top_k_rows` on the device (per-part kernel + host merge) gives the host `top_k` of
+/// every row, ties included.
+#[test]
+fn device_top_k_matches_the_host() {
+    use rustico_backend::Backend;
+    if is_stub() {
+        return;
+    }
+    let idx: usize = std::env::var("RUSTICO_SYCL_DEVICE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let b = rustico_sycl::SyclBackend::new(idx).expect("device");
+    let mut rng = Rng(0x0bad_cafe_1234_5678);
+    for (rows, cols, k, ties) in [
+        (7usize, 248_320usize, 16usize, false),
+        (7, 248_320, 16, true),
+        (3, 1000, 32, true),
+        (2, 20, 16, false),
+        (1, 9, 1, true),
+    ] {
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|_| {
+                let v = rng.f32() * 20.0 - 10.0;
+                if ties { v.round() } else { v }
+            })
+            .collect();
+        let mut xb = b.alloc(x.len()).unwrap();
+        b.upload(&x, &mut xb).unwrap();
+        let mut out = vec![Vec::new(); rows];
+        b.top_k_rows(&xb, rows, cols, k, &mut out).unwrap();
+        for (r, o) in out.iter().enumerate() {
+            let want = rustico_backend::host::top_k(&x[r * cols..(r + 1) * cols], k);
+            assert_eq!(o, &want, "row {r} of {rows} × {cols}, k {k}, ties {ties}");
+        }
+    }
+}

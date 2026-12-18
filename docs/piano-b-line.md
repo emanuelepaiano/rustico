@@ -119,8 +119,8 @@ riferimento CPU (4 prompt × 48 token): greedy identico con e senza drafter, **2
 sul dispositivo, il tap con più utenti, gli alberi e la misura dei tok/s sulla B60.
 
 **Sulla B60 (2026-12-18)**: matrici del drafter sul dispositivo (`OnBackend<SyclBackend>`), greedy identico;
-passata 14,5 ms, verifica 40 ms, decode 16 ms. Codice 62,8 → 116,9 tok/s, matematica 70,2, chat e prosa
-più lente (sotto i 3,4 token per passo del pareggio; `docs/bench/2026-12-18-f2-dflash2-sycl.md`). Restano le attivazioni sul
+passata ~12,5 ms (top-k della testa sul dispositivo), verifica 40 ms, decode 16 ms. Codice 62,6 → 112–119
+tok/s, matematica 70,0, chat 45,7 e prosa 40,2 (sotto i 3,3 token per passo del pareggio; `docs/bench/2026-12-18-f2-dflash2-sycl.md`). Restano le attivazioni sul
 dispositivo, il tap con più utenti e gli alberi.
 
 ## F3 — Kernel di decode per Xe2 (ESIMD + DPAS, fusioni)

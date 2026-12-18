@@ -18,9 +18,14 @@ pub struct DraftError(pub String);
 pub trait DraftTarget {
     /// The token embeddings of `tokens` into `out` (`tokens.len() × hidden`).
     fn embed(&mut self, tokens: &[u32], out: &mut [f32]) -> Result<(), DraftError>;
-    /// The output head on hidden rows `h` (`rows × hidden`): logits into `out`
-    /// (`rows × vocab`).
-    fn head(&mut self, h: &[f32], out: &mut [f32]) -> Result<(), DraftError>;
+    /// The output head on hidden rows `h` (`rows × hidden`): the `k` best logits of row `r` into
+    /// `out[r]` as `(token, logit)`, best first, ties to the lower token.
+    fn head_top_k(
+        &mut self,
+        h: &[f32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), DraftError>;
 }
 
 /// A drafter's memory of one sequence, made by [`BlockDrafter::new_context`].

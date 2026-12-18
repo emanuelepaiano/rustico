@@ -74,6 +74,30 @@ the printing-press run unchanged. The baseline of this run is 62.8 tok/s (58 in 
 was warmer). A pass now costs ~55 ms ≈ 3.4 decodes. What is left in the drafter: the target's head (~5 ms,
 a device top-k would avoid the logits download) and ~35 products.
 
+## Third round: the target head's top-k on the device (same day)
+
+`Backend::top_k_rows` (default: download and `host::top_k`); `Model::head_rows_top_k`; `DraftTarget::head`
+becomes `head_top_k`, so the drafter never sees the 7 × 248k logits. On SYCL, `rsycl_topk_parts`: one
+work-group of 256 per (row, chunk of 16 384 columns), each lane keeps the best k of its strided columns, a tree
+of merges in local memory (value, then the lower column) leaves the chunk's best k; the host merges 16 × 16
+pairs per row (`host::merge_top_k`). Same selection as the host `top_k`, ties included
+(`device_top_k_matches_the_host` on Level Zero and OpenCL; `merged_parts_give_the_row_top_k`).
+
+Micro-benchmark, 7 × 248 320, k = 16 (OpenCL): device top-k 0.53 ms (chunks of 2 048: 1.75; 4 096: 0.93;
+65 536: 0.53; a first version with one lane per strided part and no group merge: 4.5 ms) against 2.65 ms
+for downloading the logits plus 1.1–1.6 ms of host top-k.
+
+| Prompt | tg without drafter | tg with drafter | × | Drafter ms per pass | Verify ms per pass |
+|---|--:|--:|--:|--:|--:|
+| code | 62.6 | **112.2–119.2** (3 runs) | 1.8–1.9 | 12.0–13.4 | 40.4–41.0 |
+| maths | 63.2 | **70.0** | 1.11 | 13.0 | 39.8 |
+| chat | 62.8 | 45.7 | 0.73 | 12.0 | 39.7 |
+| prose | 62.4 | 40.2 | 0.64 | 11.9 | 38.2 |
+
+Greedy ids identical on all four prompts, md5 of the printing-press run unchanged. The drafter pass went
+20 → 14.5 → ~12.5 ms; a pass costs ~52 ms ≈ 3.3 decodes. The verify of 8 rows (~40 ms) is now three
+quarters of it.
+
 ## Tests (B60)
 
 - `cargo test -p rustico-sycl --release` (`RUSTICO_SYCL_DEVICE=0`, Level Zero): matvec 7 ok (1 ignored), qsa 2 ok.

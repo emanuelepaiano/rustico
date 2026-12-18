@@ -169,11 +169,17 @@ impl DraftTarget for FakeTarget<'_> {
         }
         Ok(())
     }
-    fn head(&mut self, h: &[f32], out: &mut [f32]) -> Result<(), DraftError> {
-        for (x, o) in h.chunks(H).zip(out.chunks_mut(V)) {
-            for (v, y) in o.iter_mut().enumerate() {
-                *y = (0..H).map(|c| self.0.head[v * H + c] * x[c]).sum();
-            }
+    fn head_top_k(
+        &mut self,
+        h: &[f32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), DraftError> {
+        for (x, o) in h.chunks(H).zip(out.iter_mut()) {
+            let logits: Vec<f32> = (0..V)
+                .map(|v| (0..H).map(|c| self.0.head[v * H + c] * x[c]).sum())
+                .collect();
+            *o = top_k(&logits, k);
         }
         Ok(())
     }

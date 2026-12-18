@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); F2 sulla B60: matrici del drafter sul dispositivo, greedy identico, dopo il secondo giro codice 62,8 → 116,9 tok/s, matematica → 70,2, chat/prosa più lente (passo = 3,4 decode); prossimo: top-k sul dispositivo per la testa del drafter, verifica più economica (F1/F3). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); F2 sulla B60: matrici del drafter sul dispositivo, greedy identico, dopo tre giri (drafter 20 → 12,5 ms, top-k della testa sul dispositivo) codice 62,6 → 112–119 tok/s, matematica → 70,0, chat 45,7 e prosa 40,2 ancora sotto la baseline (passo = 3,3 decode, la verifica di 8 righe è 3/4); prossimo: verifica più economica (F1/F3). Aperti in M5: CUDA graphs + workspace del decode (D-035) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -54,7 +54,13 @@
   top-k 1,2); `DraftDevice::matmul_many` (q/k/v, gate/up, k/v del contesto con un upload), attenzione e top-k
   sul `ThreadPool` del drafter. Drafter 20 → 14,5 ms per passo; codice **116,9** tok/s (×1,86 su 62,8),
   matematica 70,2 (×1,12), chat 42,5, prosa 37,5; greedy identico (4 prompt, md5), test drafter 6/6, clippy ok.
-- **Aperti**: top-k della testa sul dispositivo (evita 7 MB di logit scaricati per passo); verifica multi-riga più
+- **Terzo giro**: `Backend::top_k_rows` (default host), `Model::head_rows_top_k`, `DraftTarget::head_top_k`;
+  su SYCL il kernel `rsycl_topk_parts` (work-group per pezzo di 16 384 colonne, albero di fusioni in memoria
+  locale) + fusione host. Top-k 7 × 248k: 0,53 ms contro 2,65 ms di solo download; la prima versione (una lane
+  per parte, niente fusione) costava 4,5 ms ed era più lenta del download. Drafter ~12,5 ms; codice 112–119
+  tok/s (3 run), matematica 70,0, chat 45,7, prosa 40,2; greedy identico; nuovi test
+  `device_top_k_matches_the_host` (L0 e OpenCL, pareggi compresi), `merged_parts_give_the_row_top_k`.
+- **Aperti**: verifica multi-riga più
   economica (F1/F3); tap con più utenti; alberi. L'obiettivo ≥ 150 tok/s non è raggiunto.
 
 ### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 su CPU (feature tap, passata f32, catena), identità verificata
