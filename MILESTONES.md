@@ -355,7 +355,7 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 ---
 
 ## Backlog (non pianificato)
-- [ ] Grammar / JSON schema constrained decoding
+- [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
 - [ ] Embeddings / reranking endpoint
 - [ ] Multi-GPU (pipeline per layer, esperti distribuiti)
 - [ ] Supporto altre architetture MoE (DeepSeek, GLM, gpt-oss, Mixtral)

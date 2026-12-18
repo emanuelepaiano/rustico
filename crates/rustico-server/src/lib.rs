@@ -72,6 +72,12 @@ pub struct AppState {
     pub cfg: ServerConfig,
     /// End-of-generation tokens: they end a request and are not shown.
     eog: Vec<u32>,
+    /// Bytes of every token (built at the first constrained request) and the grammars compiled
+    /// so far, by text.
+    token_table: std::sync::OnceLock<Arc<rustico_engine::grammar::TokenTable>>,
+    constraints: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<rustico_engine::grammar::Constraint>>,
+    >,
     created: u64,
     next_id: AtomicU64,
     /// Routes requests to other engines too (see [`router`]).
@@ -92,6 +98,31 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The compiled constraint for a GBNF text (kept for the next requests that use it).
+    fn constraint(&self, gbnf: &str) -> Result<Arc<rustico_engine::grammar::Constraint>, ApiError> {
+        use rustico_engine::grammar::{Constraint, Grammar, TokenTable};
+        let mut c = self.constraints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = c.get(gbnf) {
+            return Ok(x.clone());
+        }
+        let table = self
+            .token_table
+            .get_or_init(|| {
+                let bytes: Vec<Vec<u8>> = (0..self.tokenizer.n_vocab() as u32)
+                    .map(|t| self.tokenizer.token_bytes(t, false))
+                    .collect();
+                Arc::new(TokenTable::new(&bytes, self.eog.clone()))
+            })
+            .clone();
+        let g = Grammar::parse(gbnf).map_err(|e| ApiError::bad(e.to_string()))?;
+        let x = Constraint::new(g, table);
+        if c.len() >= 32 {
+            c.clear();
+        }
+        c.insert(gbnf.to_string(), x.clone());
+        Ok(x)
+    }
+
     pub fn new(
         client: Client,
         tokenizer: Tokenizer,
@@ -108,6 +139,8 @@ impl AppState {
             chat,
             cfg,
             eog,
+            token_table: std::sync::OnceLock::new(),
+            constraints: std::sync::Mutex::new(std::collections::HashMap::new()),
             created: unix_now(),
             next_id: AtomicU64::new(0),
             router: None,
@@ -676,7 +709,12 @@ async fn start(
         )));
     }
     let n_prompt = prompt.len();
+    let constraint = match &p.grammar {
+        Some(g) => Some(st.constraint(g)?),
+        None => None,
+    };
     let req = Request {
+        constraint,
         stop_tokens: st.eog.clone(),
         logit_bias: p.logit_bias.clone(),
         priority: p.priority,
@@ -1195,8 +1233,19 @@ async fn chat_completions(
     if budget == Some(0) {
         vars["enable_thinking"] = false.into();
     }
-    if let Some(e) = r.reasoning_effort {
-        vars["reasoning_effort"] = reasoning::effort_alias(&e).into();
+    if let Some(e) = &r.reasoning_effort {
+        vars["reasoning_effort"] = reasoning::effort_alias(e).into();
+    }
+    // Constrained output starts at the first token: with the thinking block open the grammar
+    // would apply to the thoughts. Unless the request says how to think, it does not.
+    if p.grammar.is_some()
+        && r.enable_thinking.is_none()
+        && r.reasoning_effort.is_none()
+        && !r.chat_template_kwargs.as_ref().is_some_and(|k| {
+            k.contains_key("enable_thinking") || k.contains_key("reasoning_effort")
+        })
+    {
+        vars["enable_thinking"] = false.into();
     }
     if let Some(b) = r.enable_thinking {
         vars["enable_thinking"] = b.into();

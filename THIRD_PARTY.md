@@ -10,6 +10,7 @@ Reference: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 |------------------|-----------------------------|
 | `crates/rustico-gguf/src/types.rs` | ggml type IDs, block and byte sizes (`ggml.h`, `ggml.c`, `ggml-common.h`) |
 | `crates/rustico-gguf/src/{lib,split}.rs` | GGUF format (`gguf.h`, `docs/gguf.md`) and the split naming convention (`llama_split_path`) |
+| `crates/rustico-engine/src/grammar.rs`, `grammar/json_schema.rs` | own implementation; compatible with the GBNF syntax documented in llama.cpp (`grammars/README.md`) and with the schema-to-grammar idea of `json-schema-to-grammar.cpp`; no code copied |
 | `crates/rustico-quant/src/encode.rs` | Quantizers `quantize_row_{q8_0,q4_K,q5_K,q6_K}_ref` with `make_qkx2_quants` and `make_qx_quants` (`ggml/src/ggml-quants.c`): same algorithms and f32 operation order, byte-identical output without imatrix (checked against `libggml-base` through `ggml_quantize_chunk`) |
 | `crates/rustico-quant/src/lib.rs` | Reference dequantization (`dequantize_row_*` in `ggml/src/ggml-quants.c`), block layouts (`ggml-common.h`) |
 | `crates/rustico-quant/src/tables.rs` | IQ tables (`iq*_grid`, `ksigns_iq2xs`, `kmask_iq2xs`, `kvalues_iq4nl`) copied from `ggml-common.h` with `scripts/gen-iq-tables.py` |

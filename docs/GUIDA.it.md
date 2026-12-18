@@ -325,6 +325,30 @@ Dall'harness (client) gli stessi controlli stanno nel corpo di `/v1/chat/complet
 
 La risposta porta `message.reasoning_content` (e, in streaming, `delta.reasoning_content`) separato da `content`. Rimandando la cronologia, il campo `reasoning_content` dei messaggi del modello è letto dal template. Il budget conta i token di pensiero generati; il pensiero forzato a chiudere conta come completamento nell'`usage`.
 
+### 4.7 Output strutturato (JSON schema e grammatiche)
+
+L'output si può obbligare a seguire una grammatica: a ogni token i token che non possono continuarla vengono tolti prima del campionamento, quindi il testo è valido per costruzione (e la richiesta finisce da sola quando la grammatica è completa). Tre modi di chiederlo, su `/v1/chat/completions` e `/v1/completions`:
+
+| Campo | Significato |
+|-------|-------------|
+| `response_format: {"type":"json_schema","json_schema":{"schema":{…}}}` | forma OpenAI: output che segue lo schema |
+| `response_format: {"type":"json_object"}` | un qualunque oggetto JSON |
+| `json_schema: {…}` | estensione llama.cpp: lo schema stesso |
+| `grammar: "root ::= …"` | estensione llama.cpp: testo GBNF, regola iniziale `root` |
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages":[{"role":"user","content":"Descrivi Roma."}], "temperature":0,
+  "response_format":{"type":"json_schema","json_schema":{"name":"city","schema":{
+    "type":"object","properties":{"city":{"type":"string"},"landmarks":{"type":"array","items":{"type":"string"},"maxItems":4}},
+    "required":["city","landmarks"]}}}}'
+```
+
+- **Schemi:** `type` (anche una lista), `properties` e `required` (scritte nell'ordine in cui lo schema le elenca; niente proprietà in più), `items` con `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf`, `allOf` con un solo membro, `$ref` verso `#/$defs` / `#/definitions` (anche ricorsivi), `minLength` / `maxLength` per le stringhe. `pattern`, `format` e i limiti numerici non vengono imposti; una parola chiave non supportata che cambia la validità (un `type` sconosciuto, `allOf` con più membri, un `$ref` esterno) dà un 400 con il motivo, come una grammatica sbagliata.
+- **GBNF:** la sintassi di llama.cpp (regole, letterali, classi `[a-z]`, gruppi, `* + ? {m,n}`, `.`, commenti), che lavora sui byte: le classi contengono caratteri ASCII, una classe negata accetta qualunque byte non ASCII, un letterale non ASCII sono i suoi byte UTF-8.
+- **Thinking:** un output vincolato parte dal primo token, quindi se non dici come pensare (`enable_thinking`, `reasoning_effort`) il server spegne il thinking per queste richieste; altrimenti la grammatica varrebbe per i pensieri.
+- **Costo:** la prima volta che una grammatica passa per uno stato, i token ammessi si calcolano su tutto il vocabolario (circa 10 s per il generico `json_object` su 300 token, 2 s per uno schema piccolo sulla B60); stati e maschere restano in memoria, quindi i token successivi e le richieste con la stessa grammatica vanno a velocità normale (64 tok/s sulla B60 con Q4_K).
+
 ## 4b. Profili d'uso (`--profile`)
 
 Un profilo imposta i flag che dipendono da **come** usi il server. I flag che scrivi tu vincono sempre.

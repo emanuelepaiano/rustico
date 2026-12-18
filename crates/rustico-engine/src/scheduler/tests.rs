@@ -521,6 +521,52 @@ fn a_new_scheduler_takes_over_the_clients_of_the_old_one() {
 }
 
 #[test]
+fn a_grammar_keeps_the_generated_text_inside_it() {
+    use crate::grammar::{Constraint, Grammar, TokenTable};
+    // token 0 ends the generation, the others are letters and digits
+    let bytes: Vec<Vec<u8>> = (0..V)
+        .map(|i| {
+            if i == 0 || i == POISON as usize {
+                Vec::new()
+            } else {
+                vec![b"abcdefghijklmnopqrstuvwxyz0123456789"[i % 36]]
+            }
+        })
+        .collect();
+    let table = std::sync::Arc::new(TokenTable::new(&bytes, vec![0]));
+    let c = Constraint::new(
+        Grammar::parse("root ::= [a-c]{3} [0-9]+").unwrap(),
+        table.clone(),
+    );
+    let mut s = sched(2, 256, 4);
+    let cl = s.client();
+    let mut r = req(vec![5, 6, 7], 40);
+    r.stop_tokens = vec![0];
+    let free = cl.submit(r.clone()).unwrap();
+    r.constraint = Some(c);
+    let con = cl.submit(r).unwrap();
+    drain(&mut s);
+    let text = |t: &[u32]| -> Vec<u8> { t.iter().flat_map(|&i| table.bytes(i).to_vec()).collect() };
+    let (toks, fin) = collect(&con).unwrap();
+    let out = text(&toks);
+    assert!(
+        Grammar::parse("root ::= [a-c]{3} [0-9]+")
+            .unwrap()
+            .viable(&out),
+        "{out:?}"
+    );
+    assert!(out.len() >= 4 && out[..3].iter().all(|b| (b'a'..=b'c').contains(b)));
+    assert!(out[3..].iter().all(u8::is_ascii_digit));
+    // it can only stop once the grammar is complete, or run into max_tokens
+    assert!(
+        matches!(fin.reason, FinishReason::Stop | FinishReason::Length),
+        "{fin:?}"
+    );
+    // a request without a grammar next to it is untouched
+    assert_eq!(collect(&free).unwrap().0, reference(&[5, 6, 7], 40, &[0]));
+}
+
+#[test]
 fn goes_back_to_the_prompt_checkpoint() {
     let mut s = sched(1, 256, 4);
     let c = s.client();

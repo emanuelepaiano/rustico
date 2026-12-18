@@ -772,6 +772,7 @@ dependencies = [
  "rustico-kv",
  "rustico-model",
  "rustico-spec",
+ "serde_json",
  "thiserror",
 ]
 
