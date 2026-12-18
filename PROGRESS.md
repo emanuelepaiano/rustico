@@ -43,6 +43,23 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C5: MTP con soglia, nessun guadagno; golden CUDA; regressione C1b corretta
+
+- `--spec-min-p` (`SpecConfig::mtp_min_p`, `Model::mtp_draft`): la catena MTP si ferma sotto la soglia. Misure
+  (`docs/bench/2026-12-18-c5-mtp-min-p.md`): decode puro 19,8 / 22,2 / 9,7 tok/s, MTP forzato 7,2 / 4,5 / 3,1,
+  con soglia 0,5 / 0,7 4–6, modello di costo 14 / 6,6 / 6,9: **nessun guadagno sui 6 GB** (r ≈ 0,9), D-040 resta.
+- Il testo greedy del server ibrido **non è riproducibile** nemmeno senza speculazione (base contro base differisce:
+  esperti su CPU o GPU secondo la cache): l'identità speculative (§6) non è verificabile byte per byte qui.
+- Golden CUDA completi tutti verdi (golden_full 93,5% top-1, golden_gpu 6/6, multi_seq, sampler); il golden della
+  visione richiede `RUSTICO_MMPROJ`, assente.
+- Bug di C1b trovato da `spec_check.py` e corretto: le ammissioni nella cache esperti consumavano tutto il budget e
+  il prefill successivo falliva. Ora le ammissioni in slot liberi lasciano lo scratch dei passi piccoli
+  (`small_reserve` per classe di righe) e `prepare_rows` presta slot anche ai passi piccoli. A/B contro `develop`:
+  decode alla pari.
+- Nota: la calibrazione della CPU all'avvio varia molto (60–270 µs per coppia secondo il carico): influenza la
+  quota CPU del prefill (C2) e la soglia GPU; da rendere più stabile.
+- Prossimo: C8/C9 (CUDA graphs, interruttori sm_86) o C7 (profilo iniziale della cache); C4/C6 per i 12 GB.
+
 ### 2026-12-18 — Piano CUDA C1b: la cache esperti presta VRAM ai grandi passi
 
 - Bug trovato in C1: con cache calda il pezzo da 4096 falliva (budget superato / OOM). Corretto con
