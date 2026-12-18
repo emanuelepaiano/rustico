@@ -51,3 +51,25 @@ stima, da confermare costruendola. Per costruirla servono i pesi BF16 (~70 GB, n
 macchina) oppure una ri-quantizzazione da UD-Q4_K_M (il tronco Q8_0 non perde quasi nulla; gli esperti
 IQ4_XS perderebbero un po'), e un quantizzatore (`llama-quantize` di llama.cpp non è installato;
 rustico ha solo Q8_0).
+
+## Le altre varianti del repository ISTA-DASLab GSQ-RCO (tipi letti dai suoi file `tensor-allocation`; nulla scaricato)
+
+`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` è il repository da cui viene il file IQ3_XXS in uso (stessa dimensione al
+byte). Tipi per variante, testa MTP esclusa (esperti = i 120 tensori `ffn_*_exps`):
+
+| Variante | File | bpw | Esperti | Tronco | In rustico |
+|---|---|---|---|---|---|
+| IQ2_S | 13,4 GB | 2,75 | IQ2_XS 28, IQ2_XXS 33, IQ3_S 30, IQ2_S 15, IQ1_M 6, IQ1_S 6, IQ3_XXS 2 | IQ4_XS, Q5_K, Q4_K | si carica; 6 tensori IQ1_S senza kernel a interi |
+| IQ3_XXS | 15,5 GB | 3,25 | IQ3_S 66, IQ2_S 22, IQ2_XXS 11, IQ3_XXS 10, IQ2_XS 9, IQ1_M 2 | Q5_K 37, IQ4_XS 20, Q4_K 14, Q6_K 9 | **il file in uso**, 65,6 tok/s |
+| **IQ3_S** | 16,6 GB | 3,50 | IQ3_S 91, IQ3_XXS 16, IQ2_S 5, IQ2_XXS 4, IQ2_XS 2, IQ1_M 2 | Q5_K 39, Q6_K 13, Q4_K 12, IQ4_XS 10, Q8_0 6 | si carica; ~63–65 tok/s stimati |
+| Q2_K_XL | 14,5 GB | 3,00 | IQ3_S 44, IQ2_S 28, IQ2_XXS 21, IQ2_XS 19, IQ3_XXS 5, IQ1_S 3 | IQ4_XS, Q5_K, Q4_K | si carica; 3 tensori IQ1_S senza kernel a interi |
+| Q3_K | 16,6 GB | 3,50 | Q3_K 71, Q2_K 42, Q2_0 5, Q5_K 2 | Q8_0 | **non si carica** (Q3_K, Q2_K, Q2_0) |
+| Q3_K_XL | 18,8 GB | 4,00 | Q3_K 70, IQ4_XS 39, Q2_K 8, Q4_K 3 | Q8_0 | **non si carica** (Q3_K, Q2_K) |
+| Q3_K_XXS | 14,5 GB | 3,00 | Q2_K 87, Q2_0 24, Q3_K 8, Q4_K 1 | Q8_0 | **non si carica** (Q3_K, Q2_K, Q2_0) |
+| Q4_K_S | 20,9 GB | 4,50 | IQ4_XS 91, Q4_K 19, Q3_K 8, Q2_K 2 | Q8_0 | **non si carica** (10 tensori Q3_K / Q2_K); ~57–59 tok/s se si caricasse |
+
+Tutte le varianti usano lo stesso secondo file (la tabella n-gram, 21,7 GB, già su disco). rustico non legge nessun
+tensore Q3_K, Q2_K o Q2_0 (`is_supported` è falso). Stime dai tempi per chiamata dei due profili qui sopra: IQ3_S
+differisce da IQ3_XXS per +0,14 ms di esperti e qualche tensore Q8_0 nel tronco; Q4_K_S avrebbe il costo degli esperti
+di IQ3_XXS (IQ4_XS ≈ 28 µs per chiamata contro 24–28 di IQ3_S) più il tronco Q8_0 di UD-Q4_K_M (+2,1 ms). Nessuna
+variante usa Q4_K per la maggior parte degli esperti, quindi nessuna è il file con esperti Q4_K stimato sopra a ~70 tok/s.

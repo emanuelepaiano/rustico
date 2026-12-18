@@ -36,6 +36,11 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 Solo CPU: `cargo build --release --no-default-features --features cpu` e `--cpu` (lento, riferimento).
 
+Intel Arc / Xe2 (SYCL, tutto il modello sulla scheda): `source /opt/intel/oneapi/setvars.sh`, poi
+`cargo build --release --features sycl -p rustico-cli`; `rustico hw` mostra l'indice del dispositivo, poi
+`rustico serve --sycl <indice> …`. Su una Arc Pro B60 (24 GB) il modello IQ3_XXS va a circa 66 tok/s
+(decode) e 510 tok/s (prefill); vedi [docs/GUIDA.it.md §7.5](docs/GUIDA.it.md).
+
 ## Docker
 
 Serve l'[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
@@ -62,7 +67,9 @@ L'immagine ha utente non root, volumi `/models` (sola lettura) e `/cache` (KV su
 | `--cache-type-k/-v` | tipo della KV: `f32`, `f16`, `q8_0` (default), `q4_0` |
 | `--kv-offload` | KV in `vram`, `ram` (pinned) o `auto` |
 | `--prefix-cache-ram`, `--kv-disk-cache` | prefix cache L1 (RAM) e L2 (disco) |
-| `--spec ngram\|mtp` | decoding speculativo (solo greedy; si spegne se non conviene) |
+| `--spec ngram\|mtp\|dflash2` | decoding speculativo (solo greedy; `ngram` e `mtp` si spengono se non conviene). `dflash2` richiede `--drafter` e conviene solo sul codice (circa ×1,9 con `--spec-force`) |
+| `--drafter FILE` | drafter a blocchi DFlash 2 (GGUF creato da `rustico convert-dflash`), per `--spec dflash2` |
+| `--sycl N` | usa il dispositivo SYCL `N` (vedi `rustico hw`); richiede la build con `--features sycl` |
 | `--router router.toml` | instrada altri modelli verso altri motori ([esempio](docs/router.example.toml)) |
 | `--profile chat\|coding\|agent\|batch` | valori di partenza per l'uso previsto (`rustico profiles`) |
 | `--alias` | nome del modello nell'API |
@@ -71,14 +78,15 @@ L'immagine ha utente non root, volumi `/models` (sola lettura) e `/cache` (KV su
 | `--reasoning on\|off`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget N` | controllo del pensiero; gli stessi campi si possono dare per richiesta ([guida §4.6](docs/GUIDA.it.md)) |
 
 Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, `tokenize`,
-`perplexity`, `ngram-build`, `router`, `describe` (immagine + prompt, sperimentale).
+`perplexity`, `ngram-build`, `router`, `describe` (immagine + prompt, sperimentale), `convert-dflash`
+(drafter DFlash 2 da safetensors a GGUF).
 
 ## Endpoint
 
 `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`,
 `/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
 (SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`), `/api/config`,
-`/` (dashboard: Dashboard, Playground, Logs, Requests, Config; `serve --ui-dir web` per modificarla dal vivo,
+`/` (dashboard: Dashboard, Playground, Slots, Logs, Requests, Config; `serve --ui-dir web` per modificarla dal vivo,
 `--capture-requests N` per tenere prompt e risposte in memoria, `--log-lines N`).
 
 ## Router

@@ -9,6 +9,10 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 ## [Unreleased]
 
 ### Added
+- SYCL backend for Intel Arc / Xe2 (M13, `--features sycl`, `--sycl N`): the whole model on the device, integer-dot matvec for every quantized type, expert slots grouped by expert in batches, tiled GEMM for the prefill; about 66 tok/s decode and 510 tok/s prefill on an Arc Pro B60 with the IQ3_XXS model.
+- DFlash 2 block drafter: `rustico convert-dflash` (safetensors → GGUF) and `--spec dflash2 --drafter FILE`; the greedy output is identical with and without it; about ×1.9 on code with `--spec-force`, slower on chat and prose.
+- `rustico bench --verify N --verify-text FILE`: cost of the verification pass fed with a real text.
+- Dashboard: the playground's output limit starts at 8192 tokens; a reply in progress keeps streaming when you change page and is there when you come back; the Logs page shows what each slot is doing (prefill with percentage and speed, or decode with speed and context used).
 - Vulkan backend (in development, M12): `rustico-vulkan` crate, `rustico hw` lists the devices with `--features vulkan`; Q8_0 matvec verified on Intel Arc Pro B60.
 - Chat template and reasoning like llama.cpp: `--chat-template[-file]`, `--chat-template-kwargs`, `--reasoning`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget[-message]` (also per request), `reasoning_content` in responses, and a thinking budget with forced closing of `</think>`.
 - Vision (experimental; GPU encoder with CPU fallback, `--cpu` to force it): `rustico-vision` crate (mmproj config, Pillow-exact preprocessing, f32 CPU encoder verified against llama.cpp), `rustico describe`, `rustico serve --mmproj` with `image_url` parts (`data:` URLs) in chats.
