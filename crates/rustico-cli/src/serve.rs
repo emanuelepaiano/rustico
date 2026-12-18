@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rustico_backend::Backend;
@@ -87,6 +87,11 @@ pub struct Args {
     /// actions answer 501. `erase` always works.
     #[arg(long)]
     slot_save_path: Option<PathBuf>,
+    /// Unload the model (freeing RAM and device memory) after this many seconds without work; the
+    /// next request loads it again (it waits for the load). The dashboard can also unload and
+    /// load it by hand. Off by default.
+    #[arg(long, value_name = "SECONDS")]
+    idle_unload: Option<f64>,
     /// Lines of the log kept for the dashboard's Logs page (a copy of stderr); 0: off.
     #[arg(long, default_value_t = 5000)]
     log_lines: usize,
@@ -243,6 +248,14 @@ fn apply_hardware(a: &mut Args, m: &clap::ArgMatches, done: &[&'static str]) -> 
     ensure_cache_dir(&changes, &dir)
 }
 
+/// What outlives a model: the client the HTTP handlers hold, the model's state and the server
+/// thread. The model, its scheduler and the device buffers live in one [`session`] each.
+struct Supervisor {
+    client: rustico_engine::scheduler::Client,
+    ctl: std::sync::Arc<rustico_server::lifecycle::ModelControl>,
+    server: std::sync::Mutex<Option<std::thread::JoinHandle<std::io::Result<()>>>>,
+}
+
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     let done = apply_profile(&mut args, matches)?;
     apply_hardware(&mut args, matches, &done)?;
@@ -256,14 +269,95 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         None => std::thread::available_parallelism()?.get(),
     };
     rustico_cpu::reference::set_threads(threads);
-    let t_load = Instant::now();
+    let idle = match a.idle_unload {
+        Some(s) if s > 0.0 => Some(Duration::from_secs_f64(s)),
+        Some(_) => bail!("--idle-unload: seconds, more than 0"),
+        None => None,
+    };
+    let sup = Supervisor {
+        client: rustico_engine::scheduler::Client::detached(a.max_queue),
+        ctl: std::sync::Arc::new(rustico_server::lifecycle::ModelControl::managed(idle)),
+        server: std::sync::Mutex::new(None),
+    };
+    let mut first = true;
+    loop {
+        sup.ctl
+            .set_state(rustico_server::lifecycle::ModelState::Loading);
+        let t_load = Instant::now();
+        match session(a, matches, &sup, t_load) {
+            Ok(files) => {
+                // Unloaded: hand the file cache back too, so the RAM is really free.
+                drop_file_cache(&files);
+                if !sup.ctl.quitting() {
+                    eprintln!("model unloaded; RAM and device memory released");
+                    sup.ctl
+                        .set_state(rustico_server::lifecycle::ModelState::Unloaded);
+                }
+            }
+            Err(e) if first => {
+                sup.ctl.quit();
+                if let Some(h) = sup.server.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = h.join();
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                eprintln!("loading the model failed: {e:#}");
+                sup.ctl.load_failed(format!("{e:#}"));
+            }
+        }
+        first = false;
+        if sup.ctl.quitting() {
+            break;
+        }
+        match sup.ctl.wait_next() {
+            rustico_server::lifecycle::Next::Load => {
+                eprintln!("loading the model again");
+            }
+            rustico_server::lifecycle::Next::Quit => break,
+        }
+    }
+    let handle = sup.server.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = handle {
+        match h.join() {
+            Ok(r) => r.context("HTTP server")?,
+            Err(_) => bail!("the HTTP server thread panicked"),
+        }
+    }
+    Ok(())
+}
+
+/// Asks the kernel to drop the cached pages of the model files (they stay in the page cache after
+/// the mapping is gone, and would show as used RAM).
+fn drop_file_cache(files: &[PathBuf]) {
+    use std::os::fd::AsRawFd;
+    for p in files {
+        if let Ok(f) = std::fs::File::open(p) {
+            // SAFETY: a valid open descriptor; POSIX_FADV_DONTNEED only drops clean cached pages.
+            unsafe {
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// One loading of the model: opens it, builds the scheduler, serves until the scheduler stops
+/// (Ctrl-C, or an unload), and drops everything. Returns the model files, to free their cache.
+fn session(
+    a: &Args,
+    _matches: &clap::ArgMatches,
+    sup: &Supervisor,
+    t_load: Instant,
+) -> Result<Vec<PathBuf>> {
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
     if a.cpu {
         let mut model = Model::load(CpuBackend::new(), &m, &cfg)?;
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        return serve(a, &m, &model, t_load, a.gpu.ram_bytes()?);
+        serve(a, &m, &model, t_load, a.gpu.ram_bytes()?, sup)?;
+        return Ok(files);
     }
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
@@ -275,7 +369,8 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
             if mtp {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load, ram_left);
+            serve(a, &m, &model, t_load, ram_left, sup)?;
+            return Ok(files);
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
@@ -290,7 +385,8 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
             if mtp {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load, ram_left);
+            serve(a, &m, &model, t_load, ram_left, sup)?;
+            return Ok(files);
         }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
@@ -306,9 +402,10 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
             .gpu
             .ram_bytes()?
             .map(|b| b.saturating_sub(plan.bytes_in(rustico_moe::Place::Ram)));
-        let r = serve(a, &m, &model, t_load, ram_left);
+        let r = serve(a, &m, &model, t_load, ram_left, sup);
         crate::gpu::finish(&a.gpu, &model, &m)?;
-        r
+        r?;
+        Ok(files)
     }
     #[cfg(not(feature = "cuda"))]
     bail!("built without CUDA: use --cpu")
@@ -323,6 +420,7 @@ fn serve<B: Backend>(
     model: &Model<'_, B>,
     t_load: Instant,
     ram_left: Option<u64>,
+    sup: &Supervisor,
 ) -> Result<()>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -465,63 +563,76 @@ where
             );
         }
     }
-    let name = a.alias.clone().unwrap_or_else(|| {
-        a.model
-            .file_name()
-            .map_or("model".into(), |f| f.to_string_lossy().into_owned())
-    });
-    let state = AppState::new(
-        sched.client(),
-        tok,
-        chat,
-        ServerConfig {
-            model_name: name,
-            n_ctx: cfg.n_ctx,
-            n_slots: cfg.n_slots,
-            api_key: a.api_key.clone(),
-            slot_save_path: a.slot_save_path.clone(),
-        },
-    );
-    let state = state
-        .with_chat_defaults(chat_defaults)
-        .with_capture(a.capture_requests)
-        .with_device(model.backend().name());
-    let state = match &a.ui_dir {
-        Some(d) => state.with_ui_dir(d.clone()),
-        None => state,
-    };
-    let state = match &a.mmproj {
-        Some(p) => {
-            let t = std::time::Instant::now();
-            let enc = crate::vision::ImageTower::load(p, !a.cpu)?;
-            eprintln!(
-                "vision: {} on the {}, loaded in {:.1} s",
-                p.display(),
-                if enc.on_gpu() { "GPU" } else { "CPU" },
-                t.elapsed().as_secs_f64()
-            );
-            state.with_vision(std::sync::Arc::new(enc))
-        }
-        None => state,
-    };
-    let state = match &a.router {
-        Some(p) => {
-            let text =
-                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-            let rc = rustico_server::router::RouterConfig::parse(&text)?;
-            eprintln!(
-                "router: {} upstream(s), {} alias(es)",
-                rc.upstreams.len(),
-                rc.aliases.len()
-            );
-            let name = state.cfg.model_name.clone();
-            state.with_router(std::sync::Arc::new(rustico_server::router::Router::new(
-                rc,
-                Some(name),
-            )))
-        }
-        None => state,
-    };
+    // The HTTP server and its state are made once and outlive the model: a reload only brings a
+    // new scheduler, which takes over the client the handlers hold.
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            a.model
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx: cfg.n_ctx,
+                n_slots: cfg.n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        );
+        let state = state
+            .with_model_control(sup.ctl.clone())
+            .with_chat_defaults(chat_defaults)
+            .with_capture(a.capture_requests)
+            .with_device(model.backend().name());
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let state = match &a.mmproj {
+            Some(p) => {
+                let t = std::time::Instant::now();
+                let enc = crate::vision::ImageTower::load(p, !a.cpu)?;
+                eprintln!(
+                    "vision: {} on the {}, loaded in {:.1} s",
+                    p.display(),
+                    if enc.on_gpu() { "GPU" } else { "CPU" },
+                    t.elapsed().as_secs_f64()
+                );
+                state.with_vision(std::sync::Arc::new(enc))
+            }
+            None => state,
+        };
+        let state = match &a.router {
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .with_context(|| format!("reading {}", p.display()))?;
+                let rc = rustico_server::router::RouterConfig::parse(&text)?;
+                eprintln!(
+                    "router: {} upstream(s), {} alias(es)",
+                    rc.upstreams.len(),
+                    rc.aliases.len()
+                );
+                let name = state.cfg.model_name.clone();
+                state.with_router(std::sync::Arc::new(rustico_server::router::Router::new(
+                    rc,
+                    Some(name),
+                )))
+            }
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
     eprintln!(
         "loaded in {:.1} s on {}; {} slot(s) of {} positions; listening on http://{addr} \
          (Ctrl-C to stop)",
@@ -530,13 +641,35 @@ where
         cfg.n_slots,
         cfg.n_ctx
     );
-    let client = sched.client();
+    let client = sup.client.clone();
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let stats = std::thread::scope(|sc| {
-        let server = sc.spawn(move || rustico_server::serve(state, addr));
+        if let Some(idle) = sup.ctl.idle_unload() {
+            let (stop, client, ctl) = (&stop, &client, &sup.ctl);
+            sc.spawn(move || {
+                let mut idle_since = Instant::now();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let t = client.telemetry();
+                    if t.load.queued + t.load.prefilling + t.load.decoding > 0 {
+                        idle_since = Instant::now();
+                    } else if idle_since.elapsed() >= idle && ctl.begin_unload() {
+                        eprintln!(
+                            "idle for {:.1} s: unloading the model",
+                            idle_since.elapsed().as_secs_f64()
+                        );
+                        client.shutdown();
+                        break;
+                    }
+                }
+            });
+        }
+        sup.ctl
+            .set_state(rustico_server::lifecycle::ModelState::Loaded);
         let stats = sched.run();
-        (stats, server.join())
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stats
     });
-    let (stats, server) = stats;
     if block {
         crate::drafter::report(&stats);
     } else if stats.spec_verifies > 0 {
@@ -588,10 +721,6 @@ where
                 Err(e) => eprintln!("engram: cannot save {}: {e}", f.display()),
             }
         }
-    }
-    match server {
-        Ok(r) => r.context("HTTP server")?,
-        Err(_) => bail!("the HTTP server thread panicked"),
     }
     eprintln!(
         "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \

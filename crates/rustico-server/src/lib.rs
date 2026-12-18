@@ -13,6 +13,7 @@ mod advice;
 pub mod api;
 mod hw;
 mod inflight;
+pub mod lifecycle;
 pub mod logs;
 mod monitor;
 pub mod reasoning;
@@ -64,6 +65,8 @@ pub struct ServerConfig {
 /// What the handlers share.
 pub struct AppState {
     pub client: Client,
+    /// Loading and unloading the model (see [`lifecycle`]); fixed when nothing manages it.
+    pub model: Arc<lifecycle::ModelControl>,
     pub tokenizer: Tokenizer,
     pub chat: Option<ChatTemplate>,
     pub cfg: ServerConfig,
@@ -100,6 +103,7 @@ impl AppState {
             .collect();
         Self {
             client,
+            model: Arc::new(lifecycle::ModelControl::fixed()),
             tokenizer,
             chat,
             cfg,
@@ -126,6 +130,12 @@ impl AppState {
     /// Serves the dashboard from `dir` (for working on it without rebuilding).
     pub fn with_device(mut self, name: &str) -> Self {
         self.device = name.to_string();
+        self
+    }
+
+    /// Lets the dashboard and the API load and unload the model (`rustico serve` does).
+    pub fn with_model_control(mut self, c: Arc<lifecycle::ModelControl>) -> Self {
+        self.model = c;
         self
     }
 
@@ -224,7 +234,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/requests", get(inflight::list))
         .route("/api/requests/{id}", get(inflight::detail))
         .route("/api/requests/{id}/cancel", post(inflight::cancel))
+        .route("/api/requests/{id}/live", get(inflight::follow))
         .route("/api/config", get(config))
+        .route("/api/model", get(model_status))
+        .route("/api/model/load", post(model_load))
+        .route("/api/model/unload", post(model_unload))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     let api = if state.router.is_some() {
         api.route("/v1/completions", post(routed_completions))
@@ -279,9 +293,48 @@ pub fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
             } => Ok(()),
         }
     });
+    state.model.quit();
     state.client.shutdown();
     rt.shutdown_timeout(Duration::from_secs(1));
     r
+}
+
+/// How long a request waits for the model to be (re)loaded.
+const MODEL_LOAD_WAIT: Duration = Duration::from_secs(300);
+
+/// `GET /api/model`: loaded, loading, unloading or unloaded, and since when.
+async fn model_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(st.model.status())
+}
+
+/// `POST /api/model/load`: loads the model if it is unloaded (answers at once; poll the state).
+async fn model_load(State(st): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    if !st.model.can_unload() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "this server's model is not managed".into(),
+        ));
+    }
+    st.model.request_load();
+    Ok(Json(st.model.status()))
+}
+
+/// `POST /api/model/unload`: stops what is running, drops the model and frees its memory (RAM and
+/// the device's). The next request, or `POST /api/model/load`, loads it again.
+async fn model_unload(State(st): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    if !st.model.can_unload() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "this server's model is not managed".into(),
+        ));
+    }
+    let cancelled = st.requests.cancel_all();
+    if st.model.begin_unload() {
+        st.client.shutdown();
+    }
+    let mut s = st.model.status();
+    s["cancelled"] = json!(cancelled);
+    Ok(Json(s))
 }
 
 /// How long a Ctrl-C waits for the responses in flight before closing them.
@@ -600,7 +653,7 @@ impl Think {
 }
 
 /// Submits the request and starts the reader that turns its events into [`Piece`]s.
-fn start(
+async fn start(
     st: &Arc<AppState>,
     prompt: Vec<u32>,
     media: Vec<rustico_engine::scheduler::Media>,
@@ -631,6 +684,12 @@ fn start(
         media,
         ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
     };
+    // A request that arrives while the model is unloaded loads it and waits.
+    let ctl = st.model.clone();
+    tokio::task::spawn_blocking(move || ctl.ensure_loaded(MODEL_LOAD_WAIT))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
     let h = st.client.submit(req.clone()).map_err(|e| match e {
         SubmitError::QueueFull(_) => ApiError(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
         SubmitError::Stopped => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
@@ -1188,7 +1247,7 @@ async fn respond(
     think: Think,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, media, &think, &p, kind.name())?;
+    let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
     let mut splitter =
         (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
     let id = kind.id(&st);

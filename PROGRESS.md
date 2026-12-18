@@ -33,6 +33,12 @@
 
 ## Log sessioni
 
+### 2026-12-18 — dashboard: scarica/carica modello, Refresh, playground in ascolto
+- `Client` del scheduler ricollegabile (`Scheduler::attach`, `Client::detached`); `rustico-server::lifecycle::ModelControl` (stati loading/loaded/unloading/unloaded); `GET /api/model`, `POST /api/model/load|unload`; `--idle-unload SECONDI` (f64: «300 ms» = `0.3`, interpretazione mia, da confermare); `serve.rs` ora è un supervisore con una `session` per caricamento (il server HTTP vive una volta sola), `posix_fadvise(DONTNEED)` sui file a modello scaricato. Una richiesta a modello scaricato lo ricarica e attende (max 300 s).
+- Playground: `GET /api/requests/{id}/live` (SSE del testo di una richiesta in corso, tenuto in memoria solo finché gira) e vista che segue generazioni avviate altrove. Tasto Refresh allineato al menu; lo snapshot espone `lifecycle` (non `model`, che è il nome).
+- Test: `a_new_scheduler_takes_over...`, 3 test di `lifecycle`; provato su B60 (Q4_K): scarico automatico a 8 s, ricarico alla richiesta in ~21 s, scarico/carico manuali. Non misurato: RAM liberata esatta (RSS dopo lo scarico ~250 MB, il resto era page cache).
+- Aperto: il caricamento a freddo dopo lo scarico non è stato confrontato con quello iniziale; il Vulkan/CUDA seguono lo stesso percorso ma solo SYCL provato.
+
 ### 2026-12-18 — `rustico quantize`: quantizzatore in rustico, primo file Q4_K per la B60
 
 - Branch `feature/quantize`. `rustico-quant/src/encode.rs`: quantizzatori Q8_0, Q4_K, Q5_K, Q6_K portati da ggml

@@ -491,6 +491,36 @@ fn run_loop_serves_threads_and_shuts_down() {
 }
 
 #[test]
+fn a_new_scheduler_takes_over_the_clients_of_the_old_one() {
+    // The server keeps one client for its whole life; each (re)load brings a new scheduler.
+    let outer = Client::detached(0);
+    assert_eq!(
+        outer.submit(req(vec![1, 2, 3], 4)).err(),
+        Some(SubmitError::Stopped),
+        "nothing is listening yet"
+    );
+    for round in 0..2u32 {
+        let mut s = sched(1, 256, 4);
+        s.attach(&outer);
+        let c = outer.clone();
+        let p = vec![round, round + 1, round + 2];
+        let done = std::thread::scope(|sc| {
+            let h = sc.spawn(move || s.run());
+            let r = c.submit(req(p.clone(), 5)).unwrap();
+            assert_eq!(collect(&r).unwrap().0, reference(&p, 5, &[]));
+            c.shutdown();
+            h.join().unwrap()
+        });
+        assert_eq!(done.requests_done, 1, "round {round}");
+        // the scheduler is gone: the shared client says so instead of hanging
+        assert_eq!(
+            outer.submit(req(vec![1], 1)).err(),
+            Some(SubmitError::Stopped)
+        );
+    }
+}
+
+#[test]
 fn goes_back_to_the_prompt_checkpoint() {
     let mut s = sched(1, 256, 4);
     let c = s.client();

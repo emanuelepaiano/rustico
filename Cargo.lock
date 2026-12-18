@@ -715,6 +715,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "memmap2",
  "rustico-backend",
  "rustico-cpu",
