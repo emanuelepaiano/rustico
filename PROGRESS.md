@@ -43,6 +43,18 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C0: baseline e costo della verifica
+
+- Nessun codice. `docs/bench/2026-12-18-c0-baseline.md` (+ `.it.md`): `rustico bench` con `--verify 1..7
+  --verify-text` su RTX 3060 6 GB, IQ3_XXS, depth 0 e 4096, 3 run (il primo a freddo, scartato).
+- Numeri: pp512 370,7 / 338,2 (d0), 390,0 / 382,6 (d4096); tg 29,0 / 27,9 (d0), 37,9 / 34,3 (d4096). Verifica:
+  k=1 ≈ 44–50 ms, k=2 138, k=3 184, k=7 347–355 ms. **r ≈ 0,85–0,95**: la passata è lineare in k, e il passo
+  k=1 → 2 costa ~90 ms (due decode).
+- Misure **sporche**: governor `powersave`, GPU a 84–86 °C con throttling `0x24` (D-029). Da ripetere con
+  governor `performance` (serve root) prima di dichiarare speedup.
+- Prossimo: C4 (profilare k=1 → 2 con `nsys`, esperti raggruppati per esperto come F1 su SYCL, matvec
+  interlacciati), poi C1/C2 per il prefill.
+
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
 - `crates/rustico-sycl/cpp/rsycl.cpp`: modo `MV_SORTED` di `mmvq` (un work-group legge le righe di un
