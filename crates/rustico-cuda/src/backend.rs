@@ -2650,6 +2650,9 @@ impl Backend for CudaBackend {
         let mut on_cpu: Vec<usize> = Vec::new();
         let mut admit: Vec<(usize, u32)> = Vec::new();
         let mut missing: Vec<usize> = Vec::new();
+        // Decode: missing experts copied to the GPU in this step (C3), and their matrices.
+        let mut up_ids: Vec<usize> = Vec::new();
+        let mut up_mats: Vec<[QMatrix; 3]> = Vec::new();
         let mut gpu: Vec<(usize, Option<u32>)> = Vec::new(); // (expert, cache slot)
         match &w.routed {
             Routed::Vram { .. } => {
@@ -2686,6 +2689,22 @@ impl Backend for CudaBackend {
             }
         }
 
+        if let (Routed::Host(h), Some(c), true) = (&w.routed, cache.as_mut(), xh.is_some()) {
+            // Decode: part of the missing experts goes over PCIe instead of to the CPU. The ones
+            // being admitted to the cache already have their own upload.
+            let k = (on_cpu.len() as f32 * self.opts.decode_pcie_share).round() as usize;
+            let cand: Vec<usize> = on_cpu
+                .iter()
+                .copied()
+                .filter(|&e| !admit.iter().any(|&(a, _)| a == e))
+                .collect();
+            let k = k.min(cand.len());
+            if k > 0 {
+                up_ids.extend_from_slice(&cand[cand.len() - k..]);
+                on_cpu.retain(|e| !up_ids.contains(e));
+                up_mats = c.stream_group(&self.device, &self.pool, s, h, &up_ids, 0)?;
+            }
+        }
         if let (Routed::Host(h), Some((t_pair, t_byte))) = (&w.routed, self.opts.prefill_cpu_share)
         {
             if self.cpu.is_some() && missing.len() > 1 && n <= PREFILL_CPU_SHARE_MAX_TOKENS {
@@ -2741,6 +2760,17 @@ impl Backend for CudaBackend {
                 _ => unreachable!("cached experts have a slot"),
             };
             segments.push((ge, start, cnt));
+        }
+        for (&e, m) in up_ids.iter().zip(&up_mats) {
+            let (start, cnt) = push_users(e, &mut ids);
+            segments.push((
+                GpuExpert {
+                    mats: [&m[0], &m[1], &m[2]],
+                    r0: [0, 0, 0],
+                },
+                start,
+                cnt,
+            ));
         }
         let n_cached = ids.len();
         let mut stream_segs = Vec::with_capacity(streamed.len());

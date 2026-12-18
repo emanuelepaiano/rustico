@@ -43,6 +43,17 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C3: quota PCIe nel decode, risultato negativo
+
+- `--decode-pcie-share F` (`CudaOptions::decode_pcie_share`, `moe_ffn`): `round(F × mancanti)` esperti per layer
+  copiati con `stream_group` e calcolati sulla GPU nel matvec raggruppato; **default 0 (spento)**.
+- Misure (`docs/bench/2026-12-18-c3-decode-pcie-share.md`): decode 33,4 / 32,9 con F = 0, 30,1–30,5 con 0,2, 28,4
+  con 0,5: **−6…−22%**. Causa: copia con thread creati per layer, attesa dello staging e copia RAM → pinned
+  sul thread dell'host, non sovrapposti agli esperti CPU. Una versione sovrapposta (thread di copia persistente +
+  due passate raggruppate) varrebbe ≤ 10%: non fatta.
+- Test: clippy pulito; con F = 0 il percorso è invariato. Non rieseguiti i test golden (non toccati).
+- Prossimo: C1b (cache che presta VRAM al prompt), C5 (MTP con soglia) o C8/C9; C4 resta per i 12 GB.
+
 ### 2026-12-18 — Piano CUDA C2: la CPU aiuta con gli esperti poco usati nel prefill
 
 - `crates/rustico-cuda/src/backend.rs` (`prefill_cpu_split`, `PREFILL_CPU_SHARE_MAX_TOKENS` = 768),

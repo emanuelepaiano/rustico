@@ -43,6 +43,10 @@ pub struct GpuArgs {
     /// others are uploaded (the default on CUDA; it changes the last bits of those experts).
     #[arg(long)]
     pub no_prefill_cpu_share: bool,
+    /// Decode: fraction (0–1) of the missing experts of a layer copied over PCIe and computed on
+    /// the GPU instead of on the CPU.
+    #[arg(long, default_value_t = 0.0)]
+    pub decode_pcie_share: f32,
     /// RAM for cached Engram table rows (the table is read from disk on demand).
     #[arg(long, default_value = "256M")]
     pub engram_cache: String,
@@ -385,6 +389,7 @@ mod imp {
             mlock: a.mlock,
         };
         o.prefill_gpu_min_tokens = min_tokens;
+        o.decode_pcie_share = a.decode_pcie_share;
         o.prefill_cpu_share = share.filter(|_| !a.no_prefill_cpu_share);
         (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.slot_ctx());
         o.prefill_group = po.prefill_group;
