@@ -38,7 +38,7 @@ CPU only: `cargo build --release --no-default-features --features cpu` and `--cp
 Intel Arc / Xe2 (SYCL, the whole model on the card): `source /opt/intel/oneapi/setvars.sh`, then
 `cargo build --release --features sycl -p rustico-cli`; `rustico hw` shows the device index, then
 `rustico serve --sycl <index> …`. On an Arc Pro B60 (24 GB) the IQ3_XXS model runs at about 66 tok/s
-(decode) and 510 tok/s (prefill); see [docs/GUIDA.md §7.5](docs/GUIDA.md).
+(decode) and 510 tok/s (prefill), about 71 tok/s decode with a Q4_K-experts file made by `rustico quantize`; see [docs/GUIDA.md §7.5](docs/GUIDA.md).
 
 ## Docker
 
@@ -68,6 +68,7 @@ and a `HEALTHCHECK` on `/health`. Kernel architectures: `--build-arg CUDA_ARCHS=
 | `--prefix-cache-ram`, `--kv-disk-cache` | L1 (RAM) and L2 (disk) prefix cache |
 | `--spec ngram\|mtp\|dflash2` | speculative decoding (greedy only; `ngram` and `mtp` turn themselves off when they do not pay). `dflash2` needs `--drafter` and pays off only on code (about ×1.9 with `--spec-force`) |
 | `--drafter FILE` | DFlash 2 block drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2` |
+| `--idle-unload SECONDS` | drops the model (RAM and device memory) after that long without work; the next request loads it again ([guide §7.7](docs/GUIDA.md)) |
 | `--sycl N` | run on the SYCL device `N` (see `rustico hw`); needs the build with `--features sycl` |
 | `--router router.toml` | routes other models to other engines ([example](docs/router.example.toml)) |
 | `--profile chat\|coding\|agent\|batch` | starting values for the intended use (`rustico profiles`) |
@@ -84,8 +85,9 @@ All flags: `rustico serve --help`. Other commands: `bench`, `run`, `inspect`, `t
 
 `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`,
 `/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
-(SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`), `/api/config`,
-`/` (dashboard: Dashboard, Playground, Slots, Logs, Requests, Config; `serve --ui-dir web` to edit it live,
+(SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`, `/{id}/live` SSE of a running request), `/api/config`,
+`/api/model` (+ `POST /load`, `POST /unload`),
+`/` (dashboard: Dashboard with a button to unload/load the model, Playground that also follows a generation started elsewhere, Slots, Logs, Requests, Config; `serve --ui-dir web` to edit it live,
 `--capture-requests N` to keep prompts and answers in memory, `--log-lines N`).
 
 ## Router

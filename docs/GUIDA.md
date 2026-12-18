@@ -210,7 +210,7 @@ What each option does here:
 | `--expert-stats FILE` | saves at the end of a run which experts are "hot" and preloads them at the next start |
 
 When `listening on http://127.0.0.1:8080` appears, open **<http://127.0.0.1:8080/>**: dashboard
-(charts, map of the cached experts, memory, requests) and playground (chat with token probabilities).
+(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; if a generation is already running, started by another page or client, it shows it live with a Stop button).
 
 The pages (side bar; from the keyboard `g` then `d`, `p`, `s`, `l`, `r`, `c`):
 
@@ -504,6 +504,7 @@ Status: the image builds (verified); starting with a GPU still has to be confirm
 | `--parallel N` | more simultaneous users | each sequence has ctx/N and a DeltaNet state (~65 MB) |
 | `--engram-cache` | RAM for the Engram rows read from disk (default 256M) | raise it if you have RAM and a slow disk |
 | `--batch`, `--prefill-gpu-min-tokens` | prefill: chunk size and the threshold above which experts go to the GPU | calibrated defaults; touch only with a bench in hand |
+| `--idle-unload SECONDS` | drops the model after that long without work; the next request reloads it (§7.7) | frees RAM and VRAM for other jobs; a reload costs 8–22 s |
 | `--spec ngram\|mtp` | greedy output only and only to experiment | **does not speed things up on this hardware** (D-040): leave it off |
 | `--spec dflash2 --drafter FILE` | greedy output only, code generation | on the Intel B60 about ×1.9 on code with `--spec-force`, but ×0.6–0.7 on chat and prose, and 3–5 tok/s lost even when it does not draft: leave it off for general use |
 
