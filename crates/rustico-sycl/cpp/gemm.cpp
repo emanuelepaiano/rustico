@@ -12,7 +12,7 @@ int rsycl_gemm_ids(rsycl_ctx*, int, const void*, const float*, float*, const uin
                    int, int, const uint32_t*) {
     return 3;
 }
-int rsycl_moe_sort(rsycl_ctx*, const uint32_t*, uint32_t*, uint32_t*, int, int) { return 3; }
+int rsycl_moe_sort(rsycl_ctx*, const uint32_t*, uint32_t*, uint32_t*, uint32_t*, int, int) { return 3; }
 #else
 
 #include "ctx.h"
@@ -37,7 +37,7 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
     const size_t row_bytes = (size_t)(cols / BV) * BB;
     const size_t tt = ((size_t)count + TN - 1) / TN, rt = ((size_t)rows + TM - 1) / TM;
     try {
-        c->q.submit([&](sycl::handler& h) {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ws(range<1>(KC * WS), h);
             sycl::local_accessor<float, 1> xs(range<1>(KC * XS), h);
             h.parallel_for(nd_range<3>(range<3>((size_t)ngroups, tt * 16, rt * 16), range<3>(1, 16, 16)),
@@ -122,7 +122,7 @@ int gemm_t(rsycl_ctx* c, const uint8_t* w, const float* x, float* y, const uint3
                     }
                 }
             });
-        });
+        }));
         return 0;
     } catch (...) {
         return 1;
@@ -158,11 +158,13 @@ int rsycl_gemm_ids(rsycl_ctx* c, int type, const void* w, const float* x, float*
 }
 
 // Counting sort of the slots by expert: perm lists the slots grouped by expert, offs[e]..offs[e+1]
-// the range of expert e. One work-group.
-int rsycl_moe_sort(rsycl_ctx* c, const uint32_t* ids, uint32_t* perm, uint32_t* offs, int slots, int n_expert) {
+// the range of expert e; `act` (optional, min(slots, n_expert) entries) the experts with slots, in
+// order, then RSYCL_NO_EXPERT. One work-group.
+int rsycl_moe_sort(rsycl_ctx* c, const uint32_t* ids, uint32_t* perm, uint32_t* offs, uint32_t* act, int slots,
+                   int n_expert) {
     if (n_expert <= 0 || n_expert > 1024) return 2;
     try {
-        c->q.submit([&](sycl::handler& h) {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
             constexpr int WGS = 256;
             sycl::local_accessor<uint32_t, 1> cnt(range<1>(1025), h);
             sycl::local_accessor<uint32_t, 1> cur(range<1>(1024), h);
@@ -176,15 +178,31 @@ int rsycl_moe_sort(rsycl_ctx* c, const uint32_t* ids, uint32_t* perm, uint32_t* 
                         .fetch_add(1u);
                 }
                 sycl::group_barrier(it.get_group());
-                if (lane == 0) {
-                    uint32_t run = 0;
-                    for (int e = 0; e < n_expert; e++) {
-                        const uint32_t k = cnt[e];
-                        offs[e] = run;
-                        cur[e] = run;
-                        run += k;
+                // offsets: each lane owns 4 consecutive experts (n_expert <= 4 * WGS), an exclusive
+                // scan over the lanes gives their start; the same for the list of experts with slots
+                const int e0 = lane * 4;
+                uint32_t mine = 0, used = 0;
+                for (int i = 0; i < 4; i++)
+                    if (e0 + i < n_expert) {
+                        mine += cnt[e0 + i];
+                        used += cnt[e0 + i] > 0;
                     }
-                    offs[n_expert] = run;
+                uint32_t run = sycl::exclusive_scan_over_group(it.get_group(), mine, sycl::plus<uint32_t>());
+                uint32_t a = sycl::exclusive_scan_over_group(it.get_group(), used, sycl::plus<uint32_t>());
+                const uint32_t nused = sycl::reduce_over_group(it.get_group(), used, sycl::plus<uint32_t>());
+                for (int i = 0; i < 4; i++) {
+                    const int e = e0 + i;
+                    if (e >= n_expert) break;
+                    const uint32_t k = cnt[e];
+                    offs[e] = run;
+                    cur[e] = run;
+                    run += k;
+                    if (act && k > 0) act[a++] = (uint32_t)e;
+                }
+                if (lane == 0) offs[n_expert] = (uint32_t)slots;
+                if (act) {
+                    const int na = slots < n_expert ? slots : n_expert;
+                    for (int i = (int)nused + lane; i < na; i += WGS) act[i] = RSYCL_NO_EXPERT;
                 }
                 sycl::group_barrier(it.get_group());
                 for (int s = lane; s < slots; s += WGS) {
@@ -195,7 +213,7 @@ int rsycl_moe_sort(rsycl_ctx* c, const uint32_t* ids, uint32_t* perm, uint32_t* 
                     perm[p] = (uint32_t)s;
                 }
             });
-        });
+        }));
         return 0;
     } catch (...) {
         return 1;

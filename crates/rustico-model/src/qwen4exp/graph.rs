@@ -1035,7 +1035,73 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
     ///
     /// On an error the states may have advanced partly: drop them (as after a failed
     /// [`Self::forward`]).
+    ///
+    /// The shared products run the same algorithm for a row as its lone run would: sequences of
+    /// at most [`Backend::uniform_rows`] tokens go in passes of at most that many rows (their lone
+    /// run is that short too), the longer ones in a pass of their own.
     pub fn forward_multi(
+        &self,
+        seqs: &mut [(&mut State<B>, &[u32])],
+        ws: &mut Workspace<B>,
+        out: &mut [f32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let limit = self.backend.uniform_rows();
+        let n: usize = seqs.iter().map(|s| s.1.len()).sum();
+        if n <= limit || seqs.iter().all(|s| s.1.len() > limit) {
+            return self.forward_group(seqs, ws, out);
+        }
+        let v = self.dims.n_vocab;
+        if out.len() != seqs.len() * v {
+            return Err(GraphError::Usage(format!(
+                "{} logits for {} sequences, need {}",
+                out.len(),
+                seqs.len(),
+                seqs.len() * v
+            )));
+        }
+        // the groups, as indices into `seqs`: the long sequences together, the short ones packed
+        // in order into passes of at most `limit` rows
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let long: Vec<usize> = (0..seqs.len())
+            .filter(|&i| seqs[i].1.len() > limit)
+            .collect();
+        let mut cur: (Vec<usize>, usize) = (Vec::new(), 0);
+        for i in (0..seqs.len()).filter(|&i| seqs[i].1.len() <= limit) {
+            let m = seqs[i].1.len();
+            if cur.1 + m > limit {
+                groups.push(std::mem::take(&mut cur.0));
+                cur.1 = 0;
+            }
+            cur.0.push(i);
+            cur.1 += m;
+        }
+        if !cur.0.is_empty() {
+            groups.push(cur.0);
+        }
+        if !long.is_empty() {
+            groups.push(long);
+        }
+        let mut slots: Vec<Option<(&mut State<B>, &[u32])>> = seqs
+            .iter_mut()
+            .map(|(st, t)| Some((&mut **st, *t)))
+            .collect();
+        let mut logits = Vec::new();
+        for g in groups {
+            let mut part: Vec<(&mut State<B>, &[u32])> = Vec::with_capacity(g.len());
+            for &i in &g {
+                part.push(slots[i].take().expect("each sequence in one group"));
+            }
+            logits.resize(g.len() * v, 0.0);
+            self.forward_group(&mut part, ws, &mut logits)?;
+            for (j, &i) in g.iter().enumerate() {
+                out[i * v..(i + 1) * v].copy_from_slice(&logits[j * v..(j + 1) * v]);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::forward_multi`] on sequences whose rows may share every product.
+    fn forward_group(
         &self,
         seqs: &mut [(&mut State<B>, &[u32])],
         ws: &mut Workspace<B>,

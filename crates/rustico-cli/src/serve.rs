@@ -18,6 +18,7 @@ use rustico_server::{AppState, ServerConfig};
 use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
+use crate::hardware::{self, Hardware};
 use crate::profile::{self, Profile};
 
 #[derive(clap::Args)]
@@ -139,6 +140,13 @@ pub struct Args {
     /// pass yourself always win; the caches live in `$RUSTICO_CACHE` (default `~/.cache/rustico`).
     #[arg(long, value_enum)]
     profile: Option<Profile>,
+    /// Hardware profile: starting values for `--ram-budget`, `--ctx`, `--parallel`,
+    /// `--cache-type-k/v`, `--kv-offload` and `--prefix-cache-ram` (see `rustico profiles`).
+    /// `auto` picks the tier from the device's VRAM; `max` pushes the detected tier to the limit
+    /// (no budgets, long context, several sequences, big caches). Flags you pass yourself, and
+    /// those `--profile` sets, always win.
+    #[arg(long, value_enum, default_value_t = Hardware::Auto)]
+    hardware: Hardware,
     /// Threads for the reference CPU backend (default: all).
     #[arg(short, long)]
     threads: Option<usize>,
@@ -155,9 +163,37 @@ pub struct Args {
     gpu: GpuArgs,
 }
 
-/// Sets the flags of `a.profile` that the user did not type; prints what it did.
-fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<()> {
-    let Some(p) = a.profile else { return Ok(()) };
+/// Sets one flag a profile chose.
+fn set_flag(a: &mut Args, c: &profile::Change) -> Result<()> {
+    if !a.gpu.set_flag(c.flag, &c.value)? {
+        match c.flag {
+            "prefix-cache-ram" => a.prefix_cache_ram = c.value.clone(),
+            "max-queue" => a.max_queue = c.value.parse()?,
+            "kv-disk-cache" => a.kv_disk_cache = Some(PathBuf::from(&c.value)),
+            other => bail!("profile sets an unknown flag {other}"),
+        }
+    }
+    eprintln!("  --{} {}", c.flag, c.value);
+    Ok(())
+}
+
+/// Creates the cache directory when a change needs it.
+fn ensure_cache_dir(changes: &[profile::Change], dir: &std::path::Path) -> Result<()> {
+    if changes
+        .iter()
+        .any(|c| c.flag == "kv-disk-cache" || c.flag == "expert-stats")
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Sets the flags of `a.profile` that the user did not type; prints what it did. Returns the
+/// flags it set.
+fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<Vec<&'static str>> {
+    let Some(p) = a.profile else {
+        return Ok(Vec::new());
+    };
     let typed = |f: &str| {
         m.value_source(&f.replace('-', "_"))
             .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
@@ -166,28 +202,36 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<()> {
     let changes = profile::plan(p, &typed, profile::mem_available(), &dir);
     eprintln!("profile {}: {}", p.name(), p.about());
     for c in &changes {
-        match c.flag {
-            "ctx" => a.gpu.ctx = c.value.parse()?,
-            "parallel" => a.gpu.parallel = c.value.parse()?,
-            "prefix-cache-ram" => a.prefix_cache_ram = c.value.clone(),
-            "max-queue" => a.max_queue = c.value.parse()?,
-            "kv-disk-cache" => a.kv_disk_cache = Some(PathBuf::from(&c.value)),
-            "expert-stats" => a.gpu.expert_stats = Some(PathBuf::from(&c.value)),
-            other => bail!("profile sets an unknown flag {other}"),
-        }
-        eprintln!("  --{} {}", c.flag, c.value);
+        set_flag(a, c)?;
     }
-    if changes
-        .iter()
-        .any(|c| c.flag == "kv-disk-cache" || c.flag == "expert-stats")
-    {
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    ensure_cache_dir(&changes, &dir)?;
+    Ok(changes.iter().map(|c| c.flag).collect())
+}
+
+/// `(total, free)` memory of the device the model runs on.
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+fn device_memory(a: &Args) -> Option<(u64, u64)> {
+    crate::gpu::device_memory(a.cpu, a.vulkan, a.sycl)
+}
+
+/// Sets the flags of `a.hardware` that neither the user typed nor `--profile` set (`done`).
+fn apply_hardware(a: &mut Args, m: &clap::ArgMatches, done: &[&'static str]) -> Result<()> {
+    let dir = profile::cache_dir();
+    let t = hardware::Target {
+        cpu: a.cpu,
+        vulkan: a.vulkan,
+        sycl: a.sycl,
+    };
+    let changes = hardware::changes_for(a.hardware, t, m, done, &dir);
+    for c in &changes {
+        set_flag(a, c)?;
     }
-    Ok(())
+    ensure_cache_dir(&changes, &dir)
 }
 
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
-    apply_profile(&mut args, matches)?;
+    let done = apply_profile(&mut args, matches)?;
+    apply_hardware(&mut args, matches, &done)?;
     let a = &args;
     if a.log_lines > 0 {
         // Before anything is printed: the Logs page shows the loading messages too.
@@ -205,16 +249,19 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        return serve(a, &m, &model, t_load);
+        return serve(a, &m, &model, t_load, a.gpu.ram_bytes()?);
     }
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
+            let mtp = a.spec.iter().any(|s| s == "mtp");
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
+            let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
             let mut model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
-            if a.spec.iter().any(|s| s == "mtp") {
+            if mtp {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load);
+            return serve(a, &m, &model, t_load, ram_left);
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
@@ -222,22 +269,30 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     if let Some(idx) = a.sycl {
         #[cfg(feature = "sycl")]
         {
+            let mtp = a.spec.iter().any(|s| s == "mtp");
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
+            let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
             let mut model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
-            if a.spec.iter().any(|s| s == "mtp") {
+            if mtp {
                 model.load_mtp(&m)?;
             }
-            return serve(a, &m, &model, t_load);
+            return serve(a, &m, &model, t_load, ram_left);
         }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
-        let (mut model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let (mut model, plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        let r = serve(a, &m, &model, t_load);
+        // What the plan keeps in RAM (experts, embedding, K/V, Engram rows) comes off the budget.
+        let ram_left = a
+            .gpu
+            .ram_bytes()?
+            .map(|b| b.saturating_sub(plan.bytes_in(rustico_moe::Place::Ram)));
+        let r = serve(a, &m, &model, t_load, ram_left);
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r
     }
@@ -250,6 +305,7 @@ fn serve<B: Backend>(
     m: &rustico_gguf::GgufModel,
     model: &Model<'_, B>,
     t_load: Instant,
+    ram_left: Option<u64>,
 ) -> Result<()>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -271,7 +327,18 @@ where
         max_queue: a.max_queue,
     };
     let mut sched = Scheduler::new(ModelRunner::new(model, a.batch)?, cfg)?;
-    let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    let mut prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    if let Some(left) = ram_left
+        && prefix_ram > left
+    {
+        eprintln!(
+            "ram budget: prefix cache cut from {} MiB to {} MiB (--ram-budget {})",
+            prefix_ram >> 20,
+            left >> 20,
+            a.gpu.ram_budget
+        );
+        prefix_ram = left;
+    }
     if prefix_ram > 0 {
         sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
         if let Some(dir) = &a.kv_disk_cache {

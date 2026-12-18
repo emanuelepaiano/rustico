@@ -39,27 +39,10 @@ $('#key').onchange = e => { setKey(e.target.value); startStats(connState); go();
 
 function connState(s) {
   const c = $('#conn');
-  c.className = 'conn ' + (s === 'open' ? 'ok' : 'bad');
-  c.textContent = s === 'open' ? 'connected' : s === 'auth' ? 'API key needed' : 'reconnecting…';
+  c.className = 'conn ' + (s === 'open' ? 'ok' : s === 'paused' ? '' : 'bad');
+  c.textContent = s === 'open' ? 'connected' : s === 'paused' ? 'updates paused' : s === 'auth' ? 'API key needed' : 'reconnecting…';
 }
 onStats(s => { document.title = `rustico · ${s.model}`; });
-
-// Sidebar: context in use per slot, whoever fills it (coding agent, API client, playground).
-const ctxBox = $('#ctx');
-onStats(s => {
-  const sl = s.slots || [];
-  if (!s.n_ctx || !sl.length) { ctxBox.classList.add('hide'); return; }
-  ctxBox.classList.remove('hide');
-  while (ctxBox.children.length < sl.length) { const row = document.createElement('div'); row.innerHTML = '<div class="bar"><i></i></div><span class="mut"></span>'; ctxBox.append(row); }
-  while (ctxBox.children.length > sl.length) ctxBox.lastChild.remove();
-  sl.forEach((x, i) => {
-    const f = Math.min(x.n_past / s.n_ctx, 1), row = ctxBox.children[i], bar = row.querySelector('i');
-    bar.style.width = (100 * f).toFixed(1) + '%';
-    bar.style.background = f > .95 ? 'var(--bad)' : f > .8 ? 'var(--b)' : '';
-    const state = x.prefilling ? 'prefill' : x.busy ? 'generating' : 'idle';
-    row.querySelector('span').textContent = `${sl.length > 1 ? 'slot ' + x.id + ' · ' : ''}context ${fmt(x.n_past, 0)} / ${fmt(s.n_ctx, 0)} (${fmt(100 * f, 0)}%) · ${state}`;
-  });
-});
 
 // g d / g p / g s / g l / g r / g c: go to a page; "/" focuses the page's filter box; Esc leaves a field.
 let g = false;

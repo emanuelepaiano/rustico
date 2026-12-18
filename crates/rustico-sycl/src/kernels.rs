@@ -6,6 +6,10 @@ use std::ffi::{c_int, c_void};
 
 use crate::{DeviceBuf, RawCtx, Result, SyclDevice, SyclError, chk};
 
+/// Up to this many tokens [`SyclDevice::attend_splits`] gives every token the full split (the
+/// speculative verification batches stay below it).
+pub const ATTEND_SPLIT_TOKENS: usize = 32;
+
 unsafe extern "C" {
     fn rsycl_gemm(
         c: *mut RawCtx,
@@ -38,6 +42,7 @@ unsafe extern "C" {
         ids: *const u32,
         perm: *mut u32,
         offs: *mut u32,
+        act: *mut u32,
         slots: c_int,
         n_expert: c_int,
     ) -> c_int;
@@ -183,10 +188,12 @@ unsafe extern "C" {
         count: *const u32,
         gate: *const f32,
         o: *mut f32,
+        part: *mut f32,
         n_head: c_int,
         n_kv: c_int,
         hd: c_int,
         stride: c_int,
+        nsplit: c_int,
         n: c_int,
     ) -> c_int;
     fn rsycl_moe_route(
@@ -209,6 +216,23 @@ unsafe extern "C" {
         cols: c_int,
         slots: c_int,
         xdiv: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_mmvq_sorted(
+        c: *mut RawCtx,
+        ty: c_int,
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        perm: *const u32,
+        offs: *const u32,
+        act: *const u32,
+        rows: c_int,
+        cols: c_int,
+        slots: c_int,
+        xdiv: c_int,
+        n_expert: c_int,
+        max_count: c_int,
         tables: *const u32,
     ) -> c_int;
     fn rsycl_moe_combine(
@@ -681,6 +705,18 @@ impl SyclDevice {
         })
     }
 
+    /// Parts per token of [`Self::qsa_attend`] for `n` tokens and `stride` cells at most: one per
+    /// 32 cells up to `ATTEND_SPLIT_TOKENS` tokens (decode and speculative verification split
+    /// alike, so a token gives the same bits), then fewer as the tokens alone fill the device.
+    pub fn attend_splits(stride: usize, n: usize) -> usize {
+        let full = stride.div_ceil(32).clamp(1, 1024);
+        if n <= ATTEND_SPLIT_TOKENS {
+            full
+        } else {
+            (256 / n).clamp(1, full)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_attend(
         &self,
@@ -691,15 +727,25 @@ impl SyclDevice {
         count: &DeviceBuf,
         gate: &DeviceBuf,
         o: &DeviceBuf,
+        part: &DeviceBuf,
         n_head: usize,
         n_kv: usize,
         hd: usize,
         stride: usize,
+        nsplit: usize,
         n: usize,
     ) -> Result<()> {
-        if hd > 256 || stride > 4096 {
-            return Err(SyclError::Shape(format!("attention dims {hd} / {stride}")));
+        if hd > 256
+            || hd % 32 != 0
+            || n_kv == 0
+            || n_head / n_kv > 8
+            || !(1..=1024).contains(&nsplit)
+        {
+            return Err(SyclError::Shape(format!(
+                "attention dims hd {hd}, heads {n_head}/{n_kv}, {nsplit} parts"
+            )));
         }
+        need(part, n * n_head * nsplit * (hd + 2), "qsa_attend part")?;
         need(q, n * n_head * hd, "qsa_attend q")?;
         need(gate, n * n_head * hd, "qsa_attend gate")?;
         need(o, n * n_head * hd, "qsa_attend o")?;
@@ -717,10 +763,12 @@ impl SyclDevice {
                 um(count),
                 f(gate),
                 fm(o),
+                fm(part),
                 ci(n_head),
                 ci(n_kv),
                 ci(hd),
                 ci(stride),
+                ci(nsplit),
                 ci(n),
             )
         })
@@ -784,9 +832,12 @@ impl SyclDevice {
             return Err(SyclError::Shape("matvec_ids weights".into()));
         }
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // every slot reads its expert's matrix (one token: 8 distinct experts)
+        let name = crate::prof::shaped(ty.kernel_names().1, rows, cols);
+        crate::prof::weights(name, slots * rows * cols / vals * bytes);
         // SAFETY: sizes checked above; the expert ids come from the router (< n_expert), whose
         // matrices are all in `w`.
-        chk(ty.kernel_names().1, unsafe {
+        chk(name, unsafe {
             rsycl_matvec_ids(
                 self.c(),
                 ty as c_int,
@@ -801,6 +852,77 @@ impl SyclDevice {
                 tab,
             )
         })
+    }
+
+    /// [`SyclDevice::matvec_ids`] on slots grouped by [`SyclDevice::moe_sort`] (`perm`, `offs`, `act`):
+    /// each expert's matrix is read once for up to 8 of its slots, with the same bits per slot.
+    /// `max_count` bounds the slots of one expert. `Ok(false)` when `ty` has no integer-dot form
+    /// (call `matvec_ids`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_sorted(
+        &self,
+        ty: crate::QuantType,
+        w: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        perm: &DeviceBuf,
+        offs: &DeviceBuf,
+        act: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        slots: usize,
+        xdiv: usize,
+        n_expert: usize,
+        max_count: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<bool> {
+        let (bytes, vals) = ty.block();
+        if cols % vals != 0 || xdiv == 0 || max_count == 0 {
+            return Err(SyclError::Shape(format!("matvec_sorted cols {cols}")));
+        }
+        if ty.needs_tables() && tables.is_none() {
+            return Err(SyclError::Shape(format!("{ty:?} needs the IQ tables")));
+        }
+        need(x, slots.div_ceil(xdiv) * cols, "matvec_sorted x")?;
+        need(y, slots * rows, "matvec_sorted y")?;
+        need(perm, slots, "matvec_sorted perm")?;
+        need(offs, n_expert + 1, "matvec_sorted offs")?;
+        need(act, slots.min(n_expert), "matvec_sorted act")?;
+        if w.bytes < n_expert * rows * cols / vals * bytes {
+            return Err(SyclError::Shape("matvec_sorted weights".into()));
+        }
+        let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // the experts read are not known on the host: no weight bytes are charged
+        let name = crate::prof::shaped(
+            crate::prof::tagged(ty.kernel_names().1, "sorted"),
+            rows,
+            cols,
+        );
+        // SAFETY: sizes checked above; perm and offs come from moe_sort over `slots` ids below
+        // n_expert, whose matrices are all in `w`.
+        let rc = unsafe {
+            rsycl_mmvq_sorted(
+                self.c(),
+                ty as c_int,
+                w.ptr,
+                f(x),
+                fm(y),
+                um(perm),
+                um(offs),
+                um(act),
+                ci(rows),
+                ci(cols),
+                ci(slots),
+                ci(xdiv),
+                ci(n_expert),
+                ci(max_count),
+                tab,
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        chk(name, rc).map(|()| true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -981,12 +1103,14 @@ impl SyclDevice {
     }
 
     /// Sorts `slots` expert ids (each `< n_expert`) into `perm` (slots grouped by expert) and
-    /// `offs` (`n_expert + 1` offsets).
+    /// `offs` (`n_expert + 1` offsets); `act` (`min(slots, n_expert)` entries), when given, gets the
+    /// experts that have slots, in order, then `u32::MAX` (for [`SyclDevice::matvec_sorted`]).
     pub fn moe_sort(
         &self,
         ids: &DeviceBuf,
         perm: &DeviceBuf,
         offs: &DeviceBuf,
+        act: Option<&DeviceBuf>,
         slots: usize,
         n_expert: usize,
     ) -> Result<()> {
@@ -996,6 +1120,9 @@ impl SyclDevice {
         need(ids, slots, "moe_sort ids")?;
         need(perm, slots, "moe_sort perm")?;
         need(offs, n_expert + 1, "moe_sort offs")?;
+        if let Some(a) = act {
+            need(a, slots.min(n_expert), "moe_sort act")?;
+        }
         // SAFETY: sizes checked above.
         chk("moe_sort", unsafe {
             rsycl_moe_sort(
@@ -1003,6 +1130,7 @@ impl SyclDevice {
                 um(ids),
                 um(perm),
                 um(offs),
+                act.map_or(std::ptr::null_mut(), um),
                 ci(slots),
                 ci(n_expert),
             )

@@ -337,6 +337,7 @@ fn md_cell(s: &str) -> String {
 /// Options of the memory plan (`--vram-budget` and friends).
 pub struct PlanArgs {
     pub vram_budget: String,
+    pub ram_budget: String,
     pub ctx: usize,
     pub expert_cache: Option<String>,
     pub cache_type_k: String,
@@ -387,7 +388,8 @@ pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     let m = GgufModel::open(path).with_context(|| format!("opening {}", path.display()))?;
     let cfg = ModelConfig::from_header(m.header())?;
     let dims = rustico_model::qwen4exp::Dims::from_config(&cfg);
-    let mut o = PlanOptions::new(parse_size(&a.vram_budget)?, a.ctx);
+    let mut o = PlanOptions::new(crate::gpu::resolve_vram(&a.vram_budget)?, a.ctx);
+    o.ram_budget = rustico_moe::parse_budget(&a.ram_budget)?;
     o.expert_cache = a.expert_cache.as_deref().map(parse_size).transpose()?;
     o.cache_k = cache_type(&a.cache_type_k)?;
     o.cache_v = cache_type(&a.cache_type_v)?;

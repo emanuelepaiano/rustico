@@ -72,3 +72,4 @@ pre.raw{white-space:pre-wrap;word-break:break-word;background:var(--code);border
  #nav{flex-direction:row;flex-wrap:wrap}.grow{display:none}#key{width:120px}.convs{display:none}.grid{grid-template-columns:1fr}}
 
 .ctxbar{display:flex;align-items:center;gap:10px;font-size:12px;padding:0 6px 4px}.ctxbar .bar{flex:1;margin:0;max-width:360px}.ctxbar i{transition:width .2s}
+.refresh{display:flex;align-items:center;gap:10px;margin:0 0 10px;font-size:13px}.refresh select{margin-left:6px}.refresh .mut{font-size:12px;margin-left:auto}

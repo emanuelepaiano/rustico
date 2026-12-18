@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use crate::gpu::GpuArgs;
@@ -36,6 +36,18 @@ pub struct Args {
     /// Seed of the random tokens.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// Step sizes of the verify-cost curve, comma separated (e.g. 1,2,4,8,16): at each depth, the
+    /// time of one forward pass over k tokens with every token's logits, as a speculative
+    /// verification does (`--verify-reps` passes each, after one warm-up).
+    #[arg(long, value_delimiter = ',')]
+    verify: Vec<usize>,
+    /// Timed passes per step size of `--verify`.
+    #[arg(long, default_value_t = 8)]
+    verify_reps: usize,
+    /// Feed the `--verify` passes with this text's tokens, in order, instead of random ones: the
+    /// experts consecutive tokens of real text choose overlap, random ones almost never do.
+    #[arg(long, value_name = "FILE")]
+    verify_text: Option<PathBuf>,
     /// Print one JSON object per depth instead of the markdown table.
     #[arg(long)]
     json: bool,
@@ -51,6 +63,23 @@ pub struct Args {
 
 /// Uniform token ids below `n_vocab` (xorshift64*).
 struct Tokens(u64, u32);
+
+/// The token ids of `--verify-text`, when given (enough for every pass, checked).
+fn verify_tokens(a: &Args, m: &rustico_gguf::GgufModel) -> Result<Option<Vec<u32>>> {
+    let Some(p) = &a.verify_text else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(p).with_context(|| p.display().to_string())?;
+    let ids = rustico_tokenizer::Tokenizer::from_gguf(m.header())?.encode(&text, false, false);
+    let need: usize = a.verify.iter().map(|k| k * (a.verify_reps + 1)).sum();
+    if ids.len() < need {
+        bail!(
+            "--verify-text has {} tokens, the passes need {need}",
+            ids.len()
+        );
+    }
+    Ok(Some(ids))
+}
 
 impl Tokens {
     fn next(&mut self) -> u32 {
@@ -79,10 +108,11 @@ pub fn run(a: &Args) -> Result<()> {
             return measure(
                 a,
                 &model,
+                verify_tokens(a, &m)?,
                 |_| None,
                 Hooks {
                     sync: |b| Ok(b.synchronize()?),
-                    profiler: |_, _| Ok(()),
+                    profiler: |_, _, _, _| Ok(()),
                 },
             );
         }
@@ -102,10 +132,21 @@ pub fn run(a: &Args) -> Result<()> {
             return measure(
                 a,
                 &model,
+                verify_tokens(a, &m)?,
                 |_| None,
                 Hooks {
                     sync: |b| Ok(b.synchronize()?),
-                    profiler: |_, _| Ok(()),
+                    // `RUSTICO_SYCL_PROFILE` with `RUSTICO_PROFILE_TG=1`: the generation alone
+                    profiler: |b, on, title, tokens| {
+                        b.synchronize()?;
+                        if on {
+                            rustico_sycl::profile_reset();
+                        } else {
+                            rustico_sycl::profile_tokens(tokens);
+                            rustico_sycl::profile_window(title);
+                        }
+                        Ok(())
+                    },
                 },
             );
         }
@@ -122,6 +163,7 @@ pub fn run(a: &Args) -> Result<()> {
         measure(
             a,
             &model,
+            verify_tokens(a, &m)?,
             |model| {
                 let pool = model.backend().pool_stats();
                 let (free, total) = model.backend().device().mem_info().ok()?;
@@ -129,7 +171,7 @@ pub fn run(a: &Args) -> Result<()> {
             },
             Hooks {
                 sync: |b| Ok(b.synchronize()?),
-                profiler: |b, on| Ok(b.profiler(on)?),
+                profiler: |b, on, _, _| Ok(b.profiler(on)?),
             },
         )?;
         crate::gpu::finish(&a.gpu, &model, &m)?;
@@ -138,7 +180,8 @@ pub fn run(a: &Args) -> Result<()> {
 }
 
 fn check(a: &Args) -> Result<()> {
-    let deepest = a.depth.iter().max().copied().unwrap_or(0) + a.tg + a.pp;
+    let verify: usize = a.verify.iter().map(|k| k * (a.verify_reps + 1)).sum();
+    let deepest = a.depth.iter().max().copied().unwrap_or(0) + a.tg + a.pp + verify;
     if a.gpu.ctx < deepest {
         bail!(
             "--ctx {} is below the deepest test ({deepest} tokens)",
@@ -147,6 +190,9 @@ fn check(a: &Args) -> Result<()> {
     }
     if a.batch == 0 {
         bail!("--batch must be at least 1");
+    }
+    if a.verify.iter().any(|&k| k == 0 || k > a.batch) {
+        bail!("--verify step sizes must be between 1 and --batch");
     }
     Ok(())
 }
@@ -157,12 +203,14 @@ type MemInfo = Option<(usize, usize, u64)>;
 /// Backend-specific hooks of the bench: wait for the device, toggle the profiler.
 struct Hooks<B> {
     sync: fn(&B) -> Result<()>,
-    profiler: fn(&B, bool) -> Result<()>,
+    /// Start (true) or stop (false) the profile; on stop, the window's title and token count.
+    profiler: fn(&B, bool, &str, usize) -> Result<()>,
 }
 
 fn measure<B: rustico_backend::Backend>(
     a: &Args,
     model: &rustico_model::qwen4exp::Model<'_, B>,
+    text: Option<Vec<u32>>,
     mem: impl Fn(&rustico_model::qwen4exp::Model<'_, B>) -> MemInfo,
     hooks: Hooks<B>,
 ) -> Result<()>
@@ -199,7 +247,7 @@ where
         // `RUSTICO_PROFILE_TG=1`: capture only the generation (nsys --capture-range=cudaProfilerApi).
         let profile = std::env::var("RUSTICO_PROFILE_TG").is_ok_and(|v| v == "1");
         if profile {
-            (hooks.profiler)(model.backend(), true)?;
+            (hooks.profiler)(model.backend(), true, "", 0)?;
         }
         if a.tg > 0 {
             let t = Instant::now();
@@ -210,13 +258,50 @@ where
             tg = a.tg as f64 / t.elapsed().as_secs_f64();
         }
         if profile {
-            (hooks.profiler)(model.backend(), false)?;
+            (hooks.profiler)(model.backend(), false, "tg", a.tg)?;
         }
         let pp = if a.pp > 0 {
             a.pp as f64 / prefill(&mut st, &mut ws, a.pp, &mut toks)?
         } else {
             f64::NAN
         };
+        // the verify-cost curve, after pp (which it would slow down): ms per pass of k tokens with
+        // all logits, like a speculative check
+        let mut curve = Vec::new();
+        let mut at = 0usize; // next --verify-text token
+        for &k in &a.verify {
+            let mut all = vec![0.0f32; k * model.dims.n_vocab];
+            let mut pass = |st: &mut _, ws: &mut _| -> Result<()> {
+                let b = match &text {
+                    Some(t) => {
+                        at += k;
+                        t[at - k..at].to_vec()
+                    }
+                    None => toks.take(k),
+                };
+                model.forward(st, ws, &b, Logits::All, &mut all)?;
+                Ok(())
+            };
+            pass(&mut st, &mut ws)?; // warm-up
+            (hooks.sync)(model.backend())?;
+            // with `RUSTICO_PROFILE_TG=1`, one profile window per step size (k tokens per pass)
+            if profile {
+                (hooks.profiler)(model.backend(), true, "", 0)?;
+            }
+            let t = Instant::now();
+            for _ in 0..a.verify_reps {
+                pass(&mut st, &mut ws)?;
+            }
+            (hooks.sync)(model.backend())?;
+            if profile {
+                let title = format!("verify k={k}, per pass");
+                (hooks.profiler)(model.backend(), false, &title, a.verify_reps)?;
+            }
+            curve.push((
+                k,
+                t.elapsed().as_secs_f64() * 1e3 / a.verify_reps.max(1) as f64,
+            ));
+        }
         let (peak_b, reserved_b, used_b) = mem(model).unwrap_or_default();
         let used = used_b as f64 / 1e9;
         let peak = peak_b as f64 / 1e9;
@@ -227,6 +312,7 @@ where
                     "depth": d, "pp": a.pp, "pp_tok_s": pp, "tg": a.tg, "tg_tok_s": tg,
                     "depth_fill_s": fill, "pool_peak_bytes": peak_b,
                     "pool_reserved_bytes": reserved_b, "device_used_bytes": used_b,
+                    "verify_ms": curve.iter().map(|&(k, ms)| json!({"k": k, "ms": ms})).collect::<Vec<_>>(),
                 })
             );
         } else {
@@ -234,6 +320,15 @@ where
                 "| {d} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} | {peak:.2} | {used:.2} |",
                 a.pp, a.tg
             );
+            if let Some(&(_, one)) = curve.iter().find(|x| x.0 == 1).or(curve.first()) {
+                for &(k, ms) in &curve {
+                    println!(
+                        "|   verify k={k} | {ms:.2} ms per pass | {:.2}× the first | {:.2} ms per token |",
+                        ms / one,
+                        ms / k as f64
+                    );
+                }
+            }
         }
         drop(st);
     }

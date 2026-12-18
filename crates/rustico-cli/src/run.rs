@@ -66,6 +66,10 @@ pub struct Args {
     /// model on the device).
     #[arg(long, value_name = "INDEX")]
     sycl: Option<usize>,
+    /// Hardware profile: starting values for `--ram-budget`, `--ctx`, `--cache-type-k/v` and
+    /// `--kv-offload` (see `rustico profiles`); off unless given. Flags you pass always win.
+    #[arg(long, value_enum)]
+    hardware: Option<crate::hardware::Hardware>,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -75,7 +79,22 @@ const PROMPT_BATCH: usize = 32;
 /// Prompt chunk on Vulkan: the tiled GEMM needs wide batches to pay off.
 const PROMPT_BATCH_VULKAN: usize = 128;
 
-pub fn run(a: &Args) -> Result<()> {
+pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
+    if let Some(hw) = args.hardware {
+        let dir = crate::profile::cache_dir();
+        let t = crate::hardware::Target {
+            cpu: args.cpu,
+            vulkan: args.vulkan,
+            sycl: args.sycl,
+        };
+        for c in crate::hardware::changes_for(hw, t, matches, &[], &dir) {
+            // only the flags `run` has: the caches of the server do not apply here
+            if args.gpu.set_flag(c.flag, &c.value)? {
+                eprintln!("  --{} {}", c.flag, c.value);
+            }
+        }
+    }
+    let a = &args;
     let threads = match a.threads {
         Some(n) => n,
         None => std::thread::available_parallelism()?.get(),
@@ -91,6 +110,12 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, false)?;
+            crate::gpu::check_device(
+                &a.gpu,
+                &need,
+                crate::gpu::device_memory(false, Some(idx), None),
+            )?;
             let model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
             return generate(a, &m, &model, t_load);
         }
@@ -100,6 +125,12 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(idx) = a.sycl {
         #[cfg(feature = "sycl")]
         {
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, false)?;
+            crate::gpu::check_device(
+                &a.gpu,
+                &need,
+                crate::gpu::device_memory(false, None, Some(idx)),
+            )?;
             let model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
             return generate(a, &m, &model, t_load);
         }

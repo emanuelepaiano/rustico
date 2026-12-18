@@ -715,6 +715,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "memmap2",
  "rustico-backend",
  "rustico-cpu",
  "rustico-cuda",
@@ -723,6 +724,7 @@ dependencies = [
  "rustico-kv",
  "rustico-model",
  "rustico-moe",
+ "rustico-quant",
  "rustico-server",
  "rustico-spec",
  "rustico-sycl",
@@ -848,6 +850,7 @@ dependencies = [
  "rustico-gguf",
  "rustico-model",
  "rustico-quant",
+ "rustico-tokenizer",
  "rustico-vulkan",
  "thiserror",
 ]

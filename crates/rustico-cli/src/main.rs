@@ -1,8 +1,10 @@
 mod bench;
 mod bench_experts;
 mod chatopts;
+mod convert_dflash;
 mod describe;
 mod gpu;
+mod hardware;
 mod inspect;
 mod load;
 mod ngram_build;
@@ -99,6 +101,8 @@ enum Cmd {
         #[arg(long)]
         api_key: Option<String>,
     },
+    /// Convert a DFlash 2 block drafter (safetensors folder) to GGUF.
+    ConvertDflash(convert_dflash::Args),
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
     NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
@@ -126,9 +130,13 @@ enum Cmd {
         /// Print the raw `tokenizer.chat_template` and exit.
         #[arg(long)]
         chat_template: bool,
-        /// Print the memory placement plan for this VRAM budget (e.g. 5.5G) instead.
+        /// Print the memory placement plan for this VRAM budget (e.g. 5.5G, or `auto`: the memory
+        /// free on the device) instead.
         #[arg(long, value_name = "SIZE")]
         vram_budget: Option<String>,
+        /// RAM budget of the plan (e.g. 24G); `auto`: no limit.
+        #[arg(long, value_name = "SIZE", default_value = "auto")]
+        ram_budget: String,
         /// Context length of the plan.
         #[arg(long, default_value_t = 65536)]
         ctx: usize,
@@ -162,7 +170,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Tune(a) => tune::run(&a),
         Cmd::Profiles => {
-            print!("{}", profile::table());
+            print!("{}\n{}", profile::table(), hardware::table());
             Ok(())
         }
         Cmd::Hw {
@@ -195,7 +203,7 @@ fn main() -> Result<()> {
             chat,
             &chat_opts,
         ),
-        Cmd::Run(a) => run::run(&a),
+        Cmd::Run(a) => run::run(a, matches.subcommand_matches("run").expect("run matches")),
         Cmd::Describe(a) => describe::run(&a),
         Cmd::Serve(a) => serve::run(
             *a,
@@ -218,6 +226,7 @@ fn main() -> Result<()> {
             rustico_server::router::serve_standalone(cfg, addr, api_key)?;
             Ok(())
         }
+        Cmd::ConvertDflash(a) => convert_dflash::run(&a),
         Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {
@@ -242,6 +251,7 @@ fn main() -> Result<()> {
         Cmd::Inspect {
             model,
             vram_budget: Some(vram_budget),
+            ram_budget,
             ctx,
             expert_cache,
             cache_type_k,
@@ -255,6 +265,7 @@ fn main() -> Result<()> {
             &model,
             &inspect::PlanArgs {
                 vram_budget,
+                ram_budget,
                 ctx,
                 expert_cache,
                 cache_type_k,
@@ -315,12 +326,28 @@ fn hw(ram_gib: usize, xfer_mib: usize, iters: usize, no_gpu: bool) -> Result<()>
     #[cfg(feature = "sycl")]
     if !no_gpu {
         println!("\n## SYCL devices\n");
+        const GIB: f64 = (1u64 << 30) as f64;
         if rustico_sycl::is_stub() {
             println!("(host stub: built without oneAPI, nothing runs on a GPU)");
         }
         for (i, n) in rustico_sycl::devices().iter().enumerate() {
-            println!("- [{i}] {n}");
+            let backend = rustico_sycl::device_backend(i).unwrap_or_default();
+            let mem = match rustico_sycl::device_memory(i) {
+                Some((t, 0)) => format!(", {:.1} GiB", t as f64 / GIB),
+                Some((t, f)) => format!(
+                    ", {:.1} GiB ({:.1} GiB free)",
+                    t as f64 / GIB,
+                    f as f64 / GIB
+                ),
+                None => String::new(),
+            };
+            println!("- [{i}] {n} — {backend}{mem}");
         }
+        println!(
+            "\nThe same card is listed once per runtime backend; pick it with `--sycl <index>`. \
+             On the Arc Pro B60, OpenCL decodes ~5% faster and Level Zero prefills ~2% faster \
+             (docs/sycl-setup.md)."
+        );
     }
     #[cfg(feature = "vulkan")]
     if !no_gpu {

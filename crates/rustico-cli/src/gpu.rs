@@ -5,9 +5,15 @@ use std::path::PathBuf;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct GpuArgs {
-    /// VRAM budget (e.g. 5.8G); the plan keeps the expert cache inside it.
-    #[arg(long, default_value = "5.8G")]
+    /// VRAM budget (e.g. 5.8G); the plan keeps the expert cache inside it. `auto`: no limit, the
+    /// plan uses the memory the device has free at start-up.
+    #[arg(long, default_value = "auto")]
     pub vram_budget: String,
+    /// RAM budget (e.g. 24G): most RAM rustico keeps resident (mapped experts and embedding,
+    /// pinned K/V, Engram rows, prefix cache). The Engram and prefix caches are cut to fit;
+    /// start-up fails if the rest does not. `auto`: no limit.
+    #[arg(long, default_value = "auto")]
+    pub ram_budget: String,
     /// Context length the plan reserves the KV cache for.
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
@@ -59,10 +65,255 @@ pub struct GpuArgs {
     pub no_paged_kv: bool,
 }
 
+/// VRAM to plan for: the given size, or for `auto` what the device has free now.
+pub fn resolve_vram(s: &str) -> anyhow::Result<u64> {
+    match rustico_moe::parse_budget(s)? {
+        Some(n) => Ok(n),
+        None => free_vram(),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn free_vram() -> anyhow::Result<u64> {
+    anyhow::bail!("--vram-budget auto needs the CUDA build: give a size (e.g. 5.8G)")
+}
+
 impl GpuArgs {
+    /// VRAM the plan may use (`--vram-budget`).
+    pub fn vram_bytes(&self) -> anyhow::Result<u64> {
+        resolve_vram(&self.vram_budget)
+    }
+
+    /// RAM rustico may keep resident (`--ram-budget`); `None`: no limit.
+    pub fn ram_bytes(&self) -> anyhow::Result<Option<u64>> {
+        Ok(rustico_moe::parse_budget(&self.ram_budget)?)
+    }
+
     /// Positions of one sequence.
     pub fn slot_ctx(&self) -> usize {
         self.ctx / self.parallel.max(1)
+    }
+}
+
+/// `(total, free)` memory in bytes of the device the model runs on; `free` is 0 when the driver
+/// does not report it. `None` on the CPU or when the device cannot be queried.
+pub fn device_memory(cpu: bool, vulkan: Option<usize>, sycl: Option<usize>) -> Option<(u64, u64)> {
+    if cpu {
+        return None;
+    }
+    if let Some(idx) = vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            return rustico_vulkan::enumerate()
+                .ok()?
+                .get(idx)
+                .map(|d| (d.vram_bytes, 0));
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = idx;
+            return None;
+        }
+    }
+    if let Some(idx) = sycl {
+        #[cfg(feature = "sycl")]
+        {
+            return rustico_sycl::device_memory(idx);
+        }
+        #[cfg(not(feature = "sycl"))]
+        {
+            let _ = idx;
+            return None;
+        }
+    }
+    #[cfg(feature = "cuda")]
+    {
+        rustico_cuda::hwbench::device_summary(0)
+            .ok()
+            .map(|d| (d.total_mem as u64, d.free_mem as u64))
+    }
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+impl GpuArgs {
+    /// Sets the flag a profile chose if it is one of these; false for any other flag.
+    pub fn set_flag(&mut self, flag: &str, value: &str) -> anyhow::Result<bool> {
+        match flag {
+            "ctx" => self.ctx = value.parse()?,
+            "parallel" => self.parallel = value.parse()?,
+            "expert-stats" => self.expert_stats = Some(PathBuf::from(value)),
+            "vram-budget" => self.vram_budget = value.into(),
+            "ram-budget" => self.ram_budget = value.into(),
+            "cache-type-k" => self.cache_type_k = value.into(),
+            "cache-type-v" => self.cache_type_v = value.into(),
+            "kv-offload" => self.kv_offload = value.into(),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// What a model needs on a backend that keeps every weight on the device (SYCL, Vulkan).
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+#[derive(Debug)]
+pub struct DeviceNeed {
+    /// Device bytes: the non-expert parts, K/V, activations, and all the routed experts.
+    pub bytes: u64,
+    /// Host RAM the model keeps resident besides the mapped experts (embedding, Engram rows).
+    pub ram: u64,
+    /// The biggest device parts, for the error message.
+    pub parts: String,
+}
+
+/// Estimates [`DeviceNeed`] from the memory plan with no VRAM limit (the plan then caches every
+/// expert), so the numbers match `rustico inspect --vram-budget`.
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+pub fn device_need(
+    a: &GpuArgs,
+    m: &rustico_gguf::GgufModel,
+    cfg: &rustico_model::ModelConfig,
+    mtp: bool,
+) -> anyhow::Result<DeviceNeed> {
+    use rustico_moe::{Place, PlanOptions};
+    let d = rustico_model::qwen4exp::Dims::from_config(cfg);
+    let mut o = PlanOptions::new(u64::MAX / 4, a.slot_ctx());
+    o.n_seq = a.parallel.max(1);
+    o.engram_cache = rustico_moe::parse_size(&a.engram_cache)?;
+    o.cache_k = crate::inspect::cache_type(&a.cache_type_k)?;
+    o.cache_v = crate::inspect::cache_type(&a.cache_type_v)?;
+    o.mtp = mtp;
+    let p = rustico_moe::plan(m.tensors(), &d, &o)?;
+    let mut big: Vec<(String, u64)> = p
+        .lines
+        .iter()
+        .filter(|l| l.place == Place::Vram)
+        .map(|l| (l.what.clone(), l.bytes))
+        .collect();
+    big.push(("routed experts".into(), p.experts.total));
+    big.sort_by_key(|b| std::cmp::Reverse(b.1));
+    let parts = big
+        .iter()
+        .take(3)
+        .map(|(w, b)| format!("{w} {} MiB", b >> 20))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ram = p
+        .lines
+        .iter()
+        .filter(|l| l.place == Place::Ram && l.what != "routed experts")
+        .map(|l| l.bytes)
+        .sum();
+    Ok(DeviceNeed {
+        bytes: p.vram_fixed + p.experts.total,
+        ram,
+        parts,
+    })
+}
+
+/// The limit for a device that holds everything: `--vram-budget` if given, else the free memory
+/// (the total when the driver does not report the free one); `None` when nothing is known.
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+pub fn device_limit(budget: Option<u64>, mem: Option<(u64, u64)>) -> Option<u64> {
+    budget.or_else(|| mem.map(|(total, free)| if free > 0 { free } else { total }))
+}
+
+/// Refuses to load a model that does not fit the device, before anything is allocated. Returns
+/// the RAM left under `--ram-budget` (`None`: no budget).
+#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+pub fn check_device(
+    a: &GpuArgs,
+    need: &DeviceNeed,
+    mem: Option<(u64, u64)>,
+) -> anyhow::Result<Option<u64>> {
+    let budget = rustico_moe::parse_budget(&a.vram_budget)?;
+    let mib = |b: u64| b >> 20;
+    match device_limit(budget, mem) {
+        Some(limit) if need.bytes > limit => anyhow::bail!(
+            "the model needs about {} MiB on the device, the limit is {} MiB ({}; largest parts: \
+             {}). Lower --ctx, use q4_0 for --cache-type-v, a smaller quant, or raise --vram-budget",
+            mib(need.bytes),
+            mib(limit),
+            if budget.is_some() {
+                "--vram-budget"
+            } else {
+                "memory free on the device"
+            },
+            need.parts
+        ),
+        Some(limit) => eprintln!(
+            "device memory: about {} MiB needed of {} MiB",
+            mib(need.bytes),
+            mib(limit)
+        ),
+        None => eprintln!(
+            "device memory: about {} MiB needed (the device did not report its memory)",
+            mib(need.bytes)
+        ),
+    }
+    Ok(a.ram_bytes()?.map(|b| b.saturating_sub(need.ram)))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn args(vram: &str, ram: &str) -> GpuArgs {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct W {
+            #[command(flatten)]
+            g: GpuArgs,
+        }
+        W::parse_from(["x", "--vram-budget", vram, "--ram-budget", ram]).g
+    }
+
+    fn need(bytes: u64) -> DeviceNeed {
+        DeviceNeed {
+            bytes,
+            ram: 1 << 30,
+            parts: "routed experts 1 MiB".into(),
+        }
+    }
+
+    const G: u64 = 1 << 30;
+
+    #[test]
+    fn the_limit_is_the_budget_then_the_free_then_the_total_memory() {
+        assert_eq!(device_limit(Some(5), Some((24, 10))), Some(5));
+        assert_eq!(device_limit(None, Some((24, 10))), Some(10));
+        assert_eq!(device_limit(None, Some((24, 0))), Some(24));
+        assert_eq!(device_limit(None, None), None);
+    }
+
+    #[test]
+    fn a_model_that_does_not_fit_is_refused_with_the_biggest_parts() {
+        let e = check_device(&args("auto", "auto"), &need(20 * G), Some((16 * G, 0)))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("20480 MiB") && e.contains("16384 MiB"), "{e}");
+        assert!(e.contains("routed experts"), "{e}");
+        let e = check_device(&args("8G", "auto"), &need(10 * G), Some((24 * G, 24 * G)))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--vram-budget"), "{e}");
+    }
+
+    #[test]
+    fn a_model_that_fits_or_an_unknown_device_is_accepted() {
+        assert_eq!(
+            check_device(&args("auto", "auto"), &need(10 * G), Some((24 * G, 0))).unwrap(),
+            None
+        );
+        assert!(check_device(&args("auto", "auto"), &need(99 * G), None).is_ok());
+    }
+
+    #[test]
+    fn the_ram_budget_loses_what_the_model_keeps_in_ram() {
+        let left = check_device(&args("auto", "10G"), &need(G), None).unwrap();
+        assert_eq!(left, Some(9 * G));
+        let left = check_device(&args("auto", "512M"), &need(G), None).unwrap();
+        assert_eq!(left, Some(0));
     }
 }
 
@@ -83,6 +334,18 @@ mod imp {
 
     use super::GpuArgs;
 
+    /// Free device memory, after the CUDA context exists (`--vram-budget auto`).
+    pub(super) fn free_vram() -> Result<u64> {
+        let d = rustico_cuda::hwbench::device_summary(0).context("querying the CUDA device")?;
+        eprintln!(
+            "vram budget: auto, {:.0} MiB free of {:.0} MiB on {}",
+            d.free_mem as f64 / (1 << 20) as f64,
+            d.total_mem as f64 / (1 << 20) as f64,
+            d.name
+        );
+        Ok(d.free_mem as u64)
+    }
+
     /// The plan, then the model on the hybrid CUDA backend, warmed up from the statistics.
     pub fn load<'m>(
         a: &GpuArgs,
@@ -90,7 +353,8 @@ mod imp {
         cfg: &ModelConfig,
     ) -> Result<(Model<'m, CudaBackend>, Plan)> {
         let d = Dims::from_config(cfg);
-        let mut po = PlanOptions::new(parse_size(&a.vram_budget)?, a.slot_ctx());
+        let mut po = PlanOptions::new(a.vram_bytes()?, a.slot_ctx());
+        po.ram_budget = a.ram_bytes()?;
         po.n_seq = a.parallel.max(1);
         po.expert_cache = a.expert_cache.as_deref().map(parse_size).transpose()?;
         po.engram_cache = parse_size(&a.engram_cache)?;
@@ -121,7 +385,7 @@ mod imp {
         o.prefill_gpu_min_tokens = min_tokens;
         (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.slot_ctx());
         o.prefill_group = po.prefill_group;
-        o.engram_cache = po.engram_cache as usize;
+        o.engram_cache = plan.options.engram_cache as usize;
         o.prefetch_experts = a.prefetch_experts;
         o.kv_host = po.kv_ram;
         o.paged_kv = !a.no_paged_kv;
