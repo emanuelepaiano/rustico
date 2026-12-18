@@ -77,6 +77,58 @@ fn mmvq_names(ty: GgmlType) -> Option<[&'static str; 4]> {
     })
 }
 
+/// Threads of the integer-dot kernel on one row of `cols` values of `ty` (`cols / qk · qi / vdr`,
+/// the kernels' `MV` table): up to 64, the short-row kernels ([`mmvq_warp_kernels`]).
+fn mmvq_threads_per_row(ty: GgmlType, cols: usize) -> usize {
+    let per_block = match ty {
+        GgmlType::Q8_0 => 4,
+        GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K => 16,
+        GgmlType::IQ1_M => 8,
+        _ => 8, // IQ2_*, IQ3_* (qi 16, vdr 2), IQ4_XS (qi 32, vdr 4)
+    };
+    cols / ty.block_size() as usize * per_block
+}
+
+/// The short-row kernels of `ty` for rows of `cols` values: (one token, grouped, rows per block),
+/// one warp per row up to 32 threads, two up to 64 (`mmvq_warp_rows`); `None` for longer rows.
+fn mmvq_warp_kernels(ty: GgmlType, cols: usize) -> Option<(&'static str, &'static str, usize)> {
+    macro_rules! k {
+        ($s:literal) => {
+            [
+                (
+                    concat!("mmvq_", $s, "_1w"),
+                    concat!("mmvq_grouped_", $s, "_w"),
+                    4,
+                ),
+                (
+                    concat!("mmvq_", $s, "_1w2"),
+                    concat!("mmvq_grouped_", $s, "_w2"),
+                    2,
+                ),
+            ]
+        };
+    }
+    let forms = match ty {
+        GgmlType::Q8_0 => k!("q8_0"),
+        GgmlType::Q4_K => k!("q4_k"),
+        GgmlType::Q5_K => k!("q5_k"),
+        GgmlType::Q6_K => k!("q6_k"),
+        GgmlType::IQ2_XXS => k!("iq2_xxs"),
+        GgmlType::IQ2_XS => k!("iq2_xs"),
+        GgmlType::IQ2_S => k!("iq2_s"),
+        GgmlType::IQ3_XXS => k!("iq3_xxs"),
+        GgmlType::IQ3_S => k!("iq3_s"),
+        GgmlType::IQ1_M => k!("iq1_m"),
+        GgmlType::IQ4_XS => k!("iq4_xs"),
+        _ => return None,
+    };
+    match mmvq_threads_per_row(ty, cols) {
+        0..=32 => Some(forms[0]),
+        33..=64 => Some(forms[1]),
+        _ => None,
+    }
+}
+
 /// The grouped integer-dot kernel of `ty` (one matrix per expert-token pair).
 fn mmvq_grouped_name(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
@@ -127,7 +179,11 @@ pub(crate) unsafe fn mmvq_grouped(
     {
         return Err(CudaError::Kernel("mmvq_grouped: bad shape".into()));
     }
-    let rpb = if ty == GgmlType::IQ1_M { 2 } else { 1 };
+    // Short rows: 2 or 4 rows per block, 2 or 1 warps each (same bits, see `mmvq_warp_rows`).
+    let (name, rpb) = match mmvq_warp_kernels(ty, cols) {
+        Some((_, g, rpb)) => (g, rpb),
+        None => (name, if ty == GgmlType::IQ1_M { 2 } else { 1 }),
+    };
     let f = k.function("mmvq", name)?;
     let (nr, nc, rb, npp) = (rows as u32, cols as u32, row_bytes as u32, np as u32);
     let cfg = LaunchConfig {
@@ -425,6 +481,25 @@ pub(crate) fn mmvq_view(
         return Err(CudaError::Kernel("mmvq: bad shape".into()));
     }
     need(y.len(), n * w.rows)?;
+    if n == 1
+        && let Some((one, _, rpb)) = mmvq_warp_kernels(w.ty, w.cols)
+    {
+        let f = k.function("mmvq", one)?;
+        let (nr, ncol, rb) = (w.rows as u32, w.cols as u32, w.row_bytes as u32);
+        let cfg = LaunchConfig {
+            grid_dim: (w.rows.div_ceil(rpb) as u32, 1, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(y).arg(&w.data).arg(xq);
+        b.arg(&nr).arg(&ncol).arg(&rb);
+        // SAFETY: matches `mmvq_*_1w(float*, const u8*, const u8*, uint rows, uint cols,
+        // uint row_bytes)`; the weight view holds `rows × row_bytes` bytes of whole blocks, xq
+        // `cols / 32` q8_1 blocks and y `rows` f32 (checked above); one or two warps per row.
+        unsafe { b.launch(cfg) }?;
+        return Ok(());
+    }
     let (name, nc) = match n {
         1 => (names[0], 1),
         2 => (names[1], 2),

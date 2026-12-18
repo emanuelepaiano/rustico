@@ -80,16 +80,65 @@ __device__ __forceinline__ void scale_min_k4(int j, const u8 *q, u8 &sc, u8 &m) 
 // For the 1-value types `b` points at the first of the 32 elements.
 template <int T> __device__ __forceinline__ void dq32(const u8 *b, int s, float *y);
 
+// The 1-value types read their 32 values with 16-byte loads when the row chunk is 16-byte
+// aligned (whole matrices are: pool buffers and GGUF offsets are), else value by value. The
+// values, and so every product made of them, are the same either way.
+__device__ __forceinline__ bool aligned16(const u8 *b) {
+    return ((unsigned long long)b & 15) == 0;
+}
 template <> __device__ __forceinline__ void dq32<T_F32>(const u8 *b, int, float *y) {
+    if (aligned16(b)) {
+        const float4 *f4 = (const float4 *)b;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4 v = __ldg(f4 + j);
+            y[4 * j] = v.x;
+            y[4 * j + 1] = v.y;
+            y[4 * j + 2] = v.z;
+            y[4 * j + 3] = v.w;
+        }
+        return;
+    }
     const float *f = (const float *)b;  // f32 rows are 4-byte aligned
 #pragma unroll
     for (int j = 0; j < 32; ++j) y[j] = f[j];
 }
+// Eight 16-bit values of a 16-byte word, low half first.
+__device__ __forceinline__ void halves8(const uint4 v, unsigned int *h) {
+    const unsigned int w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        h[2 * i] = w[i] & 0xffff;
+        h[2 * i + 1] = w[i] >> 16;
+    }
+}
 template <> __device__ __forceinline__ void dq32<T_F16>(const u8 *b, int, float *y) {
+    if (aligned16(b)) {
+        const uint4 *q = (const uint4 *)b;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int h[8];
+            halves8(__ldg(q + j), h);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) y[8 * j + i] = h2f(h[i]);
+        }
+        return;
+    }
 #pragma unroll
     for (int j = 0; j < 32; ++j) y[j] = half_at(b + 2 * j);
 }
 template <> __device__ __forceinline__ void dq32<T_BF16>(const u8 *b, int, float *y) {
+    if (aligned16(b)) {
+        const uint4 *q = (const uint4 *)b;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int h[8];
+            halves8(__ldg(q + j), h);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) y[8 * j + i] = __uint_as_float(h[i] << 16);
+        }
+        return;
+    }
 #pragma unroll
     for (int j = 0; j < 32; ++j) y[j] = __uint_as_float(ld16(b + 2 * j) << 16);
 }

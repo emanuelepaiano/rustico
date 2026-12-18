@@ -43,6 +43,19 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Kernel densi lenti del decode: +17–24% di decode, stessi bit
+
+- Dal profilo di C8: matvec F32/BF16/F16 con letture valore per valore (BF16 byte per byte) e mmvq su righe corte
+  (Q8_0 a 256 colonne, esperti down a 512, gate/up a 2048) con 2–3 warp su 4 fermi. Ora `dq32` legge a 16 byte e i
+  nuovi kernel `mmvq_*_1w/_1w2`, `mmvq_grouped_*_w/_w2` danno 4 o 2 righe per blocco con lo stesso ordine delle somme
+  (`crates/rustico-cuda/kernels/{quant,mmvq}.cu`, `src/quant.rs`). Bench: `docs/bench/2026-12-18-dense-kernels.md`.
+- Micro: Q8_0 256→8192 26,5 → 12,5 µs, router F32 29 → 11,8, BF16 2048→512 42 → 9,2. GPU per token 16,7 → 12,6 ms.
+- A/B decode (3 coppie alternate): tg @0 32,2–34,0 → 38,1–40,9 tok/s (+17%), @4096 40,8–41,7 → 50,0–51,9 (+24%).
+- Stessi bit: due test nuovi in `quant_kernels.rs`; `serve` vecchio contro nuovo con cache accesa e percorsi fissati
+  dà testo identico; MTP con `--expert-cache 0` identico al decode; golden_full 459/491 come prima, golden_gpu,
+  multi_seq verdi; clippy pulito.
+- Prossimo: `rms_norm_f32` (81 per token su 4 blocchi), router (178 GB/s), fusione di `quantize_q8_1`.
+
 ### 2026-12-18 — Revisione del piano CUDA; calibrazione CPU dalla RAM; identità speculative verificata
 
 - Revisione delle voci C0–C9 (codice di C1b/C2/C7 riletto, fmt/clippy/test verdi). Scelte confermate su C1, C1b, C2,
