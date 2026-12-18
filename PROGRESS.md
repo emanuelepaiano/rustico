@@ -43,6 +43,25 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C4, analisi: la verifica è limitata dagli esperti su CPU (nessun codice)
+
+- Letti `CudaBackend::moe_ffn` (`crates/rustico-cuda/src/backend.rs`) e `CpuExperts::run`
+  (`crates/rustico-cpu/src/kernels/experts.rs`). Con `n` < soglia di prefill (23–38 token qui) gli esperti non
+  in cache (77% sui 6 GB) vanno alla CPU; la CPU li raggruppa già per esperto (riga letta una volta) ma esegue
+  un prodotto scalare per coppia (esperto, token).
+- Misura isolata (`bench --pp 0 --tg 0 --verify k --verify-reps 16 --verify-text`, cache fredda): tempo CPU per
+  chiamata di layer 0,69 / 1,41 / 2,99 ms per k = 1 / 2 / 4 (**lineare in k**); passata 49 / 82 / 157 ms. Su
+  ~49 ms di decode, ~28 ms sono esperti su CPU: ogni riga in più ne aggiunge altrettanti.
+- Conseguenza: portare su CUDA il raggruppamento per esperto di F1 (C4.1) tocca solo il 23% di esperti in
+  cache; la CPU condivide la lettura ma non il calcolo, e tra 7 token vicini pochi esperti coincidono (F1: 20
+  token → 31–48 distinti su 160 slot). **r ≤ 0,6 non è raggiungibile sui 6 GB con C4.1/C4.2**; su 12 GB (2/3
+  in cache) sì, ma non è misurabile qui.
+- Anomalia da chiarire: in C0 il passo k=1→2 costava ~90 ms, in isolamento solo ~33 ms (1,7×). Dipende dallo
+  stato della cache esperti (hit 86% dopo pp/tg contro 15–23% a freddo) e dal numero di thread CPU scelti dal
+  piano (6–8, varia tra i run).
+- Proposta: lasciare C4 per i 12 GB; sui 6 GB passare a C1/C2 (prefill, GPU ferma metà del tempo) e C3 (quota
+  PCIe, un esperto con ≥ 3 token conviene caricarlo invece di calcolarlo su CPU).
+
 ### 2026-12-18 — Piano CUDA C0: baseline e costo della verifica
 
 - Nessun codice. `docs/bench/2026-12-18-c0-baseline.md` (+ `.it.md`): `rustico bench` con `--verify 1..7
