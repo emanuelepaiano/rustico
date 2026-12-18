@@ -1,0 +1,25 @@
+# Compose override: serve /models from a named volume instead of a host bind mount.
+#
+# Why: rustico mmaps the GGUFs (the Engram table in particular). On Docker Desktop
+# for Windows the bind mount is served over 9P and mmap page faults block forever —
+# the model loads (sequential reads work) but the first inference request hangs
+# silently: no error is logged and /health keeps answering green (inside the
+# container the process sits in uninterruptible sleep, wchan: p9_client_rpc).
+# A named volume lives on the VM-native filesystem, where mmap works — and model
+# load is much faster (4.7 s measured vs 254 s through 9P on an RTX 4050 laptop).
+#
+# Usage (see README, "Windows (Docker Desktop): models on a named volume"):
+#   docker compose -f docker/compose.yaml -f docker/compose.models-volume.yaml up -d
+services:
+  rustico:
+    volumes:
+      - rustico-models:/models:ro
+
+  # The router-fallback llama.cpp mmaps its GGUF too; give it the same volume.
+  llamacpp:
+    volumes:
+      - rustico-models:/models:ro
+
+volumes:
+  rustico-models:
+    name: rustico-models

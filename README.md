@@ -49,6 +49,28 @@ FALLBACK_MODEL=small.gguf … docker compose -f docker/compose.yaml --profile ro
 The image has a non-root user, volumes `/models` (read-only) and `/cache` (disk KV, statistics),
 and a `HEALTHCHECK` on `/health`. Kernel architectures: `--build-arg CUDA_ARCHS=86,89` (default `86`).
 
+### Windows (Docker Desktop): models on a named volume
+
+rustico `mmap`s the GGUF files (the Engram table in particular). Docker Desktop for Windows
+serves bind mounts over 9P, whose page faults do not complete: the model *loads* (sequential
+reads work) but the **first inference request hangs forever** — no error is logged and
+`/health` keeps answering green (inside the container the process sits in uninterruptible
+sleep, `wchan: p9_client_rpc`). Use a named volume instead — it lives on the VM-native
+filesystem, where `mmap` works (and model load gets much faster):
+
+```bash
+docker compose -f docker/compose.yaml build          # build the image first
+docker volume create rustico-models
+docker run -d --name model-copy -v rustico-models:/dst --entrypoint sleep rustico:latest 3600
+docker cp "$MODELS_DIR"/Qwen4-35B-A3B-…-00001-of-00002.gguf model-copy:/dst/
+docker cp "$MODELS_DIR"/Qwen4-35B-A3B-…-00002-of-00002.gguf model-copy:/dst/
+docker rm -f model-copy
+MODEL_FILE=Qwen4-35B-A3B-…-00001-of-00002.gguf \
+  docker compose -f docker/compose.yaml -f docker/compose.models-volume.yaml up -d
+```
+
+(`docker cp` reads the host files natively, so the copy does not go through 9P either.)
+
 ## Main flags of `rustico serve`
 
 | Flag | Meaning |
