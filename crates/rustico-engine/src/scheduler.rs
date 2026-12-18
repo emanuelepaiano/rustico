@@ -238,6 +238,8 @@ pub struct Request {
     /// Images: their embeddings replace the prompt tokens at `start ..` (see [`Media`]). A request
     /// with images starts from an empty state and neither uses nor feeds the prefix caches.
     pub media: Vec<Media>,
+    /// The generated text must follow this grammar (JSON schema, GBNF).
+    pub constraint: Option<std::sync::Arc<crate::grammar::Constraint>>,
 }
 
 impl Request {
@@ -251,6 +253,7 @@ impl Request {
             priority: 0,
             top_logprobs: 0,
             media: Vec::new(),
+            constraint: None,
         }
     }
 }
@@ -1861,6 +1864,9 @@ impl<F: Forward> Scheduler<F> {
             sampler.set_logit_bias(job.req.logit_bias.clone());
             for &t in &job.req.prompt {
                 sampler.accept(t);
+            }
+            if let Some(c) = &job.req.constraint {
+                sampler.set_constraint(c.clone());
             }
             slot.active = Some(Active {
                 sampler,

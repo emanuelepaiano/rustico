@@ -84,7 +84,7 @@ Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, 
 
 ## Endpoint
 
-`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`,
+`/v1/chat/completions` e `/v1/completions` (con `response_format` json_schema / json_object, `json_schema`, `grammar`: [guida §4.7](docs/GUIDA.it.md)), `/v1/models`, `/health`, `/props`, `/tokenize`,
 `/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
 (SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`, `/{id}/live` SSE di una richiesta in corso), `/api/config`,
 `/api/model` (+ `POST /load`, `POST /unload`),

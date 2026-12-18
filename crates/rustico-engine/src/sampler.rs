@@ -86,6 +86,8 @@ pub struct Sampler {
     prev: std::collections::VecDeque<u32>,
     /// Occurrences of each token in `prev`.
     count: std::collections::HashMap<u32, u32>,
+    /// Keeps the output inside a grammar (see [`crate::grammar`]).
+    matcher: Option<crate::grammar::Matcher>,
 }
 
 impl Sampler {
@@ -104,7 +106,19 @@ impl Sampler {
             bias: Vec::new(),
             prev: std::collections::VecDeque::new(),
             count: std::collections::HashMap::new(),
+            matcher: None,
         }
+    }
+
+    /// Restricts the generated text to a grammar. Call it after the prompt tokens were accepted:
+    /// from then on every accepted token advances the grammar.
+    pub fn set_constraint(&mut self, c: std::sync::Arc<crate::grammar::Constraint>) {
+        self.matcher = Some(crate::grammar::Matcher::new(c));
+    }
+
+    /// Whether a grammar constrains the output.
+    pub fn constrained(&self) -> bool {
+        self.matcher.is_some()
     }
 
     /// Biases added to the logits of the given tokens (`f32::NEG_INFINITY` bans a token).
@@ -120,6 +134,9 @@ impl Sampler {
 
     /// Records a token of the sequence (prompt or generated) for the penalties.
     pub fn accept(&mut self, t: u32) {
+        if let Some(m) = &mut self.matcher {
+            m.advance(t);
+        }
         if !self.penalties_on() {
             return;
         }
@@ -181,6 +198,14 @@ impl Sampler {
                     c.logit /= p.repeat_penalty;
                 }
                 c.logit -= n as f32 * p.frequency_penalty + p.presence_penalty;
+            }
+        }
+        if let Some(m) = &self.matcher {
+            let a = m.allowed();
+            for c in &mut self.cand {
+                if !a.contains(c.id) {
+                    c.logit = f32::NEG_INFINITY;
+                }
             }
         }
         self.top_k(p.top_k);

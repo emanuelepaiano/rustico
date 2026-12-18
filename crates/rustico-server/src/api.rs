@@ -59,6 +59,12 @@ pub struct GenFields {
     pub top_logprobs: Option<usize>,
     /// Scheduling priority, higher first (extension; default 0).
     pub priority: Option<i32>,
+    /// OpenAI's `response_format`: `{"type":"json_object"}` or
+    /// `{"type":"json_schema","json_schema":{"schema":{…}}}` (`{"type":"text"}`: no constraint).
+    pub response_format: Option<Value>,
+    /// llama.cpp's `json_schema` (the schema itself) and `grammar` (GBNF text) extensions.
+    pub json_schema: Option<Value>,
+    pub grammar: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -117,9 +123,41 @@ pub struct GenParams {
     pub priority: i32,
     /// Most likely tokens reported per generated token (0: none).
     pub top_logprobs: usize,
+    /// The text must follow this GBNF grammar (from `grammar`, `json_schema` or
+    /// `response_format`).
+    pub grammar: Option<String>,
 }
 
 impl GenFields {
+    /// The GBNF text the request constrains its output with, if any. Which of the three fields
+    /// is used: `grammar`, then `json_schema`, then `response_format`.
+    fn grammar_text(&self) -> Result<Option<String>, String> {
+        use rustico_engine::grammar::{Grammar, json_object_gbnf, schema_to_gbnf};
+        let text = if let Some(g) = &self.grammar {
+            g.clone()
+        } else if let Some(s) = &self.json_schema {
+            schema_to_gbnf(s).map_err(|e| e.to_string())?
+        } else if let Some(rf) = &self.response_format {
+            match rf.get("type").and_then(Value::as_str) {
+                None | Some("text") => return Ok(None),
+                Some("json_object") => json_object_gbnf(),
+                Some("json_schema") => {
+                    let s = rf
+                        .pointer("/json_schema/schema")
+                        .or_else(|| rf.get("schema"))
+                        .ok_or("response_format json_schema needs json_schema.schema")?;
+                    schema_to_gbnf(s).map_err(|e| e.to_string())?
+                }
+                Some(t) => return Err(format!("response_format type {t:?} is not supported")),
+            }
+        } else {
+            return Ok(None);
+        };
+        // refuse a broken grammar here, with a 400, not when the request is already running
+        Grammar::parse(&text).map_err(|e| e.to_string())?;
+        Ok(Some(text))
+    }
+
     /// Sampler and limits, with llama.cpp's defaults for what is not given.
     pub fn params(&self, n_vocab: usize) -> Result<GenParams, String> {
         if self.n.is_some_and(|n| n != 1) {
@@ -162,8 +200,10 @@ impl GenFields {
             presence_penalty: self.presence_penalty.unwrap_or(d.presence_penalty),
             ..d
         };
+        let grammar = self.grammar_text()?;
         Ok(GenParams {
             max_tokens,
+            grammar,
             sampler,
             stop,
             logit_bias,

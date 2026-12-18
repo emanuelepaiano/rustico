@@ -9,6 +9,7 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 ## [Unreleased]
 
 ### Added
+- Structured output: `response_format` (`json_schema`, `json_object`), llama.cpp's `json_schema` and `grammar` (GBNF) on both completion endpoints; tokens that cannot continue the grammar are removed before sampling, so the output is valid by construction. A JSON-schema-to-GBNF converter for the usual keywords, errors as a 400. About 64 tok/s on the B60 with Q4_K once a state is known. Also: a test for the four reasoning efforts.
 - Dashboard: load/unload the model by hand (`GET /api/model`, `POST /api/model/load|unload`) and `--idle-unload SECONDS` to free RAM and device memory after that long without work; a request that arrives while it is unloaded loads it and waits. The playground follows a generation it did not start (`GET /api/requests/{id}/live`); the Refresh button is aligned with its dropdown.
 - `rustico quantize`: BF16 safetensors checkpoint → GGUF with a template GGUF for names and metadata, `--preset b60|keep`, `--type NAME=TYPE`, `--verify`; Q8_0/Q4_K/Q5_K/Q6_K quantizers byte-identical to ggml (no imatrix) and a streaming GGUF writer. On the Arc Pro B60 the Q4_K-experts file runs at 70.9 tok/s decode (IQ3_XXS: 65.6).
 - SYCL backend for Intel Arc / Xe2 (M13, `--features sycl`, `--sycl N`): the whole model on the device, integer-dot matvec for every quantized type, expert slots grouped by expert in batches, tiled GEMM for the prefill; about 66 tok/s decode and 510 tok/s prefill on an Arc Pro B60 with the IQ3_XXS model.

@@ -325,6 +325,30 @@ From the harness (client) the same controls go in the body of `/v1/chat/completi
 
 The response carries `message.reasoning_content` (and, when streaming, `delta.reasoning_content`) separate from `content`. When you send the history back, the `reasoning_content` field of the model's messages is read by the template. The budget counts the generated thinking tokens; thinking forced to close counts as completion in `usage`.
 
+### 4.7 Structured output (JSON schema and grammars)
+
+The output can be forced to follow a grammar: at every token the tokens that cannot continue it are removed before sampling, so the text is valid by construction (and the request ends by itself once the grammar is complete). Three ways to ask, on `/v1/chat/completions` and `/v1/completions`:
+
+| Field | Meaning |
+|-------|---------|
+| `response_format: {"type":"json_schema","json_schema":{"schema":{…}}}` | OpenAI's form: output that follows the schema |
+| `response_format: {"type":"json_object"}` | any JSON object |
+| `json_schema: {…}` | llama.cpp's extension: the schema itself |
+| `grammar: "root ::= …"` | llama.cpp's extension: GBNF text, start rule `root` |
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages":[{"role":"user","content":"Describe Rome."}], "temperature":0,
+  "response_format":{"type":"json_schema","json_schema":{"name":"city","schema":{
+    "type":"object","properties":{"city":{"type":"string"},"landmarks":{"type":"array","items":{"type":"string"},"maxItems":4}},
+    "required":["city","landmarks"]}}}}'
+```
+
+- **Schemas:** `type` (also a list), `properties` and `required` (written in the order the schema lists them; no extra properties), `items` with `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf`, `allOf` with one member, `$ref` into `#/$defs` / `#/definitions` (recursion included), string `minLength` / `maxLength`. `pattern`, `format` and numeric bounds are not enforced; an unsupported keyword that changes validity (a `type` we do not know, `allOf` with several members, an external `$ref`) is a 400 with the reason, like a broken grammar.
+- **GBNF:** llama.cpp's syntax (rules, literals, `[a-z]` classes, groups, `* + ? {m,n}`, `.`, comments), working on bytes: classes hold ASCII characters, a negated class takes any non-ASCII byte, a non-ASCII literal is its UTF-8 bytes.
+- **Thinking:** a constrained output starts at the first token, so when you do not say how to think (`enable_thinking`, `reasoning_effort`) the server turns thinking off for these requests; otherwise the grammar would apply to the thoughts.
+- **Cost:** the first time a grammar visits a state, the allowed tokens are computed from the whole vocabulary (about 10 s for the generic `json_object` over 300 tokens, 2 s for a small schema on the B60); states and masks are kept, so later tokens and requests with the same grammar run at the normal speed (64 tok/s on the B60 with Q4_K).
+
 ## 4b. Usage profiles (`--profile`)
 
 A profile sets the flags that depend on **how** you use the server. The flags you write always win.

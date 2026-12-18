@@ -33,6 +33,12 @@
 
 ## Log sessioni
 
+### 2026-12-19 — decoding vincolato (grammatiche e JSON schema), reasoning effort chiuso
+- `rustico-engine::grammar`: parser GBNF su byte, matcher a pile con stati internati e transizioni in cache, maschere di token per stato (trie del vocabolario), convertitore JSON schema → GBNF (`schema_to_gbnf`, `json_object_gbnf`); `Sampler::set_constraint`, `Request.constraint`; server: `response_format`, `json_schema`, `grammar` (400 su errori), thinking spento di default per richieste vincolate, grammatiche compilate in cache (32).
+- Reasoning effort (xhigh/high/low/off): già funzionante; aggiunto il test `reasoning_efforts_are_rendered_and_conflicts_refused` e chiusa la voce.
+- Test: 8 del modulo grammar + scheduler (`a_grammar_keeps...`) + server (`constrained_output_...`), clippy -D warnings. B60 (Q4_K): schema valido a ogni prova; cold 2,2 s per 72 token, caldo 64,9 tok/s (libero 67); `json_object` cold 10 s / 300 token (prima dell'internamento degli stati: 96 s).
+- Aperto: embeddings/reranking e requantizzazione degli esperti (richieste dell'utente, non iniziate); `--grammar` per `rustico run`; spec decoding con grammatica non verificato su modello reale (corretto per costruzione, ma il drafter non conosce la grammatica).
+
 ### 2026-12-18 — dashboard: scarica/carica modello, Refresh, playground in ascolto
 - `Client` del scheduler ricollegabile (`Scheduler::attach`, `Client::detached`); `rustico-server::lifecycle::ModelControl` (stati loading/loaded/unloading/unloaded); `GET /api/model`, `POST /api/model/load|unload`; `--idle-unload SECONDI` (f64: «300 ms» = `0.3`, interpretazione mia, da confermare); `serve.rs` ora è un supervisore con una `session` per caricamento (il server HTTP vive una volta sola), `posix_fadvise(DONTNEED)` sui file a modello scaricato. Una richiesta a modello scaricato lo ricarica e attende (max 300 s).
 - Playground: `GET /api/requests/{id}/live` (SSE del testo di una richiesta in corso, tenuto in memoria solo finché gira) e vista che segue generazioni avviate altrove. Tasto Refresh allineato al menu; lo snapshot espone `lifecycle` (non `model`, che è il nome).
