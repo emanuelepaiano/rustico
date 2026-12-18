@@ -550,6 +550,34 @@ types (IQ1–IQ4_XS) at 160–210 GB/s, so a 4-bit file made of Q4_K/Q5_K expert
 one with IQ4_XS experts or a Q8_0 trunk ([measurements](bench/2026-12-18-b60-quant-types.md)). `Q3_K` and `Q2_K`
 tensors are not supported yet, so the files that contain them do not load.
 
+### 7.6 Making your own quantization (`rustico quantize`)
+
+For the Intel B60 the fastest file is the one with Q4_K experts (see 7.5). None of the published files has them, so
+rustico can make it from the BF16 checkpoint (the safetensors of `Qwen/Qwen4-35B-A3B`, about 114 GB):
+
+```bash
+rustico quantize --src ~/models/Qwen4-35B-A3B-safetensors \
+    --template $MODELS/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --preset b60 --out ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf
+```
+
+- `--template` is the first file of any existing quantization of the same model: it provides names, shapes, order and
+  metadata (tokenizer included). The checkpoint's tensors are renamed, fused (`attn_qkv_gate`, `ssm_beta_alpha`,
+  `hc_*_down_inject`), split per expert, `+1` is added to the norms and the value heads are regrouped, exactly as the
+  template has them. The second file of the model (the n-gram table) is not touched: link or copy it next to the new
+  one with the name `…-00002-of-00002.gguf`.
+- `--preset b60`: experts Q4_K, the rest of the matrices Q5_K, `output` Q6_K; norms, router and state stay in
+  F32/BF16. `--preset keep` keeps the template's type where the quantizer can write it (Q8_0, Q4_K, Q5_K, Q6_K).
+  Overrides, first match wins: `--type ffn_down_exps=q5_k --type blk.0.=q6_k`.
+- `--verify` writes nothing: it rebuilds every tensor and compares it with the template (identical to the bit where the
+  template is BF16/F32, within the template's quantization error elsewhere). Use it before trusting a new recipe.
+- The MTP head (`blk.40`) is copied from the template (`--mtp checkpoint` rebuilds it, unverified): the template's
+  weights differ from the checkpoint's.
+- No importance matrix is used (none exists for this model). The Q8_0, Q4_K, Q5_K and Q6_K blocks are byte-identical
+  to what ggml's `quantize` writes without an imatrix. Time: about 22 minutes on 12 threads; peak memory a few GB.
+- Result on the Arc Pro B60: 21.4 GB, 20.2 GB of device memory, **70.9 tok/s** decode (65.6 with IQ3_XXS) and 463 tok/s
+  prefill (511). Quality against IQ3_XXS has not been measured yet.
+
 ## 8. Common problems
 
 | Symptom | Likely cause | What to do |

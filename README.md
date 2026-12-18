@@ -78,7 +78,7 @@ and a `HEALTHCHECK` on `/health`. Kernel architectures: `--build-arg CUDA_ARCHS=
 
 All flags: `rustico serve --help`. Other commands: `bench`, `run`, `inspect`, `tokenize`,
 `perplexity`, `ngram-build`, `router`, `describe` (image + prompt, experimental), `convert-dflash`
-(DFlash 2 drafter from safetensors to GGUF).
+(DFlash 2 drafter from safetensors to GGUF), `quantize` (BF16 safetensors checkpoint to GGUF, see [docs/GUIDA.md §7.6](docs/GUIDA.md)).
 
 ## Endpoints
 

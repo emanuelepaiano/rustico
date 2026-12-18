@@ -79,7 +79,7 @@ L'immagine ha utente non root, volumi `/models` (sola lettura) e `/cache` (KV su
 
 Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, `tokenize`,
 `perplexity`, `ngram-build`, `router`, `describe` (immagine + prompt, sperimentale), `convert-dflash`
-(drafter DFlash 2 da safetensors a GGUF).
+(drafter DFlash 2 da safetensors a GGUF), `quantize` (checkpoint BF16 safetensors → GGUF, vedi [docs/GUIDA.it.md §7.6](docs/GUIDA.it.md)).
 
 ## Endpoint
 
