@@ -43,6 +43,22 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Revisione del piano CUDA; calibrazione CPU dalla RAM; identità speculative verificata
+
+- Revisione delle voci C0–C9 (codice di C1b/C2/C7 riletto, fmt/clippy/test verdi). Scelte confermate su C1, C1b, C2,
+  C3, C8. Corretto C5 (`docs/bench/2026-12-18-calibration.md`): i suoi server avevano calibrato 236–590 µs per coppia
+  (macchina carica, soglia 2); «base contro base diverso» veniva da percorsi calibrati diversi. Con percorsi fissati
+  due server danno testo identico, e con `--expert-cache 0` MTP forzato è **identico** al decode (§6 rispettato);
+  con la cache il testo cambia per l'arrotondamento GPU contro CPU dello stesso esperto. Rimisurato a freddo: base
+  37,3 / 39,8 / 30,9 tok/s, MTP 20,1 / 21,5 / 11,7: D-040 resta.
+- La soglia GPU non conta a macchina scarica (verifica k=4 98 contro 95–99 ms); sotto carico l'upload vince (160
+  contro 233 ms): le scelte della calibrazione sono giuste, il problema era solo la riproducibilità delle misure.
+- `time_decode` misura esperti letti dalla RAM (insieme di 4·n_used per layer) con la mediana di ≥ 50 ms: più vicina
+  al costo vero, non molto più stabile (69–91 µs a macchina scarica). C2 invariato (pp128 126 contro 88 tok/s).
+- `docs/piano-cuda.md`: verifiche 4 e 5 fissano i percorsi calibrati; identità con `--expert-cache 0`.
+- Prossimo: kernel densi lenti visti nel profilo di C8 (`hc_*_up` Q8_0 a 256 colonne ~96 GB/s, router f32 94 GB/s,
+  matvec bf16 19–66 GB/s, 400 `quantize_q8_1` per token): ~2 ms su ~23 per token stimati.
+
 ### 2026-12-18 — Piano CUDA C8 e C9: misurati, non costruiti
 
 - C8 (`docs/bench/2026-12-18-c8-cuda-graphs.md`): nsys sul decode: kernel 47% dello span, attese degli esperti CPU 39%,

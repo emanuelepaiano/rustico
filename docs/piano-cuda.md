@@ -55,11 +55,16 @@ tg 48–52. È un modello diverso e quantizzato in modo diverso, ma indica dove 
 3. `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`.
 4. **Identità dello speculative** (AGENTS.md §6): `serve` senza speculazione e con `--spec ngram,mtp
    --spec-force` (e `--spec dflash2 --drafter …` dopo C6), stessi prompt greedy, testi identici
-   (`scripts/spec_check.py --dump/--compare`, `scripts/dflash_check.sh`). Ogni kernel che cambia il percorso a
+   (`scripts/spec_check.py --dump/--compare`, `scripts/dflash_check.sh`). **Con percorsi fissati e cache esperti
+   spenta**: `--prefill-gpu-min-tokens 64 --no-prefill-cpu-share --cpu-threads 6 --expert-cache 0`; con la cache
+   accesa il testo cambia comunque (GPU e CPU arrotondano diversamente lo stesso esperto,
+   `docs/bench/2026-12-18-calibration.md`). Ogni kernel che cambia il percorso a
    un token deve cambiare allo stesso modo quello a più token, altrimenti verifica e decode arrotondano in modo
    diverso.
 5. Bench `rustico bench --pp 512 --tg 128 --depth 0,4096,32768`, A/B alternati, almeno due ripetizioni,
-   stato termico annotato (D-029). Il risultato va in `docs/bench/` (italiano e inglese).
+   stato termico annotato (D-029). Il risultato va in `docs/bench/` (italiano e inglese). Negli A/B fissare i
+   percorsi scelti dalla calibrazione (`--prefill-gpu-min-tokens`, `--cpu-threads`, eventualmente
+   `--no-prefill-cpu-share`) e annotare la riga `calibration:` di ogni avvio: 60–90 µs per coppia = macchina scarica.
 
 ## Voci in ordine di priorità
 
