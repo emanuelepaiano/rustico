@@ -39,6 +39,10 @@ pub struct GpuArgs {
     /// (default: calibrated at start-up from the CPU expert speed and the PCIe bandwidth).
     #[arg(long)]
     pub prefill_gpu_min_tokens: Option<usize>,
+    /// Do not let the CPU compute the uncached experts that few prompt tokens use while the
+    /// others are uploaded (the default on CUDA; it changes the last bits of those experts).
+    #[arg(long)]
+    pub no_prefill_cpu_share: bool,
     /// RAM for cached Engram table rows (the table is read from disk on demand).
     #[arg(long, default_value = "256M")]
     pub engram_cache: String,
@@ -369,10 +373,8 @@ mod imp {
             Some(t) => t,
             None => calibrate(&layers, n_used),
         };
-        let min_tokens = match a.prefill_gpu_min_tokens {
-            Some(n) => n,
-            None => prefill_threshold(&layers, n_used, threads)?,
-        };
+        let (cal_min, share) = prefill_threshold(&layers, n_used, threads)?;
+        let min_tokens = a.prefill_gpu_min_tokens.unwrap_or(cal_min);
         let mut o = CudaOptions::new((po.vram_budget - po.reserve) as usize);
         o.experts = ExpertPlacement::Hybrid {
             slots_per_layer: slots,
@@ -383,6 +385,7 @@ mod imp {
             mlock: a.mlock,
         };
         o.prefill_gpu_min_tokens = min_tokens;
+        o.prefill_cpu_share = share.filter(|_| !a.no_prefill_cpu_share);
         (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.slot_ctx());
         o.prefill_group = po.prefill_group;
         o.engram_cache = plan.options.engram_cache as usize;
@@ -521,9 +524,9 @@ mod imp {
         layers: &[ExpertLayer<'_>],
         n_used: usize,
         threads: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Option<(f64, f64)>)> {
         let Some(l0) = layers.first() else {
-            return Ok(32);
+            return Ok((32, None));
         };
         let t = time_decode(layers, n_used, threads, 2);
         let t_pair = t / (layers.len() * n_used) as f64;
@@ -539,6 +542,8 @@ mod imp {
         );
         // Decode (one token) always goes through the expert cache and the CPU: streaming
         // every expert of every token would bypass the cache.
-        Ok(rustico_moe::prefill_gpu_threshold(n_expert, n_used, bytes, t_pair, bw, 512).max(2))
+        let min =
+            rustico_moe::prefill_gpu_threshold(n_expert, n_used, bytes, t_pair, bw, 512).max(2);
+        Ok((min, Some((t_pair, 1.0 / bw))))
     }
 }

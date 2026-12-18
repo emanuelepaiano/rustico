@@ -157,6 +157,11 @@ fn full_model_on_gpu_matches_llama_cpp() {
     o.kv_host = po.kv_ram;
     o.kv_cache_blocks = if po.kv_ram { po.kv_cache_blocks } else { 0 };
     o.exact_matvec = std::env::var("RUSTICO_EXACT_MATVEC").is_ok_and(|v| v == "1");
+    // `RUSTICO_PREFILL_CPU_SHARE=1`: the CPU computes the uncached experts few tokens use in
+    // the batched prefill (60 µs per pair, 7 GB/s upload: the calibration of the reference machine).
+    if std::env::var("RUSTICO_PREFILL_CPU_SHARE").is_ok_and(|v| v == "1") {
+        o.prefill_cpu_share = Some((60e-6, 1.0 / 7e9));
+    }
     let model = Model::load(CudaBackend::with_options(0, o).unwrap(), &m, &cfg).unwrap();
     let peak = model.backend().pool_stats();
     eprintln!(

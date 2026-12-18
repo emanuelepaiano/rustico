@@ -233,6 +233,37 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The layer index in a tensor name `blk.N.…`.
+/// Largest prefill batch in which the CPU helps with the uncached experts: from there on the
+/// uploads are shared among enough tokens and the host copy of the batch costs more than it saves
+/// (RTX 3060 6 GB: pp256 +30%, pp512 +6%, pp768 +1%, pp1024 −3%, pp2048 −20%;
+/// `docs/bench/2026-12-18-c2-prefill-cpu-share.md`).
+const PREFILL_CPU_SHARE_MAX_TOKENS: usize = 768;
+
+/// Prefill with CPU help: which of the uncached experts of a layer the CPU computes while the
+/// GPU gets the others uploaded. `missing` is sorted by number of users, ascending; the first
+/// `k` returned are the CPU's. The CPU costs `t_pair` seconds per (expert, token) pair, an upload
+/// `t_up` seconds per expert; `k` minimises the later of the two sides (0 when the CPU does not
+/// shorten it).
+fn prefill_cpu_split(
+    missing: &mut [usize],
+    users: impl Fn(usize) -> usize,
+    t_pair: f64,
+    t_up: f64,
+) -> usize {
+    missing.sort_by_key(|&e| (users(e), e));
+    let m = missing.len();
+    let (mut best, mut best_t) = (0, t_up * m as f64);
+    let mut pairs = 0usize;
+    for (k, &e) in missing.iter().enumerate() {
+        pairs += users(e);
+        let t = (t_pair * pairs as f64).max(t_up * (m - k - 1) as f64);
+        if t < best_t * (1.0 - 1e-9) {
+            (best, best_t) = (k + 1, t);
+        }
+    }
+    best
+}
+
 fn layer_of(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
@@ -2589,7 +2620,7 @@ impl Backend for CudaBackend {
         let t0 = std::time::Instant::now();
         logits.download(&mut lg, s)?;
         self.tick(0, t0);
-        let xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
+        let mut xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
             let mut v = vec![0.0f32; n * width];
             x.download(&mut v, s)?;
             Some(v)
@@ -2618,6 +2649,7 @@ impl Backend for CudaBackend {
         let mut streamed: Vec<usize> = Vec::new();
         let mut on_cpu: Vec<usize> = Vec::new();
         let mut admit: Vec<(usize, u32)> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
         let mut gpu: Vec<(usize, Option<u32>)> = Vec::new(); // (expert, cache slot)
         match &w.routed {
             Routed::Vram { .. } => {
@@ -2634,8 +2666,9 @@ impl Backend for CudaBackend {
                 for e in (0..ne).filter(|&e| !users[e].is_empty()) {
                     match c.ready(h.layer, e as u32) {
                         Some(slot) => gpu.push((e, Some(slot))),
-                        // Prefill: streamed to the GPU in groups for this layer.
-                        None if xh.is_none() => streamed.push(e),
+                        // Prefill: streamed to the GPU in groups for this layer (some, below,
+                        // may go to the CPU).
+                        None if xh.is_none() => missing.push(e),
                         None => {
                             on_cpu.push(e);
                             if admit.len() < self.opts.max_uploads_per_layer
@@ -2652,6 +2685,27 @@ impl Backend for CudaBackend {
                 }
             }
         }
+
+        if let (Routed::Host(h), Some((t_pair, t_byte))) = (&w.routed, self.opts.prefill_cpu_share)
+        {
+            if self.cpu.is_some() && missing.len() > 1 && n <= PREFILL_CPU_SHARE_MAX_TOKENS {
+                let n_cpu = prefill_cpu_split(
+                    &mut missing,
+                    |e| users[e].len(),
+                    t_pair,
+                    t_byte * h.view().expert_bytes() as f64,
+                );
+                if n_cpu > 0 {
+                    // The CPU needs the tokens on the host.
+                    let mut v = vec![0.0f32; n * width];
+                    x.download(&mut v, s)?;
+                    xh = Some(v);
+                    on_cpu.extend_from_slice(&missing[..n_cpu]);
+                    missing.drain(..n_cpu);
+                }
+            }
+        }
+        streamed.extend_from_slice(&missing);
 
         // Pair order: GPU experts (cached or VRAM), uploaded experts, then the CPU ones.
         let mut ids = Vec::with_capacity(n * nu);
@@ -3146,5 +3200,27 @@ impl Backend for CudaBackend {
         // checked at prepare) and conv1d width × kernel f32.
         unsafe { b.launch(self.k.grid_1d(width)) }?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::prefill_cpu_split;
+
+    #[test]
+    fn the_cpu_takes_the_experts_few_tokens_use() {
+        let users = [40usize, 1, 2, 30, 1, 3];
+        let mut m: Vec<usize> = (0..users.len()).collect();
+        // CPU 60 µs a pair, upload 170 µs an expert: the CPU takes 1, 1, 2 (4 pairs, 240 µs)
+        // while 3 uploads take 510 µs; adding the 3-user expert (420 µs) still lowers the later side.
+        let k = prefill_cpu_split(&mut m, |e| users[e], 60e-6, 170e-6);
+        assert_eq!(k, 4);
+        assert!(m[..k].iter().all(|&e| users[e] <= 3));
+        // No gain when every expert has many users.
+        let mut m: Vec<usize> = (0..users.len()).collect();
+        assert_eq!(prefill_cpu_split(&mut m, |_| 100, 60e-6, 170e-6), 0);
+        // One expert: nothing to balance.
+        let mut m = vec![3usize];
+        assert_eq!(prefill_cpu_split(&mut m, |_| 1, 60e-6, 170e-6), 1);
     }
 }

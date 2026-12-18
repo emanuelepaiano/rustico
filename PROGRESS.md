@@ -43,6 +43,18 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C2: la CPU aiuta con gli esperti poco usati nel prefill
+
+- `crates/rustico-cuda/src/backend.rs` (`prefill_cpu_split`, `PREFILL_CPU_SHARE_MAX_TOKENS` = 768),
+  `experts.rs` (`CudaOptions::prefill_cpu_share`), `rustico-cli/src/gpu.rs` (calibrazione sempre fatta;
+  `--no-prefill-cpu-share`), `tests/golden_full.rs` (`RUSTICO_PREFILL_CPU_SHARE=1`).
+- Misure (`docs/bench/2026-12-18-c2-prefill-cpu-share.md`): pp128 86 → 129 tok/s (+43%), pp256 +29%, pp512 +7%,
+  pp768 +1%, pp1024 −3%, pp2048 −21% (da qui il tetto). Golden CUDA in lotto: top-1 93,5% contro 93,7%, KL medio
+  1,96e-2 contro 2,11e-2. Test rustico-cuda verdi, clippy pulito.
+- Limite: con i pezzi da 4096 di C1 la quota è spenta; serve per prompt brevi e pezzi da 512 con decode in corso.
+  Calibrazione statica (non online per layer); bit diversi da GPU pura, come nel decode.
+- Prossimo: C3 (esperti mancanti nel decode in parte sul PCIe) o C1b (cache che presta VRAM al prompt).
+
 ### 2026-12-18 — Piano CUDA C1 (parte): pezzo di prefill più grande quando nessuno genera
 
 - `SchedulerConfig::idle_chunk` (`rustico-engine/src/scheduler.rs`), `serve --idle-batch` (default 4096 su
