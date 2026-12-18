@@ -363,4 +363,4 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 - [ ] Placement "channel-aware": misurare la banda di ogni hugepage da 2 MB e mettere gli esperti più usati nelle pagine in zona dual channel (utile solo con DIMM asimmetriche)
 - [ ] LoRA a runtime
 - [~] Multimodale: vedi M15
-- [ ] Livelli di reasoning effort (xhigh/high/low/off) via chat template
+- [x] Livelli di reasoning effort (xhigh/high/low/off) via chat template — già in `--reasoning-effort` e nel campo `reasoning_effort` delle richieste (alias OpenAI none/minimal/medium); chiuso il 2026-12-19 con il test `reasoning_efforts_are_rendered_and_conflicts_refused` (i quattro livelli, `off` chiude `<think>`, impostazioni in conflitto rifiutate)
