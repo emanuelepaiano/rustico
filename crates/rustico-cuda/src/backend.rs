@@ -39,6 +39,12 @@ use crate::{CudaError, Result};
 /// The CUDA backend: device, stream, kernels, VRAM pool and cuBLAS.
 pub struct CudaBackend {
     device: Device,
+    /// Expert-cache slots lent to big passes so far (`prepare_rows`).
+    lent_slots: std::sync::atomic::AtomicU64,
+    /// (rows, pool `in_use` at its start) of the last big pass, and the pool bytes per row the
+    /// last one took beyond that (initially `LEND_BYTES_PER_ROW`).
+    pass_mark: Mutex<(usize, usize)>,
+    row_bytes: std::sync::atomic::AtomicUsize,
     stream: Stream,
     k: Kernels,
     pool: MemPool,
@@ -173,6 +179,13 @@ enum KvRows {
 }
 
 /// Page-locked ring of the small uploads (4 segments).
+/// Passes of more rows than this lend VRAM from the expert cache when the pool lacks room
+/// (`CudaBackend::prepare_rows`): the scratch of a pass is ~0.24 MB per row (measured at 512–4096
+/// rows, `docs/bench/2026-12-18-c1b-lend.md`), plus a margin.
+const LEND_MIN_ROWS: usize = 600;
+const LEND_BYTES_PER_ROW: usize = 240 << 10;
+const LEND_MARGIN: usize = 256 << 20;
+
 const UPLOAD_RING_BYTES: usize = 4 << 20;
 
 /// Rows of address space a paged K/V cache reserves at first (more on demand, by copy).
@@ -358,6 +371,9 @@ impl CudaBackend {
         };
         Ok(Self {
             device: device.clone(),
+            lent_slots: std::sync::atomic::AtomicU64::new(0),
+            pass_mark: Mutex::new((0, 0)),
+            row_bytes: std::sync::atomic::AtomicUsize::new(LEND_BYTES_PER_ROW),
             stream,
             k,
             pool,
@@ -1366,11 +1382,79 @@ impl Backend for CudaBackend {
     type AttentionState = AttentionState;
     type EngramState = EngramState;
 
+    fn prepare_rows(&self, rows: usize) -> Result<()> {
+        if rows <= LEND_MIN_ROWS {
+            return Ok(());
+        }
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        // What the previous big pass really took on top of what was in use when it started.
+        let mark = {
+            let mut m = self.pass_mark.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::mem::replace(&mut *m, (rows, 0));
+            let peak = self.pool.take_window_peak();
+            if prev.0 > LEND_MIN_ROWS {
+                let per_row = peak.saturating_sub(prev.1).div_ceil(prev.0);
+                self.row_bytes
+                    .store(per_row + per_row / 16, std::sync::atomic::Ordering::Relaxed);
+            }
+            m
+        };
+        drop(mark);
+        let need = rows * self.row_bytes.load(std::sync::atomic::Ordering::Relaxed) + LEND_MARGIN;
+        // Does `need` more bytes fit, next to the expert cache? Ask the allocator itself (pool
+        // budget and driver, including memory the driver keeps for stream-ordered frees).
+        let fits = || -> bool {
+            let ok = self.pool.alloc(need, &self.stream).is_ok();
+            self.pool.trim();
+            ok
+        };
+        if !fits() {
+            // Lend the pass the coldest slots (they come back through admissions), a few at a
+            // time. Nothing queued may still read them.
+            self.device.synchronize()?;
+            let mut c = lock(cache);
+            let layers: Vec<usize> = (0..c.slots.len())
+                .filter(|&l| !c.slots[l].is_empty())
+                .collect();
+            let mut lent = 0usize;
+            // Four coldest slots of every layer between two checks.
+            loop {
+                let mut freed = 0usize;
+                for &l in &layers {
+                    for s in c.policy.evict_coldest(l, 4) {
+                        c.slots[l][s as usize] = None;
+                        freed += 1;
+                    }
+                }
+                lent += freed;
+                if freed == 0 {
+                    break;
+                }
+                self.pool.trim();
+                if fits() {
+                    break;
+                }
+            }
+            drop(c);
+            self.lent_slots
+                .fetch_add(lent as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Where this pass starts, to measure what it takes.
+        self.pass_mark.lock().unwrap_or_else(|e| e.into_inner()).1 = self.pool.stats().in_use;
+        Ok(())
+    }
+
     fn report(&self) -> rustico_backend::DeviceReport {
         let mib = |b: usize| b as f64;
         let p = self.pool.stats();
         let mut g = vec![
             ("vram_pool_budget_bytes".to_string(), mib(p.budget)),
+            (
+                "expert_cache_slots_lent".to_string(),
+                self.lent_slots.load(std::sync::atomic::Ordering::Relaxed) as f64,
+            ),
             ("vram_pool_in_use_bytes".to_string(), mib(p.in_use)),
             ("vram_pool_peak_bytes".to_string(), mib(p.peak_in_use)),
             ("vram_pool_cached_bytes".to_string(), mib(p.cached)),

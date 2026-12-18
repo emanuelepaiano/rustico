@@ -1134,6 +1134,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             )));
         }
         let be = GraphError::Backend;
+        b.prepare_rows(n).map_err(be)?;
         let hc = &d.hc;
         if ws.seq.is_none() {
             let alloc = |len| b.alloc(len).map_err(be);
@@ -1257,6 +1258,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 ws.max_batch
             )));
         }
+        b.prepare_rows(n).map_err(GraphError::Backend)?;
         let want = match logits {
             Logits::None => 0,
             Logits::Last => d.n_vocab,

@@ -43,6 +43,19 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C1b: la cache esperti presta VRAM ai grandi passi
+
+- Bug trovato in C1: con cache calda il pezzo da 4096 falliva (budget superato / OOM). Corretto con
+  `Backend::prepare_rows` (hook prima del forward; `rustico-backend`, `graph.rs`), implementato in `CudaBackend`
+  con prova di allocazione e prestito degli slot più freddi (`CachePolicy::evict_coldest`,
+  `MemPool::take_window_peak`, gauge `expert_cache_slots_lent`).
+- Misure (`docs/bench/2026-12-18-c1b-lend.md`): pp8192 dopo decode: errore → 624,5 tok/s (auto) e 605,5 (4.8G);
+  server con cache calda: prompt da 7123 token accettato, decode 37 → 23 → 32 tok/s mentre la cache si ricarica.
+  Test: nuovo `evict_coldest_…`, rustico-moe/model/engine/cuda verdi, clippy pulito.
+- Non fatto: ricarica in blocco degli esperti caldi dopo il prestito; piano di memoria esatto per il pezzo grande;
+  golden CUDA non rieseguiti.
+- Prossimo: C5 (MTP con soglia) oppure C8/C9; C4 per i 12 GB.
+
 ### 2026-12-18 — Piano CUDA C3: quota PCIe nel decode, risultato negativo
 
 - `--decode-pcie-share F` (`CudaOptions::decode_pcie_share`, `moe_ffn`): `round(F × mancanti)` esperti per layer
