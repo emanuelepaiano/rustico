@@ -43,6 +43,18 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Kernel densi, secondo giro: niente da guadagnare; trappola di `download_pinned`
+
+- Merge di `feature/piano-cuda` in `develop` (7ae77c5).
+- Token di decode ora (~24,6 ms): kernel 12,5, attesa esperti CPU 7,7, viaggio del router 1,8 (45 µs per layer).
+  Shared expert ed esperti in cache girano in parallelo alla CPU: non sono sul percorso critico.
+- Provati e annullati (`docs/bench/2026-12-18-dense-kernels.md`, secondo giro): `rms_norm` srotolato (invariato,
+  limitato dalla latenza), matvec f32 con meno warp per blocco (più lento), lettura del router in pinned con una sola
+  attesa (nessun guadagno).
+- Trovato: `PinnedBuf::as_slice` dopo `download_pinned` può leggere dati vecchi (un falso +19% con routing sbagliato,
+  scoperto dal confronto del testo greedy). Corrette le doc di `download_pinned`/`as_slice` e il test `device`.
+- Prossimo: il collo resta la CPU (esperti mancanti) e il viaggio del router; sulla GPU della parte densa resta poco.
+
 ### 2026-12-18 — Kernel densi lenti del decode: +17–24% di decode, stessi bit
 
 - Dal profilo di C8: matvec F32/BF16/F16 con letture valore per valore (BF16 byte per byte) e mmvq su righe corte

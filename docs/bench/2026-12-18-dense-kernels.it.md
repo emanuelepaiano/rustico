@@ -57,8 +57,24 @@ Server (`spec_check.py`, una coppia): 35,3 / 38,1 / 30,7 → 36,3 / 44,3 / 32,1 
   --spec-force` è identico al decode semplice.
 - Golden CUDA: golden_full 459/491 top-1, KL medio 2,66e-2 (come prima), golden_gpu 6/6, multi_seq 2/2.
 
-## Resta
+## Secondo giro: cosa resta, e tre tentativi che non hanno reso
 
-`rms_norm_f32` (81 per token, 5 µs su 4 blocchi), il router (ancora 178 GB/s), `quantize_q8_1` (120 per token) e la
-testa di output Q6_K (1,3 ms, già alla banda) sono ciò che resta della parte densa; gli esperti su CPU sono ancora
-~metà del token.
+Dove va adesso un token di decode (nsys, seconda metà di `bench --tg 64`, ~24,6 ms): kernel GPU 12,5 ms, attesa degli
+esperti CPU 7,7 ms, viaggio del router (logit all'host, routing, lanci successivi) 1,8 ms (45 µs per layer), altri
+vuoti ~1 ms. Lo shared expert e gli esperti in cache girano **mentre** la CPU calcola i mancanti, quindi renderli più
+veloci non accorcia il token; conta solo il lavoro prima del routing.
+
+| tentativo | risultato |
+|--|--|
+| ciclo di `rms_norm_f32` srotolato (8 letture in volo, stesso ordine delle somme) | 5,1 → 5,1 µs: limitato dalla latenza (4 righe su 4 SM). Annullato. |
+| matvec f32 con meno warp per blocco quando le righe sono poche (router: 32 blocchi su 30 SM) | più lento (router 11,8 → 15,8 µs, BF16 64 righe 5,9 → 19,2): con meno thread un blocco copia `x` in shared memory più lentamente. Annullato. |
+| lettura del router: token e logit copiati in memoria pinned, una sola attesa dello stream invece di due copie bloccanti | tg @0 40,2 / 39,0 / 36,3 contro 39,8 / 36,7 / 36,7, @4096 52,0 / 48,1 / 49,8 contro 51,7 / 49,9 / 50,8: nessun guadagno. Annullato. |
+
+Una trappola trovata per strada: dopo `DeviceBuf::download_pinned`, `PinnedBuf::as_slice` restituiva dati **vecchi**
+quando la copia era in coda dietro un kernel (logit e token di layer precedenti; il decode «girava» a 47–54 tok/s con
+un routing sbagliato, scoperto perché il testo greedy cambiava dai primi token). La documentazione di entrambi diceva
+che la lettura aspetta; ora dice di sincronizzare lo stream, e il test `device` lo fa. Nessun percorso di produzione
+ci si appoggiava.
+
+Ciò che resta della parte densa è poco (la testa di output Q6_K, 1,3 ms, è già alla banda); il resto sono gli esperti
+su CPU (31% del token in attesa) e il viaggio del router.
