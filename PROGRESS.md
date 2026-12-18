@@ -43,6 +43,19 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C1 (parte): pezzo di prefill più grande quando nessuno genera
+
+- `SchedulerConfig::idle_chunk` (`rustico-engine/src/scheduler.rs`), `serve --idle-batch` (default 4096 su
+  CUDA, ripiega su `--batch` se i buffer non entrano; `rustico-cli/src/serve.rs`). Test nuovo
+  `idle_chunk_is_used_only_while_nothing_generates`; clippy e test engine/server/cli verdi.
+- Misure (`docs/bench/2026-12-18-c1-prefill-chunk.md`): pp4096 per pezzo 512/1024/2048/4096 =
+  250 / 403 / 532 / 645 tok/s (2,6×, VRAM usata 2,6 → 3,9 GB); pp8192: 257 → 556 (4096) → 589 (8192, 5,4 GB).
+  Server, prompt da 7120 token: 31,8 → 23,4 s nella prima coppia, poi rumore da throttling (85 °C).
+- Non fatto: piano di memoria che conta il pezzo grande (costerebbe cache esperti 23,4% → 15,4%), cache che
+  presta slot al prompt (C1b), anello in byte (C1c), golden CUDA, ripetizione a freddo con governor
+  `performance`. Il testo greedy può cambiare su quasi-pareggi con un altro pezzo (D-049).
+- Prossimo: C2 (esperti con pochi token alla CPU nel prefill) o C1b.
+
 ### 2026-12-18 — Piano CUDA C4, analisi: la verifica è limitata dagli esperti su CPU (nessun codice)
 
 - Letti `CudaBackend::moe_ffn` (`crates/rustico-cuda/src/backend.rs`) e `CpuExperts::run`

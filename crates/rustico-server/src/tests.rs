@@ -142,6 +142,7 @@ fn with_server_chat<R>(
             n_slots: 2,
             n_ctx: 64,
             prefill_chunk: 16,
+            idle_chunk: 0,
             prompt_checkpoints: true,
             max_queue: 0,
         },

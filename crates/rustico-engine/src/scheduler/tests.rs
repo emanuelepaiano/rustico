@@ -269,6 +269,7 @@ fn sched(n_slots: usize, n_ctx: usize, chunk: usize) -> Scheduler<Fake> {
             n_slots,
             n_ctx,
             prefill_chunk: chunk,
+            idle_chunk: 0,
             prompt_checkpoints: true,
             max_queue: 0,
         },
@@ -512,6 +513,7 @@ fn checkpoints_off_reads_the_prompt_again() {
             n_slots: 1,
             n_ctx: 64,
             prefill_chunk: 8,
+            idle_chunk: 0,
             prompt_checkpoints: false,
             max_queue: 0,
         },
@@ -589,6 +591,7 @@ fn queue_limit_refuses() {
         n_slots: 1,
         n_ctx: 256,
         prefill_chunk: 8,
+        idle_chunk: 0,
         prompt_checkpoints: false,
         max_queue: 2,
     };
@@ -875,6 +878,7 @@ fn spec_sched(spec: bool) -> Scheduler<Fake> {
             n_slots: 2,
             n_ctx: 512,
             prefill_chunk: 16,
+            idle_chunk: 0,
             prompt_checkpoints: false,
             max_queue: 0,
         },
@@ -1025,6 +1029,7 @@ fn mtp_drafts_keep_greedy_output_identical() {
             n_slots: 1,
             n_ctx: 512,
             prefill_chunk: 16,
+            idle_chunk: 0,
             prompt_checkpoints: false,
             max_queue: 0,
         },
@@ -1109,6 +1114,7 @@ fn sched_media() -> Scheduler<Fake> {
             n_slots: 1,
             n_ctx: 256,
             prefill_chunk: 16,
+            idle_chunk: 0,
             prompt_checkpoints: true,
             max_queue: 0,
         },
@@ -1180,4 +1186,43 @@ fn a_request_with_images_starts_fresh_and_leaves_no_state_behind() {
     let (_, f3) = collect(&h3).unwrap();
     assert_eq!(f3.cached_tokens, 0);
     assert_eq!(s.model().states, 3);
+}
+
+/// With nothing generating, a prompt is read in `idle_chunk` pieces; once another request is
+/// generating, in `prefill_chunk` pieces again. The text does not change either way.
+#[test]
+fn idle_chunk_is_used_only_while_nothing_generates() {
+    let prompt: Vec<u32> = (0..24).map(|i| (i * 7 % 40) as u32).collect();
+    let run = |idle_chunk: usize| {
+        let fake = Fake {
+            max_batch: 8,
+            ..Fake::default()
+        };
+        let mut s = Scheduler::new(
+            fake,
+            SchedulerConfig {
+                n_slots: 1,
+                n_ctx: 256,
+                prefill_chunk: 2,
+                idle_chunk,
+                prompt_checkpoints: true,
+                max_queue: 0,
+            },
+        )
+        .unwrap();
+        let h = s.client().submit(req(prompt.clone(), 3)).unwrap();
+        drain(&mut s);
+        let out = collect(&h).unwrap().0;
+        (s.model().calls.clone(), out)
+    };
+    let (small, out_small) = run(0);
+    let (big, out_big) = run(8);
+    assert!(small.iter().take(12).all(|&(_, n)| n == 2));
+    // 24 prompt tokens: 3 passes of 8, then the decode steps.
+    assert_eq!(
+        big.iter().take(3).map(|&(_, n)| n).collect::<Vec<_>>(),
+        [8, 8, 8]
+    );
+    assert!(big.len() < small.len());
+    assert_eq!(out_small, out_big);
 }

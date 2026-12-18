@@ -296,6 +296,10 @@ pub struct SchedulerConfig {
     pub n_ctx: usize,
     /// Prompt tokens per prefill forward pass (capped by [`Forward::max_batch`]).
     pub prefill_chunk: usize,
+    /// Prompt tokens per prefill pass while no sequence is generating (nothing to stall): larger
+    /// pieces share each expert upload among more tokens. 0 or below `prefill_chunk`: the same
+    /// as `prefill_chunk`. Capped by [`Forward::max_batch`].
+    pub idle_chunk: usize,
     /// Checkpoint each slot at the end of its prompt (with the logits there): a later prompt
     /// that starts with it (the same prompt again, a chat whose last answer was changed) goes
     /// back to it instead of starting over. Costs a host copy of the recurrent states per
@@ -1241,7 +1245,12 @@ impl<F: Forward> Scheduler<F> {
                     max
                 }
             };
-            let mut budget = self.cfg.prefill_chunk.min(room);
+            let chunk = if decoding.is_empty() {
+                self.cfg.prefill_chunk.max(self.cfg.idle_chunk)
+            } else {
+                self.cfg.prefill_chunk
+            };
+            let mut budget = chunk.min(room);
             let last = batches.last_mut().expect("pushed above");
             for (slot, next, len) in pre {
                 if budget == 0 {
