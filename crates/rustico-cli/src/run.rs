@@ -238,17 +238,17 @@ where
         (None, false) => None,
     };
     let dflash = match &dfile {
-        Some(f) => Some(crate::drafter::build(f, &model.dims)?),
+        Some(f) => Some(crate::drafter::build(f, &model.dims, a.sycl)?),
         None => None,
     };
     let mut runner = ModelRunner::new(model, chunk)?;
     if let Some(d) = &dflash {
-        runner = runner.with_drafter(d)?;
+        runner = runner.with_drafter(d.as_ref())?;
     }
     let mut sched = Scheduler::new(runner, cfg)?;
     if !a.spec.is_empty() {
         let max_draft = match &dflash {
-            Some(d) => a.draft_max.min(d.cfg.block - 1),
+            Some(d) => a.draft_max.min(d.block() - 1),
             None => a.draft_max,
         };
         sched.enable_speculative(rustico_engine::SpecConfig {

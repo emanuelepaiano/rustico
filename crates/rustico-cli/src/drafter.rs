@@ -7,14 +7,21 @@ use rustico_cpu::reference::dflash::DFlash;
 use rustico_engine::scheduler::SchedulerStats;
 use rustico_gguf::GgufModel;
 use rustico_model::qwen4exp::Dims;
+use rustico_spec::block::BlockDrafter;
 
 /// Opens the drafter's GGUF (arch `dflash2`, from `rustico convert-dflash`).
 pub fn open(path: &Path) -> Result<GgufModel> {
     GgufModel::open(path).with_context(|| format!("drafter {}", path.display()))
 }
 
-/// The drafter's weights (CPU f32 reference), checked against the target's dimensions.
-pub fn build<'a>(m: &'a GgufModel, dims: &Dims) -> Result<DFlash<'a>> {
+/// The drafter's weights, checked against the target's dimensions: with `sycl`, its matrices on
+/// that SYCL device (its own queue; the pass's small row work on the host), else the CPU f32
+/// reference.
+pub fn build<'a>(
+    m: &'a GgufModel,
+    dims: &Dims,
+    sycl: Option<usize>,
+) -> Result<Box<dyn BlockDrafter + 'a>> {
     let v = rustico_model::dflash::load(m).context("drafter")?;
     let c = &v.config;
     c.check_target(dims.n_embd, dims.n_vocab, dims.layers.len())
@@ -27,7 +34,19 @@ pub fn build<'a>(m: &'a GgufModel, dims: &Dims) -> Result<DFlash<'a>> {
         c.window,
         if c.causal { ", causal" } else { "" }
     );
-    DFlash::new(&v).map_err(|e| anyhow::anyhow!("drafter: {e}"))
+    let err = |e| anyhow::anyhow!("drafter: {e}");
+    if let Some(idx) = sycl {
+        #[cfg(feature = "sycl")]
+        {
+            use rustico_cpu::reference::dflash::OnBackend;
+            let dev = OnBackend::new(rustico_sycl::SyclBackend::new(idx)?);
+            eprintln!("drafter: matrices on sycl device {idx}");
+            return Ok(Box::new(DFlash::with_device(&v, dev).map_err(err)?));
+        }
+        #[cfg(not(feature = "sycl"))]
+        anyhow::bail!("built without the `sycl` feature (device {idx})");
+    }
+    Ok(Box::new(DFlash::new(&v).map_err(err)?))
 }
 
 /// The speculation counters of a run, on stderr.

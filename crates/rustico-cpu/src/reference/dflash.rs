@@ -24,41 +24,150 @@
 //!   score (ties: the better logit) is the draft.
 
 use std::any::Any;
+use std::sync::Mutex;
 
+use rustico_backend::{Backend, QTensor};
 use rustico_model::dflash::{DFlashConfig, DFlashViews};
 use rustico_spec::block::{BlockDrafter, Draft, DraftContext, DraftError, DraftTarget};
 
 use super::{Matrix, WeightError, rms_norm, silu, threads};
 
-/// The drafter's weights (borrowed from the GGUF mapping; vectors as f32).
-pub struct DFlash<'a> {
+/// Where the drafter's matrices live and how `y = W x` runs on them (`x`, `y` on the host).
+pub trait DraftDevice<'a> {
+    type Mat;
+    fn prepare(&self, t: &QTensor<'a>) -> Result<Self::Mat, DraftError>;
+    /// `y[r] = W · x[r]` for `rows` rows (`x`: `rows × cols`, `y`: `rows × W.rows`).
+    fn matmul(
+        &self,
+        w: &Self::Mat,
+        x: &[f32],
+        rows: usize,
+        y: &mut [f32],
+    ) -> Result<(), DraftError>;
+}
+
+/// The f32 reference: matrices read from the mapping, products by [`matmul`].
+pub struct Host;
+
+impl<'a> DraftDevice<'a> for Host {
+    type Mat = Matrix<'a>;
+
+    fn prepare(&self, t: &QTensor<'a>) -> Result<Matrix<'a>, DraftError> {
+        Matrix::from_view(t).map_err(werr)
+    }
+
+    fn matmul(
+        &self,
+        w: &Matrix<'a>,
+        x: &[f32],
+        rows: usize,
+        y: &mut [f32],
+    ) -> Result<(), DraftError> {
+        matmul(w, x, rows, y).map_err(werr)
+    }
+}
+
+/// Matrices prepared by a [`Backend`] (on its device): each product uploads `x`, runs
+/// [`Backend::matmul`] and downloads `y`. Everything else of the pass (norms, convolutions,
+/// attention over at most a block of rows, the selector) stays on the host.
+pub struct OnBackend<B: Backend> {
+    pub backend: B,
+    /// Input and output buffers, grown on demand.
+    bufs: Mutex<Option<Bufs<B::Buffer>>>,
+}
+
+/// A product's input `x` and output `y` with their sizes in f32.
+struct Bufs<T> {
+    x: T,
+    nx: usize,
+    y: T,
+    ny: usize,
+}
+
+impl<B: Backend> OnBackend<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            bufs: Mutex::new(None),
+        }
+    }
+}
+
+fn berr<E: std::fmt::Display>(e: E) -> DraftError {
+    DraftError(format!("drafter device: {e}"))
+}
+
+impl<'a, B: Backend + 'a> DraftDevice<'a> for OnBackend<B> {
+    type Mat = B::Matrix<'a>;
+
+    fn prepare(&self, t: &QTensor<'a>) -> Result<B::Matrix<'a>, DraftError> {
+        self.backend.prepare_matrix(t).map_err(berr)
+    }
+
+    fn matmul(
+        &self,
+        w: &B::Matrix<'a>,
+        x: &[f32],
+        rows: usize,
+        y: &mut [f32],
+    ) -> Result<(), DraftError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let b = &self.backend;
+        let mut g = self.bufs.lock().map_err(berr)?;
+        let (nx, ny) = (x.len(), y.len());
+        if g.as_ref().is_none_or(|u| u.nx < nx || u.ny < ny) {
+            let (ox, oy) = g.as_ref().map_or((0, 0), |u| (u.nx, u.ny));
+            let (nx, ny) = (
+                nx.next_power_of_two().max(ox),
+                ny.next_power_of_two().max(oy),
+            );
+            *g = Some(Bufs {
+                x: b.alloc(nx).map_err(berr)?,
+                nx,
+                y: b.alloc(ny).map_err(berr)?,
+                ny,
+            });
+        }
+        let u = g.as_mut().expect("drafter buffers");
+        b.upload(x, &mut u.x).map_err(berr)?;
+        b.matmul(w, &u.x, &mut u.y, rows).map_err(berr)?;
+        b.download(&u.y, y).map_err(berr)
+    }
+}
+
+/// The drafter's weights (borrowed from the GGUF mapping; vectors as f32; matrices on `D`, the
+/// selector's codebooks read row by row on the host).
+pub struct DFlash<'a, D: DraftDevice<'a> = Host> {
     pub cfg: DFlashConfig,
-    fc: Matrix<'a>,
+    dev: D,
+    fc: D::Mat,
     hidden_norm: Vec<f32>,
     output_norm: Vec<f32>,
-    sel_proj: Matrix<'a>,
+    sel_proj: D::Mat,
     pred_cb: Matrix<'a>,
     succ_cb: Matrix<'a>,
-    layers: Vec<Layer<'a>>,
+    layers: Vec<Layer<D::Mat>>,
     /// `inv_freq[i] = θ^(−2i / head_dim)`.
     inv_freq: Vec<f64>,
 }
 
-struct Layer<'a> {
+struct Layer<M> {
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    q: Matrix<'a>,
-    k: Matrix<'a>,
-    v: Matrix<'a>,
-    o: Matrix<'a>,
-    gate: Matrix<'a>,
-    up: Matrix<'a>,
-    down: Matrix<'a>,
-    attn_proj: Matrix<'a>,
+    q: M,
+    k: M,
+    v: M,
+    o: M,
+    gate: M,
+    up: M,
+    down: M,
+    attn_proj: M,
     attn_base: Vec<f32>,
-    ffn_proj: Matrix<'a>,
+    ffn_proj: M,
     ffn_base: Vec<f32>,
 }
 
@@ -184,11 +293,20 @@ fn vec_of(m: &Matrix) -> Result<Vec<f32>, DraftError> {
     m.to_f32().map_err(werr)
 }
 
-impl<'a> DFlash<'a> {
+impl<'a> DFlash<'a, Host> {
+    /// The f32 reference.
     pub fn new(v: &DFlashViews<'a>) -> Result<Self, DraftError> {
-        let mat = |t: &rustico_backend::QTensor<'a>| Matrix::from_view(t).map_err(werr);
+        Self::with_device(v, Host)
+    }
+}
+
+impl<'a, D: DraftDevice<'a>> DFlash<'a, D> {
+    /// The drafter with its matrices prepared by `dev`.
+    pub fn with_device(v: &DFlashViews<'a>, dev: D) -> Result<Self, DraftError> {
+        let mat = |t: &QTensor<'a>| dev.prepare(t);
+        let host = |t: &QTensor<'a>| Matrix::from_view(t).map_err(werr);
         // a 1-D (or base-kernel 3-D) tensor as f32, whatever its stored rows
-        let flat = |t: &rustico_backend::QTensor<'a>| -> Result<Vec<f32>, DraftError> {
+        let flat = |t: &QTensor<'a>| -> Result<Vec<f32>, DraftError> {
             let m = Matrix::new(t.ty, t.cols, t.rows * t.n, t.data()).map_err(werr)?;
             vec_of(&m)
         };
@@ -225,11 +343,12 @@ impl<'a> DFlash<'a> {
             hidden_norm: flat(&v.hidden_norm)?,
             output_norm: flat(&v.output_norm)?,
             sel_proj: mat(&v.sel_proj)?,
-            pred_cb: mat(&v.pred_codebook)?,
-            succ_cb: mat(&v.succ_codebook)?,
+            pred_cb: host(&v.pred_codebook)?,
+            succ_cb: host(&v.succ_codebook)?,
             layers,
             inv_freq,
             cfg,
+            dev,
         })
     }
 
@@ -287,15 +406,15 @@ impl<'a> DFlash<'a> {
             ctx.truncate(pos0, kv);
         }
         let mut t = vec![0.0; n * h];
-        matmul(&self.fc, features, n, &mut t).map_err(werr)?;
+        self.dev.matmul(&self.fc, features, n, &mut t)?;
         let mut tn = vec![0.0; n * h];
         for (x, y) in t.chunks(h).zip(tn.chunks_mut(h)) {
             rms_norm(x, Some(&self.hidden_norm), self.cfg.eps, y);
         }
         let (mut k, mut v) = (vec![0.0; n * kv], vec![0.0; n * kv]);
         for (l, lw) in self.layers.iter().enumerate() {
-            matmul(&lw.k, &tn, n, &mut k).map_err(werr)?;
-            matmul(&lw.v, &tn, n, &mut v).map_err(werr)?;
+            self.dev.matmul(&lw.k, &tn, n, &mut k)?;
+            self.dev.matmul(&lw.v, &tn, n, &mut v)?;
             for (r, kr) in k.chunks_mut(kv).enumerate() {
                 self.norm_rope(kr, &lw.k_norm, pos0 + r);
             }
@@ -381,11 +500,11 @@ impl<'a> DFlash<'a> {
             for (x, y) in res.chunks(h).zip(xn.chunks_mut(h)) {
                 rms_norm(x, Some(&lw.attn_norm), c.eps, y);
             }
-            matmul(&lw.attn_proj, &xn, b, &mut dynk).map_err(werr)?;
+            self.dev.matmul(&lw.attn_proj, &xn, b, &mut dynk)?;
             self.conv(&xn, &dynk, &lw.attn_base, 0, &mut xc);
-            matmul(&lw.q, &xc, b, &mut q).map_err(werr)?;
-            matmul(&lw.k, &xc, b, &mut k).map_err(werr)?;
-            matmul(&lw.v, &xc, b, &mut v).map_err(werr)?;
+            self.dev.matmul(&lw.q, &xc, b, &mut q)?;
+            self.dev.matmul(&lw.k, &xc, b, &mut k)?;
+            self.dev.matmul(&lw.v, &xc, b, &mut v)?;
             for j in 0..b {
                 self.norm_rope(&mut q[j * qd..(j + 1) * qd], &lw.q_norm, start + j);
                 self.norm_rope(&mut k[j * kv..(j + 1) * kv], &lw.k_norm, start + j);
@@ -432,21 +551,21 @@ impl<'a> DFlash<'a> {
                     }
                 }
             }
-            matmul(&lw.o, &att, b, &mut mix).map_err(werr)?;
+            self.dev.matmul(&lw.o, &att, b, &mut mix)?;
             self.conv(&mix, &dynk, &lw.attn_base, 1, &mut xc);
             res.iter_mut().zip(&xc).for_each(|(r, x)| *r += x);
             // MLP sublayer
             for (x, y) in res.chunks(h).zip(xn.chunks_mut(h)) {
                 rms_norm(x, Some(&lw.ffn_norm), c.eps, y);
             }
-            matmul(&lw.ffn_proj, &xn, b, &mut dynk).map_err(werr)?;
+            self.dev.matmul(&lw.ffn_proj, &xn, b, &mut dynk)?;
             self.conv(&xn, &dynk, &lw.ffn_base, 0, &mut xc);
-            matmul(&lw.gate, &xc, b, &mut gate).map_err(werr)?;
-            matmul(&lw.up, &xc, b, &mut up).map_err(werr)?;
+            self.dev.matmul(&lw.gate, &xc, b, &mut gate)?;
+            self.dev.matmul(&lw.up, &xc, b, &mut up)?;
             gate.iter_mut()
                 .zip(&up)
                 .for_each(|(g, u)| *g = silu(*g) * u);
-            matmul(&lw.down, &gate, b, &mut mix).map_err(werr)?;
+            self.dev.matmul(&lw.down, &gate, b, &mut mix)?;
             let mut m = vec![0.0; b * h];
             self.conv(&mix, &dynk, &lw.ffn_base, 1, &mut m);
             mlp = Some(m);
@@ -463,7 +582,8 @@ impl<'a> DFlash<'a> {
         let mut logits = vec![0.0; rows * c.vocab];
         target.head(&hidden[h..], &mut logits)?;
         let mut hp = vec![0.0; rows * c.sel_rank];
-        matmul(&self.sel_proj, &hidden[h..], rows, &mut hp).map_err(werr)?;
+        self.dev
+            .matmul(&self.sel_proj, &hidden[h..], rows, &mut hp)?;
         let r = c.sel_rank;
         let (mut pr, mut sr) = (vec![0.0; r], vec![0.0; r]);
         let mut pred = ids[0];
@@ -515,7 +635,7 @@ fn ctx_of(ctx: &mut DraftContext) -> Result<&mut Context, DraftError> {
         .ok_or_else(|| DraftError("not a DFlash context".into()))
 }
 
-impl BlockDrafter for DFlash<'_> {
+impl<'a, D: DraftDevice<'a>> BlockDrafter for DFlash<'a, D> {
     fn target_layers(&self) -> &[usize] {
         &self.cfg.target_layers
     }

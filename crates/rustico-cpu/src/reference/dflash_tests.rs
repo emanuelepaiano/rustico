@@ -5,7 +5,7 @@ use rustico_gguf::writer::GgufWriter;
 use rustico_gguf::{GgmlType, GgufModel, Value, ValueType};
 use rustico_spec::block::{BlockDrafter, DraftError, DraftTarget};
 
-use super::{DFlash, top_k};
+use super::{DFlash, OnBackend, top_k};
 
 const H: usize = 16;
 const HQ: usize = 4;
@@ -442,6 +442,44 @@ fn pass_matches_an_f64_reference() {
             }
         }
         assert_eq!(out.drafts, r.drafts, "seed {seed}");
+    }
+}
+
+/// The products through a `Backend` (here the CPU one) give the reference's pass.
+#[test]
+fn a_backend_device_matches_the_host_pass() {
+    for (seed, causal) in [(7u64, true), (13, false)] {
+        let toy = Toy::new(seed);
+        let file = TmpFile::new(&format!("dev{seed}"), &toy.gguf(causal, 2));
+        let m = GgufModel::open(&file.0).unwrap();
+        let v = rustico_model::dflash::load(&m).unwrap();
+        let host = DFlash::new(&v).unwrap();
+        let dev = DFlash::with_device(&v, OnBackend::new(crate::CpuBackend::new())).unwrap();
+        let feats = flat(&features(seed + 100, 7));
+        let ids = [5u32, MASK, MASK, MASK];
+        let run = |obs: &dyn Fn(&mut super::Context),
+                   pass: &dyn Fn(&mut super::Context) -> super::PassOut| {
+            let mut ctx = host.context();
+            obs(&mut ctx);
+            pass(&mut ctx)
+        };
+        let want = run(&|c| host.observe_rows(c, 0, &feats).unwrap(), &|c| {
+            host.pass(c, &mut FakeTarget(&toy), &ids, 7).unwrap()
+        });
+        // twice: the device buffers are reused (and grown) between products
+        for _ in 0..2 {
+            let got = run(&|c| dev.observe_rows(c, 0, &feats).unwrap(), &|c| {
+                dev.pass(c, &mut FakeTarget(&toy), &ids, 7).unwrap()
+            });
+            let worst = got
+                .hidden
+                .iter()
+                .zip(&want.hidden)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "seed {seed}: hidden differs by {worst}");
+            assert_eq!(got.drafts, want.drafts, "seed {seed}");
+        }
     }
 }
 
