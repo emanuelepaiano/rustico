@@ -10,10 +10,14 @@
 //! the stream. Bytes are never dropped: a partial tag at a chunk boundary is held back until it
 //! resolves, and an unclosed call at the end of the stream is emitted as literal text.
 //!
-//! Known limitations (v1): the first `</function>` closes a call (a nested one inside the
-//! arguments stays in the argument text); `tool_choice` is not honoured — calls are parsed
-//! whenever the request carries `tools`; arguments are passed through as the model wrote them
-//! (trimmed; empty becomes `{}`) without JSON validation.
+//! The arguments come in the model's native parameter form (<parameter=NAME>value</parameter> blocks):
+//! `arguments_to_json` converts them to a JSON object string so OpenAI clients can parse them.
+//! Arguments the model already wrote as JSON pass through (re-serialised compactly); argument
+//! text that is neither is kept as it stands.
+//!
+//! Known limitations: the first </function> closes a call (a nested one inside the arguments stays
+//! in the argument text); `tool_choice` is not honoured — calls are parsed whenever the request
+//! carries `tools`.
 
 use serde_json::{Value, json};
 
@@ -22,12 +26,15 @@ use serde_json::{Value, json};
 pub enum Event {
     /// Ordinary assistant text.
     Content(String),
-    /// One complete call: the function name and the raw argument text, trimmed.
+    /// One complete call: the function name and the arguments as a JSON object string
+    /// (see `arguments_to_json`; empty arguments become `{}`).
     Call { name: String, arguments: String },
 }
 
 const OPEN: &str = "<function=";
 const CLOSE: &str = "</function>";
+const OPENP: &str = "<parameter=";
+const CLOSEP: &str = "</parameter>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
@@ -115,7 +122,7 @@ impl Parser {
                 }
                 State::Args { name } => {
                     if let Some(i) = self.held.find(CLOSE) {
-                        let args = self.held[..i].trim().to_owned();
+                        let args = arguments_to_json(&self.held[..i]);
                         self.held.drain(..i + CLOSE.len());
                         out.push(Event::Call {
                             name,
@@ -138,6 +145,63 @@ impl Parser {
     }
 }
 
+/// The argument text of a call as a JSON object string. Qwen4 writes the parameters as
+/// <parameter=NAME>value</parameter> blocks; those are collected into an object (a repeated name keeps
+/// the last value). Text that already looks like a JSON object is kept (re-serialised
+/// compactly); argument text with no parameter blocks at all passes through trimmed, so
+/// nothing the model wrote is silently lost.
+fn arguments_to_json(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "{}".to_owned();
+    }
+    if t.starts_with('{') {
+        return match serde_json::from_str::<Value>(t) {
+            Ok(v) if v.is_object() => serde_json::to_string(&v).unwrap_or_else(|_| t.to_owned()),
+            _ => t.to_owned(),
+        };
+    }
+    let mut map = serde_json::Map::new();
+    let mut rest = t;
+    while let Some(i) = rest.find(OPENP) {
+        let head = &rest[i + OPENP.len()..];
+        let Some(j) = head.find('>') else { break };
+        let name = head[..j].trim().to_owned();
+        let mut v = &head[j + 1..];
+        // The value ends at the closing tag or at the next opening tag, whichever comes first.
+        let cut = match (v.find(CLOSEP), v.find(OPENP)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let value = match cut {
+            Some(k) => {
+                let s = v[..k].trim().to_owned();
+                v = &v[k..];
+                s
+            }
+            None => {
+                let s = v.trim().to_owned();
+                v = "";
+                s
+            }
+        };
+        if v.starts_with(CLOSEP) {
+            v = &v[CLOSEP.len()..];
+        }
+        if !name.is_empty() {
+            map.insert(name, Value::String(value));
+        }
+        rest = v;
+    }
+    if map.is_empty() {
+        // No parameter blocks at all: keep the text as the model wrote it.
+        return t.to_owned();
+    }
+    serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| t.to_owned())
+}
+
 /// Merges neighbouring `Content` events (a push must not split prose).
 fn merge(events: Vec<Event>) -> Vec<Event> {
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
@@ -151,8 +215,8 @@ fn merge(events: Vec<Event>) -> Vec<Event> {
 }
 
 /// One entry of the OpenAI `tool_calls` array, shared by the full response and the stream deltas:
-/// sequential `call_0…` ids (the native syntax carries none), the arguments as the model wrote
-/// them (trimmed; empty becomes `{}`).
+/// sequential `call_0…` ids (the native syntax carries none), the arguments as a JSON object
+/// string (empty becomes `{}`).
 pub fn delta_call(index: usize, name: &str, arguments: &str) -> Value {
     json!({
         "index": index,
@@ -179,7 +243,9 @@ mod tests {
         vec![Event::Content(s.to_owned())]
     }
 
-    const CALL1: &str = "<function=get_weather>\n{\"city\": \"Rome\"}\n</function>";
+    const CALL1: &str = r#"<function=get_weather>
+{"city": "Rome"}
+</function>"#;
 
     #[test]
     fn single_call_with_json_arguments() {
@@ -188,7 +254,7 @@ mod tests {
             p.push(CALL1),
             vec![Event::Call {
                 name: "get_weather".into(),
-                arguments: "{\"city\": \"Rome\"}".into(),
+                arguments: r#"{"city":"Rome"}"#.into(),
             }]
         );
         assert!(p.finish().is_empty());
@@ -206,7 +272,7 @@ mod tests {
             ev,
             vec![Event::Call {
                 name: "get_weather".into(),
-                arguments: "{\"city\": \"Rome\"}".into(),
+                arguments: r#"{"city":"Rome"}"#.into(),
             }]
         );
     }
@@ -215,9 +281,12 @@ mod tests {
     fn prose_around_and_between_calls() {
         let mut p = Parser::new();
         let mut ev = p.push("Sure! ");
-        ev.extend(p.push("<function=a>x</function>"));
+        ev.extend(p.push(r#"<function=a>x</function>"#));
         ev.extend(p.push(" and "));
-        ev.extend(p.push("<function=b>\n</function> done."));
+        ev.extend(p.push(
+            r#"<function=b>
+</function> done."#,
+        ));
         ev.extend(p.finish());
         assert_eq!(
             ev,
@@ -230,7 +299,7 @@ mod tests {
                 Event::Content(" and ".into()),
                 Event::Call {
                     name: "b".into(),
-                    arguments: String::new(),
+                    arguments: r#"{}"#.into(),
                 },
                 Event::Content(" done.".into()),
             ]
@@ -240,21 +309,21 @@ mod tests {
     #[test]
     fn unclosed_call_at_finish_is_literal_text() {
         let mut p = Parser::new();
-        let ev = p.push("text <function=foo>123");
+        let ev = p.push(r#"text <function=foo>123"#);
         assert_eq!(ev, content("text "));
-        assert_eq!(p.finish(), content("<function=foo>123"));
+        assert_eq!(p.finish(), content(r#"<function=foo>123"#));
     }
 
     #[test]
     fn partial_open_tag_is_held_at_chunk_boundary() {
         let mut p = Parser::new();
         assert_eq!(p.push("hello <functio"), content("hello "));
-        assert!(p.push("n=x>\n").is_empty());
+        assert!(p.push("n=x>").is_empty());
         assert_eq!(
-            p.push("</function>"),
+            p.push(r#"</function>"#),
             vec![Event::Call {
                 name: "x".into(),
-                arguments: String::new(),
+                arguments: r#"{}"#.into(),
             }]
         );
     }
@@ -273,10 +342,83 @@ mod tests {
     fn inline_call_without_newlines() {
         let mut p = Parser::new();
         assert_eq!(
-            p.push("<function=add> {\"a\": 1} </function>"),
+            p.push(r#"<function=add> {"a": 1} </function>"#),
             vec![Event::Call {
                 name: "add".into(),
-                arguments: "{\"a\": 1}".into(),
+                arguments: r#"{"a":1}"#.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn native_parameter_blocks_become_json() {
+        let mut p = Parser::new();
+        let call = r#"<function=get_weather>
+<parameter=city>
+Rome
+</parameter>
+</function>"#;
+        assert_eq!(
+            p.push(call),
+            vec![Event::Call {
+                name: "get_weather".into(),
+                arguments: r#"{"city":"Rome"}"#.into(),
+            }]
+        );
+        assert!(p.finish().is_empty());
+    }
+
+    #[test]
+    fn multiple_parameters_and_stray_text() {
+        let mut p = Parser::new();
+        let raw = r#"<function=send>
+Sure, sending now.
+<parameter=to>ann@example.com</parameter>
+<parameter=body>hello world</parameter>
+trailing text
+</function>"#;
+        assert_eq!(
+            p.push(raw),
+            vec![Event::Call {
+                name: "send".into(),
+                arguments: r#"{"to":"ann@example.com","body":"hello world"}"#.into(),
+            }]
+        );
+        assert!(p.finish().is_empty());
+    }
+
+    #[test]
+    fn parameter_value_cut_at_the_function_close_keeps_what_there_is() {
+        let mut p = Parser::new();
+        assert_eq!(
+            p.push(r#"<function=f><parameter=a>1</function>"#),
+            vec![Event::Call {
+                name: "f".into(),
+                arguments: r#"{"a":"1"}"#.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn argument_text_without_parameter_blocks_passes_through() {
+        let mut p = Parser::new();
+        assert_eq!(
+            p.push(r#"<function=f>just some text</function>"#),
+            vec![Event::Call {
+                name: "f".into(),
+                arguments: "just some text".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn malformed_json_arguments_pass_through() {
+        let mut p = Parser::new();
+        assert_eq!(
+            p.push(r#"<function=f>{"broken": }</function>"#),
+            vec![Event::Call {
+                name: "f".into(),
+                arguments: r#"{"broken": }"#.into(),
             }]
         );
     }
@@ -285,7 +427,7 @@ mod tests {
     fn tool_calls_json_shape() {
         let v = tool_calls(vec![
             ("a".to_string(), String::new()),
-            ("b".to_string(), "{\"x\": 1}".to_string()),
+            ("b".to_string(), r#"{"x": 1}"#.to_string()),
         ]);
         assert_eq!(v.len(), 2);
         assert_eq!(v[0]["index"], 0);
@@ -294,6 +436,6 @@ mod tests {
         assert_eq!(v[0]["function"]["name"], "a");
         assert_eq!(v[0]["function"]["arguments"], "{}");
         assert_eq!(v[1]["index"], 1);
-        assert_eq!(v[1]["function"]["arguments"], "{\"x\": 1}");
+        assert_eq!(v[1]["function"]["arguments"], r#"{"x": 1}"#);
     }
 }
