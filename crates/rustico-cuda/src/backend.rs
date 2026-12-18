@@ -521,6 +521,12 @@ impl CudaBackend {
             let Routed::Host(h) = &w.routed else { continue };
             let hot = c.policy.hottest(h.layer, c.policy.slots(h.layer));
             for e in hot {
+                // Leave the pool the room the passes' scratch needs (else the first big pass
+                // would have to lend the slots just filled).
+                let p = self.pool.stats();
+                if p.budget.saturating_sub(p.in_use) < LEND_MARGIN + (128 << 20) {
+                    break;
+                }
                 if let Some(a) = c.policy.admit(h.layer, e, f32::NEG_INFINITY) {
                     c.start_upload(
                         &self.device,

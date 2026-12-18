@@ -43,6 +43,14 @@
 - Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
 - Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
 
+### 2026-12-18 — Piano CUDA C7: profilo della cache esperti, nessun guadagno robusto
+
+- Il meccanismo c'è già (`--expert-stats FILE`: carica, riempie, salva a SIGINT). Misurato (`docs/bench/2026-12-18-c7-expert-profile.md`):
+  avvio a caldo dal profilo contro a freddo, 3 richieste su prompt nuovi: la prima a volte +11…+30%, le successive
+  peggio; nessun guadagno coerente (rumore da throttling e dalla calibrazione CPU, 4–8 thread da un avvio all'altro).
+- Corretto: `warm_up_experts` non riempie più tutto il budget (lascia 384 MiB al pool).
+- Non fatto: profilo per tipo di prompt, ricarica in blocco dopo il prestito.
+
 ### 2026-12-18 — Piano CUDA C5: MTP con soglia, nessun guadagno; golden CUDA; regressione C1b corretta
 
 - `--spec-min-p` (`SpecConfig::mtp_min_p`, `Model::mtp_draft`): la catena MTP si ferma sotto la soglia. Misure
