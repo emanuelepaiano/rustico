@@ -73,3 +73,7 @@ pre.raw{white-space:pre-wrap;word-break:break-word;background:var(--code);border
 
 .ctxbar{display:flex;align-items:center;gap:10px;font-size:12px;padding:0 6px 4px}.ctxbar .bar{flex:1;margin:0;max-width:360px}.ctxbar i{transition:width .2s}
 .refresh{display:flex;align-items:center;gap:10px;margin:0 0 10px;font-size:13px}.refresh select{margin-left:6px}.refresh .mut{font-size:12px;margin-left:auto}
+/* logs: what the slots are doing now */
+.phase{display:flex;gap:18px;flex-wrap:wrap;align-items:center;font-size:13px;min-height:24px;margin-bottom:8px;font-variant-numeric:tabular-nums}
+.phase .ph{display:flex;align-items:center;gap:8px}.phase .ph .bar{width:140px;margin:0}
+.phase .dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}.phase .dot.pre{background:var(--b)}.phase .dot.dec{background:var(--a)}
