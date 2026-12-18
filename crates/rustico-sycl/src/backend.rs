@@ -204,7 +204,11 @@ fn quant_type(t: G) -> Option<QuantType> {
 }
 
 /// Batches of at least this many tokens use the tiled product instead of one matvec per token.
-const GEMM_MIN_TOKENS: usize = 16;
+const GEMM_MIN_TOKENS: usize = 192;
+/// From this many tokens the expert matvec groups the slots by expert (each expert read once).
+const SORTED_MIN_TOKENS: usize = 3;
+/// Columns of a row per work-group of the device top-k (each returns its own best `k`).
+const TOPK_CHUNK: usize = 16384;
 /// Positions the per-token state snapshots of a verification pass are sized for (at least).
 const SNAP_POSITIONS: usize = 9;
 
@@ -227,15 +231,35 @@ fn bytes_f32(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// Shares the q8_1 copy of a block's input among its matvecs while alive (SyclDevice::keep_q8);
+/// released on drop, also when the block returns early with an error.
+struct KeptQ8<'a>(&'a SyclDevice);
+
+impl Drop for KeptQ8<'_> {
+    fn drop(&mut self) {
+        self.0.release_q8();
+    }
+}
+
 impl SyclBackend {
+    /// Keeps the q8_1 copy of `x` (`n` rows of `w`'s columns) for the matvecs of `w`-shaped inputs
+    /// that follow, until the guard is dropped. `x` must not be written while the guard lives.
+    fn keep_q8<'a>(&'a self, w: &SyclMatrix<'_>, x: &DeviceBuf, n: usize) -> KeptQ8<'a> {
+        if let SyclMatrix::Device { cols, .. } = w {
+            self.dev.keep_q8(x, n, *cols);
+        }
+        KeptQ8(&self.dev)
+    }
+
     pub fn new(device: usize) -> Result<Self> {
         let dev = SyclDevice::new(device)?;
         let t = rustico_quant::iq_buffer::iq_tables();
         let tables = dev.alloc(t.len())?;
         tables.write(&t)?;
         let name = format!(
-            "sycl:{}{}",
+            "sycl:{} ({}){}",
             crate::devices().get(device).cloned().unwrap_or_default(),
+            crate::device_backend(device).unwrap_or_default(),
             if crate::is_stub() { " (stub)" } else { "" }
         );
         Ok(Self {
@@ -265,7 +289,14 @@ impl SyclBackend {
         let bytes = (4 * floats).max(16);
         match &v[slot] {
             Some(b) if b.len() >= bytes => Ok(b.clone()),
-            _ => {
+            old => {
+                // A slot that grows (the block scores grow with the context) doubles: freeing the
+                // old buffer drains the queue (`rsycl_free` waits), so it must not happen every
+                // few tokens of the decode.
+                let bytes = match old {
+                    Some(o) => bytes.max(2 * o.len()),
+                    None => bytes,
+                };
                 let b = Arc::new(self.dev.alloc(bytes)?);
                 self.dev.zero(&b)?;
                 v[slot] = Some(b.clone());
@@ -542,6 +573,12 @@ impl Backend for SyclBackend {
     type AttentionState = SyclAttnState;
     type EngramState = SyclEngramState;
 
+    // below GEMM_MIN_TOKENS rows every product is the integer matvec, row by row; from it the
+    // tiled GEMM (dense and per expert), whose bits differ
+    fn uniform_rows(&self) -> usize {
+        GEMM_MIN_TOKENS - 1
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -557,7 +594,21 @@ impl Backend for SyclBackend {
     }
 
     fn download(&self, src: &SyclBuf, dst: &mut [f32]) -> Result<()> {
-        dst.copy_from_slice(&self.host(src, dst.len())?);
+        // Straight into `dst` (the logits of every decoded token: no temporary vectors).
+        let n = dst.len().min(src.len);
+        if n > 0 {
+            // SAFETY: the byte view covers exactly dst[..n]; any bytes are a valid f32.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), 4 * n) };
+            src.buf.read(bytes)?;
+            // the device stores little-endian f32
+            if cfg!(target_endian = "big") {
+                for v in &mut dst[..n] {
+                    *v = f32::from_bits(v.to_bits().swap_bytes());
+                }
+            }
+        }
+        dst[n..].fill(0.0);
         Ok(())
     }
 
@@ -773,6 +824,45 @@ impl Backend for SyclBackend {
         }
     }
 
+    fn top_k_rows(
+        &self,
+        x: &SyclBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if k == 0 || k > 32 || x.len < rows * cols {
+            let v = self.host(x, rows * cols)?;
+            for (o, row) in out.iter_mut().zip(v.chunks(cols.max(1))).take(rows) {
+                *o = rustico_backend::host::top_k(row, k);
+            }
+            return Ok(());
+        }
+        // each chunk of a row keeps its own best k: rows × chunks × k pairs come back
+        let parts = cols.div_ceil(TOPK_CHUNK);
+        let n = rows * parts * k;
+        let (vals, ids) = (self.scratch(120, n)?, self.scratch(121, n)?);
+        self.dev
+            .topk_parts(&x.buf, &vals, &ids, cols, rows, TOPK_CHUNK, k)?;
+        let v = self.read_f32(&vals, n)?;
+        let mut ib = vec![0u8; 4 * n];
+        ids.read(&mut ib)?;
+        for (r, o) in out.iter_mut().enumerate().take(rows) {
+            let span = r * parts * k..(r + 1) * parts * k;
+            o.clear();
+            o.extend(span.map(|j| {
+                let id = u32::from_le_bytes(ib[4 * j..4 * j + 4].try_into().expect("4 bytes"));
+                (id, v[j])
+            }));
+            rustico_backend::host::merge_top_k(o, k);
+        }
+        Ok(())
+    }
+
     fn rms_norm(
         &self,
         w: &SyclVector,
@@ -885,8 +975,11 @@ impl Backend for SyclBackend {
             b(3, n * vd)?,
             b(4, n * vd)?,
         );
-        self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
-        self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
+        {
+            let _kept = self.keep_q8(&w.qkvz, &x.buf, n);
+            self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
+            self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
+        }
         if state.capture {
             let fresh = state.snap.as_ref().is_none_or(|s| s.cap < n);
             if fresh {
@@ -984,7 +1077,8 @@ impl Backend for SyclBackend {
         };
         let pb: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
         pos_buf.write_async(&pb)?;
-        // projections
+        // projections; x is only read until the indexer query
+        let kept = self.keep_q8(&w.q, &x.buf, n);
         self.matmul_raw(&w.q, &x.buf, &qg, n)?;
         self.dev
             .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
@@ -1028,6 +1122,7 @@ impl Backend for SyclBackend {
         }
         // indexer query and block scores
         self.matmul_raw(&w.idx_q, &x.buf, &iq, n)?;
+        drop(kept);
         self.dev.rms_norm(
             &iq,
             Some((&w.idx_q_norm, 1)),
@@ -1063,6 +1158,8 @@ impl Backend for SyclBackend {
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
         }
+        let nsplit = SyclDevice::attend_splits(stride, n);
+        let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
         self.dev.qsa_attend(
             &q,
             &st.k,
@@ -1071,10 +1168,12 @@ impl Backend for SyclBackend {
             &count,
             &gate,
             &o,
+            &part,
             d.n_head,
             d.n_head_kv,
             hd,
             stride,
+            nsplit,
             n,
         )?;
         self.matmul_raw(&w.o, &o, &y.buf, n)
@@ -1110,23 +1209,31 @@ impl Backend for SyclBackend {
             b(5, slots * ffn)?,
             b(6, slots * ne)?,
         );
+        // x is only read until the shared expert's gate
+        let kept = self.keep_q8(&g.router, &x.buf, n);
         self.matmul_raw(&g.router, &x.buf, &logits, n)?;
         self.dev.moe_route(&logits, &ids, &wts, ne_x, nu, n)?;
-        // a batch: group the slots by expert and run one tiled product per expert
-        let sorted = if n >= GEMM_MIN_TOKENS
+        // a batch: group the slots by expert, then one tiled product per expert (from
+        // GEMM_MIN_TOKENS tokens) or the integer matvec reading each expert once for its slots (the
+        // same bits per slot as alone). One token has 8 distinct experts; at 2 tokens the sort costs
+        // more than the shared reads save (verify pass on text, B60: 18.8 → 19.5 ms; 3 tokens 22.6 →
+        // 21.9, 8 tokens 40.2 → 36.2)
+        let gemm = n >= GEMM_MIN_TOKENS
             && [&g.gate, &g.up, &g.down]
                 .iter()
-                .all(|e| crate::kernels::gemm_ok(e.ty, e.cols))
-        {
+                .all(|e| crate::kernels::gemm_ok(e.ty, e.cols));
+        let sorted = if gemm || n >= SORTED_MIN_TOKENS {
             let (perm, offs) = (b(12, slots)?, b(13, ne_x + 1)?);
-            self.dev.moe_sort(&ids, &perm, &offs, slots, ne_x)?;
-            Some((perm, offs))
+            let act = (!gemm).then(|| b(15, slots.min(ne_x))).transpose()?;
+            self.dev
+                .moe_sort(&ids, &perm, &offs, act.as_deref(), slots, ne_x)?;
+            Some((perm, offs, act))
         } else {
             None
         };
         let run = |e: &SyclExperts, x: &DeviceBuf, y: &DeviceBuf, xdiv: usize| -> Result<()> {
             match &sorted {
-                Some((perm, offs)) => Ok(self.dev.gemm_ids(
+                Some((perm, offs, _)) if gemm => Ok(self.dev.gemm_ids(
                     e.ty,
                     &e.buf,
                     x,
@@ -1141,7 +1248,27 @@ impl Backend for SyclBackend {
                     ne_x,
                     Some(&self.tables),
                 )?),
-                None => self.matvec_ids(e, x, y, &ids, slots, xdiv),
+                Some((perm, offs, Some(act)))
+                    if self.dev.matvec_sorted(
+                        e.ty,
+                        &e.buf,
+                        x,
+                        y,
+                        perm,
+                        offs,
+                        act,
+                        e.rows,
+                        e.cols,
+                        slots,
+                        xdiv,
+                        ne_x,
+                        n,
+                        Some(&self.tables),
+                    )? =>
+                {
+                    Ok(())
+                }
+                _ => self.matvec_ids(e, x, y, &ids, slots, xdiv),
             }
         };
         run(&g.gate, &x.buf, &gt, nu)?;
@@ -1161,6 +1288,7 @@ impl Backend for SyclBackend {
             self.matmul_raw(&s.down, &shh, &sh, n)?;
             self.matmul_raw(&s.gate_inp, &x.buf, &gl, n)?;
         }
+        drop(kept);
         self.dev
             .moe_combine(&out, &wts, &sh, &gl, &y.buf, ne, nu, g.shared.is_some(), n)?;
         Ok(())
@@ -1221,8 +1349,11 @@ impl Backend for SyclBackend {
             b(5, n * width)?,
         );
         self.write_f32(&emb, &embb)?;
-        self.matmul_raw(&w.key, &embb, &key, n)?;
-        self.matmul_raw(&w.value, &embb, &value, n)?;
+        {
+            let _kept = self.keep_q8(&w.key, &embb, n);
+            self.matmul_raw(&w.key, &embb, &key, n)?;
+            self.matmul_raw(&w.value, &embb, &value, n)?;
+        }
         self.dev.eg_gate(
             &key,
             &res.buf,

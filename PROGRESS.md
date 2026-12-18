@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | M13: piano prestazioni B60 (`docs/piano-prestazioni-b60.md`), da P1 (attenzione sparsa a contesto lungo). Altrimenti M7 dopo D-040 o M8; aperti in M5: CUDA graphs + workspace del decode (D-035) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); F2 sulla B60: matrici del drafter sul dispositivo, greedy identico, dopo tre giri (drafter 20 → 12,5 ms, top-k della testa sul dispositivo) codice 62,6 → 112–119 tok/s, matematica → 70,0, chat 45,7 e prosa 40,2 ancora sotto la baseline (passo = 3,3 decode, la verifica di 8 righe è 3/4); prossimo: verifica più economica (F1/F3). Aperti in M5: CUDA graphs + workspace del decode (D-035); F3 primo giro: nessuna idea tenuta (limite: load sul layout GGUF), prossimo passo il repacking allineato degli esperti. CUDA: piano `docs/piano-cuda.md` (C0–C9, da Strata) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -26,12 +26,708 @@
 | M10 Docker e release | — |
 | M11 Multi-backend prep | ✅ |
 | M12 Vulkan + Intel | ✅ chiusa 2026-12-11 (residui rinviati in MILESTONES): modello intero su B60, tg 29.7 / pp512 189 tok/s |
-| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); mancano `output` Q6_K e tabelle IQ veloci, il confronto con llama.cpp (pacchetti di sistema) e la prova dell'immagine Docker |
+| M13 SYCL (Xe2) | 🔄 modello intero sul dispositivo, corretto sulla B60 e **più veloce di Vulkan**: pp512 464 / tg 39.6 tok/s contro 267 / 29.5 (`serve --sycl`); XMX provato e scartato (D-043); 2026-12-17: profilo a timestamp del dispositivo (GPU occupata ~95%, collo = matvec con poche righe), upload asincroni (Level Zero 17.5 → 38.5 tok/s), matvec split-K: **tg 47.2 tok/s** (OpenCL), 45.4 (Level Zero); piano B60 P1–P6 (attenzione sparsa, `output` Q6_K a prodotti interi): P3–P6 (matvec a prodotti interi per tutti i tipi quantizzati) e input q8_1 condiviso: **tg 67,2 / 61,8 tok/s a 0 / 16k** (OpenCL), 63,5 / 58,7 (Level Zero); P7 (`rustico hw` col backend, AOT opzionale: primo avvio 16–18 → 6,6 s); grafo SYCL misurato e non adottato (D-045); P8: decode 1,55–1,7 volte llama.cpp, prefill 0,53 volte llama.cpp Vulkan (XMX); manca la prova dell'immagine Docker |
 | M16 Dashboard v2 | 🔄 M16a–e fatte in gran parte (2026-12-16): UI in `web/` senza Node, log in streaming, playground con Invio/Stop/markdown/storico, richieste con annulla e cattura opzionale, pagina Config, Slot, indicatori di throttling; mancano grafici interattivi, prova su telefono |
 
 ---
 
 ## Log sessioni
+
+### 2026-12-18 — dashboard: scarica/carica modello, Refresh, playground in ascolto
+- `Client` del scheduler ricollegabile (`Scheduler::attach`, `Client::detached`); `rustico-server::lifecycle::ModelControl` (stati loading/loaded/unloading/unloaded); `GET /api/model`, `POST /api/model/load|unload`; `--idle-unload SECONDI` (f64: «300 ms» = `0.3`, interpretazione mia, da confermare); `serve.rs` ora è un supervisore con una `session` per caricamento (il server HTTP vive una volta sola), `posix_fadvise(DONTNEED)` sui file a modello scaricato. Una richiesta a modello scaricato lo ricarica e attende (max 300 s).
+- Playground: `GET /api/requests/{id}/live` (SSE del testo di una richiesta in corso, tenuto in memoria solo finché gira) e vista che segue generazioni avviate altrove. Tasto Refresh allineato al menu; lo snapshot espone `lifecycle` (non `model`, che è il nome).
+- Test: `a_new_scheduler_takes_over...`, 3 test di `lifecycle`; provato su B60 (Q4_K): scarico automatico a 8 s, ricarico alla richiesta in ~21 s, scarico/carico manuali. Non misurato: RAM liberata esatta (RSS dopo lo scarico ~250 MB, il resto era page cache).
+- Aperto: il caricamento a freddo dopo lo scarico non è stato confrontato con quello iniziale; il Vulkan/CUDA seguono lo stesso percorso ma solo SYCL provato.
+
+### 2026-12-18 — `rustico quantize`: quantizzatore in rustico, primo file Q4_K per la B60
+
+- Branch `feature/quantize`. `rustico-quant/src/encode.rs`: quantizzatori Q8_0, Q4_K, Q5_K, Q6_K portati da ggml
+  (`quantize_row_*_ref`, `make_qkx2_quants`, `make_qx_quants`), **identici byte per byte** a `ggml_quantize_chunk`
+  senza imatrix su 256 blocchi di prova (zeri, costanti, solo positivi, solo negativi, outlier): test
+  `quantizers_match_ggml` (`RUSTICO_QUANT_REF`, riferimento da `libggml-base.so` di `~/.unsloth/llama.cpp`). Un errore
+  trovato così: l'ordine `w*l*l` = `(w*l)*l` cambiava l'arrotondamento in 2 blocchi Q6_K su 256.
+  `rustico-gguf/src/writer.rs`: `StreamWriter` (header poi tensori in ordine, senza buffer del file). `rustico-cli`:
+  `safetensors.rs` (lettore a mmap) e `quantize.rs` (ricette, regole di tipo, `--verify`, 6 test).
+- Ricette ricavate e verificate contro il GGUF IQ3_XXS (`--verify`, 911 tensori): attn_qkv_gate = in_proj_qkv ++
+  in_proj_z, ssm_beta_alpha = in_proj_b ++ in_proj_a, hc_*_down_inject = input_mix_weight_down ++ block_inject,
+  indexer q/k = righe 0..512 / 512..640 di index_qk_proj, esperti gate/up = metà delle righe di `gate_up_proj` per
+  esperto, norme **+1**, teste di valore (32) riordinate da `i·2+j` a `j·16+i` per z, parte V di qkv, conv1d, a, b,
+  A_log, dt_bias e colonne di out_proj (come `_reorder_v_heads` di llama.cpp), `ssm_a = -exp(A_log)`. Esito: i 40 layer
+  normali coincidono (identici al bit dove il template è BF16/F32, entro l'errore di quantizzazione altrove).
+  **`blk.40` (MTP) no**: i pesi del template differiscono da quelli del checkpoint (errore 0,3 su Q4_K; norme
+  d'ingresso con offset +2), probabilmente riaddestrata da ISTA: per default si copia dal template (`--mtp template`).
+- Esito: `--preset b60` (esperti Q4_K, resto Q5_K, output Q6_K) in 22 minuti, 21,44 GB. Sulla B60 (`--sycl 2`): carica
+  (20,2 GB su 24), testo greedy coerente, **decode 70,9 tok/s** (2 prove su 3, la terza 62,7 per rumore) contro 65,6
+  dell'IQ3_XXS, prefill 463 contro 511. PPL su 6 blocchi di 512 token (CPU, 50 minuti) 4,6485 ± 0,28 per il Q4_K; il
+  confronto con IQ3_XXS non è stato fatto (la CPU è troppo lenta). **Qualità non misurata contro IQ3_XXS.**
+- Problemi aperti: confronto di qualità sulla GPU (probabilità dei token del prompt dal server, o `perplexity` su
+  SYCL); nessuna imatrix; tipi Q3_K/Q2_K ancora non supportati; il guadagno è +8%, non il ×1,6 sperato: ora pesano il
+  costo fisso del server, il tronco e la lettura dei pesi. Scaricati i safetensors (`Qwen/Qwen4-35B-A3B`, 114 GB) in
+  `/home/lele/models`.
+
+### 2026-12-18 — Dashboard: stream del playground che resta, fase prefill/decode nei log, 8192, documentazione
+
+- Branch `feature/dashboard-live`. `web/js/playground.js`: la generazione in corso vive a livello di modulo
+  (`live`, `pump()`); uscire dalla pagina stacca solo la vista (`attach`/`detach`), al ritorno ci si riaggancia
+  (Stop compreso, anche se la risposta finisce mentre si è altrove; salvataggio nello IndexedDB a fine stream);
+  `max_tokens` di default 8192, le chat salvate con 1024 passano a 8192. `web/js/logs.js` + `style.css`: barra
+  sopra i log da `/slots` (nessuna modifica al server: lo scheduler già pubblica `n_past` a ogni batch di prefill):
+  prefill con percentuale, token e velocità media, oppure decode con token, velocità e contesto usato, più la coda.
+- Provato nel browser sul modello reale (B60, `serve --ui-dir web`): default 8192; cambio tab durante lo stream (il
+  testo continua a crescere al ritorno, 291 → 1122 caratteri in 3 s); Stop dopo il ritorno; risposta finita mentre si
+  era sulla Dashboard (messaggio completo, statistiche, tasto Send); prefill di un prompt da 16.149 token visto nei log
+  da 3% a 86% a 340–490 tok/s. `cargo test -p rustico-server --release` 59 verdi; nessuna modifica Rust.
+- Documentazione (italiano e inglese): README (build e uso SYCL, `--spec dflash2`, `--drafter`, `--sycl`,
+  `convert-dflash`, pagina Slots), GUIDA (pagine della dashboard, riga dflash2, §7.5 ora descrive Vulkan e SYCL e la
+  scelta dei tipi sulla B60), CHANGELOG, MILESTONES (M16g).
+- Repository ISTA-DASLab GSQ-RCO-GGUF valutato dai file `tensor-allocation` (nulla scaricato):
+  `docs/bench/2026-12-18-b60-quant-types.md`. Si caricano IQ2_S, IQ3_S, IQ3_XXS, Q2_K_XL; **non** Q3_K, Q3_K_XL,
+  Q3_K_XXS e Q4_K_S (tensori Q3_K, Q2_K, Q2_0 che rustico non legge). Candidata: **IQ3_S** (16,6 GB, 3,50 bpw), velocità
+  stimata come l'IQ3_XXS. Aperto: supportare Q3_K/Q2_K (dequantizzazione + kernel a interi) per la Q4_K_S, o costruire
+  una quantizzazione con esperti Q4_K (stima ~70 tok/s).
+
+### 2026-12-18 — Tipi di quantizzazione sulla B60 e stima di una quantizzazione dedicata
+
+- Misure in `docs/bench/2026-12-18-b60-quant-types.md`. Micro-benchmark per tipo (268 M pesi): Q4_K
+  461 µs, IQ3_XXS 489, Q5_K 505, IQ3_S 565, IQ4_XS 756, Q8_0 779; i k-quant a 330–400 GB/s, i tipi IQ
+  a 160–210 GB/s.
+- UD-Q4_K_M (Unsloth) sulla B60: tg 61,3–61,8 (IQ3_XXS 65,6); 3,18 GB di pesi per token; il tronco
+  Q8_0 costa ~5,4 ms per token, gli esperti ~2,7 ms. Server Q4 a 32k: 23,1 GB di VRAM, 56–57 tok/s;
+  a 64k 23,4 GB.
+- Stima (non costruita): esperti Q4_K + tronco Q5_K/Q6_K + `output` Q6_K ≈ 70–71 tok/s. Servono i
+  pesi BF16 (~70 GB, 37 GB liberi su /mnt/data) o la ri-quantizzazione da UD-Q4_K_M, e un
+  quantizzatore (llama.cpp non installato). Server: il drafter DFlash 2 costa 3–5 tok/s anche
+  quando non propone; il server perde 3–6 tok/s rispetto al bench.
+
+### 2026-12-18 — Merge di F2 (DFlash 2) e F3 (primo giro) in develop
+
+- `feature/f3-esimd` e `feature/f2-dflash2` mergiati in develop (non pushato), sopra il merge di
+  `feature/piano-cuda`. Conflitti risolti tenendo entrambe le parti: `SpecConfig` ha sia `mtp_min_p`
+  (develop) sia `block` (F2), e la bozza MTP spostata da F2 in `ngram_or_mtp_draft` passa `mtp_min_p`;
+  in `serve.rs` il drafter si attacca al runner creato con il batch di prefill a riposo; un test dello
+  scheduler aggiornato con `idle_chunk`. Grafo rigenerato.
+- Verifiche sull'albero mergiato: clippy -D warnings ok (con e senza sycl), fmt ok, `cargo test
+  --workspace --release` verde; sulla B60 matvec 8/8, golden_sycl 5/5 e multi_seq ok (Level Zero).
+- Identità: md5 greedy `d2425e3e…` senza drafter, con `--spec dflash2` e con `--spec-force`; i 4
+  prompt di `scripts/dflash_check.sh` (128 token, `--sycl 2`) identici.
+- Numeri (OpenCL, 128 token, forzato): codice 62,9 → 117,7 tok/s (7,06 token per passata), matematica
+  68,0, chat 42,7, prosa 37,8 (base ~62,8); drafter ~12–14 ms per passata, verifica ~40 ms. Senza
+  speculative: pp512 511,5, tg 65,6 (invariati).
+- Prossimo: rendere più economica la verifica (ora 3/4 della passata) o il repacking allineato
+  degli esperti (F3); la politica di default del drafter propone di rado e resta alla base.
+
+### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 sulla B60 (SYCL)
+
+- **Fatto**: `DFlash` generico su `DraftDevice` (`crates/rustico-cpu/src/reference/dflash.rs`): `Host` è il
+  riferimento f32 di prima, `OnBackend<B>` prepara le matrici con un `Backend` e fa ogni prodotto con
+  `Backend::matmul` (upload di x, download di y); il resto della passata resta sull'host. `run`/`serve --sycl N
+  --spec dflash2` mettono il drafter su un secondo `SyclBackend` della stessa scheda
+  (`crates/rustico-cli/src/drafter.rs`). `scripts/dflash_check.sh` accetta `FORCE=""` (politica predefinita).
+- **Test**: nuovo `a_backend_device_matches_the_host_pass` (CPU), drafter 6/6; clippy -D warnings ok con e senza
+  `sycl`. Sulla B60 (dato il via dall'utente): `rustico-sycl --release` matvec 7 + qsa 2 ok; golden SYCL 5 ok e
+  `multi_seq` ok (Level Zero, dispositivo 0).
+- **Identità**: md5 `d2425e3e…` della baseline uguale con e senza drafter (anche `--spec-force`); 4 prompt × 128
+  token identici, forzato e no.
+- **Bench** (`docs/bench/2026-12-18-f2-dflash2-sycl.md`, `--sycl 2`, forzato): codice 58,7 → **98,5** tok/s
+  (7,06 token per passo), matematica 58,2 → 57,3 (4,10), chat 57,4 → 36,4 (2,32), prosa 57,4 → 32,2 (1,90);
+  accettazione complessiva 32,4 %, 3,22 token per passo. Passata del drafter 20 ms (era 2–4 s su CPU),
+  verifica di 8 righe 46 ms, decode 17 ms: si guadagna solo sopra ~3,8 token per passo. Senza forzare il
+  modello di costo specula poco e resta alla baseline (55–61 tok/s).
+- **Secondo giro**: profilo della passata (17,5 ms: prodotti 7,2, testa del target 4,8, attenzione host 2,9,
+  top-k 1,2); `DraftDevice::matmul_many` (q/k/v, gate/up, k/v del contesto con un upload), attenzione e top-k
+  sul `ThreadPool` del drafter. Drafter 20 → 14,5 ms per passo; codice **116,9** tok/s (×1,86 su 62,8),
+  matematica 70,2 (×1,12), chat 42,5, prosa 37,5; greedy identico (4 prompt, md5), test drafter 6/6, clippy ok.
+- **Terzo giro**: `Backend::top_k_rows` (default host), `Model::head_rows_top_k`, `DraftTarget::head_top_k`;
+  su SYCL il kernel `rsycl_topk_parts` (work-group per pezzo di 16 384 colonne, albero di fusioni in memoria
+  locale) + fusione host. Top-k 7 × 248k: 0,53 ms contro 2,65 ms di solo download; la prima versione (una lane
+  per parte, niente fusione) costava 4,5 ms ed era più lenta del download. Drafter ~12,5 ms; codice 112–119
+  tok/s (3 run), matematica 70,0, chat 45,7, prosa 40,2; greedy identico; nuovi test
+  `device_top_k_matches_the_host` (L0 e OpenCL, pareggi compresi), `merged_parts_give_the_row_top_k`.
+- **Aperti**: verifica multi-riga più
+  economica (F1/F3); tap con più utenti; alberi. L'obiettivo ≥ 150 tok/s non è raggiunto.
+
+### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 su CPU (feature tap, passata f32, catena), identità verificata
+
+- `crates/rustico-model/src/dflash.rs`: `DFlashConfig` dai metadati `dflash2.*` (nessuna costante cablata,
+  controlli: 2 tap, gruppi, teste, blocco, mask), `load` con le forme di tutti i tensori, `check_target`.
+- `crates/rustico-model/src/qwen4exp/graph.rs`: `Model::enable_taps` / `read_taps` (feature del layer L =
+  input del mixer del layer L + 1, cioè il mix HC dei 4 flussi: tap 1 di B-Line, verificato nel loro
+  `src/arch/qwen38/model.cpp`, `K.xa` dopo il mixer di attenzione di `id + 1`); costo nullo senza drafter.
+  `embed_rows`, `head_rows` per il drafter; `State::drafter` (contesto opaco per sequenza).
+- `crates/rustico-spec/src/block.rs`: trait `BlockDrafter`, `DraftTarget`, `DraftContext`.
+- `crates/rustico-cpu/src/reference/dflash.rs`: passata f32 (contesto K/V, 5 layer con conv a 2 tap
+  proiettate, attenzione causale 16q/2kv con finestra, SwiGLU, testa del target, top-16, selettore con
+  codebook); porting da B-Line (Apache-2.0, `THIRD_PARTY.md`).
+- `crates/rustico-engine`: `Forward::block_draft`, `SpecConfig::block` (sempre `max_draft` bozze),
+  `ModelRunner::with_drafter` (feature di ogni passata a sequenza singola nel contesto; le righe rifiutate
+  si scartano alla bozza dopo), `SchedulerStats::spec_kept` / `spec_draft_time`.
+- `crates/rustico-cli`: `run` / `serve --spec dflash2 --drafter <gguf>` (`src/drafter.rs`);
+  `scripts/dflash_check.sh` (identità greedy + accettazione).
+- Misure (`docs/bench/2026-12-17-f2-dflash2-cpu.md`, `run --cpu`, IQ3_XXS, 4 prompt × 48 token, thinking
+  spento, catena di 7, tutto verificato): **id greedy identici** con e senza drafter su tutti; token per passo
+  codice 6,71, matematica 2,56, chat 2,44, prosa 1,88, **media 2,84** (103/366 accettati); tenuti alle
+  posizioni 1/2/3/4: 73/39/23/14%. Sul riferimento CPU la verifica da 8 righe costa ~43–68 s contro 6–9 s
+  di un decode (D-040), la passata del drafter ~2,3 s: qui nessuno speedup, atteso.
+- Test: 5 unit test del drafter (contro un'implementazione f64 indipendente su un drafter GGUF casuale:
+  hidden < 2·10⁻⁴, stesse bozze; causalità bit per bit; contesto; trait; config rifiutate), 2 dello
+  scheduler (identità greedy con un drafter a blocchi finto, 1 e 2 slot). `cargo test --workspace` (esclusi
+  `rustico-cuda/sycl/vulkan`, che usano la GPU) verde; clippy -D warnings pulito (workspace e
+  `rustico-cli --features sycl` in compilazione). **GPU non usata** (B60 occupata da F3).
+- `cargo test --workspace` completo: interrotto `rustico-cuda` `backend_ops` in debug dopo 35 min (la RTX 3060
+  c'è: erano i test CUDA che giravano davvero, lenti in debug; non toccato da questa sessione).
+- Prossimo: passata del drafter sul dispositivo (SYCL; la testa del target già passa da `Backend::matmul`),
+  feature tap anche in `forward_group` (più utenti), alberi (7 nodi), poi misura tok/s sulla B60.
+
+### 2026-12-18 — Piano B-Line F3, primo giro: profilo del decode e idee scartate
+
+- Branch `feature/f3-esimd` (da develop e33de1f). Misure in `docs/bench/2026-12-18-f3-explore.md`.
+- Profilo k=1: 14,1 ms di dispositivo per token; matvec 10,8 ms a 212 GB/s. Esperti IQ ~2,9 ms al
+  21–33% del picco, HC Q8_0 ~1,9 ms al ~40%, tronco ~3,3 ms, `output` 1,0 ms al 91%, resto ~3 ms.
+- Provate e tolte: srotolamento del ciclo delle parti (con 8 token per work-group il JIT non finisce in
+  3 h 46 min; solo `MV_IDS`: nessun guadagno), lane per riga degli esperti ×2/×4/÷2 (peggio o uguale),
+  gate+up in un lancio (`mmvq_ids2`, stessi bit, 47,5 µs contro 2 × 24,4: nessun guadagno reale), load
+  da 32 bit non allineati (corretti ma IQ3_S 565 → 1065 µs).
+- Conclusione: i kernel IQ sono limitati dai load sul layout GGUF (blocchi allineati a 2 byte) e dai
+  gather della griglia; l'aritmetica pesa al più ~25%. Prossimo passo proposto: repacking allineato
+  dei blocchi degli esperti al caricamento (stessi valori, stessi bit) in tutti i kernel che li leggono.
+- F2 (sessione separata, branch `feature/f2-dflash2`): drafter sulla CPU fatto, identità greedy su 4
+  prompt, 2,84 token per passata; manca la passata sul dispositivo (serve la GPU).
+- Test: matvec 7/7 a ogni prova; md5 greedy `d2425e3e…` invariato nelle prove bit-identiche.
+
+### 2026-12-18 — Piano CUDA dal confronto con Strata (solo analisi)
+
+- `docs/piano-cuda.md`: piano C0–C9 per CUDA (RTX 3060 6 GB qui, 12 GB su seldon) dalla lettura di Strata
+  (`../Strata`, MIT), che ha la stessa architettura ibrida e la stessa famiglia di modelli: prefill a pezzi
+  grandi e quota CPU per gli esperti con pochi token, PCIe share degli esperti mancanti nel decode, verifica a
+  più token economica (esperti raggruppati come F1, matvec interlacciati, QSA con query nei registri), MTP con
+  soglia di confidenza, DFlash2 su CUDA, profilo della cache esperti, CUDA graphs con doorbell, interruttori sm_86.
+- Nessuna misura e nessun codice: GPU non usata. Le stime del piano vanno confermate con C0.
+- Prossimo passo: C0 (bench di partenza e costo della verifica per k = 1…7 con `--verify-text`).
+
+### 2026-12-18 — Kernel densi, secondo giro: niente da guadagnare; trappola di `download_pinned`
+
+- Merge di `feature/piano-cuda` in `develop` (7ae77c5).
+- Token di decode ora (~24,6 ms): kernel 12,5, attesa esperti CPU 7,7, viaggio del router 1,8 (45 µs per layer).
+  Shared expert ed esperti in cache girano in parallelo alla CPU: non sono sul percorso critico.
+- Provati e annullati (`docs/bench/2026-12-18-dense-kernels.md`, secondo giro): `rms_norm` srotolato (invariato,
+  limitato dalla latenza), matvec f32 con meno warp per blocco (più lento), lettura del router in pinned con una sola
+  attesa (nessun guadagno).
+- Trovato: `PinnedBuf::as_slice` dopo `download_pinned` può leggere dati vecchi (un falso +19% con routing sbagliato,
+  scoperto dal confronto del testo greedy). Corrette le doc di `download_pinned`/`as_slice` e il test `device`.
+- Prossimo: il collo resta la CPU (esperti mancanti) e il viaggio del router; sulla GPU della parte densa resta poco.
+
+### 2026-12-18 — Kernel densi lenti del decode: +17–24% di decode, stessi bit
+
+- Dal profilo di C8: matvec F32/BF16/F16 con letture valore per valore (BF16 byte per byte) e mmvq su righe corte
+  (Q8_0 a 256 colonne, esperti down a 512, gate/up a 2048) con 2–3 warp su 4 fermi. Ora `dq32` legge a 16 byte e i
+  nuovi kernel `mmvq_*_1w/_1w2`, `mmvq_grouped_*_w/_w2` danno 4 o 2 righe per blocco con lo stesso ordine delle somme
+  (`crates/rustico-cuda/kernels/{quant,mmvq}.cu`, `src/quant.rs`). Bench: `docs/bench/2026-12-18-dense-kernels.md`.
+- Micro: Q8_0 256→8192 26,5 → 12,5 µs, router F32 29 → 11,8, BF16 2048→512 42 → 9,2. GPU per token 16,7 → 12,6 ms.
+- A/B decode (3 coppie alternate): tg @0 32,2–34,0 → 38,1–40,9 tok/s (+17%), @4096 40,8–41,7 → 50,0–51,9 (+24%).
+- Stessi bit: due test nuovi in `quant_kernels.rs`; `serve` vecchio contro nuovo con cache accesa e percorsi fissati
+  dà testo identico; MTP con `--expert-cache 0` identico al decode; golden_full 459/491 come prima, golden_gpu,
+  multi_seq verdi; clippy pulito.
+- Prossimo: `rms_norm_f32` (81 per token su 4 blocchi), router (178 GB/s), fusione di `quantize_q8_1`.
+
+### 2026-12-18 — Revisione del piano CUDA; calibrazione CPU dalla RAM; identità speculative verificata
+
+- Revisione delle voci C0–C9 (codice di C1b/C2/C7 riletto, fmt/clippy/test verdi). Scelte confermate su C1, C1b, C2,
+  C3, C8. Corretto C5 (`docs/bench/2026-12-18-calibration.md`): i suoi server avevano calibrato 236–590 µs per coppia
+  (macchina carica, soglia 2); «base contro base diverso» veniva da percorsi calibrati diversi. Con percorsi fissati
+  due server danno testo identico, e con `--expert-cache 0` MTP forzato è **identico** al decode (§6 rispettato);
+  con la cache il testo cambia per l'arrotondamento GPU contro CPU dello stesso esperto. Rimisurato a freddo: base
+  37,3 / 39,8 / 30,9 tok/s, MTP 20,1 / 21,5 / 11,7: D-040 resta.
+- La soglia GPU non conta a macchina scarica (verifica k=4 98 contro 95–99 ms); sotto carico l'upload vince (160
+  contro 233 ms): le scelte della calibrazione sono giuste, il problema era solo la riproducibilità delle misure.
+- `time_decode` misura esperti letti dalla RAM (insieme di 4·n_used per layer) con la mediana di ≥ 50 ms: più vicina
+  al costo vero, non molto più stabile (69–91 µs a macchina scarica). C2 invariato (pp128 126 contro 88 tok/s).
+- `docs/piano-cuda.md`: verifiche 4 e 5 fissano i percorsi calibrati; identità con `--expert-cache 0`.
+- Prossimo: kernel densi lenti visti nel profilo di C8 (`hc_*_up` Q8_0 a 256 colonne ~96 GB/s, router f32 94 GB/s,
+  matvec bf16 19–66 GB/s, 400 `quantize_q8_1` per token): ~2 ms su ~23 per token stimati.
+
+### 2026-12-18 — Piano CUDA C8 e C9: misurati, non costruiti
+
+- C8 (`docs/bench/2026-12-18-c8-cuda-graphs.md`): nsys sul decode: kernel 47% dello span, attese degli esperti CPU 39%,
+  vuoti di lancio 14% (~4,7 ms/token). I grafi recuperebbero al più ~2 ms su 33 (6%) e vogliono workspace a indirizzi
+  stabili (D-041) su tutte le operazioni: non costruiti, D-035 resta aperta.
+- C9 (`docs/bench/2026-12-18-c9-sm86-switches.md`): GU_SWIGLU e QSA_SPLIT_ATTN esistono già; ATTN_DAILY non si applica
+  (niente verifica sui 6 GB); SIDE_MIXER e CPU_IQ_ALL_EXACT1 non misurabili col rumore termico attuale (±20%).
+- Proposta: voce nuova con micro-benchmark CPU del kernel i-quant a un token (gli esperti CPU sono il blocco maggiore).
+
+### 2026-12-18 — Piano CUDA C7: profilo della cache esperti, nessun guadagno robusto
+
+- Il meccanismo c'è già (`--expert-stats FILE`: carica, riempie, salva a SIGINT). Misurato (`docs/bench/2026-12-18-c7-expert-profile.md`):
+  avvio a caldo dal profilo contro a freddo, 3 richieste su prompt nuovi: la prima a volte +11…+30%, le successive
+  peggio; nessun guadagno coerente (rumore da throttling e dalla calibrazione CPU, 4–8 thread da un avvio all'altro).
+- Corretto: `warm_up_experts` non riempie più tutto il budget (lascia 384 MiB al pool).
+- Non fatto: profilo per tipo di prompt, ricarica in blocco dopo il prestito.
+
+### 2026-12-18 — Piano CUDA C5: MTP con soglia, nessun guadagno; golden CUDA; regressione C1b corretta
+
+- `--spec-min-p` (`SpecConfig::mtp_min_p`, `Model::mtp_draft`): la catena MTP si ferma sotto la soglia. Misure
+  (`docs/bench/2026-12-18-c5-mtp-min-p.md`): decode puro 19,8 / 22,2 / 9,7 tok/s, MTP forzato 7,2 / 4,5 / 3,1,
+  con soglia 0,5 / 0,7 4–6, modello di costo 14 / 6,6 / 6,9: **nessun guadagno sui 6 GB** (r ≈ 0,9), D-040 resta.
+- Il testo greedy del server ibrido **non è riproducibile** nemmeno senza speculazione (base contro base differisce:
+  esperti su CPU o GPU secondo la cache): l'identità speculative (§6) non è verificabile byte per byte qui.
+- Golden CUDA completi tutti verdi (golden_full 93,5% top-1, golden_gpu 6/6, multi_seq, sampler); il golden della
+  visione richiede `RUSTICO_MMPROJ`, assente.
+- Bug di C1b trovato da `spec_check.py` e corretto: le ammissioni nella cache esperti consumavano tutto il budget e
+  il prefill successivo falliva. Ora le ammissioni in slot liberi lasciano lo scratch dei passi piccoli
+  (`small_reserve` per classe di righe) e `prepare_rows` presta slot anche ai passi piccoli. A/B contro `develop`:
+  decode alla pari.
+- Nota: la calibrazione della CPU all'avvio varia molto (60–270 µs per coppia secondo il carico): influenza la
+  quota CPU del prefill (C2) e la soglia GPU; da rendere più stabile.
+- Prossimo: C8/C9 (CUDA graphs, interruttori sm_86) o C7 (profilo iniziale della cache); C4/C6 per i 12 GB.
+
+### 2026-12-18 — Piano CUDA C1b: la cache esperti presta VRAM ai grandi passi
+
+- Bug trovato in C1: con cache calda il pezzo da 4096 falliva (budget superato / OOM). Corretto con
+  `Backend::prepare_rows` (hook prima del forward; `rustico-backend`, `graph.rs`), implementato in `CudaBackend`
+  con prova di allocazione e prestito degli slot più freddi (`CachePolicy::evict_coldest`,
+  `MemPool::take_window_peak`, gauge `expert_cache_slots_lent`).
+- Misure (`docs/bench/2026-12-18-c1b-lend.md`): pp8192 dopo decode: errore → 624,5 tok/s (auto) e 605,5 (4.8G);
+  server con cache calda: prompt da 7123 token accettato, decode 37 → 23 → 32 tok/s mentre la cache si ricarica.
+  Test: nuovo `evict_coldest_…`, rustico-moe/model/engine/cuda verdi, clippy pulito.
+- Non fatto: ricarica in blocco degli esperti caldi dopo il prestito; piano di memoria esatto per il pezzo grande;
+  golden CUDA non rieseguiti.
+- Prossimo: C5 (MTP con soglia) oppure C8/C9; C4 per i 12 GB.
+
+### 2026-12-18 — Piano CUDA C3: quota PCIe nel decode, risultato negativo
+
+- `--decode-pcie-share F` (`CudaOptions::decode_pcie_share`, `moe_ffn`): `round(F × mancanti)` esperti per layer
+  copiati con `stream_group` e calcolati sulla GPU nel matvec raggruppato; **default 0 (spento)**.
+- Misure (`docs/bench/2026-12-18-c3-decode-pcie-share.md`): decode 33,4 / 32,9 con F = 0, 30,1–30,5 con 0,2, 28,4
+  con 0,5: **−6…−22%**. Causa: copia con thread creati per layer, attesa dello staging e copia RAM → pinned
+  sul thread dell'host, non sovrapposti agli esperti CPU. Una versione sovrapposta (thread di copia persistente +
+  due passate raggruppate) varrebbe ≤ 10%: non fatta.
+- Test: clippy pulito; con F = 0 il percorso è invariato. Non rieseguiti i test golden (non toccati).
+- Prossimo: C1b (cache che presta VRAM al prompt), C5 (MTP con soglia) o C8/C9; C4 resta per i 12 GB.
+
+### 2026-12-18 — Piano CUDA C2: la CPU aiuta con gli esperti poco usati nel prefill
+
+- `crates/rustico-cuda/src/backend.rs` (`prefill_cpu_split`, `PREFILL_CPU_SHARE_MAX_TOKENS` = 768),
+  `experts.rs` (`CudaOptions::prefill_cpu_share`), `rustico-cli/src/gpu.rs` (calibrazione sempre fatta;
+  `--no-prefill-cpu-share`), `tests/golden_full.rs` (`RUSTICO_PREFILL_CPU_SHARE=1`).
+- Misure (`docs/bench/2026-12-18-c2-prefill-cpu-share.md`): pp128 86 → 129 tok/s (+43%), pp256 +29%, pp512 +7%,
+  pp768 +1%, pp1024 −3%, pp2048 −21% (da qui il tetto). Golden CUDA in lotto: top-1 93,5% contro 93,7%, KL medio
+  1,96e-2 contro 2,11e-2. Test rustico-cuda verdi, clippy pulito.
+- Limite: con i pezzi da 4096 di C1 la quota è spenta; serve per prompt brevi e pezzi da 512 con decode in corso.
+  Calibrazione statica (non online per layer); bit diversi da GPU pura, come nel decode.
+- Prossimo: C3 (esperti mancanti nel decode in parte sul PCIe) o C1b (cache che presta VRAM al prompt).
+
+### 2026-12-18 — Piano CUDA C1 (parte): pezzo di prefill più grande quando nessuno genera
+
+- `SchedulerConfig::idle_chunk` (`rustico-engine/src/scheduler.rs`), `serve --idle-batch` (default 4096 su
+  CUDA, ripiega su `--batch` se i buffer non entrano; `rustico-cli/src/serve.rs`). Test nuovo
+  `idle_chunk_is_used_only_while_nothing_generates`; clippy e test engine/server/cli verdi.
+- Misure (`docs/bench/2026-12-18-c1-prefill-chunk.md`): pp4096 per pezzo 512/1024/2048/4096 =
+  250 / 403 / 532 / 645 tok/s (2,6×, VRAM usata 2,6 → 3,9 GB); pp8192: 257 → 556 (4096) → 589 (8192, 5,4 GB).
+  Server, prompt da 7120 token: 31,8 → 23,4 s nella prima coppia, poi rumore da throttling (85 °C).
+- Non fatto: piano di memoria che conta il pezzo grande (costerebbe cache esperti 23,4% → 15,4%), cache che
+  presta slot al prompt (C1b), anello in byte (C1c), golden CUDA, ripetizione a freddo con governor
+  `performance`. Il testo greedy può cambiare su quasi-pareggi con un altro pezzo (D-049).
+- Prossimo: C2 (esperti con pochi token alla CPU nel prefill) o C1b.
+
+### 2026-12-18 — Piano CUDA C4, analisi: la verifica è limitata dagli esperti su CPU (nessun codice)
+
+- Letti `CudaBackend::moe_ffn` (`crates/rustico-cuda/src/backend.rs`) e `CpuExperts::run`
+  (`crates/rustico-cpu/src/kernels/experts.rs`). Con `n` < soglia di prefill (23–38 token qui) gli esperti non
+  in cache (77% sui 6 GB) vanno alla CPU; la CPU li raggruppa già per esperto (riga letta una volta) ma esegue
+  un prodotto scalare per coppia (esperto, token).
+- Misura isolata (`bench --pp 0 --tg 0 --verify k --verify-reps 16 --verify-text`, cache fredda): tempo CPU per
+  chiamata di layer 0,69 / 1,41 / 2,99 ms per k = 1 / 2 / 4 (**lineare in k**); passata 49 / 82 / 157 ms. Su
+  ~49 ms di decode, ~28 ms sono esperti su CPU: ogni riga in più ne aggiunge altrettanti.
+- Conseguenza: portare su CUDA il raggruppamento per esperto di F1 (C4.1) tocca solo il 23% di esperti in
+  cache; la CPU condivide la lettura ma non il calcolo, e tra 7 token vicini pochi esperti coincidono (F1: 20
+  token → 31–48 distinti su 160 slot). **r ≤ 0,6 non è raggiungibile sui 6 GB con C4.1/C4.2**; su 12 GB (2/3
+  in cache) sì, ma non è misurabile qui.
+- Anomalia da chiarire: in C0 il passo k=1→2 costava ~90 ms, in isolamento solo ~33 ms (1,7×). Dipende dallo
+  stato della cache esperti (hit 86% dopo pp/tg contro 15–23% a freddo) e dal numero di thread CPU scelti dal
+  piano (6–8, varia tra i run).
+- Proposta: lasciare C4 per i 12 GB; sui 6 GB passare a C1/C2 (prefill, GPU ferma metà del tempo) e C3 (quota
+  PCIe, un esperto con ≥ 3 token conviene caricarlo invece di calcolarlo su CPU).
+
+### 2026-12-18 — Piano CUDA C0: baseline e costo della verifica
+
+- Nessun codice. `docs/bench/2026-12-18-c0-baseline.md` (+ `.it.md`): `rustico bench` con `--verify 1..7
+  --verify-text` su RTX 3060 6 GB, IQ3_XXS, depth 0 e 4096, 3 run (il primo a freddo, scartato).
+- Numeri: pp512 370,7 / 338,2 (d0), 390,0 / 382,6 (d4096); tg 29,0 / 27,9 (d0), 37,9 / 34,3 (d4096). Verifica:
+  k=1 ≈ 44–50 ms, k=2 138, k=3 184, k=7 347–355 ms. **r ≈ 0,85–0,95**: la passata è lineare in k, e il passo
+  k=1 → 2 costa ~90 ms (due decode).
+- Misure **sporche**: governor `powersave`, GPU a 84–86 °C con throttling `0x24` (D-029). Da ripetere con
+  governor `performance` (serve root) prima di dichiarare speedup.
+- Prossimo: C4 (profilare k=1 → 2 con `nsys`, esperti raggruppati per esperto come F1 su SYCL, matvec
+  interlacciati), poi C1/C2 per il prefill.
+
+### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
+
+- `crates/rustico-sycl/cpp/rsycl.cpp`: modo `MV_SORTED` di `mmvq` (un work-group legge le righe di un
+  esperto una volta per fino a 8 dei suoi slot, stessi bit per slot della forma per slot); forme
+  `*_pre`/`*_dotp` anche per IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_M, Q6_K, Q8_0 (tolto `MvRaw`);
+  `rsycl_mmvq_sorted`. `cpp/gemm.cpp`: `moe_sort` con somme prefisse parallele e lista `act` degli esperti
+  usati (28 → 3,4 µs). `src/backend.rs`: esperti ordinati da `SORTED_MIN_TOKENS` = 3, `GEMM_MIN_TOKENS`
+  16 → 192 (quindi `uniform_rows` 191). `src/kernels.rs`: `matvec_sorted`, `moe_sort(.., act, ..)`;
+  `prof::tagged`. `rustico-cli/src/bench.rs`: `--verify-text` (token di un testo vero, in ordine);
+  `scripts/data/verify_text.txt`.
+- Misure (`docs/bench/2026-12-17-f1-verify.md`): passo da 8 token 40,2 → 36,46 ms (2,75× → 2,46× su testo;
+  casuale 2,45×; 16k 2,82× → 2,52×); 16 token 261 → 63 ms; 32 token 335 → 122 ms; prefill per lotto
+  96/128 token 246/297 → 360/364 tok/s; tg 66,4 / 61,6, pp512 509,5 / 429,9 invariati; server 4 utenti
+  86,6 → ~98 tok/s totali, 1 utente ~61.
+- Trovato: i token casuali del bench non condividono esperti (64 distinti su 64 slot a 8 token), il testo sì
+  (20 token: 31–48 su 160): per gli esperti la curva va misurata con `--verify-text`. Raggruppare gli esperti
+  senza decodificare le griglie IQ una volta era più lento (166 contro 134 µs a chiamata).
+- Test: md5 greedy identico; identità dello speculative via server (nessuna spec, ngram, ngram+force,
+  ngram+mtp+force) identica; matvec 7/7 (nuovo `sorted_expert_slots_match_matvec_ids_bit_for_bit`); golden
+  SYCL su Level Zero 5/5, multi_seq, graph probe; perplexity interi −0,09% dal float, top-1 94,0%. Clippy
+  pulito.
+- **Test modificato**: `sparse_selection_on_sycl_matches_cpu` / `truncated_model_on_sycl_matches_cpu`, controllo
+  del matvec a interi sul modello troncato: soglia del top-1 uguale 90% → 85%. Prima le 40 righe del lotto
+  grande andavano nel GEMM float e quasi solo 8 righe misuravano gli interi; ora tutte e 48 passano dagli
+  interi. Sul modello intero il percorso a interi coincide col float nel 94% dei top-1, cioè ~45 ± 1,6 su 48
+  righe; misurati 45 (denso) e 42 (sparso). La precisione vera resta controllata da
+  `integer_matvec_keeps_the_perplexity` (−0,09%).
+- Obiettivo di F1 (≤ 2×) non raggiunto: D-050. Prossimo: F2 (scaricare e convertire il drafter DFlash2 vero,
+  feature tap) oppure F3.
+
+### 2026-12-17 — Piano B-Line F2, passo 1: convertitore DFlash2 → GGUF (D-046)
+
+- `crates/rustico-cli/src/convert_dflash.rs`, comando `rustico convert-dflash --src <cartella HF> --out
+  <file.gguf> [--type bf16|q8_0]`. Legge `config.json` con gli stessi controlli di `DFlashConfig::load` di
+  B-Line (solo `DFlash2DraftModel`; sink bias, Gemma norm, softcapping, output_multiplier, FoPE, rotary
+  parziale/interleaved, attention_mode ≠ gqa rifiutati se non neutri), uno o più safetensors (anche con
+  indice), e scrive arch `dflash2` con i metadati (layer, teste, finestra, block_size, target layer,
+  mask token, conv, selettore). Ogni tensore deve essere noto e della forma attesa dal config: un tensore
+  sconosciuto o mancante è un errore. `--type q8_0` quantizza le proiezioni 2-D come `quantize_row_q8_0`;
+  norme, kernel base delle conv e codebook restano come salvati. Nomi GGUF: `fc`, `hidden_norm`,
+  `output_norm`, `selector.{proj,pred_codebook,succ_codebook}`, `blk.N.{attn_q,attn_k,attn_v,attn_output,
+  ffn_gate,ffn_up,ffn_down,attn_norm,ffn_norm,attn_q_norm,attn_k_norm,attn_conv_proj,attn_conv_base,
+  ffn_conv_proj,ffn_conv_base}`.
+- `rustico-cpu`: `ggml_round::f32_to_f16` reso pubblico (scala f16 di Q8_0). `rustico-cli` dipende ora da
+  `rustico-quant` e `memmap2` (già nel workspace).
+- Test: 3 unit test (config e controlli; cartella sintetica → GGUF con valori BF16 identici e Q8_0 entro
+  mezzo passo; tensori sconosciuti o mancanti rifiutati). Clippy pulito.
+- **Non provato sui pesi veri**: il drafter di RadixArk (`Qwen4-35B-A3B-Dflash2`, ~0,8 GB BF16) non è sul
+  disco. Prossimo: scaricarlo, convertirlo, `rustico inspect`; poi feature tap e passata del drafter.
+
+### 2026-12-17 — Piano B-Line F1, passo 1: matvec multi-token che decodifica i pesi una volta
+
+- Branch `feature/f1-verify` da `develop`. `crates/rustico-sycl/cpp/rsycl.cpp`: interfaccia `pre`/`dotp` per
+  tipo nel matvec a interi; Q4_K, Q5_K, IQ4_XS decodificano ogni parte del blocco una volta per tutti i token
+  del work-group (prima una volta per token). Aritmetica invariata.
+- Misure (`docs/bench/2026-12-17-f1-iq4xs.md`): IQ4_XS 12288×2048 a 8 token 473 → 118 µs; verifica k=8
+  46,96 → 41,51 ms (3,13× → 2,80× un decode), k=15 98,4 → 70,4; tg 67,0–67,4; pp invariato.
+- Test: testo greedy identico (md5), matvec 6/6 (più token = un token per ogni tipo), golden SYCL su Level
+  Zero tutti verdi.
+- Resta in F1 (obiettivo 8 token ≤ 2×): esperti letti una volta per esperto invece che per slot (IQ3_S ~9 ms
+  per passo), Q4_K/Q5_K multi-token a ~100 GB/s, copia dei logit (2,75 ms), soglia del GEMM a 16 token.
+- Prossimo: convertitore DFlash2 → GGUF (D-046), poi il resto di F1.
+
+### 2026-12-17 — Batch SYCL non identico in greedy: trovato e corretto
+
+- Causa: in `forward_multi` le operazioni condivise (matmul, HC, MoE) scelgono l'algoritmo dal totale delle
+  righe del passo. Su SYCL fino a 15 righe è il matvec a interi, da 16 il GEMM f32 a tile. Un token di decode
+  (o un blocco da verificare) in un passo con un prompt da 40 token, o tre blocchi da 8, passava dal GEMM
+  invece che dal matvec della sua esecuzione da sola: logit diversi fino a 2,8, testo greedy diverso.
+- Correzione (D-049): `Backend::uniform_rows()` (default nessun limite; SYCL `GEMM_MIN_TOKENS - 1` = 15);
+  `forward_multi` divide il passo in gruppi: le sequenze lunghe insieme, le corte a gruppi di al massimo 15
+  righe (`crates/rustico-model/src/qwen4exp/graph.rs`, `forward_group`).
+- Test nuovo `crates/rustico-sycl/tests/multi_seq.rs` (golden, modello intero): prompt corti insieme,
+  4 copie di un prompt da 40 token, decode misto a prompt da 8 e 40 token, 3 blocchi da 8 token. Prima della
+  correzione falliscono il misto da 40 (1,54) e i blocchi (2,8 / 2,7 / 1,2); dopo, tutto a 0.
+- Server (`serve --sycl 2 --parallel 4`, `scripts/stream_bench.py`): `essay3` 434 token in 8 risposte su 8
+  con 4 utenti insieme (prima a volte 512); 87,0 tok/s totali (prima 86,6), 62,4 per un utente.
+- Test: clippy del workspace pulito; `rustico-model`, `rustico-backend`, `rustico-engine`, `rustico-cli`
+  verdi; SYCL golden su Level Zero (`RUSTICO_SYCL_DEVICE=0`): golden 5/5, graph probe, matvec, multi_seq, qsa.
+  Nota: con il runtime 2026.3 il default `RUSTICO_SYCL_DEVICE=2` di `graph_probe.rs` è OpenCL, che non ha
+  grafi: va passato 0.
+- Aperto: CUDA e Vulkan restano senza limite; il test CUDA copre solo ≤ 16 righe (stesso difetto possibile
+  oltre). Il costo è una passata in più sui pesi quando decode e prefill si mescolano: in F1/F3 la soluzione
+  piena è rendere GEMM e matvec identici per riga.
+- Prossimo: F1 (verifica multi-riga economica).
+
+### 2026-12-17 — Piano B-Line F0: roofline del decode e costo della verifica sulla B60
+
+- Branch `feature/b-line-f0` da `develop`. Nota: con il runtime 2026.3 `--sycl 0` è la B60 su Level Zero,
+  `--sycl 2` su OpenCL.
+- Codice: `crates/rustico-sycl/src/lib.rs` e `kernels.rs` (byte di pesi per chiamata nel profilo, colonne
+  GB/s e % del picco con `RUSTICO_SYCL_PEAK_GBS`, riga roofline per token); `crates/rustico-cli/src/bench.rs`
+  (`--verify k,… --verify-reps N`: passo di k token con tutti i logit dopo il pp, finestra di profilo per k);
+  `scripts/stream_bench.py` (metodo di B-Line: streaming, 512 token, mediana, `--concurrency`).
+- Misure (`docs/bench/2026-12-17-roofline-b60.md`): 2,29 GB di pesi per token, matvec a 213 GB/s (47% di
+  456), tetto ~200 tok/s sui soli matvec; esperti IQ al 21–33%, HC/esperto condiviso al ~40%, `output` al 91%.
+  Verifica: k=8 costa 3,1× un decode (B-Line ≈ 1×), k=15 5,2–6,6×, k=16 15–17× (GEMM f32 da
+  `GEMM_MIN_TOKENS = 16`). Nel passo da 8: IQ4_XS multi-token a 28 GB/s (473 µs contro 80), 4,9 GB letti
+  (slot non uniti per esperto), 2,8 ms di copia dei logit. Client: 62,7 tok/s a 1 utente, 86,6 totali a 4.
+- Problema nuovo: con 4 richieste greedy uguali in batch il testo cambia (Problemi noti).
+- Test: fmt, clippy pulito, `rustico-cli` 26/26, `rustico-sycl` verdi; pp invariato (506–509).
+- Prossimo: indagare il problema del batch, poi F1 (verifica multi-riga: IQ4_XS multi-token, esperti uniti per
+  esperto, soglia del GEMM, logit), poi rimisurare n-gram/MTP.
+
+### 2026-12-17 — M13: oneDNN per llama.cpp, compilatore oneAPI 2026.3
+
+- L'utente ha installato `intel-oneapi-dnnl-devel` e aggiornato il compilatore a 2026.3.
+- llama.cpp SYCL ricompilato con icpx 2026.3 e oneDNN: più lento su questo modello. pp512 492,9 / 509,0 /
+  407,7, tg128 4,64 / 4,85 / 4,92; con `GGML_SYCL_ENABLE_DNN=0` 536,0 / 517,0 / 399,3 e 12,31 / 7,66 /
+  11,40. Il suo backend più veloce resta Vulkan (957 / 43,3).
+- rustico con icpx 2026.3: Level Zero 510,0 / 453,4 / 435,0 e 63,32 / 60,23 / 58,78; OpenCL 510,0 /
+  446,8 / 429,0 e 66,93 / 63,85 / 61,41 (come con la 2026.2). Test SYCL 6/6 + 2/2, golden 5/5,
+  perplexity +0,44% invariata, `run` → "Paris".
+- Con il runtime 2026.3 l'ordine dei dispositivi è Level Zero prima anche senza `setvars.sh`: la B60 su
+  OpenCL è ora `--sycl 2` (`docs/sycl-setup.md` §5). I numeri dei documenti precedenti con "`--sycl 0`
+  (OpenCL)" si riferiscono al runtime 2026.2.
+- Prossimo: prefill con XMX.
+
+### 2026-12-17 — Analisi di B-Line e piano per raggiungerne le prestazioni
+
+- Letto `../b-line` (fork Apache-2.0 di Xenithium, C++20/SYCL/ESIMD, stesso modello Qwen4-35B-A3B): documento
+  `docs/analisi-b-line.md`, piano `docs/piano-b-line.md` (F0–F8).
+- Numeri pubblicati da loro su 1× B60 (non rimisurati qui): decode 97,4 tok/s senza drafter, 175–260 con DFlash2,
+  prefill ~3.670 tok/s a 32K; rustico 66,8 / 507.
+- Cause principali: drafter a blocchi DFlash2 con verifica multi-riga economica (rimette in discussione D-040
+  sulla B60), kernel ESIMD con DPAS anche nel decode, MoE in 4 lanci con righe impacchettate per esperto, HC
+  fuse, lm_head a due stadi con scelta del token sul dispositivo, grafo del passo per chiave (D-045), prefill
+  W4A8 su XMX con pesi pensati per DPAS (D-043).
+- Nessun codice toccato, nessun test eseguito. Decise con l'utente DQ-1/2/3 del piano: D-046 (drafter
+  convertito a GGUF), D-047 (IQ3_XXS + percorso Q4_0/Q8_0), D-048 (ESIMD in libreria separata).
+- Prossimo: F0 (roofline e curva di costo della verifica a k = 1..16 sulla B60).
+
+### 2026-12-17 — M13 / piano B60 P8: confronto con llama.cpp sulla B60
+
+- Pacchetti installati dall'utente: `spirv-headers`, `intel-oneapi-mkl-devel` (porta il runtime del
+  compilatore 2026.3 senza `icpx` e sposta `compiler/latest`: `build.rs` ora cerca `icpx` in ogni
+  versione e avvisa invece di ricadere in silenzio sullo stub; con il runtime 2026.3 l'ordine dei
+  dispositivi cambia, Level Zero prima di OpenCL; `docs/sycl-setup.md` §5–6).
+- llama.cpp `5c28615b8`: build Vulkan; build SYCL con icpx 2026.2 e `-DGGML_SYCL_DNN=OFF` (oneDNN non
+  installato).
+- Risultati (`docs/bench/2026-12-17-llamacpp-b60.md`), pp512 / tg128 a 0 / 4k / 16k:
+  - llama.cpp Vulkan 957 / 790 / 541, 43,3 / 35,9 / 36,4;
+  - llama.cpp SYCL 537 / 530 / 480, 9,0 / 12,1 / 12,0;
+  - rustico SYCL OpenCL 507 / 447 / 429, **66,8 / 63,9 / 61,6**; Level Zero 509 / 453 / 435,
+    63,3 / 60,5 / 58,7.
+- Decode: rustico 1,55–1,7 volte llama.cpp. Prefill: llama.cpp Vulkan 1,9 volte rustico a profondità 0
+  (matrici cooperative XMX).
+- Prossimo: prefill con XMX (rivedere D-043 prendendo come riferimento gli shader coopmat di llama.cpp);
+  eventualmente oneDNN per un confronto SYCL completo (`sudo apt install intel-oneapi-dnnl-devel`).
+
+### 2026-12-17 — M13 / piano B60: grafo SYCL del decode (probe), input q8_1 condiviso
+
+- Grafo: solo Level Zero ha `ext_oneapi_graph` (OpenCL no, su B60 e UHD). Probe `tests/graph_probe.rs`
+  (API `graph_begin/graph_end/graph_replay`, solo misura): passo di 1858 comandi, nessuna allocazione /
+  free / attesa durante la registrazione; la copia finale dei logit in memoria paginabile manda in crash
+  la riesecuzione (compute-runtime 26.44) ed è lasciata fuori. Decode normale 15,59, grafo + logit
+  15,02, solo grafo 14,47 ms/token. Non adottato (D-045).
+- `keep_q8` (`cpp/rsycl.cpp`, `src/backend.rs`): DeltaNet, attenzione, MoE ed Engram quantizzano una
+  volta l'input condiviso dai loro matvec (guardia `KeptQ8`, rilasciata anche negli errori). 1978 → 1858
+  comandi per token. Test `a_kept_input_gives_the_same_bits`. A/B OpenCL tg256: 66,3–66,7 contro
+  63,0–65,2 tok/s.
+- `download` scrive direttamente nella slice (prima: due vettori temporanei da 1 MB per token). Provato un
+  buffer pinned per la copia: nessuna differenza, scartato.
+- Bench (`docs/bench/2026-12-17-sycl-graph-probe.md`): tg OpenCL **67,21 / 64,19 / 61,77** a 0/4k/16k (era
+  65,27 / 62,29 / 60,25), Level Zero 63,50 / 60,62 / 58,73; pp invariato.
+- Test: matvec 6/6, qsa 2/2, stub, golden 5/5 (perplexity +0,44%, invariata), clippy pulito, identità
+  dello speculative (e stessi testi di P6).
+- Prossimo: P8 (llama.cpp sulla B60) dopo `sudo apt install spirv-headers intel-oneapi-mkl-devel`.
+
+### 2026-12-17 — M13 / piano B60 P7: backend in `rustico hw`, JIT e AOT
+
+- `cpp/rsycl.cpp`, `rsycl.h`, `src/lib.rs`: `rsycl_device_backend` / `rustico_sycl::device_backend`
+  ("OpenCL", "Level Zero"; "host" nello stub). `rustico hw` mostra backend e memoria (totale, libera se il
+  driver la dà) di ogni dispositivo, con una nota su quale scegliere. Il nome del backend del motore è
+  `sycl:<nome> (<backend>)` (la dashboard riconosce ancora "intel").
+- Misure di avvio (`run -n 1`, B60 OpenCL): 6,4 s con la cache del driver (`~/.cache/neo_compiler_cache`,
+  attiva di default), 17,6 s senza (`NEO_CACHE_PERSISTENT=0`); `SYCL_CACHE_PERSISTENT=1` invariato (6,44 s).
+  La JIT costa quindi solo al primo run dopo una build.
+- AOT (`RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64`, `docs/sycl-setup.md` §5), con `intel-ocloc` 26.44
+  installato dall'utente: primo avvio senza cache del driver 16,0–18,3 → 6,6 s; tg OpenCL 65,50 / 60,28
+  (JIT 65,27 / 60,25), Level Zero 61,86 / 57,14; stesso testo; build della libreria 59 → 87 s,
+  `librsycl.so` 2,4 → 6,7 MB. Ripiego SPIR-V: golden dei logit sulla UHD (`RUSTICO_SYCL_DEVICE=1`) con
+  la build AOT, verdi. Resta opzionale (D: la cache del driver basta durante lo sviluppo).
+  `docs/bench/2026-12-17-sycl-aot.md`. Senza `ocloc`, `build.rs` avvisa prima dell'errore di icpx.
+- Test: rustico-sycl 5/5 + 2/2 (SYCL) e stub; clippy pulito; `run --sycl 0` → "Paris".
+- Prossimo: il grafo SYCL del decode o il residuo P4 (quantizzazione q8_1 condivisa); P8 (llama.cpp).
+
+### 2026-12-17 — M13 / piano B60 P6: Q4_K, Q5_K, IQ4_XS a prodotti interi
+
+- `crates/rustico-sycl/cpp/rsycl.cpp`:
+  - porting di `vec_dot_q4_K/q5_K/iq4_xs_q8_1` (IQ4_XS con `rd::kv` al posto di `__byte_perm`);
+  - un solo elenco `MMVQ_TYPES` e un solo `mmvq_dispatch` per il percorso denso e per gli esperti: tutti
+    i tipi quantizzati tranne IQ1_S;
+  - `lane_floor` per tipo (32 per IQ4_XS e Q4_K, 8 per gli altri).
+- Correzione: la q8_1 delle attivazioni sulla GPU differiva da ggml in ~1 valore su 3840 (divisione non
+  arrotondata correttamente; `-fp-model=precise` e `float_control` non la cambiano). Ora c'è un passo di
+  correzione con `fma`, e la quantizzazione coincide col riferimento. Trovata con un caso IQ3_XXS a
+  2,4e-4; il difetto era presente da P3.
+- Profilo: Q5_K 12288×2048 86,9 → 58,3 µs, Q4_K 79,4 → 46,7, IQ4_XS 111,7 → 79,3; in tutto 291 → 198 ms
+  su 64 token (−1,46 ms/token). Soglia di 300 GB/s raggiunta da Q4_K 12288×2048; IQ4_XS 132–169 GB/s.
+  Varianti di lookup per IQ4_XS provate e scartate.
+- Bench (`docs/bench/2026-12-17-sycl-kquants.md`): tg OpenCL 59,4/56,3/54,7 → **65,3/62,3/60,3** a
+  0/4k/16k, Level Zero 56,2/53,8/52,1 → **62,2/59,5/57,2**; pp invariato.
+- Test: matvec 5/5, qsa 2/2, golden SYCL 5/5. Wikitext: perplexity +0,44%, top-1 93,4%. Sul modello
+  troncato l'errore è 2,8e-1, pari al CUDA. Clippy pulito, identità dello speculative identica.
+- Prossimo: P7 (`rustico hw` col backend, AOT per la B60) o il residuo P4 (quantizzazione q8_1 condivisa
+  fra le matrici con lo stesso input); IQ4_XS resta il tipo più lontano dalla banda.
+
+### 2026-12-17 — M13 / piano B60 P5: esperti IQ a prodotti interi
+
+- Branch `feature/sycl-iq-experts`, sopra `feature/sycl-short-rows` (P4, non ancora mergiato).
+- `crates/rustico-sycl/cpp/rsycl.cpp`:
+  - porting di `vec_dot_iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s/iq1_m` dal CUDA del progetto (intrinseche a
+    byte riscritte a 32 bit, griglie dal buffer delle tabelle);
+  - forma `IDS` di `mmvq` e `rsycl_mmvq_ids`, chiamata da `rsycl_matvec_ids` in `blocks.cpp`;
+  - la regola della forma conta 8 slot fissi (stessi bit in ogni batch), minimo 8 lane per riga.
+- Nuovo test `matvec_ids_matches_the_reference_for_every_type`: tutti i tipi; IQ2_*/IQ3_XXS fino a 4e-5
+  per il troncamento intero di ggml, soglia 1e-4; slot da solo = stessi bit.
+- Profilo: esperti 276,6 → 178 ms su 64 token (−1,5 ms per token); IQ2_XXS 68 → 20 µs, IQ3_XXS 67 → 24,
+  IQ3_S 29/34 → 24/27. Soglie di banda del piano non raggiunte (102–149 GB/s). Griglie in memoria locale
+  provate e scartate (181 contro 178 ms).
+- Bench (`docs/bench/2026-12-17-sycl-iq-experts.md`): tg OpenCL 55,1/52,9/51,2 → **59,4/56,3/54,7** a
+  0/4k/16k, Level Zero 52,3/50,1/48,5 → **56,2/53,8/52,1**; pp invariato.
+- Test: matvec 5/5, qsa 2/2, golden SYCL 5/5; wikitext (8 blocchi) perplexity +0,00%, top-1 93,7%; clippy
+  pulito; identità dello speculative identica.
+- Prossimo: P6 (Q5_K, Q4_K, IQ4_XS a prodotti interi).
+
+### 2026-12-17 — M13 / piano B60 P4: matvec Q8_0 a prodotti interi, lane per riga secondo la forma
+
+- Merge di `feature/sycl-qsa` (P1–P3) in develop (`bccbb22`); P4 su `feature/sycl-short-rows`.
+- `crates/rustico-sycl/cpp/rsycl.cpp`:
+  - `mmvq<T, lpr, nw>` (Q6_K e Q8_0) sostituisce `mmvq_q6_k`; `vec_dot_q8_0` (porting CUDA/ggml).
+  - `mmvq_shape` sceglie lane e sub-group per riga solo dalla forma (~4 parti per thread, ~1100 sub-group,
+    almeno 8 lane, al massimo 4 sub-group).
+  - Tutti i Q8_0 ora con attivazioni q8_1, come su CUDA.
+- `tests/matvec.rs`: riferimento q8_1 anche per Q8_0. `matvec_bandwidth` stampa anche il profilo a
+  timestamp con `RUSTICO_SYCL_PROFILE=1`: per le matrici piccole il tempo reale misura l'host.
+- Nuovo test `golden_sycl.rs::integer_matvec_keeps_the_perplexity`:
+  - modello intero, wikitext-2 a batch di 8 token, intero contro float;
+  - nuova dev-dependency interna `rustico-tokenizer` (solo per questo test).
+- Profilo del decode (µs per chiamata): Q8_0 8192×256 19,8 → 12,2 (obiettivo 8 non raggiunto),
+  260×8192 16,4 → 11,9, 512×2048 9,2 → 7,6, 2048×512 11,1 → 7,0; Q6_K `output` 1073 → 1010 (8 lane).
+- Bench (`docs/bench/2026-12-17-sycl-q8-rows.md`): tg OpenCL 51,7/49,7/48,2 → **55,1/52,9/51,2** a 0/4k/16k,
+  Level Zero 50,1/48,1/46,8 → **52,3/50,1/48,5**; pp invariato.
+- Precisione: wikitext 8 blocchi perplexity float 7,2638, intero 7,2448 (−0,26%), stesso top-1 nel 94,3%,
+  KL 2,2e-2. Solo Q6_K (P3): 95,7%, KL 1,5e-2. Golden SYCL 5/5: sul modello troncato il percorso q8_1 ha
+  peggiore 2,3e-1 (prima 1,2e-2; CUDA 2,8e-1), top-1 44–45/48, sopra la soglia del 90% ma con poco margine.
+- Test matvec 4/4 (bit per bit 1 vs N token anche con più sub-group per riga), qsa 2/2, clippy pulito,
+  identità dello speculative (ngram, ngram+mtp) identica.
+- Prossimo: P5 (tabelle IQ in memoria locale per gli esperti) o P6 (Q5_K / IQ4_XS / Q4_K a prodotti
+  interi, stessa strada). Residuo P4: quantizzazione q8_1 fusa o condivisa (~0,3 ms per token).
+
+### 2026-12-17 — M13 / piano B60 P3: matvec Q6_K a prodotti interi (`output`)
+
+- `crates/rustico-sycl/cpp/rsycl.cpp`: `quantize_q8_1` + `mmvq_q6_k` (porting di `vec_dot_q6_K_q8_1` dal
+  CUDA del progetto/ggml), `dp4a` con `__builtin_IB_dp4a_ss`. Due righe per sub-group, 16 lane per riga,
+  stessa divisione per 1..N token. `ctx.h`: buffer q8_1 e interruttore `mmvq`
+  (`rsycl_set_mmvq`, `SyclDevice::set_integer_matvec`, `RUSTICO_SYCL_NO_MMVQ=1`). THIRD_PARTY aggiornato
+  (anche per il porting di P1).
+- Micro-benchmark nuovo `tests/matvec.rs::matvec_bandwidth` (`#[ignore]`): Q6_K 248320×2048 2402 → 1135 µs
+  (174 → 367 GB/s). Provati e scartati: letture u16 (191), 2–16 righe per work-group (≤ 193), forma CUDA a 4
+  sub-group (214), 1 sub-group per riga (329), `dot_acc` (non diventa dp4a, 171).
+- Bench modello (`docs/bench/2026-12-17-sycl-q6k.md`): tg OpenCL 47,8/46,1/44,9 → **51,7/49,7/48,2** a
+  0/4k/16k, Level Zero 45,7/44,1/43,2 → **50,1/48,1/46,8**; pp invariato.
+- Test: il riferimento matvec Q6_K usa le attivazioni arrotondate a q8_1 (come i test CUDA), ≤ 3e-7; bit
+  per bit 1 token vs N ok; golden SYCL 4/4 (float a 1e-3 come prima; q8_1 con i criteri del golden CUDA:
+  peggiore 1,2e-2, top-1 46/48); clippy pulito; identità dello speculative (ngram, ngram+mtp) identica.
+- Decisione: sulla SYCL, Q6_K usa ora la stessa numerica del decode CUDA (attivazioni q8_1), non più i
+  prodotti float esatti. Motivo: banda ×2,1; la precisione del modello intero è quella già accettata su CUDA.
+- Prossimo: P4 (righe corte Q8_0 8192×256) o P6 con la stessa strada a prodotti interi (Q5_K, IQ4_XS, Q4_K).
+
+### 2026-12-17 — M13 / piano B60 P2: pausa dell'host a contesto lungo
+
+- Dopo P1 lo scarto tempo reale / GPU occupata a 16k è ~1 ms per token (22,3 contro 21,5 ms): voce chiusa
+  per l'accettazione (≤ 2 ms), senza `perf`.
+- `crates/rustico-sycl/src/lib.rs`: contatore delle `DeviceBuf` liberate (ogni `rsycl_free` svuota la coda),
+  stampato nel profilo. `backend.rs`: uno slot di scratch che cresce raddoppia invece di crescere al minimo.
+- Misura (`run --sycl 0 --temp 0 -n 1500`, prompt corto, 2 run per build): `free` 546 → 269, velocità
+  invariata (45,06/46,11 contro 45,36/46,15 tok/s). Il raddoppio non dà guadagno misurabile; resta per non
+  sincronizzare ogni 4 token. Test sycl 6/6, golden 4/4, clippy pulito.
+- Prossimo: P3 (`output` Q6_K, 2,4 ms per token a 175 GB/s).
+
+### 2026-12-17 — M13 / piano B60 P1: attenzione sparsa SYCL (radix-select + attenzione a parti)
+
+- `crates/rustico-sycl/cpp/blocks.cpp`: `rsycl_qsa_select` riscritto come radix-select (istogramma
+  locale su chiavi a 32 bit, compattazione con prefix-scan; blocchi in ordine crescente),
+  `rsycl_qsa_attend` diviso in parti (work-group testa KV × token × parte, softmax online, V in memoria
+  locale) + kernel di combinazione log-sum-exp. Porting da `crates/rustico-cuda/kernels/blocks.cu`.
+  `SyclDevice::attend_splits`: una parte ogni 32 celle fino a 32 token (stessa divisione in decode e in
+  verifica), meno oltre. Buffer delle parti nello scratch 74.
+- Bench (`docs/bench/2026-12-17-sycl-qsa.md`, OpenCL `--sycl 0`): tg 47.6/25.9/22.9 → 47.8/46.1/44.9
+  tok/s a profondità 0/4096/16384; pp 468/182/178 → 511/447/430; a 46000 token tg 41.1, pp 266. Level
+  Zero dopo: 45.7/44.1/43.2. Per layer a 16k: select 1104 → 72 µs, attend 1083 → 97 µs.
+- Test: nuovo `tests/qsa.rs` (selezione = insieme di `select_positions` con pari merito e sopra/sotto
+  il budget; attenzione vs f64 entro 1e-4; stessi bit da solo e in batch); matvec 4/4; golden SYCL 4/4;
+  clippy pulito; identità dello speculative (ngram e ngram+MTP con `--spec-force`) su 3 prompt: identica.
+- Osservazione P2: dopo P1 lo scarto tempo reale/occupato a 16k è ~1 ms (era ~11): da confermare.
+  Trovato un probabile sync ogni 4 token (slot scratch dei punteggi che cresce e libera con `q.wait()`).
+- Prossimo passo: P2 (conferma + allocazione con margine dello scratch), poi P3 (`output` Q6_K 2.4 ms).
+
+### 2026-12-17 — SYCL: `--hardware`, `--vram-budget`, `--ram-budget` anche in `run`
+
+- `serve --sycl` aveva già i tre flag (P9/P10). Ora li ha anche `run` (SYCL e Vulkan): `--hardware
+  auto|laptop|desktop|workstation|max` (opzionale, spento di default: `run` è un'esecuzione breve) e
+  il controllo «entra nel dispositivo» prima del caricamento. Refactor: `gpu::device_memory`,
+  `GpuArgs::set_flag`, `hardware::changes_for` condivisi con `serve`.
+- Provato sulla B60 (`run --sycl 0 --hardware auto --chat`): fascia workstation (23.4 GiB), ctx
+  131072, stima 16168 MiB su 23990, avvio 6.0 s, generazione 42.5 tok/s (16 token, singola prova, non
+  un benchmark); con `--vram-budget 6G` rifiuta prima di caricare.
+- `bench` non ha il controllo: il contesto della sua K/V dipende dalla profondità misurata e la stima
+  userebbe il `--ctx` di default (falsi rifiuti). Da fare se serve.
+
+### 2026-12-17 — Memoria del dispositivo e budget su SYCL/Vulkan (P9, P10)
+
+- **P9**: `rustico_sycl::device_memory(i)` (nuova `rsycl_device_mem`: `global_mem_size` e, se il driver
+  la offre, `ext_intel_free_memory`; 0 nello stub); Vulkan usa `DeviceInfo::vram_bytes`. `serve` lo usa
+  in `device_memory(a)` per `--hardware auto|max` (prima: «VRAM unknown»).
+- **P10**: `gpu::device_need` stima i byte sul dispositivo dal piano senza limite (stessi numeri di
+  `rustico inspect`); `gpu::check_device` rifiuta prima di allocare se non entra in `--vram-budget`
+  (o nella memoria libera/totale del device) con le tre parti più grandi, e restituisce la RAM
+  residua sotto `--ram-budget` (tolti embedding e righe Engram) per ridurre `--prefix-cache-ram`.
+  Solo `serve`; `run`/`bench` non controllano ancora.
+- Verificato su **Vulkan** (device 0, build `--features sycl,vulkan`): `--hardware auto` rileva 29.2
+  GiB → workstation; stima 14580 MiB (ctx 8192) accettata; con `--vram-budget 6G` errore chiaro
+  prima del caricamento. 4 test unitari nuovi in `gpu.rs`; clippy pulito con e senza feature.
+- **Verificato su SYCL (B60) dopo la riattivazione di Resizable BAR (BAR 2 = 32G)**: `rustico-sycl
+  --test matvec` 4/4 ok (anche `split_k_several_tokens…`: il fallimento precedente era il BAR spento).
+  `device_memory`: OpenCL idx 0 = B60 totale 25.16 GB, libero non riportato (0); Level Zero (idx 2
+  con setvars) totale 25.67 GB, libero 25.0 GB; altri due device (38.8 GB) sono la iGPU. `serve --sycl
+  0 --hardware auto` → «workstation, 23.4 GiB», stima 14580 MiB su 23990, avvio in 17.1 s; con
+  `--vram-budget 6G` errore prima del caricamento. Gli indici SYCL nel binario e nei test con
+  `setvars.sh` differiscono (il binario vede 2 device): usare l'indice di `rustico hw`.
+- Da misurare: la stima di P10 contro la memoria realmente allocata (margine di 650 MiB = ipotesi).
+- Vulkan 0 riportava 29.2 GiB (probabile iGPU a memoria condivisa, non la B60): `--hardware auto`
+  su `--vulkan 0` può sbagliare fascia; da controllare con `rustico hw`.
+
+### 2026-12-17 — `serve --hardware auto|laptop|desktop|workstation|max`
+
+- Nuovo `crates/rustico-cli/src/hardware.rs` + flag `--hardware` (default `auto`) su `serve`:
+  imposta `--ram-budget` (90% di `MemAvailable`), `--ctx`, `--cache-type-k/v`, `--kv-offload`,
+  `--prefix-cache-ram`. `auto` sceglie la fascia dalla VRAM totale (CUDA): ≤8 GiB laptop,
+  8–16 desktop, ≥16 workstation; VRAM ignota (SYCL/Vulkan/CPU) → desktop.
+- `max`: fascia rilevata ma senza limiti (`--vram-budget auto`, `--ram-budget auto`), contesto e
+  sequenze maggiori, prefix cache fino al 25% della RAM, tier su disco e `--expert-stats`.
+- Precedenza: flag scritti → `--profile` (uso) → `--hardware` → default. All'avvio stampa fascia e
+  flag impostati; `rustico profiles` mostra la tabella.
+- Solo la fascia `laptop` parte da misure (macchina di riferimento); `desktop`/`workstation`/`max` e
+  `q4_0` sulla V del laptop sono ipotesi da verificare con un benchmark.
+- Limite noto: `auto`/`max` sulla VRAM libera dipende da altri processi sulla GPU (provato con un
+  `serve` già attivo: 2146 MiB liberi → avvio rifiutato dal piano, errore chiaro).
+- Test: 7 nuovi in `hardware.rs`; clippy `-D warnings` pulito. Non provato un avvio completo con
+  `--hardware max` (GPU occupata da un altro serve).
+
+### 2026-12-17 — `--ram-budget` e `--vram-budget auto`
+
+- Nuovo `--ram-budget <SIZE|auto>` (default `auto` = nessun limite) su `serve`, `run`, `bench`,
+  `describe`, `inspect`. Il piano (`rustico-moe::plan`) somma ciò che sta in RAM (esperti e embedding
+  mappati, K/V pinned, righe Engram): se supera il budget l'avvio fallisce con
+  `RamBudgetTooSmall` (nomina le parti più grandi); la cache righe Engram viene ridotta a ciò che
+  resta; in `serve` anche `--prefix-cache-ram` viene ridotta al residuo.
+- `--vram-budget` ora ha default `auto` (prima `5.8G`): usa la VRAM libera del device all'avvio
+  (`device_summary`); senza build CUDA `auto` dà errore chiaro. `parse_budget` accetta
+  `auto|none|unlimited`.
+- Limiti: il budget RAM è una regola del piano, non un limite imposto dal kernel (le pagine mmap
+  del modello restano nella page cache); non conta il resto dell'heap (tokenizer, scheduler).
+  Con `auto` la VRAM libera dipende da chi altro usa la GPU (un altro `serve` attivo → KV in RAM).
+- Test: 2 nuovi in `rustico-moe` (taglio Engram/errore, parsing `auto`); clippy `-D warnings` pulito;
+  verificato con `inspect` sul modello reale. Fallisce `rustico-sycl --test matvec
+  split_k_several_tokens_match_one_token_bit_for_bit` (non toccato qui: da indagare a parte).
 
 ### 2026-12-17 — `serve`: Ctrl-C chiude anche con connessioni aperte
 
@@ -1701,7 +2397,45 @@
 - **D-042 (2026-12-16)** — I kernel dei blocchi SYCL (`cpp/blocks.cpp`) non hanno uno stub host: con `RSYCL_STUB` ogni funzione restituisce 3 e il backend dà un errore, invece di eseguire una copia host dell'algoritmo. Motivo: lo stub del matvec provava la logica di decodifica condivisa (`dequant.h`), ma una seconda implementazione host di DeltaNet/attenzione/MoE/Engram sarebbe codice parallelo da mantenere che non prova nulla sul codice SYCL; la correttezza si verifica sulla B60 contro `CpuBackend`. Conseguenza: i golden test e `rustico run --sycl` richiedono un dispositivo SYCL reale (i test saltano se `devices()` è vuoto).
 - **D-043 (2026-12-16)** — Il prefill SYCL usa un GEMM f32 a tile, non XMX. `joint_matrix` con operandi f16 funziona sulla B60 ma, misurato con lo stesso tile, è più lento (250 contro 281 tok/s: il collo è la decodifica dei pesi in memoria locale) e sposta il top-1 nel golden del modello (errore di prodotto ~3e-4). Da riprovare solo se la decodifica diventa abbastanza economica da lasciare le moltiplicazioni come collo, e con una verifica del top-1 prima di adottarlo.
 - **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); solo SYCL lo implementa. L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
+- **D-045 (2026-12-17)** — Niente grafo SYCL del decode per ora. I grafi esistono solo su Level Zero; un probe che riesegue un passo registrato porta Level Zero da 15,59 a 15,02 ms/token, circa quanto OpenCL dà senza grafo. Un decode a grafo vero richiederebbe posizione, lunghezza KV e griglia dell'attenzione come dati sul dispositivo, buffer host stabili per gli upload e una nuova registrazione a ogni cambio di struttura del passo: troppo per l'1–2%. Il probe (`tests/graph_probe.rs`) resta per rimisurare.
+- **D-046 (2026-12-17)** — Pesi del drafter DFlash2 (DQ-1 di `docs/piano-b-line.md`): si convertono con uno
+  strumento in `tools/` da safetensors BF16 a GGUF (BF16 o Q8_0, architettura `dflash2`, config e controlli
+  dei valori neutri nei metadata). Il motore resta solo GGUF (APP.md §1, non-obiettivi). Decisione dell'utente.
+- **D-047 (2026-12-17)** — Formato degli esperti (DQ-2): GSQ-RCO-IQ3_XXS resta il quant di riferimento; in
+  F3/F6 si aggiunge un percorso per i GGUF Q4_0/Q8_0 (interi simmetrici a blocchi, adatti alle XMX) e si
+  sceglie per tipo e forma in base alle misure. Qualità sempre verificata con golden e perplexity.
+  Decisione dell'utente.
+- **D-048 (2026-12-17)** — ESIMD (DQ-3): i kernel caldi di Xe2 si scrivono in ESIMD con `xmx::dpas`, in una
+  libreria separata di `rustico-sycl` (variante 128 GRF più una a 256 GRF, `-doubleGRF`, solo per i kernel che
+  fanno spill), con ripiego automatico ai kernel SYCL attuali e al SPIR-V generico sugli altri dispositivi.
+  Rivede in parte D-043: le XMX si riprovano con pesi in formato adatto (D-047) o riordinati al caricamento.
+  Decisione dell'utente.
+- **D-049 (2026-12-17)** — `forward_multi` raggruppa le righe per algoritmo: ogni backend dichiara con
+  `Backend::uniform_rows()` fino a quante righe calcola ogni riga come da sola (SYCL 15, da 16 GEMM f32), e il
+  passo si divide in un gruppo di sequenze lunghe e in gruppi di sequenze corte di al massimo quel numero di
+  righe. Garantisce che ogni sequenza abbia esattamente i logit della sua esecuzione da sola (identità del greedy
+  in batch e base per la verifica dello speculative di più utenti). Costo: una passata in più sui pesi quando
+  decode e prefill si mescolano. Da superare con kernel identici per riga su tutti i percorsi (F1/F3).
+- **D-050 (2026-12-17)** — F1 del piano B-Line chiusa a **2,46×** (passo da 8 token rispetto a un decode)
+  invece dell'obiettivo 2×. Fatti: decodifica una volta per tutti i tipi, esperti per esperto da 3 token,
+  soglia del GEMM a 192 (il GEMM f32 perde col matvec fino a ~192 righe). Il resto passa ad altre fasi: i
+  matvec densi multi-token a ~100 GB/s non migliorano senza cambiare le lane per riga, che devono restare
+  quelle di un token da solo per l'identità dei bit → kernel DPAS in F3; la copia dei logit (2,8 ms a 8 token)
+  → campionamento sul dispositivo in F4. Con la soglia a 192 tutte le righe sotto 192 usano i prodotti a
+  interi su q8_1 (come llama.cpp), non più il GEMM float da 16: perplexity sul modello intero −0,09% dal float.
+- **D-051 (2026-12-18)** — Drafter DFlash 2 (F2): la feature del layer L è l'input del mixer del layer
+  L + 1 (tap 1 di B-Line), catturata solo se un drafter è attaccato. La passata di riferimento è in f32 su
+  CPU senza gli arrotondamenti bf16 di B-Line (il greedy resta identico comunque: il target verifica tutto).
+  Il contesto del drafter vive nello `State` della sequenza come `Box<dyn Any + Send>`; il trait
+  `BlockDrafter` sta in `rustico-spec` (senza dipendenze), l'implementazione in `rustico-cpu`. Con un drafter
+  a blocchi lo scheduler propone sempre `max_draft` bozze (una passata le dà tutte) e non usa n-gram/MTP.
+  Le passate di più sequenze non catturano feature: il contesto riparte al primo buco (bozze peggiori, mai
+  sbagliate).
 ## Problemi noti / domande aperte
+- [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
+  --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
+  512 con 4 richieste uguali insieme. Contraddice l'identità bit per bit di `multi_seq` sul percorso SYCL: va
+  riprodotto (logit di una riga sola contro la stessa riga in un batch da 2–4) prima di F1/F7.
 - [x] Architettura Qwen4-35B-A3B confermata da `config.json` (vedi APP.md §3).
 - [x] Dettagli implementativi di Engram, hyper-connections e indexer: ricavati da llama.cpp `qwen4exp` e portati in `rustico_cpu::reference` (`engram`, `hc`, `qsa`), verificati con i golden.
 - [x] MTP: nel quant locale è integrato (`blk.40`, `nextn_predict_layers = 1`). Da ricontrollare su UD-Q4_K_M e sui file `mtp-*`.

@@ -25,6 +25,9 @@ struct Fake {
     /// `spec_advance` was told about.
     mtp: bool,
     advanced: usize,
+    /// Offers a block drafter (right except when the position is a multiple of 4); its passes.
+    block: bool,
+    block_drafts: usize,
     /// Passes of `verify` and of `spec_rollback`.
     verifies: usize,
     spec_rollbacks: usize,
@@ -138,6 +141,7 @@ impl Forward for Fake {
         st: &mut FakeState,
         last: u32,
         k: usize,
+        _min_p: f32,
         out: &mut Vec<u32>,
     ) -> Result<(), FakeError> {
         out.clear();
@@ -147,6 +151,30 @@ impl Forward for Fake {
             let mut t = next_cyclic(&hist);
             if hist.len() % 3 == 0 {
                 t = (t + 1) % 48;
+            }
+            out.push(t);
+            hist.push(t);
+        }
+        Ok(())
+    }
+    fn block_draft_supported(&self) -> bool {
+        self.block
+    }
+    fn block_draft(
+        &mut self,
+        st: &mut FakeState,
+        last: u32,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), FakeError> {
+        self.block_drafts += 1;
+        out.clear();
+        let mut hist = st.hist.clone();
+        hist.push(last);
+        for _ in 0..k {
+            let mut t = next_cyclic(&hist);
+            if hist.len() % 4 == 0 {
+                t = (t + 5) % 48;
             }
             out.push(t);
             hist.push(t);
@@ -269,6 +297,7 @@ fn sched(n_slots: usize, n_ctx: usize, chunk: usize) -> Scheduler<Fake> {
             n_slots,
             n_ctx,
             prefill_chunk: chunk,
+            idle_chunk: 0,
             prompt_checkpoints: true,
             max_queue: 0,
         },
@@ -462,6 +491,36 @@ fn run_loop_serves_threads_and_shuts_down() {
 }
 
 #[test]
+fn a_new_scheduler_takes_over_the_clients_of_the_old_one() {
+    // The server keeps one client for its whole life; each (re)load brings a new scheduler.
+    let outer = Client::detached(0);
+    assert_eq!(
+        outer.submit(req(vec![1, 2, 3], 4)).err(),
+        Some(SubmitError::Stopped),
+        "nothing is listening yet"
+    );
+    for round in 0..2u32 {
+        let mut s = sched(1, 256, 4);
+        s.attach(&outer);
+        let c = outer.clone();
+        let p = vec![round, round + 1, round + 2];
+        let done = std::thread::scope(|sc| {
+            let h = sc.spawn(move || s.run());
+            let r = c.submit(req(p.clone(), 5)).unwrap();
+            assert_eq!(collect(&r).unwrap().0, reference(&p, 5, &[]));
+            c.shutdown();
+            h.join().unwrap()
+        });
+        assert_eq!(done.requests_done, 1, "round {round}");
+        // the scheduler is gone: the shared client says so instead of hanging
+        assert_eq!(
+            outer.submit(req(vec![1], 1)).err(),
+            Some(SubmitError::Stopped)
+        );
+    }
+}
+
+#[test]
 fn goes_back_to_the_prompt_checkpoint() {
     let mut s = sched(1, 256, 4);
     let c = s.client();
@@ -512,6 +571,7 @@ fn checkpoints_off_reads_the_prompt_again() {
             n_slots: 1,
             n_ctx: 64,
             prefill_chunk: 8,
+            idle_chunk: 0,
             prompt_checkpoints: false,
             max_queue: 0,
         },
@@ -589,6 +649,7 @@ fn queue_limit_refuses() {
         n_slots: 1,
         n_ctx: 256,
         prefill_chunk: 8,
+        idle_chunk: 0,
         prompt_checkpoints: false,
         max_queue: 2,
     };
@@ -875,6 +936,7 @@ fn spec_sched(spec: bool) -> Scheduler<Fake> {
             n_slots: 2,
             n_ctx: 512,
             prefill_chunk: 16,
+            idle_chunk: 0,
             prompt_checkpoints: false,
             max_queue: 0,
         },
@@ -1025,6 +1087,7 @@ fn mtp_drafts_keep_greedy_output_identical() {
             n_slots: 1,
             n_ctx: 512,
             prefill_chunk: 16,
+            idle_chunk: 0,
             prompt_checkpoints: false,
             max_queue: 0,
         },
@@ -1048,6 +1111,68 @@ fn mtp_drafts_keep_greedy_output_identical() {
     assert!(st.spec_verifies > 0 && st.spec_accepted > 0, "{st:?}");
     assert!(st.spec_rollbacks > 0, "{st:?}");
     assert!(s.model().advanced > 0, "kept passes reach the head");
+}
+
+/// A block drafter drafts `max_draft` tokens per pass, instead of the n-gram caches; the
+/// greedy output is still the sequential one.
+#[test]
+fn block_drafts_keep_greedy_output_identical() {
+    for n_slots in [1, 2] {
+        let fake = Fake {
+            max_batch: 12,
+            cyclic: true,
+            block: true,
+            ..Fake::default()
+        };
+        let mut s = Scheduler::new(
+            fake,
+            SchedulerConfig {
+                n_slots,
+                n_ctx: 512,
+                prefill_chunk: 16,
+                idle_chunk: 0,
+                prompt_checkpoints: false,
+                max_queue: 0,
+            },
+        )
+        .unwrap();
+        s.enable_speculative(SpecConfig {
+            force: true,
+            block: true,
+            max_draft: 7,
+            ..SpecConfig::default()
+        })
+        .unwrap();
+        let prompts: Vec<Vec<u32>> = vec![(0..9).collect(), vec![4, 4, 1]];
+        let hs: Vec<_> = prompts
+            .iter()
+            .take(n_slots)
+            .map(|p| s.client().submit(req(p.clone(), 70)).unwrap())
+            .collect();
+        drain(&mut s);
+        for (p, h) in prompts.iter().zip(&hs) {
+            assert_eq!(
+                collect(h).unwrap().0,
+                reference_cyclic(p, 70),
+                "{n_slots} slots"
+            );
+        }
+        let st = s.stats();
+        assert!(st.spec_verifies > 0 && st.spec_rollbacks > 0, "{st:?}");
+        assert_eq!(s.model().block_drafts as u64, st.spec_verifies);
+        // a pass drafts the whole chain: more than 2 tokens kept per pass on this model
+        assert!(st.spec_accepted > 2 * st.spec_verifies, "{st:?}");
+    }
+}
+
+#[test]
+fn block_drafting_needs_a_drafter() {
+    let mut s = spec_sched(false);
+    let r = s.enable_speculative(SpecConfig {
+        block: true,
+        ..SpecConfig::default()
+    });
+    assert!(r.is_err());
 }
 
 #[test]
@@ -1109,6 +1234,7 @@ fn sched_media() -> Scheduler<Fake> {
             n_slots: 1,
             n_ctx: 256,
             prefill_chunk: 16,
+            idle_chunk: 0,
             prompt_checkpoints: true,
             max_queue: 0,
         },
@@ -1180,4 +1306,43 @@ fn a_request_with_images_starts_fresh_and_leaves_no_state_behind() {
     let (_, f3) = collect(&h3).unwrap();
     assert_eq!(f3.cached_tokens, 0);
     assert_eq!(s.model().states, 3);
+}
+
+/// With nothing generating, a prompt is read in `idle_chunk` pieces; once another request is
+/// generating, in `prefill_chunk` pieces again. The text does not change either way.
+#[test]
+fn idle_chunk_is_used_only_while_nothing_generates() {
+    let prompt: Vec<u32> = (0..24).map(|i| (i * 7 % 40) as u32).collect();
+    let run = |idle_chunk: usize| {
+        let fake = Fake {
+            max_batch: 8,
+            ..Fake::default()
+        };
+        let mut s = Scheduler::new(
+            fake,
+            SchedulerConfig {
+                n_slots: 1,
+                n_ctx: 256,
+                prefill_chunk: 2,
+                idle_chunk,
+                prompt_checkpoints: true,
+                max_queue: 0,
+            },
+        )
+        .unwrap();
+        let h = s.client().submit(req(prompt.clone(), 3)).unwrap();
+        drain(&mut s);
+        let out = collect(&h).unwrap().0;
+        (s.model().calls.clone(), out)
+    };
+    let (small, out_small) = run(0);
+    let (big, out_big) = run(8);
+    assert!(small.iter().take(12).all(|&(_, n)| n == 2));
+    // 24 prompt tokens: 3 passes of 8, then the decode steps.
+    assert_eq!(
+        big.iter().take(3).map(|&(_, n)| n).collect::<Vec<_>>(),
+        [8, 8, 8]
+    );
+    assert!(big.len() < small.len());
+    assert_eq!(out_small, out_big);
 }

@@ -453,6 +453,45 @@ __device__ void mmvq_impl(float *y, const u8 *w, const u8 *xq, unsigned int rows
     }
 }
 
+// Rows of at most 64 threads (`bpr · qi / vdr`, whole matrix): with mmvq_impl's split of K only
+// the first WPR (1 or 2) warps of a block have work, the others add zeros. Here a block of four
+// warps takes 4 / WPR rows, WPR warps each; thread (warp w of its row, lane l) takes the blocks
+// and words of thread 32·w + l of mmvq_impl, and the row's sum is formed in the same order:
+// warp 0's partial, plus warp 1's, plus the zeros of the idle warps, then warp_sum. The same
+// bits, row by row, as mmvq_impl at every NC. The host picks it only for one token.
+template <int T, int WPR>
+__device__ void mmvq_warp_rows(float *y, const u8 *w, const u8 *xq, unsigned int rows,
+                               unsigned int cols, unsigned int row_bytes) {
+    constexpr int qk = MV<T>::qk, qi = MV<T>::qi, vdr = MV<T>::vdr, ts = MV<T>::ts;
+    constexpr int bpi = vdr * 4 * 32 / qi;  // mmvq_impl's stride (4 warps)
+    constexpr int rpb = 4 / WPR;
+    const int wi = threadIdx.y % WPR, ri = threadIdx.y / WPR;
+    const unsigned int row = rpb * blockIdx.x + ri;
+    const int tid = 32 * wi + threadIdx.x;
+    const int bpr = cols / qk;
+    float tmp = 0.0f;
+    if (row < rows) {
+        const u8 *wr = w + (unsigned long long)row * row_bytes;
+        const int kqs = vdr * (tid % (qi / vdr));
+        for (int kbx = tid / (qi / vdr); kbx < bpr; kbx += bpi) {
+            const int kby = kbx * (qk / QK8_1);
+            tmp += vec_dot<T>(wr + kbx * ts, xq + kby * Q8_1_BYTES, kqs);
+        }
+    }
+    if constexpr (WPR == 2) {
+        __shared__ float part[2][32];
+        if (wi == 1) part[ri][threadIdx.x] = tmp;
+        __syncthreads();
+        if (wi == 1) return;
+        tmp += part[ri][threadIdx.x];
+        tmp += 0.0f;  // mmvq_impl's idle warps 2 and 3
+        tmp += 0.0f;
+    }
+    if (row >= rows) return;  // whole warps
+    tmp = warp_sum(tmp);
+    if (threadIdx.x == 0) y[row] = tmp;
+}
+
 // Value i of a q8_1 row set (one call per lane of a whole warp: the warp is one block).
 __device__ __forceinline__ void store_q8_1(u8 *y, unsigned long long i, float xi) {
     float amax = fabsf(xi);
@@ -509,9 +548,29 @@ extern "C" __global__ void swiglu_q8_1(u8 *y, const float *gu, unsigned long lon
         mmvq_impl<T, 1>(y + ((unsigned long long)z * np + p) * rows, w, xq + p * xs, rows, cols,  \
                         row_bytes, 1, 0);                                                         \
     }
+// The short-row forms (see mmvq_warp_rows): one token, and one matrix per (expert, token) pair.
+#define MMVQ_WARP_W(NAME, T, WPR, SFX)                                                          \
+    extern "C" __global__ void __launch_bounds__(4 * 32, 1)                                       \
+        mmvq_##NAME##_1##SFX(float *y, const u8 *w, const u8 *xq, unsigned int rows,            \
+                             unsigned int cols, unsigned int row_bytes) {                         \
+        mmvq_warp_rows<T, WPR>(y, w, xq, rows, cols, row_bytes);                                  \
+    }                                                                                             \
+    extern "C" __global__ void __launch_bounds__(4 * 32, 1)                                       \
+        mmvq_grouped_##NAME##_##SFX(float *y, const unsigned long long *wptr, const u8 *xq,      \
+                                    unsigned int rows, unsigned int cols, unsigned int row_bytes, \
+                                    unsigned int np) {                                            \
+        const unsigned int p = blockIdx.y, z = blockIdx.z;                                        \
+        const u8 *w = (const u8 *)wptr[z * np + p];                                               \
+        const unsigned long long xs = (unsigned long long)(cols / QK8_1) * Q8_1_BYTES;            \
+        mmvq_warp_rows<T, WPR>(y + ((unsigned long long)z * np + p) * rows, w, xq + p * xs,      \
+                               rows, cols, row_bytes);                                            \
+    }
+// The short-row forms (see mmvq_warp_rows): one token (`_1w`, `_1w2`), and one matrix per
+// (expert, token) pair (`grouped_*_w`, `grouped_*_w2`).
+#define MMVQ_WARP(NAME, T) MMVQ_WARP_W(NAME, T, 1, w) MMVQ_WARP_W(NAME, T, 2, w2)
 #define MMVQ(NAME, T)                                                                           \
     MMVQ_NC(NAME, T, 1) MMVQ_NC(NAME, T, 2) MMVQ_NC(NAME, T, 4) MMVQ_NC(NAME, T, 8)               \
-    MMVQ_GROUPED(NAME, T)
+    MMVQ_GROUPED(NAME, T) MMVQ_WARP(NAME, T)
 
 MMVQ(q8_0, T_Q8_0)
 MMVQ(q4_k, T_Q4_K)

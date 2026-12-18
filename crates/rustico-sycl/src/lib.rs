@@ -23,8 +23,17 @@ unsafe extern "C" {
     fn rsycl_is_stub() -> c_int;
     fn rsycl_device_count() -> c_int;
     fn rsycl_device_name(i: c_int) -> *const c_char;
+    fn rsycl_device_mem(i: c_int, total: *mut u64, free: *mut u64) -> c_int;
+    fn rsycl_device_backend(i: c_int) -> *const c_char;
     fn rsycl_ctx_new(device: c_int, flags: c_int) -> *mut RawCtx;
     fn rsycl_ctx_free(c: *mut RawCtx);
+    fn rsycl_set_mmvq(c: *mut RawCtx, on: c_int);
+    fn rsycl_q8_keep(c: *mut RawCtx, x: *const c_void, rows: c_int, cols: c_int);
+    fn rsycl_q8_release(c: *mut RawCtx);
+    fn rsycl_q8_stats(c: *mut RawCtx, quantized: *mut u64, reused: *mut u64);
+    fn rsycl_graph_begin(c: *mut RawCtx, limit: c_int) -> c_int;
+    fn rsycl_graph_end(c: *mut RawCtx) -> c_int;
+    fn rsycl_graph_replay(c: *mut RawCtx, n: c_int, wait_each: c_int) -> c_int;
     fn rsycl_alloc(c: *mut RawCtx, bytes: usize) -> *mut c_void;
     fn rsycl_free(c: *mut RawCtx, p: *mut c_void);
     fn rsycl_upload(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
@@ -81,6 +90,31 @@ pub fn devices() -> Vec<String> {
     }
 }
 
+/// The runtime backend of SYCL device `index`: "OpenCL", "Level Zero", "other" ("host" for the
+/// stub). The same card is listed once per backend (the B60 twice with oneAPI's environment).
+pub fn device_backend(index: usize) -> Option<String> {
+    // SAFETY: plain call; the result is NULL or a static C string.
+    let p = unsafe { rsycl_device_backend(index as c_int) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: non-NULL, NUL-terminated, static storage.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Total and free memory of SYCL device `index` in bytes; `free` is 0 when the driver does not
+/// report it. `None` for an unknown device or the host stub.
+pub fn device_memory(index: usize) -> Option<(u64, u64)> {
+    let (mut total, mut free) = (0u64, 0u64);
+    // SAFETY: both pointers are valid for one u64 write; the C++ side only writes through them.
+    let rc = unsafe { rsycl_device_mem(index as c_int, &mut total, &mut free) };
+    (rc == 0 && total > 0).then_some((total, free))
+}
+
 /// Owner of the C++ context (queue); shared by the device handle and its buffers.
 struct Ctx(*mut RawCtx);
 
@@ -133,6 +167,62 @@ impl SyclDevice {
         })
     }
 
+    /// Integer-dot matvec (activations quantized to q8_1, `dp4a`, as on CUDA and in llama.cpp) for
+    /// the types that have one (every quantized type but IQ1_S). On by default (off with `RUSTICO_SYCL_NO_MMVQ`); off gives
+    /// the exact float products, which the golden test compares with the CPU at 1e-3.
+    pub fn set_integer_matvec(&self, on: bool) {
+        // SAFETY: `ctx` is live; a plain flag store.
+        unsafe { rsycl_set_mmvq(self.ctx.0, on as c_int) }
+    }
+
+    /// Shares one q8_1 copy of `x` (`rows` × `cols` floats) among the integer-dot matvecs that read
+    /// it, until [`Self::release_q8`]. The caller must not write `x` (no command may) in between:
+    /// the copy is made once, by the first matvec of `x`.
+    pub fn keep_q8(&self, x: &DeviceBuf, rows: usize, cols: usize) {
+        // SAFETY: `ctx` is live; the pointer is only compared and read by later matvecs while `x`
+        // lives (the caller releases before dropping it).
+        unsafe { rsycl_q8_keep(self.ctx.0, x.ptr, rows as c_int, cols as c_int) }
+    }
+
+    pub fn release_q8(&self) {
+        // SAFETY: `ctx` is live.
+        unsafe { rsycl_q8_release(self.ctx.0) }
+    }
+
+    /// (activation quantizations made, quantizations saved by [`Self::keep_q8`]) since the start.
+    pub fn q8_stats(&self) -> (u64, u64) {
+        let (mut a, mut b) = (0u64, 0u64);
+        // SAFETY: `ctx` is live; two plain out-pointers.
+        unsafe { rsycl_q8_stats(self.ctx.0, &mut a, &mut b) };
+        (a, b)
+    }
+
+    /// Graph probe (measurements, `tests/graph_probe.rs`): the commands enqueued from here are
+    /// recorded into a SYCL graph instead of running, up to `limit` of them (0: all until
+    /// [`Self::graph_end`]; the rest runs eagerly). The recorded commands keep their arguments, so
+    /// a replay repeats the same step. Level Zero only.
+    pub fn graph_begin(&self, limit: usize) -> Result<()> {
+        // SAFETY: `ctx` is live.
+        chk("graph_begin", unsafe {
+            rsycl_graph_begin(self.ctx.0, limit as c_int)
+        })
+    }
+
+    /// Finalizes the recorded graph; its number of nodes.
+    pub fn graph_end(&self) -> Result<usize> {
+        // SAFETY: `ctx` is live.
+        let n = unsafe { rsycl_graph_end(self.ctx.0) };
+        usize::try_from(n).map_err(|_| SyclError::Call("graph_end", 1))
+    }
+
+    /// Runs the recorded graph `n` times (draining the queue after each when `wait_each`).
+    pub fn graph_replay(&self, n: usize, wait_each: bool) -> Result<()> {
+        // SAFETY: `ctx` is live; the graph was finalized by graph_end.
+        chk("graph_replay", unsafe {
+            rsycl_graph_replay(self.ctx.0, n as c_int, wait_each as c_int)
+        })
+    }
+
     pub fn wait(&self) -> Result<()> {
         // SAFETY: `ctx` is live.
         chk("wait", unsafe { rsycl_wait(self.ctx.0) })
@@ -169,8 +259,10 @@ impl SyclDevice {
             return Err(SyclError::Shape("buffer too small".into()));
         }
         let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        let name = prof::shaped(ty.kernel_names().0, rows, cols);
+        prof::weights(name, rows * cols / vals * bytes);
         // SAFETY: sizes checked above; all buffers belong to this context.
-        chk(prof::shaped(ty.kernel_names().0, rows, cols), unsafe {
+        chk(name, unsafe {
             rsycl_matvec(
                 self.ctx.0,
                 ty as c_int,
@@ -365,8 +457,13 @@ impl DeviceBuf {
 unsafe impl Send for DeviceBuf {}
 unsafe impl Sync for DeviceBuf {}
 
+/// Device buffers freed so far: each free drains the queue (`rsycl_free` waits), so frees in the
+/// decode loop are synchronizations (reported by the profile).
+static FREES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
+        FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: allocated by `rsycl_alloc` on this context, freed once.
         unsafe { rsycl_free(self.ctx.0, self.ptr) }
     }
@@ -416,6 +513,8 @@ pub(crate) mod prof {
         calls: u64,
         commands: u64,
         device_ns: u64,
+        /// Weight bytes the kernel reads (`weights`), for the bandwidth column.
+        bytes: u64,
         seconds: f64, // drain mode
     }
 
@@ -437,6 +536,9 @@ pub(crate) mod prof {
         events: u64,
         wall: Option<Instant>,
         wraps0: u64,
+        frees0: u64,
+        /// Tokens of the window (`set_tokens`), for the per-token roofline; 0 = unknown.
+        per_token: u64,
     }
 
     impl State {
@@ -525,6 +627,17 @@ pub(crate) mod prof {
         }
     }
 
+    /// Charges `bytes` of weights read to the next call of `name` (device mode only), so the report
+    /// can show the bandwidth each kernel reaches.
+    pub fn weights(name: &'static str, bytes: usize) {
+        if mode() != Mode::Device || CTX.load(Ordering::Relaxed).is_null() {
+            return;
+        }
+        let mut g = STATE.lock().expect("profile");
+        let i = g.idx(name);
+        g.calls[i as usize].bytes += bytes as u64;
+    }
+
     /// `name` with the matrix shape (`name RxC`) in the device profile, so that the calls of one
     /// kernel on matrices of different shapes are told apart; `name` itself otherwise.
     pub fn shaped(name: &'static str, rows: usize, cols: usize) -> &'static str {
@@ -536,6 +649,23 @@ pub(crate) mod prof {
         let mut m = NAMES.lock().expect("profile names");
         m.entry((name, rows, cols))
             .or_insert_with(|| Box::leak(format!("{name} {rows}x{cols}").into_boxed_str()))
+    }
+
+    /// `name` followed by ` tag` (e.g. a variant of a kernel), with the same rule as [`shaped`].
+    pub fn tagged(name: &'static str, tag: &'static str) -> &'static str {
+        if mode() != Mode::Device {
+            return name;
+        }
+        type Names = HashMap<(&'static str, &'static str), &'static str>;
+        static NAMES: LazyLock<Mutex<Names>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+        let mut m = NAMES.lock().expect("profile names");
+        m.entry((name, tag))
+            .or_insert_with(|| Box::leak(format!("{name} {tag}").into_boxed_str()))
+    }
+
+    /// The number of tokens of the current window, for the per-token roofline line.
+    pub fn set_tokens(n: usize) {
+        STATE.lock().expect("profile").per_token = n as u64;
     }
 
     /// Drops what was measured so far (e.g. the model load).
@@ -561,6 +691,7 @@ pub(crate) mod prof {
             calls: (0..n).map(|_| Call::default()).collect(),
             wall: Some(Instant::now()),
             wraps0,
+            frees0: super::FREES.load(Ordering::Relaxed),
             ..State::default()
         };
     }
@@ -626,11 +757,14 @@ pub(crate) mod prof {
                     unsafe { super::rsycl_stage_wraps(c) }.saturating_sub(g.wraps0)
                 };
                 eprintln!(
-                    "  host: {} blocking uploads, {} async uploads ({wraps} ring wraps), {} downloads, {} waits",
+                    "  host: {} blocking uploads, {} async uploads ({wraps} ring wraps), {} downloads, {} waits, {} frees (each waits)",
                     host("upload"),
                     host("upload_async"),
                     host("download"),
                     host("wait"),
+                    super::FREES
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(g.frees0),
                 );
                 let mut v: Vec<_> = g
                     .names
@@ -639,18 +773,50 @@ pub(crate) mod prof {
                     .filter(|x| x.1.calls > 0)
                     .collect();
                 v.sort_by_key(|x| std::cmp::Reverse(x.1.device_ns));
+                // `RUSTICO_SYCL_PEAK_GBS`: the card's memory bandwidth, for the % of peak column
+                let peak = std::env::var("RUSTICO_SYCL_PEAK_GBS")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|&p| p > 0.0);
+                let per = g.per_token.max(1) as f64;
+                let (wbytes, wns): (u64, u64) = v
+                    .iter()
+                    .filter(|x| x.1.bytes > 0)
+                    .fold((0, 0), |a, x| (a.0 + x.1.bytes, a.1 + x.1.device_ns));
+                if wbytes > 0 {
+                    let gb = wbytes as f64 / 1e9 / per;
+                    let mut line = format!(
+                        "  roofline: {:.3} GB of weights per token in matvecs, {:.2} ms of device \
+                         time per token on them ({:.0} GB/s)",
+                        gb,
+                        ms(wns) / per,
+                        wbytes as f64 / wns.max(1) as f64,
+                    );
+                    if let Some(p) = peak {
+                        line += &format!(
+                            ", at {p:.0} GB/s they would take {:.2} ms (ceiling {:.0} tok/s on them alone)",
+                            gb / p * 1e3,
+                            p / gb
+                        );
+                    }
+                    eprintln!("{line}");
+                }
                 eprintln!(
-                    "  {:<14} {:>8} {:>9} {:>10} {:>9} {:>6}",
-                    "call", "calls", "commands", "device ms", "us/call", "%busy"
+                    "  {:<30} {:>8} {:>9} {:>10} {:>9} {:>6} {:>7} {:>6}",
+                    "call", "calls", "commands", "device ms", "us/call", "%busy", "GB/s", "%peak"
                 );
                 for (n, k) in v {
+                    let gbs = (k.bytes > 0).then(|| k.bytes as f64 / k.device_ns.max(1) as f64);
+                    let col = |x: Option<f64>| x.map_or("-".to_string(), |x| format!("{x:.0}"));
                     eprintln!(
-                        "  {n:<14} {:>8} {:>9} {:>10.2} {:>9.1} {:>5.1}%",
+                        "  {n:<30} {:>8} {:>9} {:>10.2} {:>9.1} {:>5.1}% {:>7} {:>6}",
                         k.calls,
                         k.commands,
                         ms(k.device_ns),
                         k.device_ns as f64 / 1e3 / k.calls.max(1) as f64,
                         100.0 * k.device_ns as f64 / g.busy_ns.max(1) as f64,
+                        col(gbs),
+                        col(gbs.zip(peak).map(|(b, p)| 100.0 * b / p)),
                     );
                 }
             }
@@ -671,6 +837,13 @@ pub fn profile_window(title: &str) {
     if prof::mode() != prof::Mode::Off {
         prof::report(title);
         prof::reset();
+    }
+}
+
+/// Tells the profile how many tokens the current window holds (per-token roofline figures).
+pub fn profile_tokens(n: usize) {
+    if prof::mode() != prof::Mode::Off {
+        prof::set_tokens(n);
     }
 }
 

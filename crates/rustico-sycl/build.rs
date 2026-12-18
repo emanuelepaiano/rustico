@@ -1,8 +1,10 @@
 //! Builds `cpp/rsycl.cpp` into a static library. With oneAPI (`icpx`, found through `ICPX`, `PATH`
 //! or `/opt/intel/oneapi`) it is the SYCL implementation; without it, a host stub of the same C
 //! interface, so the crate and its tests build and run on any machine. `RUSTICO_SYCL_STUB=1`
-//! forces the stub. `RUSTICO_SYCL_TARGETS` (e.g. `intel_gpu_bmg_g21`) selects ahead-of-time
-//! compilation for Battlemage instead of JIT from SPIR-V.
+//! forces the stub. `RUSTICO_SYCL_TARGETS` (e.g. `intel_gpu_bmg_g21,spir64`: Battlemage ahead of time
+//! plus SPIR-V for the other devices) selects ahead-of-time compilation, which needs Intel's `ocloc`
+//! (docs/sycl-setup.md, section 5). By default the kernels are SPIR-V, compiled by the driver on
+//! first use and kept in its cache (`~/.cache/neo_compiler_cache`).
 
 use std::{env, path::PathBuf, process::Command};
 
@@ -21,7 +23,21 @@ fn find_icpx() -> Option<PathBuf> {
     };
     let mut cands = vec![PathBuf::from("icpx")];
     cands.push("/opt/intel/oneapi/compiler/latest/bin/icpx".into());
-    cands.into_iter().find(ok)
+    // `latest` may point to a runtime-only version (installing oneMKL pulls in a newer compiler
+    // runtime without icpx): then the newest version directory that has the compiler.
+    let mut versions: Vec<PathBuf> = std::fs::read_dir("/opt/intel/oneapi/compiler")
+        .map(|d| d.flatten().map(|e| e.path().join("bin/icpx")).collect())
+        .unwrap_or_default();
+    versions.sort();
+    cands.extend(versions.into_iter().rev());
+    let found = cands.into_iter().find(ok);
+    if found.is_none() && env::var_os("ONEAPI_ROOT").is_some() {
+        println!(
+            "cargo:warning=oneAPI's environment is set but no icpx was found: building the host \
+             stub (nothing will run on a GPU)"
+        );
+    }
+    found
 }
 
 /// The newest GCC installation that has the libstdc++ headers: clang (so `icpx`) picks the newest
@@ -72,6 +88,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/dequant.h");
     println!("cargo:rerun-if-env-changed=ICPX");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_STUB");
+    println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_GCC");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_TARGETS");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -113,6 +130,15 @@ fn main() {
         cmd.arg(format!("--gcc-install-dir={}", g.display()));
     }
     if let Ok(t) = env::var("RUSTICO_SYCL_TARGETS") {
+        // An ahead-of-time target needs `ocloc`: say so before icpx fails with a less clear error.
+        let aot = t.split(',').any(|x| x.trim() != "spir64");
+        let has_ocloc = Command::new("ocloc").arg("--help").output().is_ok();
+        if aot && !has_ocloc {
+            println!(
+                "cargo:warning=RUSTICO_SYCL_TARGETS={t} needs Intel's offline compiler `ocloc` \
+                 (sudo apt install intel-ocloc), not found in PATH"
+            );
+        }
         cmd.arg(format!("-fsycl-targets={t}"));
     }
     // librsycl.so finds libsycl through its own RUNPATH (the one of the executable does not

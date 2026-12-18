@@ -105,9 +105,25 @@ pub trait Forward {
         _st: &mut Self::State,
         _last: u32,
         _k: usize,
+        _min_p: f32,
         _out: &mut Vec<u32>,
     ) -> Result<(), Self::Error> {
         unreachable!("mtp_supported is false")
+    }
+    /// Whether [`Self::block_draft`] works (a block drafter such as DFlash 2 is attached).
+    fn block_draft_supported(&self) -> bool {
+        false
+    }
+    /// Up to `k` tokens that may follow `last` (not run yet), from the block drafter: one pass
+    /// for the whole chain.
+    fn block_draft(
+        &mut self,
+        _st: &mut Self::State,
+        _last: u32,
+        _k: usize,
+        _out: &mut Vec<u32>,
+    ) -> Result<(), Self::Error> {
+        unreachable!("block_draft_supported is false")
     }
     /// After a [`Self::verify`] pass over `tokens` of which only the first `m + 1` are kept: goes
     /// to the state after them without running them again. `false` (nothing changed): not
@@ -296,6 +312,10 @@ pub struct SchedulerConfig {
     pub n_ctx: usize,
     /// Prompt tokens per prefill forward pass (capped by [`Forward::max_batch`]).
     pub prefill_chunk: usize,
+    /// Prompt tokens per prefill pass while no sequence is generating (nothing to stall): larger
+    /// pieces share each expert upload among more tokens. 0 or below `prefill_chunk`: the same
+    /// as `prefill_chunk`. Capped by [`Forward::max_batch`].
+    pub idle_chunk: usize,
     /// Checkpoint each slot at the end of its prompt (with the logits there): a later prompt
     /// that starts with it (the same prompt again, a chat whose last answer was changed) goes
     /// back to it instead of starting over. Costs a host copy of the recurrent states per
@@ -322,6 +342,13 @@ pub struct SpecConfig {
     pub force: bool,
     /// Also draft with the model's MTP block when the n-gram caches have nothing.
     pub mtp: bool,
+    /// MTP: a drafted token is kept only if the head gives it at least this probability; the
+    /// chain stops before the first one below (0: no threshold). A row of the verification pass
+    /// costs about a decode here, so rows unlikely to be accepted are not worth running.
+    pub mtp_min_p: f32,
+    /// Draft with the block drafter ([`Forward::block_draft`]) instead of the n-gram caches and
+    /// the MTP block: always `max_draft` tokens (one pass drafts them all).
+    pub block: bool,
 }
 
 impl Default for SpecConfig {
@@ -333,6 +360,8 @@ impl Default for SpecConfig {
             ngram_n: 4,
             force: false,
             mtp: false,
+            mtp_min_p: 0.0,
+            block: false,
         }
     }
 }
@@ -453,6 +482,9 @@ pub struct SlotStatus {
 /// Requests kept in [`Telemetry::recent`].
 const RECENT: usize = 100;
 
+/// Buckets of [`SchedulerStats::spec_kept`].
+pub const SPEC_KEPT_BUCKETS: usize = 17;
+
 /// Counters since the scheduler started.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SchedulerStats {
@@ -478,6 +510,11 @@ pub struct SchedulerStats {
     /// Time in verification passes and in the rollbacks (restore + short pass).
     pub spec_verify_time: Duration,
     pub spec_rollback_time: Duration,
+    /// Time in block-drafter passes ([`Forward::block_draft`]).
+    pub spec_draft_time: Duration,
+    /// Verification passes by how many draft tokens they kept (the last bucket: that many or
+    /// more): `P(draft position d kept) = Σ_{m ≥ d} n_m / Σ n_m`.
+    pub spec_kept: [u64; SPEC_KEPT_BUCKETS],
     pub generated_tokens: u64,
     pub prefill_time: Duration,
     pub decode_time: Duration,
@@ -650,7 +687,8 @@ pub struct SlotInfo {
 /// Submits requests to a [`Scheduler`] running [`Scheduler::run`] on another thread.
 #[derive(Clone)]
 pub struct Client {
-    tx: Sender<Msg>,
+    /// Shared by the clones, so a new scheduler can take over (see [`Scheduler::attach`]).
+    tx: Arc<std::sync::Mutex<Sender<Msg>>>,
     next_id: Arc<AtomicU64>,
     /// Requests sent but not yet admitted into a slot (in the channel or in the queue).
     pending: Arc<AtomicUsize>,
@@ -720,7 +758,7 @@ impl Client {
             }
         }
         self.unread.fetch_add(1, Ordering::SeqCst);
-        if self.tx.send(Msg::Submit(job)).is_err() {
+        if self.send(Msg::Submit(job)).is_err() {
             self.unread.fetch_sub(1, Ordering::SeqCst);
             self.pending.fetch_sub(1, Ordering::SeqCst);
             return Err(SubmitError::Stopped);
@@ -733,8 +771,7 @@ impl Client {
     /// [`Scheduler::enable_slot_files`].
     pub fn slot_op(&self, slot: usize, op: SlotOp) -> Result<SlotInfo, String> {
         let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(Msg::Slot { slot, op, reply })
+        self.send(Msg::Slot { slot, op, reply })
             .map_err(|_| "the scheduler has stopped".to_string())?;
         rx.recv_timeout(Duration::from_secs(600))
             .map_err(|_| "no answer from the scheduler".to_string())?
@@ -755,7 +792,32 @@ impl Client {
 
     /// Asks the loop to return once the requests already submitted are done.
     pub fn shutdown(&self) {
-        let _ = self.tx.send(Msg::Shutdown);
+        let _ = self.send(Msg::Shutdown);
+    }
+
+    /// `Err` when the scheduler is gone.
+    fn send(&self, m: Msg) -> Result<(), ()> {
+        self.tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(m)
+            .map_err(|_| ())
+    }
+
+    /// A client that is not connected to any scheduler yet: every submit answers
+    /// [`SubmitError::Stopped`] until a scheduler [`Scheduler::attach`]es to it.
+    pub fn detached(max_queue: usize) -> Self {
+        let (tx, _) = mpsc::channel();
+        Self {
+            tx: Arc::new(std::sync::Mutex::new(tx)),
+            next_id: Arc::new(AtomicU64::new(0)),
+            pending: Arc::new(AtomicUsize::new(0)),
+            unread: Arc::new(AtomicUsize::new(0)),
+            rejected: Arc::new(AtomicU64::new(0)),
+            max_queue,
+            metrics: Arc::new(std::sync::Mutex::new(CacheMetrics::default())),
+            telemetry: Arc::new(std::sync::Mutex::new(Telemetry::default())),
+        }
     }
 
     fn job(&self, req: Request) -> (Job, RequestHandle) {
@@ -854,7 +916,7 @@ impl<F: Forward> Scheduler<F> {
             order: VecDeque::new(),
             rx,
             client: Client {
-                tx,
+                tx: Arc::new(std::sync::Mutex::new(tx)),
                 next_id: Arc::new(AtomicU64::new(0)),
                 pending: Arc::new(AtomicUsize::new(0)),
                 unread: Arc::new(AtomicUsize::new(0)),
@@ -879,6 +941,25 @@ impl<F: Forward> Scheduler<F> {
                 ..SpecCosts::default()
             },
         })
+    }
+
+    /// Makes `outer` talk to this scheduler and publish into its counters: the way a server that
+    /// outlives its model reloads one (the HTTP handlers keep a clone of `outer`). Call it before
+    /// [`Self::run`]; whatever the previous scheduler left queued is forgotten.
+    pub fn attach(&mut self, outer: &Client) {
+        let real = self
+            .client
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *outer.tx.lock().unwrap_or_else(|e| e.into_inner()) = real;
+        outer.pending.store(0, Ordering::SeqCst);
+        outer.unread.store(0, Ordering::SeqCst);
+        let (dummy, _) = mpsc::channel();
+        let mut mine = outer.clone();
+        mine.tx = Arc::new(std::sync::Mutex::new(dummy));
+        self.client = mine;
     }
 
     /// Turns on the prefix cache: prompts are evaluated in pieces that end on multiples of
@@ -962,6 +1043,9 @@ impl<F: Forward> Scheduler<F> {
         }
         if cfg.mtp && !self.model.mtp_supported() {
             return Err(ConfigError("the model has no MTP block loaded".into()));
+        }
+        if cfg.block && !self.model.block_draft_supported() {
+            return Err(ConfigError("no block drafter attached".into()));
         }
         if cfg.max_draft == 0 || cfg.max_draft + 1 > self.model.max_batch() {
             return Err(ConfigError(format!(
@@ -1144,7 +1228,7 @@ impl<F: Forward> Scheduler<F> {
     pub fn run(mut self) -> SchedulerStats {
         // Drop our own sender, so the loop ends once the last external client is gone.
         let (dummy, _) = mpsc::channel();
-        self.client.tx = dummy;
+        self.client.tx = Arc::new(std::sync::Mutex::new(dummy));
         self.publish_metrics();
         loop {
             if self.idle() {
@@ -1241,7 +1325,12 @@ impl<F: Forward> Scheduler<F> {
                     max
                 }
             };
-            let mut budget = self.cfg.prefill_chunk.min(room);
+            let chunk = if decoding.is_empty() {
+                self.cfg.prefill_chunk.max(self.cfg.idle_chunk)
+            } else {
+                self.cfg.prefill_chunk
+            };
+            let mut budget = chunk.min(room);
             let last = batches.last_mut().expect("pushed above");
             for (slot, next, len) in pre {
                 if budget == 0 {
@@ -1859,36 +1948,14 @@ impl<F: Forward> Scheduler<F> {
         // Positions left, and tokens still wanted: a pass writes `1 + k` positions.
         let room = self.cfg.n_ctx.saturating_sub(slot.tokens.len() + 1);
         let want = a.job.req.max_tokens.saturating_sub(a.generated + 1);
-        let k = a.spec_k.min(room).min(want).min(self.model.max_batch() - 1);
+        let cap = room.min(want).min(self.model.max_batch() - 1);
+        let block = cfg.block && self.model.block_draft_supported();
+        let k = if block { cfg.max_draft } else { a.spec_k }.min(cap);
         if k == 0 {
             return false;
         }
-        let mut ctx = Vec::with_capacity(slot.tokens.len() + 1);
-        ctx.extend_from_slice(&slot.tokens);
-        ctx.push(last);
-        a.ctx_cache.observe(&ctx, a.ctx_observed);
-        a.ctx_observed = ctx.len();
-        let set = &mut self.ngram.as_mut().expect("speculation has a set").set;
-        // The shared caches need a stronger signal than the request's own text.
-        let (mut draft, src) = set.draft_in(&a.ctx_cache, &ctx, k, cfg.min_count_context);
-        if matches!(
-            src,
-            Some(rustico_spec::ngram::Source::Dynamic | rustico_spec::ngram::Source::Static)
-        ) {
-            let (d2, _) = set.draft_in(&NgramCache::new(1), &ctx, k, cfg.min_count_shared);
-            draft = d2;
-        }
-        if !draft.is_empty() {
-            let kk = if cfg.force {
-                draft.len()
-            } else {
-                match self.spec_costs.best_draft(draft.len(), 0.0) {
-                    Some(kk) => kk.min(draft.len()),
-                    None => return false,
-                }
-            };
-            draft.truncate(kk);
-        } else if cfg.mtp && self.model.mtp_supported() {
+        let mut draft = Vec::new();
+        if block {
             let kk = if cfg.force {
                 k
             } else {
@@ -1902,9 +1969,84 @@ impl<F: Forward> Scheduler<F> {
             };
             let st = slot.state.as_mut().expect("busy slot has a state");
             let t_draft = Instant::now();
-            if let Err(e) = self.model.mtp_draft(st, last, kk, &mut draft) {
-                self.fail(i, format!("mtp draft: {e}"));
+            if let Err(e) = self.model.block_draft(st, last, kk, &mut draft) {
+                self.fail(i, format!("block draft: {e}"));
                 return true;
+            }
+            self.stats.spec_draft_time += t_draft.elapsed();
+            if !draft.is_empty() {
+                SpecCosts::ema(
+                    &mut self.spec_costs.draft_ms,
+                    t_draft.elapsed().as_secs_f64() * 1e3 / draft.len() as f64,
+                );
+            }
+            draft.truncate(kk);
+        } else {
+            self.ngram_or_mtp_draft(i, last, k, &mut draft);
+            if self.slots[i].active.is_none() {
+                return true;
+            }
+        }
+        if draft.is_empty() {
+            return false;
+        }
+        self.verify_draft(i, last, draft)
+    }
+
+    /// The n-gram caches' draft for slot `i`, or the MTP block's when they have none (the slot
+    /// fails on an MTP error).
+    fn ngram_or_mtp_draft(&mut self, i: usize, last: u32, k: usize, draft: &mut Vec<u32>) {
+        let Some(cfg) = self.spec else { return };
+        let slot = &mut self.slots[i];
+        let Some(a) = slot.active.as_mut() else {
+            return;
+        };
+        let mut ctx = Vec::with_capacity(slot.tokens.len() + 1);
+        ctx.extend_from_slice(&slot.tokens);
+        ctx.push(last);
+        a.ctx_cache.observe(&ctx, a.ctx_observed);
+        a.ctx_observed = ctx.len();
+        let set = &mut self.ngram.as_mut().expect("speculation has a set").set;
+        // The shared caches need a stronger signal than the request's own text.
+        let (d1, src) = set.draft_in(&a.ctx_cache, &ctx, k, cfg.min_count_context);
+        *draft = d1;
+        if matches!(
+            src,
+            Some(rustico_spec::ngram::Source::Dynamic | rustico_spec::ngram::Source::Static)
+        ) {
+            let (d2, _) = set.draft_in(&NgramCache::new(1), &ctx, k, cfg.min_count_shared);
+            *draft = d2;
+        }
+        if !draft.is_empty() {
+            let kk = if cfg.force {
+                draft.len()
+            } else {
+                match self.spec_costs.best_draft(draft.len(), 0.0) {
+                    Some(kk) => kk.min(draft.len()),
+                    None => {
+                        draft.clear();
+                        return;
+                    }
+                }
+            };
+            draft.truncate(kk);
+        } else if cfg.mtp && self.model.mtp_supported() {
+            let kk = if cfg.force {
+                k
+            } else {
+                match self
+                    .spec_costs
+                    .best_draft(k, self.spec_costs.draft_ms.unwrap_or(5.0))
+                {
+                    Some(kk) => kk.min(k),
+                    None => return,
+                }
+            };
+            let st = slot.state.as_mut().expect("busy slot has a state");
+            let t_draft = Instant::now();
+            if let Err(e) = self.model.mtp_draft(st, last, kk, cfg.mtp_min_p, draft) {
+                self.fail(i, format!("mtp draft: {e}"));
+                return;
             }
             if !draft.is_empty() {
                 SpecCosts::ema(
@@ -1913,9 +2055,12 @@ impl<F: Forward> Scheduler<F> {
                 );
             }
         }
-        if draft.is_empty() {
-            return false;
-        }
+    }
+
+    /// Runs `[last, draft…]` for slot `i` in one pass and keeps what the model agrees with.
+    fn verify_draft(&mut self, i: usize, last: u32, draft: Vec<u32>) -> bool {
+        let Some(cfg) = self.spec else { return false };
+        let slot = &mut self.slots[i];
         let k = draft.len();
         let tokens: Vec<u32> = std::iter::once(last).chain(draft).collect();
         let v = self.logits.len();
@@ -1963,6 +2108,7 @@ impl<F: Forward> Scheduler<F> {
         self.stats.spec_verifies += 1;
         self.stats.spec_drafted += k as u64;
         self.stats.spec_accepted += m as u64;
+        self.stats.spec_kept[m.min(SPEC_KEPT_BUCKETS - 1)] += 1;
         self.spec_costs.accept = 0.8 * self.spec_costs.accept + 0.2 * (m as f64 / k as f64);
         let slot = &mut self.slots[i];
         if m < k {

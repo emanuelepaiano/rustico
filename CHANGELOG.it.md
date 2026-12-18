@@ -9,6 +9,12 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 ## [Non rilasciato]
 
 ### Aggiunto
+- Dashboard: carica/scarica il modello a mano (`GET /api/model`, `POST /api/model/load|unload`) e `--idle-unload SECONDI` per liberare RAM e memoria del dispositivo dopo quel tempo senza lavoro; una richiesta che arriva a modello scaricato lo ricarica e aspetta. Il playground segue una generazione che non ha avviato (`GET /api/requests/{id}/live`); il tasto Refresh è allineato al suo menu.
+- `rustico quantize`: checkpoint BF16 safetensors → GGUF con un GGUF modello per nomi e metadati, `--preset b60|keep`, `--type NOME=TIPO`, `--verify`; quantizzatori Q8_0/Q4_K/Q5_K/Q6_K identici byte per byte a ggml (senza imatrix) e scrittore GGUF in streaming. Sulla Arc Pro B60 il file con esperti Q4_K fa 70,9 tok/s in decode (IQ3_XXS: 65,6).
+- Backend SYCL per Intel Arc / Xe2 (M13, `--features sycl`, `--sycl N`): tutto il modello sul dispositivo, matvec a prodotti interi per ogni tipo quantizzato, slot degli esperti raggruppati per esperto nei batch, GEMM a tile per il prefill; circa 66 tok/s in decode e 510 tok/s in prefill su una Arc Pro B60 con il modello IQ3_XXS.
+- Drafter a blocchi DFlash 2: `rustico convert-dflash` (safetensors → GGUF) e `--spec dflash2 --drafter FILE`; l'output greedy è identico con e senza; circa ×1,9 sul codice con `--spec-force`, più lento su chat e prosa.
+- `rustico bench --verify N --verify-text FILE`: costo della passata di verifica alimentata con un testo vero.
+- Dashboard: il limite di output del playground parte da 8192 token; una risposta in corso continua in streaming quando cambi pagina e la ritrovi al ritorno; la pagina Logs mostra cosa sta facendo ogni slot (prefill con percentuale e velocità, o decode con velocità e contesto usato).
 - Backend Vulkan (in sviluppo, M12): crate `rustico-vulkan`, `rustico hw` elenca i dispositivi con `--features vulkan`; matvec Q8_0 verificato su Intel Arc Pro B60.
 - Chat template e reasoning come llama.cpp: `--chat-template[-file]`, `--chat-template-kwargs`, `--reasoning`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget[-message]` (anche per richiesta), `reasoning_content` nelle risposte e budget di pensiero con chiusura forzata di `</think>`.
 - Vision (sperimentale; encoder su GPU con ripiego CPU, `--cpu` per forzarlo): crate `rustico-vision` (config mmproj, preprocessing Pillow-exact, encoder CPU f32 verificato contro llama.cpp), `rustico describe`, `rustico serve --mmproj` con parti `image_url` (URL `data:`) nelle chat.

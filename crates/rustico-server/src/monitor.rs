@@ -151,6 +151,7 @@ fn raw_snapshot(st: &AppState) -> Value {
             "spec_accepted": s.spec_accepted, "spec_rollbacks": s.spec_rollbacks,
         },
         "cache": cache_json(&st.client.cache_metrics()),
+        "lifecycle": st.model.status(),
         "spec": spec,
         "router": st.router.as_ref().map(|r| r.stats()),
         "device": {"gauges": gauges, "heatmap": heatmap},

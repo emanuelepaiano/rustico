@@ -1,5 +1,5 @@
 // Dashboard: live throughput, latency, memory, caches, speculation, expert heatmap, router, requests.
-import { $, fmt, mb, esc, onStats, api, getRefresh, setRefresh, onRefresh, refreshNow } from './util.js';
+import { $, fmt, mb, esc, onStats, api, toast, getRefresh, setRefresh, onRefresh, refreshNow } from './util.js';
 
 const N = 240;
 const hist = { dec: [], pre: [], hit: [] };
@@ -88,7 +88,9 @@ export function mount(root) {
   <div class="refresh"><label>Refresh <select id="rf" aria-label="Refresh period">
     <option value="500">every 0.5 s</option><option value="1000">every 1 s</option><option value="2000">every 2 s</option>
     <option value="5000">every 5 s</option><option value="10000">every 10 s</option><option value="30000">every 30 s</option><option value="0">paused</option></select></label>
-   <button id="rn" class="s" title="Fetch the stats now">Refresh now</button><span class="mut" id="upd"></span></div>
+   <button id="rn" class="s" title="Fetch the stats now">Refresh now</button>
+   <span class="mstate" id="ms"></span><button id="mu" class="s" hidden></button>
+   <span class="mut" id="upd"></span></div>
   <div class="card" style="margin-bottom:14px"><div class="big" id="top"></div></div>
   <div class="grid">
    <div class="card"><h2>Throughput (tokens/s)</h2><canvas id="c-tp"></canvas><div class="legend"><span><i style="background:var(--a)"></i>decode</span><span><i style="background:var(--c)"></i>prefill</span></div></div>
@@ -111,6 +113,35 @@ export function mount(root) {
   if (rf.value !== String(getRefresh())) { rf.append(new Option(`every ${getRefresh() / 1000} s`, getRefresh())); rf.value = String(getRefresh()); }
   rf.onchange = () => setRefresh(+rf.value);
   q('#rn').onclick = () => refreshNow().catch(() => {});
+
+  // Model: loaded / unloaded by hand (or after --idle-unload); the next request loads it again.
+  const mu = q('#mu'), ms = q('#ms');
+  let model = null, modelTimer = 0;
+  function showModel(m) {
+    if (!m) return;
+    model = m;
+    const st = m.state;
+    ms.innerHTML = `<i class="mdot ${esc(st)}"></i><span>model ${esc(st)}${st === 'loaded' && m.idle_unload_s ? ` · unloads after ${fmt(m.idle_unload_s, 1)} s idle` : ''}${m.error ? ' · ' + esc(m.error) : ''}</span>`;
+    mu.hidden = !m.can_unload;
+    mu.textContent = { loaded: 'Unload model', unloaded: 'Load model', loading: 'Loading…', unloading: 'Unloading…' }[st] || st;
+    mu.disabled = st === 'loading' || st === 'unloading';
+    mu.title = st === 'loaded' ? 'Stops the running requests and frees the RAM and the GPU memory' : 'Loads the model (a request does it too)';
+    // While it changes, ask often: the stats stream may be paused.
+    clearTimeout(modelTimer);
+    if (st === 'loading' || st === 'unloading') modelTimer = setTimeout(() => api('/api/model').then(showModel).catch(() => {}), 700);
+  }
+  mu.onclick = async () => {
+    try {
+      if (model?.state === 'loaded') {
+        const busy = prev && prev.load.decoding + prev.load.prefilling + prev.load.queued;
+        if (busy && !confirm('Requests are running: unloading the model stops them. Unload anyway?')) return;
+        showModel(await api('/api/model/unload', { method: 'POST' }));
+      } else if (model?.state === 'unloaded') {
+        showModel(await api('/api/model/load', { method: 'POST' }));
+      }
+    } catch (e) { toast(e.message); }
+  };
+  api('/api/model').then(showModel).catch(() => {});
   const offRf = onRefresh(ms => { rf.value = String(ms); restartLive(); });
 
   function onSnap(s) {
@@ -124,6 +155,7 @@ export function mount(root) {
       push(hist.hit, g.expert_cache_hit_bytes != null && hb + mbs > 0 ? 100 * hb / (hb + mbs) : null);
     }
     prev = s;
+    showModel(s.lifecycle);
     q('#upd').textContent = 'updated ' + new Date().toLocaleTimeString();
     const rec = s.recent.filter(r => r.reason != 'cancelled'), hasD = rec.filter(r => r.decode_tok_s > 0);
     const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
@@ -185,5 +217,5 @@ export function mount(root) {
   restartLive(); live();
   q('#rn').addEventListener('click', live);
   const off = onStats(onSnap);
-  return () => { clearInterval(t); off(); offRf(); };
+  return () => { clearInterval(t); clearTimeout(modelTimer); off(); offRf(); };
 }

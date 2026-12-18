@@ -63,7 +63,11 @@ Profilo a 16k: `qsa_select` 1.10 ms per layer (11.0 ms per token), `qsa_attend` 
 
 ---
 
-## P1 — Attenzione sparsa a contesto lungo (la voce più importante)
+## P1 — Attenzione sparsa a contesto lungo (la voce più importante) — fatto 2026-12-17
+
+**Esito** (`docs/bench/2026-12-17-sycl-qsa.md`): tg a 16k 22,9 → 44,9 tok/s, a 4k 25,9 → 46,1, a 46k 41,1;
+pp a 4k 182 → 447; `qsa_select` 1104 → 72 µs, `qsa_attend` 1083 → 97 µs per layer. Golden e identità dello
+speculative ok. Accettazione raggiunta.
 
 **Misura**: a 16k `qsa_select` + `qsa_attend` valgono ~22 ms per token su 41.7 di GPU; il decode scende da
 47.8 (profondità 0) a 19.0 tok/s, anche se con l'attenzione sparsa dovrebbe restare quasi costante (APP.md
@@ -98,7 +102,13 @@ sopra il budget e con pari merito nei punteggi.
 **Accettazione**: tg a 16k ≥ 35 tok/s (stima: ~22 ms di attenzione → ~1–2 ms); tg a 4k e 16k entro ~10%
 di quello a profondità 0 al netto della voce P2; pp a 4k ≥ 300; golden e identità dello speculative ok.
 
-## P2 — Pausa dell'host a contesto lungo (~11 ms per token a 16k)
+## P2 — Pausa dell'host a contesto lungo (~11 ms per token a 16k) — chiusa 2026-12-17
+
+**Esito (2026-12-17, chiusa per l'accettazione)**: dopo P1 lo scarto a 16k è ~1 ms per token (22,3 ms reali
+contro 21,5 occupati nel run profilato): la pausa spariva con i kernel lunghi. Non fatto il `perf`. Il profilo
+conta ora le `free` (`… N frees (each waits)`): in decode non ce ne sono a ogni token nel bench; con un prompt
+corto e una generazione lunga lo slot dei punteggi cresceva ogni 4 token. Ora gli slot di scratch che crescono
+raddoppiano: `run -n 1500` 546 → 269 `free`, velocità invariata (45,1/46,1 contro 45,4/46,2 tok/s).
 
 **Misura**: a 16k il tempo reale per token (52.5 ms) supera il tempo occupato della GPU (41.7 ms) di
 ~11 ms; a profondità 0 lo scarto è ~1 ms. Qualcosa sull'host cresce col contesto o blocca la coda.
@@ -130,6 +140,13 @@ progetto. Per gli esperimenti di matvec già tentati e scartati vedi `docs/bench
 
 **Accettazione**: ≥ 350 GB/s (≤ 1.2 ms per token); stima −1.2 ms → ~+6% di decode.
 
+**Fatto (2026-12-17)**: 2402 → 1135 µs, **367 GB/s**. Le letture larghe e più righe per work-group con la
+decodifica float danno al massimo 193 GB/s; serve il prodotto intero di `mmvq` (attivazioni q8_1, `dp4a`
+con il builtin IGC `__builtin_IB_dp4a_ss`: `dot_acc` non diventa l'istruzione), con due righe per sub-group.
+Decode +7–10% (OpenCL 48,2 tok/s a 16k, Level Zero 46,8). Il percorso float resta con
+`RUSTICO_SYCL_NO_MMVQ=1`. Dettagli: `docs/bench/2026-12-17-sycl-q6k.md`. Per P6 la stessa strada (prodotti
+interi) è più promettente delle letture larghe.
+
 ## P4 — Righe corte: Q8_0 8192×256 (hc up), 1.6 ms per token
 
 **Misura**: 80 chiamate per token da 19.8 µs (2.2 MB → 112 GB/s). Ogni riga ha solo 8 blocchi Q8_0:
@@ -142,6 +159,13 @@ condiviso questa forma è peggiorata da 16.4 a 19.8 µs: tenerne conto.
 **Vincoli**: test bit per bit fra un token e più token, da estendere alle forme a righe corte.
 
 **Accettazione**: ≤ 8 µs per chiamata; stima −0.9 ms per token.
+
+**Fatto (2026-12-17)**: 19,8 → 12,2 µs (obiettivo ≤ 8 non raggiunto), ma con la stessa strada di P3
+per tutti i Q8_0: 260×8192 16,4 → 11,9, 512×2048 9,2 → 7,6, 2048×512 11,1 → 7,0; Q8_0 per token −1,26 ms,
+decode OpenCL 51,7 → 55,1 tok/s. Template `mmvq<T, lpr, nw>` con lane e sub-group per riga dalla forma
+(anche Q6_K `output` 1073 → 1010 µs). Precisione: nuovo test wikitext a batch di 8 token, perplexity −0,26%.
+Resto: la quantizzazione q8_1 è un comando a parte (~1,2 µs per chiamata); fonderla o condividerla fra le
+matrici che leggono lo stesso input. Dettagli: `docs/bench/2026-12-17-sycl-q8-rows.md`.
 
 ## P5 — Matvec degli esperti IQ: tabelle in memoria locale
 
@@ -158,6 +182,12 @@ di griglia invece di uno (il GEMM lo fa già con `val8`, vedi D-043 e
 
 **Accettazione**: IQ2_XXS e IQ3_XXS ≥ 150 GB/s, IQ3_S ≥ 200; stima −1.5 ms per token.
 
+**Fatto (2026-12-17), soglie di banda non raggiunte**: prodotti interi (`vec_dot_iq*_q8_1` dal CUDA) nella
+forma `IDS` del template `mmvq`; IQ2_XXS 68 → 20 µs, IQ3_XXS 67 → 24, IQ3_S 29 → 24 (gate/up) e 34 → 27
+(down), 102–149 GB/s. Su 64 token 277 → 178 ms: −1,5 ms per token come stimato; decode OpenCL 55,1 → 59,4
+tok/s. Le griglie in memoria locale (l'idea qui sopra) non danno niente (181 ms contro 178). Perplexity
+invariata. Dettagli: `docs/bench/2026-12-17-sycl-iq-experts.md`.
+
 ## P6 — Matvec medi K-quant e IQ4_XS (12288×2048, 2048×4096)
 
 **Misura**: Q5_K 12288×2048 87 µs (198 GB/s), IQ4_XS 12288×2048 112 µs (120 GB/s), Q4_K 12288×2048
@@ -168,6 +198,12 @@ lontano dalla banda.
 
 **Accettazione**: ≥ 300 GB/s per forma; stima −1.2 ms per token.
 
+**Fatto (2026-12-17), soglia raggiunta solo in parte**: prodotti interi (`vec_dot_q4_K/q5_K/iq4_xs_q8_1`) nel
+template `mmvq`, minimo di lane per riga secondo il tipo (32 per IQ4_XS e Q4_K). Q4_K 250–303 GB/s, Q5_K
+262–297, IQ4_XS 132–169. Su 64 token 291 → 198 ms (−1,46 ms per token); decode OpenCL 59,4 → 65,3 tok/s.
+Corretta anche la quantizzazione q8_1 (divisione non arrotondata correttamente sul dispositivo). Dettagli:
+`docs/bench/2026-12-17-sycl-kquants.md`.
+
 ## P7 — Usabilità e avvio (piccole, indipendenti)
 
 - `rustico hw` e i messaggi di `--sycl` mostrano il backend del dispositivo (OpenCL / Level Zero); oggi
@@ -177,18 +213,85 @@ lontano dalla banda.
   la JIT al primo uso: avvio più rapido e niente primo run lento. Va tenuto il fallback SPIR-V per altri
   dispositivi Intel.
 
-## P8 — Confronto con llama.cpp sulla stessa scheda (richiede l'utente)
+**Fatto in parte (2026-12-17)**:
+- `rustico hw` elenca backend e memoria di ogni dispositivo SYCL; il nome del motore diventa
+  `sycl:… (OpenCL)`. Nessuna scelta automatica: OpenCL è +5% in decode, Level Zero +2% nel prefill e
+  riporta la memoria libera. Documentato in `docs/sycl-setup.md` §5.
+- JIT: il driver Intel tiene già i binari compilati in `~/.cache/neo_compiler_cache`. Con la cache
+  `run -n 1` impiega 6,4 s, senza (`NEO_CACHE_PERSISTENT=0`) 17,6 s: il costo della JIT (~11 s) c'è solo
+  al primo run dopo una build o un aggiornamento del driver. La cache del runtime SYCL non aggiunge niente.
+- AOT: `RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64` (SPIR-V tenuto per gli altri dispositivi), con
+  `intel-ocloc`. Primo avvio senza cache del driver 16–18 → 6,6 s; velocità e output invariati; build della
+  libreria +28 s; ripiego SPIR-V provato sulla UHD (golden). Resta opzionale: con la cache del driver il
+  guadagno c'è solo al primo avvio dopo una build. `docs/bench/2026-12-17-sycl-aot.md`.
+
+## P8 — Confronto con llama.cpp sulla stessa scheda — fatto 2026-12-17
 
 `../llama.cpp/build-vulkan` è configurato ma la build si ferma: manca `SPIRV-Headers`
 (`sudo apt install spirv-headers`, da fare a cura dell'utente). La build SYCL richiede oneMKL. Quando
 sono disponibili: `llama-bench` con lo stesso GGUF a profondità 0/4096/16384, risultati in `docs/bench/`
 (chiude la voce aperta di M13).
 
+**Fatto (2026-12-17)**, `docs/bench/2026-12-17-llamacpp-b60.md`: decode rustico SYCL (OpenCL) 66,8 / 63,9 /
+61,6 tok/s contro llama.cpp Vulkan 43,3 / 35,9 / 36,4 e llama.cpp SYCL 9,0 / 12,1 / 12,0 (senza oneDNN);
+prefill llama.cpp Vulkan 957 / 790 / 541 contro rustico 507 / 447 / 429. Il prefill (XMX) è il prossimo
+obiettivo.
+
+## P9 — Leggere la memoria del dispositivo su SYCL e Vulkan (piccola, serve a `--hardware auto`) — fatto 2026-12-17, SYCL non verificato (Resizable BAR spento)
+
+Oggi `serve --hardware auto` legge la VRAM solo con CUDA (`device_summary`); su `--sycl`/`--vulkan` la
+VRAM risulta ignota e la fascia ricade su `desktop` (`crates/rustico-cli/src/serve.rs`, `device_vram`).
+Una B60 da 24 GB dovrebbe risultare `workstation`.
+
+- **Vulkan**: `DeviceInfo::vram_bytes` esiste già (heap device-local più grande). Basta esporre una
+  funzione che dato l'indice restituisca quel valore senza creare il backend completo.
+- **SYCL**: `rustico-sycl` espone solo `devices()` (nomi). Aggiungere in `cpp/rsycl.cpp` una
+  `rsycl_device_mem(i, &total, &free)` con `info::device::global_mem_size` e, dove il driver la offre,
+  l'estensione Intel per la memoria libera (`ext_intel_free_memory`); la versione stub restituisce 0.
+  **Da verificare sulla scheda**: se OpenCL e Level Zero riportano la stessa cifra e se la memoria
+  libera è disponibile su entrambi (la B60 compare due volte, vedi P7). Se manca, ripiego: totale da
+  sysfs `xe` (`/sys/class/drm/card*/device/`, stessa fonte della card hardware della dashboard) e
+  nessuna misura del libero.
+- `device_vram(a)` in `serve.rs` usa queste funzioni per `--sycl N` / `--vulkan N`; `--cpu` resta `None`.
+- Per `--hardware auto|max` su queste schede il budget VRAM `auto` diventa «memoria libera meno un
+  margine» solo se il libero è leggibile, altrimenti il totale.
+- **Test**: unità sulla scelta della fascia (già in `hardware.rs`); in `rustico-sycl` un test che il
+  totale sia > 0 e ≥ il libero, saltato con lo stub. **Fatto quando**: `rustico serve --sycl 0
+  --hardware auto` stampa «workstation» sulla B60 e `rustico profiles` resta invariato.
+
+## P10 — Budget su SYCL e Vulkan: controllo «entra o no» prima del caricamento — fatto 2026-12-17 per `serve`, verificato su Vulkan
+
+Oggi `--vram-budget` e la parte VRAM di `--ram-budget` non hanno effetto su SYCL/Vulkan: il modello
+viene caricato in blocco senza piano. `--ram-budget` limita soltanto `--prefix-cache-ram`, senza
+sottrarre ciò che il modello occupa (`serve.rs`, rami `--sycl`/`--vulkan`/`--cpu`).
+
+Non serve un piano a cache di esperti come su CUDA: su questi backend ogni peso sta nel dispositivo.
+Basta una stima e un confronto.
+
+1. **Stima** dei byte da mettere sul dispositivo: somma dei tensori del GGUF caricati (esperti inclusi,
+   MTP solo con `--spec mtp`) + cache K/V del contesto (`--ctx`, tipo `--cache-type-k/v`) + attivazioni
+   e stati DeltaNet. Riusare `rustico_moe::plan` con un'opzione «tutto sul dispositivo» invece di una
+   seconda stima: i numeri restano coerenti con `rustico inspect --vram-budget`.
+2. **Confronto** con `--vram-budget` (se non `auto`) e con la memoria del dispositivo (P9). Se non entra:
+   errore prima di allocare, con le tre parti più grandi e il suggerimento (`--ctx` più basso, K/V
+   `q4_0`, un quant più piccolo), come fa `BudgetTooSmall`. Con `auto` e memoria ignota: nessun controllo.
+3. **`--ram-budget`**: sottrarre dal tetto la RAM del modello (embedding, parte mappata) prima di
+   ridurre `--prefix-cache-ram`, come già fa il ramo CUDA (`plan.bytes_in(Place::Ram)`).
+4. **Messaggio di avvio** con stima e budget, per vedere subito quanto margine resta.
+
+- **Rischio**: la stima non conosce la frammentazione né il costo dei kernel/JIT; tenere un margine
+  fisso (prima proposta 650 MiB come CUDA) e confrontare la stima con la memoria realmente allocata dopo
+  il caricamento (misurare, poi registrare lo scarto in `docs/bench/`).
+- **Test**: unità sul confronto (budget troppo piccolo → errore con le parti più grandi; `auto` →
+  nessun errore; MTP conta solo se attivo); prova reale sulla B60 con un budget volutamente basso.
+- **Dipende da P9** per il caso `auto`; il caso con budget esplicito si può fare prima.
+
 ## Da non fare ora
 
-- **Grafo SYCL del decode / fusione dei kernel piccoli**: la GPU è già occupata ~95% a profondità 0; un
-  grafo (1.1 µs per kernel contro ~4) risparmierebbe al massimo ~1 ms per token. Da rivalutare dopo P1–P6,
-  quando i kernel saranno più corti.
+- **Grafo SYCL del decode**: rivalutato dopo P1–P7 (2026-12-17, `docs/bench/2026-12-17-sycl-graph-probe.md`).
+  Solo Level Zero ha i grafi; un probe che riesegue un passo registrato dà 15,59 → 15,02 ms/token, cioè
+  Level Zero circa alla pari con OpenCL senza grafo. Non adottato (D-045). Nella stessa occasione: input
+  q8_1 condiviso fra i matvec di un blocco e logit copiati senza vettori temporanei, tg OpenCL 65,3 → 67,2.
 - **XMX (`joint_matrix`)** per il prefill: provato e scartato (D-043).
 - Gli esperimenti di matvec già scartati in `docs/bench/2026-12-16-sycl-vulkan-opt.md`.
 

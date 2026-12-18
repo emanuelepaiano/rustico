@@ -229,7 +229,7 @@ Dipende da M11 (decisione presa). L'utente ha una Intel Arc Pro B60 (Battlemage/
 - [x] Blocchi del trait: DeltaNet, attenzione sparsa, MoE, Engram, HC su shader; golden test contro il riferimento CPU (4 layer, ≤ 1.9e-6, anche selezione sparsa) — `docs/bench/2026-12-11-vulkan-model-b60.md`
 - [~] Matmul a tile per il prefill: fatto in f32 con dequantizzazione fusa (pp512 188 tok/s a batch 512); mancano le matrici cooperative (XMX), il batching degli esperti MoE e la variante `dp4a`. Variante `dp4a` (`VK_KHR_shader_integer_dot_product`) e variante matrici cooperative (XMX) scelte a runtime
 - [x] iGPU Intel: 2.5 tok/s in decode contro 0.6 del backend CPU di riferimento (misurato; il confronto con la CPU ottimizzata non è stato fatto)
-- [ ] Arc Pro B60: **non fatto, manca oneAPI/`glslc` sulla macchina** — Vulkan contro il backend SYCL di llama.cpp sullo stesso modello e la stessa scheda, salvato in `docs/bench/`
+- [x] Arc Pro B60: llama.cpp Vulkan pp512 957 / tg 43,3 contro rustico Vulkan 267 / 29,5 (2026-12-16) e rustico SYCL 507 / 66,8 (`docs/bench/2026-12-17-llamacpp-b60.md`)
 - [ ] Planner per la B60 (24 GB): quanti esperti e che KV tenere in VRAM; la strategia di offload cambia, non solo i numeri
 
 **Chiusura (2026-12-11):** il backend è completo e verificato (golden ≤ 2.6e-6, B60: pp512 189 tok/s, tg 29.7 tok/s, `docs/bench/2026-12-11-vulkan-model-b60.md`). Rinviati, non bloccanti: confronto con llama.cpp SYCL/Vulkan (mancano oneAPI e `glslc` sulla macchina), `plan.rs` condiviso e planner per 24 GB, matrici cooperative XMX / `dp4a`, kernel IQ a 8 valori per elemento (il collo del prefill MoE, vedi l'esperimento scartato nel file bench), scelta automatica del dispositivo.
@@ -243,7 +243,7 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
 - [~] Kernel base e matvec quantizzati (layout GGUF originale) con micro-benchmark per tipo — matvec generico per 14 tipi (`cpp/dequant.h`, porting dei `val` degli shader Vulkan), corretto contro `rustico_quant` **sulla B60** (≤ 2.78e-6); nessun micro-benchmark, nessuna ottimizzazione
 - [x] GEMM a tile per il prefill e GEMM per esperto sugli slot raggruppati (MoE), 15 tipi, f32 — pp512 25.8 → 468 tok/s su SYCL e 183 → 267 su Vulkan (`docs/bench/2026-12-16-sycl-vulkan-opt.md`). **`joint_matrix` (XMX, operandi f16) provato e scartato** (più lento e fuori tolleranza sul golden, D-043); oneMKL non provato (richiede il pacchetto oneMKL, assente)
 - [x] Blocchi del trait e golden test identici a quelli di Vulkan — `SyclBackend` interamente sul dispositivo (`cpp/blocks.cpp`: norm, RoPE, HC, DeltaNet, attenzione sparsa, MoE, Engram; sull'host restano solo l'embedding e l'hashing di Engram). **Verificato sulla B60 il 2026-12-16**: golden a 4 layer 1.1e-6 / 1.5e-6 (2 test), modello intero deterministico, 24 token greedy identici a CPU e Vulkan; pp512 25.8 / tg 17.2 tok/s (`docs/bench/2026-12-16-sycl-model-b60.md`). I kernel dei blocchi non hanno stub host (D-042)
-- [~] Confronto Vulkan vs SYCL vs llama.cpp SYCL sulla B60 (`docs/bench/`) — Vulkan contro SYCL fatto: SYCL 468 / 39.7 tok/s (pp512 / tg), Vulkan 267 / 29.5; **SYCL è il percorso Intel più veloce** per soglia ADR-005. Manca llama.cpp (SYCL e Vulkan): le build richiedono oneMKL, SPIRV-Headers e glslang, non installati
+- [x] Confronto Vulkan vs SYCL vs llama.cpp sulla B60 (2026-12-17, `docs/bench/2026-12-17-llamacpp-b60.md`): decode rustico SYCL 66,8 / 61,6 tok/s a 0 / 16k contro llama.cpp Vulkan 43,3 / 36,4 e llama.cpp SYCL 9,0 / 12,0; prefill llama.cpp Vulkan 957 / 541 contro rustico 507 / 429 (XMX: il prossimo obiettivo)
 - [~] Docker: immagine con runtime oneAPI/Level Zero e `--device /dev/dri` — `docker/Dockerfile.intel` (builder `intel/oneapi-basekit`, runtime Ubuntu con il PPA del compute-runtime, SYCL + Vulkan); **scritta, non costruita né provata**
 
 - Prestazioni del decode sulla B60 (aggiunte il 2026-12-17, `docs/bench/2026-12-17-sycl-decode-profile.md`). Nota: `--sycl 0` è la B60 via **OpenCL**, `--sycl 2` via **Level Zero**
@@ -251,14 +251,41 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
   - [x] Upload asincroni da un anello pinned (posizioni RoPE, Engram, embedding): OpenCL 38.9 → 39.6 tok/s, Level Zero 17.5 → 38.5 (pp512 70 → 472)
   - [x] Matvec split-K per le matrici con poche righe (soglia 1024 sub-group): decode OpenCL 39.6 → **47.2** tok/s, Level Zero 38.5 → 45.4; Q8_0 260×8192 da 53.7 a 16.4 µs; matvec multi-token con gli stessi tratti e lo stesso decodificatore → identico bit per bit al token singolo, output greedy uguale con e senza speculazione (`docs/bench/2026-12-17-sycl-splitk.md`)
   - Piano in ordine di priorità, con misure, file e criteri di accettazione: **`docs/piano-prestazioni-b60.md`**
-  - [ ] P1 Attenzione sparsa a contesto lungo: `qsa_select` + `qsa_attend` ~22 ms/token a 16k (tg 47.8 → 19.0); porting di radix-select e attenzione a parti dal CUDA
-  - [ ] P2 Pausa dell'host a contesto lungo (~11 ms/token a 16k fra tempo reale e GPU occupata): indagare con `perf`
-  - [ ] P3 `output` Q6_K da 175 GB/s a ≥ 350 (2.4 ms/token)
-  - [ ] P4 Righe corte Q8_0 8192×256 (19.8 µs × 80): più righe per sub-group
-  - [ ] P5 Esperti IQ (IQ2_XXS 31 GB/s, IQ3_XXS 46): tabelle in memoria locale
-  - [ ] P6 Matvec medi K-quant / IQ4_XS (120–198 GB/s) verso ≥ 300
-  - [ ] P7 `rustico hw` con il backend (OpenCL / Level Zero), compilazione AOT per la B60
-  - [ ] Grafo SYCL del decode (Level Zero: 1.1 µs per kernel contro ~4): guadagno ≤ ~1 ms finché la GPU resta occupata; dopo P1–P6
+  - [x] P1 Attenzione sparsa a contesto lungo: radix-select e attenzione a parti dal CUDA; tg a 16k 22.9 → 44.9 tok/s, pp a 16k 178 → 430 (`docs/bench/2026-12-17-sycl-qsa.md`)
+  - [x] P2 Pausa dell'host a contesto lungo: dopo P1 lo scarto a 16k è ~1 ms/token; scratch che raddoppia (metà delle `free`, nessun guadagno misurabile), contatore delle `free` nel profilo
+  - [x] P3 `output` Q6_K da 174 a **367 GB/s** (2,40 → 1,14 ms): matvec a prodotti interi (q8_1 + dp4a, 2 righe per sub-group); tg OpenCL 47,8/46,1/44,9 → 51,7/49,7/48,2 a 0/4k/16k, Level Zero 50,1/48,1/46,8 (`docs/bench/2026-12-17-sycl-q6k.md`)
+  - [x] P4 Righe corte Q8_0: matvec a prodotti interi anche per Q8_0, lane e sub-group per riga scelti dalla forma; 8192×256 19,8 → 12,2 µs (obiettivo 8 non raggiunto), Q8_0 per token 4,08 → 2,82 ms; tg OpenCL **55,1 / 51,2** a 0 / 16k, Level Zero 52,3 / 48,5; perplexity −0,26% (`docs/bench/2026-12-17-sycl-q8-rows.md`)
+  - [ ] Residuo P4: quantizzazione q8_1 fusa nel matvec o condivisa fra le matrici con lo stesso input (~1,2 µs per chiamata, ~0,3 ms per token)
+  - [x] P5 Esperti IQ a prodotti interi (IQ2_XXS 68 → 20 µs, IQ3_XXS 67 → 24, IQ3_S 29/34 → 24/27): −1,5 ms per token; tg OpenCL **59,4 / 54,7** a 0 / 16k, Level Zero 56,2 / 52,1; tabelle in memoria locale provate e scartate; soglie di banda del piano non raggiunte (102–149 GB/s) (`docs/bench/2026-12-17-sycl-iq-experts.md`)
+  - [x] P6 Matvec Q4_K / Q5_K / IQ4_XS a prodotti interi: −1,46 ms per token; Q4_K 250–303 GB/s, Q5_K 262–297, IQ4_XS 132–169 (soglia 300 non raggiunta per IQ4_XS); tg OpenCL **65,3 / 60,3** a 0 / 16k, Level Zero 62,2 / 57,2; corretta la quantizzazione q8_1 (divisione non IEEE sul dispositivo) (`docs/bench/2026-12-17-sycl-kquants.md`)
+  - [x] P7a `rustico hw` e il nome del dispositivo mostrano backend (OpenCL / Level Zero) e memoria; scelta documentata in `docs/sycl-setup.md` §5 (OpenCL +5% decode, Level Zero +2% prefill); JIT: la cache del driver (`~/.cache/neo_compiler_cache`) toglie già ~11 s dai run dopo il primo (17,6 → 6,4 s)
+  - [x] P7b Compilazione AOT per la B60 (`RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64`, opzionale): primo avvio a freddo 16–18 → 6,6 s, velocità e output invariati, build +28 s; ripiego SPIR-V provato sulla UHD (`docs/bench/2026-12-17-sycl-aot.md`)
+  - [x] Grafo SYCL del decode: misurato con un probe (`tests/graph_probe.rs`), solo Level Zero: 15,59 → 15,02 ms/token (~ OpenCL senza grafo), non adottato (D-045)
+  - [x] Input q8_1 condiviso fra i matvec di un blocco (`keep_q8`, 1978 → 1858 comandi/token) e logit copiati senza vettori temporanei: tg OpenCL **67,2 / 61,8** a 0 / 16k, Level Zero 63,5 / 58,7 (`docs/bench/2026-12-17-sycl-graph-probe.md`)
+  - Piano B-Line (`docs/piano-b-line.md`, decisioni D-046–D-048):
+    - [x] F0 Roofline del decode e curva di costo della verifica (`--verify`, colonne GB/s, `scripts/stream_bench.py`): 2,29 GB/token a 213 GB/s; k=8 = 3,1× un decode (`docs/bench/2026-12-17-roofline-b60.md`)
+    - [x] Batch SYCL non identico in greedy: `forward_multi` raggruppa le righe per algoritmo (D-049), test `crates/rustico-sycl/tests/multi_seq.rs`
+    - [x] F1 Verifica multi-riga economica (obiettivo: 8 token ≤ 2× un decode; raggiunto 2,46×, il resto in F3/F4: D-050)
+      - [x] Matvec multi-token che decodifica ogni parte dei pesi una volta (IQ4_XS 473 → 118 µs; k=8 3,13× → 2,80×, `docs/bench/2026-12-17-f1-iq4xs.md`)
+      - [x] Esperti letti una volta per esperto da 3 token, tutti i tipi a prodotto intero decodificati una volta (k=8 2,75× → 2,46× su testo, `docs/bench/2026-12-17-f1-verify.md`)
+      - [x] Soglia del GEMM 16 → 192 (a 16 token 261 → 63 ms per passo)
+      - [ ] → F3: matvec densi multi-token oltre ~100 GB/s (limite: caricamenti q8_1 per token; serve un kernel DPAS)
+      - [ ] → F4: logit della verifica senza copia da 1 MB per token (il sampler applica le penalità su ogni riga)
+    - [~] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
+      - [x] Convertitore safetensors → GGUF (`rustico convert-dflash`, arch `dflash2`, BF16 o Q8_0; test su drafter sintetico)
+      - [x] Conversione dei pesi veri di RadixArk e lettura con `inspect`
+      - [x] Loader `dflash2` in `rustico-model` (config dai metadati)
+      - [x] Feature tap (input del mixer del layer L + 1, tap 1 di B-Line), costo nullo senza drafter
+      - [x] Passata del drafter, riferimento CPU f32, test contro f64 indipendente
+      - [x] Catena di 7 bozze nello scheduler (`--spec dflash2 --drafter`), greedy identico (4 prompt), 2,84 token per passo su CPU (`docs/bench/2026-12-17-f2-dflash2-cpu.md`)
+      - [ ] Passata del drafter sul dispositivo (SYCL) e misura tok/s sulla B60 (≥ 150 tok/s)
+      - [ ] Feature tap nelle passate di più sequenze (`forward_group`)
+      - [ ] Alberi (7 nodi)
+    - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
+    - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
+    - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)
+    - [ ] F6 Prefill con XMX (≥ 3.000 tok/s)
+    - [ ] F7 Throughput con più utenti (≥ 300 tok/s a 4 utenti)
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
@@ -319,6 +346,9 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 - [~] **M16d — Richieste:** fatti: tabella delle richieste **in corso** (stato, token, TTFT) con **Annulla** (`POST /api/requests/{id}/cancel`, anche dalla Dashboard), storico filtrabile/ordinabile con export CSV, cattura opzionale (`--capture-requests N`, **spenta di default**, solo in memoria, 256 KiB per testo) con vista di dettaglio (parametri, prompt come lo vede il modello, risposta, copia). **Non fatti:** "riapri nel playground", collegamento alle righe di log
 - [x] **M16e — Config, slot, hardware:** Config (`GET /api/config`, motore, gauge, `/props`); **stato degli slot esposto dallo scheduler** (`Telemetry::slots`: occupato/prefill/decode, `n_past`, richiesta, priorità, checkpoint) → `GET /slots` (forma llama.cpp + campi extra) e pagina **Slot** con barra di contesto e salva/ripristina/cancella; **throttling**: `hw.rs` campiona ogni 2 s frequenze e temperature CPU (`/sys`) e GPU NVIDIA (`nvidia-smi`: clock, potenza, motivi di throttle) e **Intel Arc/Battlemage** (driver `xe`: hwmon per temperature pkg/VRAM e ventola, energia della scheda → potenza, `freq0` per clock e motivi di throttle, `gtidle` → utilizzo); la scheda elenca tutte le GPU e marca quella su cui gira il motore (`backend` nello snapshot) → `GET /api/hardware` e scheda Hardware nella Dashboard con avviso (CPU: frequenza media < 60% del limite oltre 88 °C; GPU: motivi di `clocks_throttle_reasons`). **Aggiornamento regolabile** (Dashboard): periodo 0,5/1/2/5/10/30 s o in pausa, «Refresh now», ora dell'ultimo aggiornamento; vale per tutta la UI (`/api/stats/stream?interval=` in ms, 200–60000, ricordato in `localStorage`). Non fatti: `rustico hw`/piano di memoria nella pagina Config; sensori AMD; gauge di memoria dispositivo per SYCL (la scheda Memoria dice «no memory report from this backend»)
 - [~] **M16f — Rifinitura e prove:** fatti: scorciatoie (`g d|p|l|r|c`, `/` filtro, Esc), test Rust (anello, SSE/filtri, stderr→buffer, registro e cancellazione, file serviti, autenticazione, cattura end to end), prova a mano nel browser sul modello reale (GSQ-RCO-IQ3_XXS, CUDA): invio con Invio, streaming, blocco Thinking, Stop, Log, annullamento e cattura. **Non fatti:** tooltip/intervallo di tempo/pausa sui grafici, soglie evidenziate, `aria-live` curato, prova su telefono, schermate salvate in `docs/`
+- [x] **M16g — Playground che non perde lo streaming, fase negli slot (2026-12-18):** limite di output di default 8192 (le chat salvate con il vecchio 1024 passano a 8192); la risposta in corso vive a livello di modulo (`live` in `playground.js`): cambiando pagina si stacca solo la vista, la generazione continua e al ritorno la vista si riaggancia (Stop incluso, anche se la risposta finisce mentre si è altrove); la pagina Logs ha una barra sopra i log con, per ogni slot da `/slots`, **prefill con percentuale** (`n_past / prompt_tokens`, che il server aggiorna a ogni batch) e velocità, oppure decode con token, velocità e contesto usato, più le richieste in coda. Provato a mano sul modello reale (B60, `serve --ui-dir web`). Resta: barra di avanzamento del prefill anche nel playground
+
+- [x] **M16h — Modello scaricabile, playground che segue (2026-12-19):** `GET /api/model`, `POST /api/model/load|unload`, tasto Unload/Load nella Dashboard, `serve --idle-unload SECONDI` (RAM e VRAM liberate, `posix_fadvise` sui file del modello), la richiesta a modello scaricato lo ricarica e attende; `Scheduler::attach` e `Client::detached` per ricollegare il client a ogni caricamento; `GET /api/requests/{id}/live` (SSE) e playground che segue una generazione avviata altrove; tasto Refresh allineato. Provato a mano sulla B60 (Q4_K): scarico a 8 s di inattività, ricarico in ~21 s. Non provato su CUDA/Vulkan
 
 **Uscita:** da `rustico serve` si vedono i log in diretta e filtrabili dalla dashboard, si conversa nel playground premendo Invio (con stop, rigenera, modifica, storico e markdown), si vedono e si annullano le richieste in corso, tutto servito dal binario senza Node e senza richieste a siti esterni; `cargo test --workspace` e clippy verdi.
 

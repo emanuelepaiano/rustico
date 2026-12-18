@@ -118,6 +118,8 @@ fn check(sparse: bool) {
         .unwrap_or(0);
     let gpu = Model::new(SyclBackend::new(idx).unwrap(), &v).unwrap();
     eprintln!("SYCL load {:.1} s", t.elapsed().as_secs_f64());
+    // First the exact float products, held to 1e-3; the default integer-dot matvec is below.
+    gpu.backend().device().set_integer_matvec(false);
     let got = run(&gpu, &prompt, &batches, DECODE);
 
     let cpu = Model::new(CpuBackend::new(), &v).unwrap();
@@ -145,6 +147,40 @@ fn check(sparse: bool) {
     eprintln!(
         "{} logit rows, worst max-abs error / max |logit| = {worst:.1e}",
         got.len()
+    );
+
+    // The default decode path: integer dot products on q8_1 activations (ggml's mmvq, as on
+    // CUDA) for the Q6_K matrices. Only the prompt rows: decode feeds back each run's own token.
+    gpu.backend().device().set_integer_matvec(true);
+    let got = run(&gpu, &prompt, &batches, DECODE);
+    let (mut worst, mut same) = (0f64, 0);
+    for (a, b) in got.iter().zip(&want).take(prompt.len()) {
+        let scale = b.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
+        let err = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f64 - *y as f64).abs())
+            .fold(0f64, f64::max)
+            / scale;
+        assert!(a.iter().all(|v| v.is_finite()), "q8_1 matvec: non-finite");
+        worst = worst.max(err);
+        same += (argmax(a) == argmax(b)) as usize;
+    }
+    eprintln!(
+        "q8_1 matvec: {} prompt rows, worst {worst:.1e}, same top-1 in {same}",
+        prompt.len()
+    );
+    // The same criteria as the CUDA golden test (golden_gpu.rs): max-abs over the logits of a
+    // truncated model is harsh on activation rounding; the full model (perplexity, speculative
+    // identity) is the accuracy check. Here: no gross error, same top-1 in most rows. Since the
+    // integer matvec runs up to 191 rows (F1, 2026-12-17) all 48 prompt rows take it (before, the
+    // 40-row batch took the float GEMM): the full model agrees with the float products on 94% of
+    // top-1 (integer_matvec_keeps_the_perplexity), so 48 rows give ~45 ± 1.6; measured 45 (dense)
+    // and 42 (sparse). The bar was 90%, met then by the float rows; it is 85% for 48 integer rows.
+    assert!(worst < 0.5, "q8_1 matvec: {worst:.1e}");
+    assert!(
+        same * 100 >= prompt.len() * 85,
+        "q8_1 matvec: same top-1 in {same}"
     );
     rustico_cpu::reference::set_threads(1);
 }
@@ -250,4 +286,115 @@ fn snapshot_restore_matches_a_rerun() {
             assert!(d < 1e-3, "restored state differs by {d}");
         }
     }
+}
+
+/// The whole model on the device, wikitext-2 scored as `rustico perplexity` does (chunks of 512, the
+/// second half scored) but fed in batches of 8 tokens, so every product goes through the matvec:
+/// the integer-dot matvec (q8_1 activations) against the float products. Prints both perplexities,
+/// the top-1 agreement and the mean KL between the two; fails if the perplexity moves by more than
+/// 1% or the top-1 agrees in less than 90% of the scored tokens. For scale: on CUDA, rustico and
+/// llama.cpp (two correct implementations) agree on the top-1 in ~94.5% of the tokens (golden_full).
+/// Measured 2026-12-17 (4 chunks): Q6_K alone 95.7%, KL 1.5e-2; Q6_K + Q8_0 94.4%, KL 2.2e-2;
+/// perplexity −0.7% and −0.5%.
+/// `RUSTICO_WIKITEXT` points to `wiki.test.raw` (default `~/.cache/rustico/data/wikitext-2-raw/`),
+/// `RUSTICO_PPL_CHUNKS` sets the chunk count (default 4).
+#[test]
+#[ignore = "needs the whole model in $RUSTICO_MODELS, wikitext-2 and a SYCL device with ~16 GB"]
+fn integer_matvec_keeps_the_perplexity() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if rustico_sycl::devices().is_empty() || rustico_sycl::is_stub() {
+        eprintln!("no SYCL device: skipped");
+        return;
+    }
+    let path = std::env::var("RUSTICO_WIKITEXT").unwrap_or_else(|_| {
+        format!(
+            "{}/.cache/rustico/data/wikitext-2-raw/wiki.test.raw",
+            std::env::var("HOME").unwrap()
+        )
+    });
+    let chunks: usize = std::env::var("RUSTICO_PPL_CHUNKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    const CTX: usize = 512;
+    const BATCH: usize = 8;
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let tok = rustico_tokenizer::Tokenizer::from_gguf(m.header()).unwrap();
+    let text = std::fs::read_to_string(&path).expect("wikitext");
+    let ids = tok.encode(&text[..text.len().min(400_000)], true, false);
+    assert!(ids.len() >= chunks * CTX, "text too short");
+    let v = qwen4exp::load(&m, &cfg).unwrap();
+    let g = Model::new(SyclBackend::new(0).unwrap(), &v).unwrap();
+    let nv = g.dims.n_vocab;
+
+    // per scored token: log-softmax rows of each mode
+    let score = |integer: bool| -> Vec<Vec<f32>> {
+        g.backend().device().set_integer_matvec(integer);
+        let mut rows = Vec::new();
+        for c in 0..chunks {
+            let toks = &ids[c * CTX..(c + 1) * CTX];
+            let mut st = g.new_state().unwrap();
+            let mut ws = g.workspace(BATCH).unwrap();
+            let mut out = vec![0.0f32; BATCH * nv];
+            for (b, part) in toks.chunks(BATCH).enumerate() {
+                g.forward(
+                    &mut st,
+                    &mut ws,
+                    part,
+                    Logits::All,
+                    &mut out[..part.len() * nv],
+                )
+                .unwrap();
+                for i in 0..part.len() {
+                    let at = b * BATCH + i; // position of the token whose logits these are
+                    if at >= CTX / 2 && at + 1 < CTX {
+                        let l = &out[i * nv..(i + 1) * nv];
+                        let mx = l.iter().fold(f32::MIN, |a, &x| a.max(x));
+                        let lse = mx + l.iter().map(|&x| (x - mx).exp()).sum::<f32>().ln();
+                        rows.push(l.iter().map(|&x| x - lse).collect());
+                    }
+                }
+            }
+        }
+        rows
+    };
+    let t = Instant::now();
+    let float = score(false);
+    let int = score(true);
+    eprintln!(
+        "scored {} tokens twice in {:.0} s",
+        float.len(),
+        t.elapsed().as_secs_f64()
+    );
+    g.backend().device().set_integer_matvec(true);
+
+    let mut targets = Vec::new();
+    for c in 0..chunks {
+        for at in CTX / 2..CTX - 1 {
+            targets.push(ids[c * CTX + at + 1] as usize);
+        }
+    }
+    assert_eq!(targets.len(), float.len());
+    let (mut nll_f, mut nll_i, mut kl, mut same) = (0f64, 0f64, 0f64, 0usize);
+    for ((f, i), &y) in float.iter().zip(&int).zip(&targets) {
+        nll_f -= f[y] as f64;
+        nll_i -= i[y] as f64;
+        kl += f
+            .iter()
+            .zip(i)
+            .map(|(&a, &b)| (a as f64).exp() * (a as f64 - b as f64))
+            .sum::<f64>();
+        same += (argmax(f) == argmax(i)) as usize;
+    }
+    let n = targets.len() as f64;
+    let (ppl_f, ppl_i) = ((nll_f / n).exp(), (nll_i / n).exp());
+    eprintln!(
+        "perplexity float {ppl_f:.4}, integer {ppl_i:.4} ({:+.2}%); same top-1 {:.1}%; mean KL {:.2e}",
+        (ppl_i / ppl_f - 1.0) * 100.0,
+        same as f64 / n * 100.0,
+        kl / n
+    );
+    assert!((ppl_i / ppl_f - 1.0).abs() < 0.01);
+    assert!(same as f64 >= 0.90 * n);
 }

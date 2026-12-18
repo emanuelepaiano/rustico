@@ -12,6 +12,7 @@ rustico-backend = { path = "../rustico-backend" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-model = { path = "../rustico-model" }
 rustico-quant = { path = "../rustico-quant" }
+rustico-spec = { path = "../rustico-spec" }
 thiserror.workspace = true
 
 [features]

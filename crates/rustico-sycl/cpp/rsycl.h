@@ -16,10 +16,29 @@ int rsycl_is_stub(void);
 int rsycl_device_count(void);
 // Name of device `i` (static storage), or NULL.
 const char* rsycl_device_name(int i);
+// Runtime backend of device `i` ("OpenCL", "Level Zero", "other"; "host" for the stub), or NULL.
+// The same card shows up once per backend: with oneAPI's environment the B60 is listed twice.
+const char* rsycl_device_backend(int i);
+// Shared q8_1 input: the caller promises that x (rows × cols floats) is not written until
+// rsycl_q8_release; the integer-dot matvecs that read it then quantize it once. Counters for tests.
+void rsycl_q8_keep(rsycl_ctx* c, const float* x, int rows, int cols);
+void rsycl_q8_release(rsycl_ctx* c);
+void rsycl_q8_stats(rsycl_ctx* c, uint64_t* quantized, uint64_t* reused);
+// Graph probe (measurement only): the commands enqueued after begin are recorded into a SYCL graph
+// instead of running, up to `limit` of them (0: all until end; the rest then runs eagerly); end
+// finalizes it and returns its node count (-1 on error); replay runs it n times. Level Zero only.
+int rsycl_graph_begin(rsycl_ctx* c, int limit);
+int rsycl_graph_end(rsycl_ctx* c);
+int rsycl_graph_replay(rsycl_ctx* c, int n, int wait_each);
+// Total and free device memory in bytes (free is 0 when the driver does not report it).
+// Returns 0 on success, non-zero for an unknown device.
+int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free);
 
 // flags: RSYCL_PROFILE = queue with device timestamps (see rsycl_prof_*).
 #define RSYCL_PROFILE 1
 rsycl_ctx* rsycl_ctx_new(int device, int flags);
+// Integer-dot matvec (q8_1 activations) on (1) or off (0, exact float products) for this context.
+void rsycl_set_mmvq(rsycl_ctx*, int on);
 void rsycl_ctx_free(rsycl_ctx*);
 
 // Device (USM) memory. Return NULL on failure.
@@ -81,9 +100,15 @@ int rsycl_qsa_scores(rsycl_ctx*, const float* q, const float* pooled, float* sco
                      int kpool, int nbmax, int n);
 int rsycl_qsa_select(rsycl_ctx*, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
                      int nbmax, int stride, int n);
+// Attention in nsplit parts per token (part: n·n_head·nsplit·(hd + 2) floats), then their merge.
 int rsycl_qsa_attend(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* cells,
-                     const uint32_t* count, const float* gate, float* o, int n_head, int n_kv, int hd, int stride, int n);
+                     const uint32_t* count, const float* gate, float* o, float* part, int n_head, int n_kv, int hd,
+                     int stride, int nsplit, int n);
 int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n);
+// Per row of `x` (`rows × cols`) and chunk `p` of `chunk` columns: the `k` (≤ 32) best of the chunk
+// into `vals` / `ids` at `(row × chunks + p) × k`, best first, ties to the lower column; unused
+// slots get id UINT32_MAX. One work-group per (row, chunk).
+int rsycl_topk_parts(rsycl_ctx*, const float* x, float* vals, uint32_t* ids, int cols, int rows, int chunk, int k);
 // Expert-indexed matvec: slot s uses expert ids[s] of `rows x cols` matrices stacked in w, and x row s / xdiv.
 int rsycl_matvec_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
                      int cols, int slots, int xdiv, const uint32_t* tables);
@@ -107,8 +132,17 @@ int rsycl_gemm(rsycl_ctx*, int type, const void* w, const float* x, float* y, in
 int rsycl_gemm_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* perm,
                    const uint32_t* offs, int rows, int cols, int max_count, int xdiv, int n_expert,
                    const uint32_t* tables);
-// Counting sort of `slots` expert ids (< n_expert <= 1024): perm = slots grouped by expert, offs[n_expert + 1].
-int rsycl_moe_sort(rsycl_ctx*, const uint32_t* ids, uint32_t* perm, uint32_t* offs, int slots, int n_expert);
+#define RSYCL_NO_EXPERT 0xffffffffu
+// Counting sort of `slots` expert ids (< n_expert <= 1024): perm = slots grouped by expert, offs[n_expert + 1];
+// act (optional, min(slots, n_expert) entries) = the experts with slots in order, then RSYCL_NO_EXPERT.
+int rsycl_moe_sort(rsycl_ctx*, const uint32_t* ids, uint32_t* perm, uint32_t* offs, uint32_t* act, int slots,
+                   int n_expert);
+// rsycl_matvec_ids on slots grouped by expert (rsycl_moe_sort with act), each expert's matrix read once
+// for up to 8 of its slots; the same bits per slot as rsycl_matvec_ids. `max_count` bounds the slots of
+// one expert. -1 when the type has no integer-dot matvec (use rsycl_matvec_ids).
+int rsycl_mmvq_sorted(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* perm,
+                      const uint32_t* offs, const uint32_t* act, int rows, int cols, int slots, int xdiv,
+                      int n_expert, int max_count, const uint32_t* tables);
 
 #ifdef __cplusplus
 }

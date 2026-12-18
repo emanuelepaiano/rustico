@@ -42,7 +42,8 @@ pub fn f16_round(x: f32) -> f32 {
     rustico_quant::f16_to_f32(f32_to_f16(x))
 }
 
-fn f32_to_f16(x: f32) -> u16 {
+/// f32 → f16 bits, round to nearest even (subnormals, overflow to infinity), as ggml stores scales.
+pub fn f32_to_f16(x: f32) -> u16 {
     let b = x.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xff) as i32;

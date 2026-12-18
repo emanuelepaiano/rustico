@@ -10,6 +10,7 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 |-----------------|--------------------------|
 | `crates/rustico-gguf/src/types.rs` | ID dei tipi ggml, dimensioni di blocco e in byte (`ggml.h`, `ggml.c`, `ggml-common.h`) |
 | `crates/rustico-gguf/src/{lib,split}.rs` | Formato GGUF (`gguf.h`, `docs/gguf.md`) e convenzione dei nomi split (`llama_split_path`) |
+| `crates/rustico-quant/src/encode.rs` | Quantizzatori `quantize_row_{q8_0,q4_K,q5_K,q6_K}_ref` con `make_qkx2_quants` e `make_qx_quants` (`ggml/src/ggml-quants.c`): stessi algoritmi e stesso ordine delle operazioni in f32, output identico byte per byte senza imatrix (verificato contro `libggml-base` tramite `ggml_quantize_chunk`) |
 | `crates/rustico-quant/src/lib.rs` | Dequantizzazione di riferimento (`dequantize_row_*` in `ggml/src/ggml-quants.c`), layout dei blocchi (`ggml-common.h`) |
 | `crates/rustico-quant/src/tables.rs` | Tabelle IQ (`iq*_grid`, `ksigns_iq2xs`, `kmask_iq2xs`, `kvalues_iq4nl`) copiate da `ggml-common.h` con `scripts/gen-iq-tables.py` |
 | `tools/dequant-ref/` | Generatore delle fixture `tests/golden/dequant/` (si collega a libggml-base) |
@@ -43,6 +44,26 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `tools/expert-trace/` | Strumento di misura che si collega a libllama (non distribuito con rustico) |
 
 Il testo della licenza MIT di llama.cpp si trova nel file `LICENSE` del repository originale.
+
+## B-Line / Xenithium — Apache License 2.0
+
+B-Line (`nxtlvltech`, Copyright 2026 nxtlvltech, port non ufficiale per Qwen4-35B-A3B di Xenithium di
+Niluthon, Copyright 2026 Niluthon), Apache License 2.0. Riferimento: il checkout locale `../b-line`.
+
+| Dove in rustico | Cosa deriva da B-Line |
+|-----------------|-----------------------|
+| `crates/rustico-cli/src/convert_dflash.rs`, `crates/rustico-model/src/dflash.rs` | i controlli di `DFlashConfig::load` (`src/arch/common/dflash.cpp`): valori neutri delle chiavi extra, due tap, dimensioni di teste e blocco |
+| `crates/rustico-cpu/src/reference/dflash.rs` | la passata DFlash 2 di `DFlash::submit` (`src/arch/common/dflash.cpp`) e i riferimenti host `df_conv_ref`, `df_attn_ref`, `df_select_ref` (`src/kernels/drafter/dflash.cpp`): K/V del contesto, layout della convoluzione, attenzione causale a blocchi con finestra, selettore di candidati; in f32, senza gli arrotondamenti bf16 di B-Line |
+| `crates/rustico-model/src/qwen4exp/graph.rs` (`enable_taps`) | quale tensore legge il drafter: l'input dell'attenzione del layer L + 1, `--drafter-feat-tap 1` di B-Line (`src/arch/qwen38/model.cpp`) |
+
+Il testo della Apache License 2.0 è nel `LICENSE` di B-Line; il suo `NOTICE` vale per le parti sopra.
+
+## Drafter DFlash 2 per Qwen4-35B-A3B (RadixArk) — Apache License 2.0
+
+rustico non distribuisce pesi di `RadixArk/Qwen4-35B-A3B-Dflash2` (revisione
+`cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`); `rustico convert-dflash` converte una copia scaricata.
+Pesi e config sono di RadixArk, con la licenza della pagina del modello (Apache-2.0 dall'8 dicembre
+2026): va tenuta insieme a ogni file convertito che si condivide.
 
 ## Chat template di Qwen4-35B-A3B
 

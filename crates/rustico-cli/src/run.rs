@@ -66,6 +66,24 @@ pub struct Args {
     /// model on the device).
     #[arg(long, value_name = "INDEX")]
     sycl: Option<usize>,
+    /// Hardware profile: starting values for `--ram-budget`, `--ctx`, `--cache-type-k/v` and
+    /// `--kv-offload` (see `rustico profiles`); off unless given. Flags you pass always win.
+    #[arg(long, value_enum)]
+    hardware: Option<crate::hardware::Hardware>,
+    /// Speculative decoding for greedy runs (`--temp 0`): `dflash2` drafts with the DFlash 2
+    /// block drafter of `--drafter` (CPU reference), `ngram` from the prompt's own text. Empty:
+    /// off.
+    #[arg(long, value_delimiter = ',')]
+    spec: Vec<String>,
+    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
+    #[arg(long)]
+    drafter: Option<PathBuf>,
+    /// Most tokens drafted per verification pass.
+    #[arg(long, default_value_t = 7)]
+    draft_max: usize,
+    /// Draft even when the measured costs say plain decoding is faster.
+    #[arg(long)]
+    spec_force: bool,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -75,7 +93,22 @@ const PROMPT_BATCH: usize = 32;
 /// Prompt chunk on Vulkan: the tiled GEMM needs wide batches to pay off.
 const PROMPT_BATCH_VULKAN: usize = 128;
 
-pub fn run(a: &Args) -> Result<()> {
+pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
+    if let Some(hw) = args.hardware {
+        let dir = crate::profile::cache_dir();
+        let t = crate::hardware::Target {
+            cpu: args.cpu,
+            vulkan: args.vulkan,
+            sycl: args.sycl,
+        };
+        for c in crate::hardware::changes_for(hw, t, matches, &[], &dir) {
+            // only the flags `run` has: the caches of the server do not apply here
+            if args.gpu.set_flag(c.flag, &c.value)? {
+                eprintln!("  --{} {}", c.flag, c.value);
+            }
+        }
+    }
+    let a = &args;
     let threads = match a.threads {
         Some(n) => n,
         None => std::thread::available_parallelism()?.get(),
@@ -91,6 +124,12 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, false)?;
+            crate::gpu::check_device(
+                &a.gpu,
+                &need,
+                crate::gpu::device_memory(false, Some(idx), None),
+            )?;
             let model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
             return generate(a, &m, &model, t_load);
         }
@@ -100,6 +139,12 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(idx) = a.sycl {
         #[cfg(feature = "sycl")]
         {
+            let need = crate::gpu::device_need(&a.gpu, &m, &cfg, false)?;
+            crate::gpu::check_device(
+                &a.gpu,
+                &need,
+                crate::gpu::device_memory(false, None, Some(idx)),
+            )?;
             let model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
             return generate(a, &m, &model, t_load);
         }
@@ -177,10 +222,43 @@ where
         n_slots,
         n_ctx: a.gpu.slot_ctx(),
         prefill_chunk: chunk,
+        idle_chunk: 0,
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(ModelRunner::new(model, chunk)?, cfg)?;
+    for s in &a.spec {
+        if !matches!(s.as_str(), "dflash2" | "ngram") {
+            bail!("unknown --spec method {s:?} (dflash2, ngram)");
+        }
+    }
+    let block = a.spec.iter().any(|s| s == "dflash2");
+    let dfile = match (&a.drafter, block) {
+        (Some(p), true) => Some(crate::drafter::open(p)?),
+        (None, true) => bail!("--spec dflash2 needs --drafter <gguf>"),
+        (Some(_), false) => bail!("--drafter without --spec dflash2"),
+        (None, false) => None,
+    };
+    let dflash = match &dfile {
+        Some(f) => Some(crate::drafter::build(f, &model.dims, a.sycl)?),
+        None => None,
+    };
+    let mut runner = ModelRunner::new(model, chunk)?;
+    if let Some(d) = &dflash {
+        runner = runner.with_drafter(d.as_ref())?;
+    }
+    let mut sched = Scheduler::new(runner, cfg)?;
+    if !a.spec.is_empty() {
+        let max_draft = match &dflash {
+            Some(d) => a.draft_max.min(d.block() - 1),
+            None => a.draft_max,
+        };
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            force: a.spec_force,
+            block,
+            ..Default::default()
+        })?;
+    }
     let stop_tokens: Vec<u32> = (0..model.dims.n_vocab as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -264,6 +342,7 @@ where
             f.reason,
         );
     }
+    crate::drafter::report(&sched.stats());
     if !single {
         let n: usize = generated.iter().map(Vec::len).sum();
         eprintln!(
