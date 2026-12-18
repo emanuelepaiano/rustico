@@ -44,6 +44,9 @@ pub struct CudaBackend {
     /// (rows, pool `in_use` at its start) of the last big pass, and the pool bytes per row the
     /// last one took beyond that (initially `LEND_BYTES_PER_ROW`).
     pass_mark: Mutex<(usize, usize)>,
+    /// Largest scratch a pass has taken, by rows (`reserve_bucket`): the pool room a pass of that
+    /// size needs; bucket 0 (decode) is also what expert-cache admissions leave free.
+    small_reserve: [std::sync::atomic::AtomicUsize; 4],
     row_bytes: std::sync::atomic::AtomicUsize,
     stream: Stream,
     k: Kernels,
@@ -185,6 +188,18 @@ enum KvRows {
 const LEND_MIN_ROWS: usize = 600;
 const LEND_BYTES_PER_ROW: usize = 240 << 10;
 const LEND_MARGIN: usize = 256 << 20;
+/// Size class of a small pass for its scratch reserve: ≤ 16, ≤ 64, ≤ 256, more rows.
+fn reserve_bucket(rows: usize) -> usize {
+    match rows {
+        0..=16 => 0,
+        17..=64 => 1,
+        65..=256 => 2,
+        _ => 3,
+    }
+}
+
+/// Slack kept on top of the scratch of the small passes.
+const LEND_SMALL_MARGIN: usize = 64 << 20;
 
 const UPLOAD_RING_BYTES: usize = 4 << 20;
 
@@ -373,6 +388,7 @@ impl CudaBackend {
             device: device.clone(),
             lent_slots: std::sync::atomic::AtomicU64::new(0),
             pass_mark: Mutex::new((0, 0)),
+            small_reserve: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             row_bytes: std::sync::atomic::AtomicUsize::new(LEND_BYTES_PER_ROW),
             stream,
             k,
@@ -1383,26 +1399,66 @@ impl Backend for CudaBackend {
     type EngramState = EngramState;
 
     fn prepare_rows(&self, rows: usize) -> Result<()> {
-        if rows <= LEND_MIN_ROWS {
-            return Ok(());
-        }
+        use std::sync::atomic::Ordering::Relaxed;
         let Some(cache) = &self.cache else {
             return Ok(());
         };
-        // What the previous big pass really took on top of what was in use when it started.
-        let mark = {
-            let mut m = self.pass_mark.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::mem::replace(&mut *m, (rows, 0));
-            let peak = self.pool.take_window_peak();
-            if prev.0 > LEND_MIN_ROWS {
-                let per_row = peak.saturating_sub(prev.1).div_ceil(prev.0);
-                self.row_bytes
-                    .store(per_row + per_row / 16, std::sync::atomic::Ordering::Relaxed);
-            }
-            m
+        // What the previous pass took beyond what stayed in use (its scratch), per pass size.
+        let st = self.pool.stats();
+        let peak = self.pool.take_window_peak();
+        let prev = std::mem::replace(
+            &mut self.pass_mark.lock().unwrap_or_else(|e| e.into_inner()).0,
+            rows,
+        );
+        let scratch = peak.saturating_sub(st.in_use);
+        if prev > LEND_MIN_ROWS {
+            let per_row = scratch.div_ceil(prev);
+            self.row_bytes.store(per_row + per_row / 16, Relaxed);
+        } else if prev > 0 {
+            self.small_reserve[reserve_bucket(prev)].fetch_max(scratch, Relaxed);
+        }
+        let need = if rows > LEND_MIN_ROWS {
+            rows * self.row_bytes.load(Relaxed) + LEND_MARGIN
+        } else {
+            let seen = self.small_reserve[reserve_bucket(rows)].load(Relaxed);
+            // Unseen sizes: the per-row estimate of the big passes.
+            let est = if rows > 16 {
+                rows * self.row_bytes.load(Relaxed)
+            } else {
+                0
+            };
+            seen.max(est) + LEND_SMALL_MARGIN
         };
-        drop(mark);
-        let need = rows * self.row_bytes.load(std::sync::atomic::Ordering::Relaxed) + LEND_MARGIN;
+        if rows <= LEND_MIN_ROWS {
+            // Small pass: no probing (it runs every token). The pool's own room must hold its
+            // scratch; admissions stop 64 MiB above that, so this rarely has to lend.
+            let room = |p: crate::pool::PoolStats| p.budget.saturating_sub(p.in_use);
+            if room(st) < need {
+                self.device.synchronize()?;
+                let mut c = lock(cache);
+                let layers: Vec<usize> = (0..c.slots.len())
+                    .filter(|&l| !c.slots[l].is_empty())
+                    .collect();
+                'small: loop {
+                    let mut freed = 0usize;
+                    for &l in &layers {
+                        for s in c.policy.evict_coldest(l, 1) {
+                            c.slots[l][s as usize] = None;
+                            freed += 1;
+                        }
+                        if room(self.pool.stats()) >= need {
+                            self.lent_slots.fetch_add(freed as u64, Relaxed);
+                            break 'small;
+                        }
+                    }
+                    self.lent_slots.fetch_add(freed as u64, Relaxed);
+                    if freed == 0 {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
         // Does `need` more bytes fit, next to the expert cache? Ask the allocator itself (pool
         // budget and driver, including memory the driver keeps for stream-ordered frees).
         let fits = || -> bool {
@@ -1441,8 +1497,6 @@ impl Backend for CudaBackend {
             self.lent_slots
                 .fetch_add(lent as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        // Where this pass starts, to measure what it takes.
-        self.pass_mark.lock().unwrap_or_else(|e| e.into_inner()).1 = self.pool.stats().in_use;
         Ok(())
     }
 
@@ -2729,6 +2783,15 @@ impl Backend for CudaBackend {
         }
 
         // Where each used expert runs.
+        // Admissions leave the pool the room the small passes' scratch needs (else a later pass
+        // finds the budget spent by the cache).
+        let admit_room = {
+            let p = self.pool.stats();
+            let reserve = self.small_reserve[0].load(std::sync::atomic::Ordering::Relaxed)
+                + LEND_SMALL_MARGIN
+                + (2 << 20);
+            p.budget.saturating_sub(p.in_use) >= reserve + (64 << 20)
+        };
         let mut cache = self.cache.as_ref().map(lock);
         let mut streamed: Vec<usize> = Vec::new();
         let mut on_cpu: Vec<usize> = Vec::new();
@@ -2764,7 +2827,13 @@ impl Backend for CudaBackend {
                                 if let Some(a) =
                                     c.policy.admit(h.layer, e as u32, self.opts.admit_margin)
                                 {
-                                    admit.push((e, a.slot));
+                                    if a.evicted.is_none() && !admit_room {
+                                        // A new slot would eat the room the passes' scratch
+                                        // needs (a replacement costs nothing extra).
+                                        c.policy.release(h.layer, a.slot);
+                                    } else {
+                                        admit.push((e, a.slot));
+                                    }
                                 }
                             }
                         }

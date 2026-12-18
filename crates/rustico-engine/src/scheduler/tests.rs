@@ -138,6 +138,7 @@ impl Forward for Fake {
         st: &mut FakeState,
         last: u32,
         k: usize,
+        _min_p: f32,
         out: &mut Vec<u32>,
     ) -> Result<(), FakeError> {
         out.clear();

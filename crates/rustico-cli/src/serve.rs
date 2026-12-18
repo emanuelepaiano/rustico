@@ -138,6 +138,10 @@ pub struct Args {
     /// usually is).
     #[arg(long)]
     spec_force: bool,
+    /// MTP: keep a drafted token only if the head gives it at least this probability (the chain
+    /// stops before the first one below; 0: off).
+    #[arg(long, default_value_t = 0.0)]
+    spec_min_p: f32,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -417,6 +421,7 @@ where
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
+            mtp_min_p: a.spec_min_p,
             ..Default::default()
         })?;
     }
