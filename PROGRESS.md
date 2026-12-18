@@ -33,6 +33,27 @@
 
 ## Log sessioni
 
+### 2026-12-18 — Dashboard: stream del playground che resta, fase prefill/decode nei log, 8192, documentazione
+
+- Branch `feature/dashboard-live`. `web/js/playground.js`: la generazione in corso vive a livello di modulo
+  (`live`, `pump()`); uscire dalla pagina stacca solo la vista (`attach`/`detach`), al ritorno ci si riaggancia
+  (Stop compreso, anche se la risposta finisce mentre si è altrove; salvataggio nello IndexedDB a fine stream);
+  `max_tokens` di default 8192, le chat salvate con 1024 passano a 8192. `web/js/logs.js` + `style.css`: barra
+  sopra i log da `/slots` (nessuna modifica al server: lo scheduler già pubblica `n_past` a ogni batch di prefill):
+  prefill con percentuale, token e velocità media, oppure decode con token, velocità e contesto usato, più la coda.
+- Provato nel browser sul modello reale (B60, `serve --ui-dir web`): default 8192; cambio tab durante lo stream (il
+  testo continua a crescere al ritorno, 291 → 1122 caratteri in 3 s); Stop dopo il ritorno; risposta finita mentre si
+  era sulla Dashboard (messaggio completo, statistiche, tasto Send); prefill di un prompt da 16.149 token visto nei log
+  da 3% a 86% a 340–490 tok/s. `cargo test -p rustico-server --release` 59 verdi; nessuna modifica Rust.
+- Documentazione (italiano e inglese): README (build e uso SYCL, `--spec dflash2`, `--drafter`, `--sycl`,
+  `convert-dflash`, pagina Slots), GUIDA (pagine della dashboard, riga dflash2, §7.5 ora descrive Vulkan e SYCL e la
+  scelta dei tipi sulla B60), CHANGELOG, MILESTONES (M16g).
+- Repository ISTA-DASLab GSQ-RCO-GGUF valutato dai file `tensor-allocation` (nulla scaricato):
+  `docs/bench/2026-12-18-b60-quant-types.md`. Si caricano IQ2_S, IQ3_S, IQ3_XXS, Q2_K_XL; **non** Q3_K, Q3_K_XL,
+  Q3_K_XXS e Q4_K_S (tensori Q3_K, Q2_K, Q2_0 che rustico non legge). Candidata: **IQ3_S** (16,6 GB, 3,50 bpw), velocità
+  stimata come l'IQ3_XXS. Aperto: supportare Q3_K/Q2_K (dequantizzazione + kernel a interi) per la Q4_K_S, o costruire
+  una quantizzazione con esperti Q4_K (stima ~70 tok/s).
+
 ### 2026-12-18 — Tipi di quantizzazione sulla B60 e stima di una quantizzazione dedicata
 
 - Misure in `docs/bench/2026-12-18-b60-quant-types.md`. Micro-benchmark per tipo (268 M pesi): Q4_K

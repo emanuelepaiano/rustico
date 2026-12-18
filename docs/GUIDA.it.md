@@ -212,6 +212,16 @@ Cosa fa ogni opzione qui:
 Quando compare `listening on http://127.0.0.1:8080` apri **<http://127.0.0.1:8080/>**: dashboard
 (grafici, mappa degli esperti in cache, memoria, richieste) e playground (chat con probabilità dei token).
 
+Le pagine (barra laterale; da tastiera `g` e poi `d`, `p`, `s`, `l`, `r`, `c`):
+
+- **Playground**: conversazioni conservate nel browser, Invio per inviare, Stop, blocchi di pensiero, preset. Il limite
+  di output parte da 8192 token (Settings). Una risposta in corso non si perde cambiando pagina: continua in streaming
+  e al ritorno la ritrovi, con il testo ricevuto fino a quel momento.
+- **Logs**: il log del server in diretta, con filtri. Una barra sopra dice cosa sta facendo ogni slot: mentre si valuta
+  il prompt `prefill 37% · 7.589 / 20.480 token · 410 tok/s`, poi `decode · 312 token · 62 tok/s · context 18%`
+  (`idle` se non gira nulla, più il numero di richieste in coda).
+- **Slots**, **Requests** (quelle in corso con il tasto annulla), **Config**.
+
 Per usarlo da altre macchine: `--host 0.0.0.0` **e** `--api-key <chiave>` (o `RUSTICO_API_KEY`).
 Non esporre il server senza chiave.
 
@@ -495,6 +505,7 @@ Lo stato: l'immagine si costruisce (verificato); l'avvio con GPU va ancora confe
 | `--engram-cache` | RAM per le righe Engram lette dal disco (default 256M) | alzala se hai RAM e disco lento |
 | `--batch`, `--prefill-gpu-min-tokens` | prefill: dimensione dei chunk e soglia da cui gli esperti vanno in GPU | default calibrati; tocca solo con un bench in mano |
 | `--spec ngram\|mtp` | solo output greedy e solo per provare | **su questo hardware non accelera** (D-040): lascia spento |
+| `--spec dflash2 --drafter FILE` | solo output greedy, generazione di codice | sulla Intel B60 circa ×1,9 sul codice con `--spec-force`, ma ×0,6–0,7 su chat e prosa, e 3–5 tok/s persi anche quando non propone: lascia spento per l'uso generale |
 
 ### 7.3 Profili di partenza (stime, da verificare)
 
@@ -523,11 +534,21 @@ ventole al massimo. Per l'uso normale lascia pure l'automatico, ma sappi che i n
 cpupower frequency-set -g performance      # o il profilo "Performance" dell'ambiente desktop
 ```
 
-### 7.5 Altre GPU in futuro
+### 7.5 Altre GPU
 
-Il codice è pronto per altri backend (nessun tipo CUDA fuori da `rustico-cuda`), ma non ce n'è ancora
-uno funzionante. Piano: Vulkan (M12), SYCL per Intel Arc/Xe2 (M13), ROCm dopo
-([ADR-004](adr/ADR-004-second-backend.it.md), [ADR-005](adr/ADR-005-intel-stack.it.md)).
+Oltre a CUDA ci sono due backend per altro hardware (nessun tipo CUDA fuori da `rustico-cuda`): **Vulkan** (M12) e
+**SYCL** per Intel Arc/Xe2 (M13); ROCm non è ancora fatto ([ADR-004](adr/ADR-004-second-backend.it.md),
+[ADR-005](adr/ADR-005-intel-stack.it.md)).
+
+SYCL è il più veloce sulla Intel Arc Pro B60 (24 GB): tutto il modello sta sulla scheda, circa 66 tok/s in decode e
+510 tok/s in prefill con il modello IQ3_XXS. Build con `source /opt/intel/oneapi/setvars.sh` e
+`cargo build --release --features sycl -p rustico-cli`; `rustico hw` elenca i dispositivi (l'indice cambia tra
+Level Zero e OpenCL), poi `rustico serve --sycl <indice> …`.
+
+Quale quantizzazione scegliere su questa scheda: i k-quant (Q4_K, Q5_K, Q6_K, Q8_0) si leggono a 330–400 GB/s, i tipi
+IQ (IQ1–IQ4_XS) a 160–210 GB/s, quindi un file a 4 bit con esperti Q4_K/Q5_K e tronco Q5_K/Q6_K dovrebbe
+battere uno con esperti IQ4_XS o tronco Q8_0 ([misure](bench/2026-12-18-b60-quant-types.it.md)). I tensori `Q3_K` e
+`Q2_K` non sono ancora supportati, quindi i file che li contengono non si caricano.
 
 ## 8. Problemi comuni
 
