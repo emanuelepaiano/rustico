@@ -38,3 +38,4 @@ rustico-cuda = { path = "../rustico-cuda", optional = true }
 rustico-vulkan = { path = "../rustico-vulkan", optional = true }
 rustico-sycl = { path = "../rustico-sycl", optional = true }
 serde_json = "1.0.157"
+libc = "0.2"

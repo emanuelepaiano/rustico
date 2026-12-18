@@ -578,6 +578,10 @@ rustico quantize --src ~/models/Qwen4-35B-A3B-safetensors \
 - Result on the Arc Pro B60: 21.4 GB, 20.2 GB of device memory, **70.9 tok/s** decode (65.6 with IQ3_XXS) and 463 tok/s
   prefill (511). Quality against IQ3_XXS has not been measured yet.
 
+### 7.7 Unloading the model (`--idle-unload`)
+
+The server can drop the model while it keeps running: the dashboard has a **Unload model / Load model** button, `POST /api/model/unload` and `POST /api/model/load` do the same, and `--idle-unload SECONDS` unloads it after that long without work (`300` = 5 minutes, `0.3` = 300 ms; off by default). Unloading stops the running requests, frees the device memory and the RAM (the page cache of the model files too). The next request loads it again and waits for it; a load takes about 8–22 s on the B60 with the Q4_K model, and the prefix cache and the slots start empty.
+
 ## 8. Common problems
 
 | Symptom | Likely cause | What to do |

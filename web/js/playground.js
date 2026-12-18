@@ -1,6 +1,6 @@
 // Playground: conversations (IndexedDB), Enter to send, stop, markdown, reasoning blocks,
 // edit / regenerate / continue / delete, presets, token counts and per-message statistics.
-import { $, el, fmt, api, headers, store, copy, toast, onStats } from './util.js';
+import { $, el, fmt, api, headers, store, copy, toast, onStats, sse } from './util.js';
 import { renderStreaming, render } from './md.js';
 
 // ---- storage: conversations in IndexedDB ----
@@ -339,7 +339,33 @@ export function mount(root) {
     } catch { /* needs a key */ }
   }
   const mt = setInterval(loadModels, 15000);
-  const off = onStats(s => { const first = !nctx; nctx = s.n_ctx; if (first) count(); });
+  // A generation this page did not start (another tab, a client, a page reload): follow it.
+  let foreign = null; // { id, box, stop }
+  async function followRunning() {
+    if (foreign || live) return;
+    let j; try { j = await api('/api/requests'); } catch { return; }
+    const r = (j.running || []).find(x => x.stream && x.state !== 'cancelling');
+    if (!r || foreign || live) return;
+    const body = el('div', { class: 'body raw' });
+    const head = el('div', { class: 'stats' });
+    const stopBtn = el('button', { class: 'd', text: 'Stop', onclick: () => api(`/api/requests/${r.id}/cancel`, { method: 'POST' }).catch(e => toast(e.message)) });
+    const box = el('div', { class: 'msg assistant', 'data-foreign': r.id }, head, body, stopBtn);
+    const scrollDown = () => { msgsEl.scrollTop = msgsEl.scrollHeight; };
+    let text = '';
+    const label = (g) => { head.textContent = `Request #${r.id} (${r.kind}) is running — started elsewhere · ${r.prompt_tokens} prompt tokens · ${g ?? r.generated} generated`; };
+    label();
+    msgsEl.append(box); scrollDown();
+    const close = sse(`/api/requests/${r.id}/live`, d => {
+      if (d.text) { text += d.text; body.textContent = text; label(d.generated); scrollDown(); }
+      if (d.done) end();
+    });
+    function end() { close(); stopBtn.remove(); head.textContent = `Request #${r.id} finished (started elsewhere; not saved in a chat).`; foreign = null; }
+    foreign = { id: r.id, box, stop: () => { close(); box.remove(); foreign = null; } };
+  }
+  const off = onStats(s => {
+    const first = !nctx; nctx = s.n_ctx; if (first) count();
+    if (!foreign && !live && s.load && s.load.decoding + s.load.prefilling > 0) followRunning();
+  });
 
   (async () => {
     if (!state.convs) { try { setConvs(await db.all()); } catch { setConvs([]); } }
@@ -347,8 +373,8 @@ export function mount(root) {
     for (const c of convs) if (c.params && c.params.max_tokens === 1024) { c.params.max_tokens = DEFAULTS.max_tokens; db.put(c); }
     drawPresets(); drawList(); await loadModels();
     select(live ? live.conv : state.conv || convs.sort((a, b) => b.updated - a.updated)[0] || newConv(), false, true);
-    if (live) attach(live);
+    if (live) attach(live); else followRunning();
   })();
   // Leaving the page: the generation goes on, only the view lets go of it.
-  return () => { clearInterval(mt); off(); removeEventListener('keydown', escStop); if (live && live.ui) live.ui.detach(); };
+  return () => { clearInterval(mt); off(); foreign && foreign.stop(); removeEventListener('keydown', escStop); if (live && live.ui) live.ui.detach(); };
 }

@@ -687,7 +687,8 @@ pub struct SlotInfo {
 /// Submits requests to a [`Scheduler`] running [`Scheduler::run`] on another thread.
 #[derive(Clone)]
 pub struct Client {
-    tx: Sender<Msg>,
+    /// Shared by the clones, so a new scheduler can take over (see [`Scheduler::attach`]).
+    tx: Arc<std::sync::Mutex<Sender<Msg>>>,
     next_id: Arc<AtomicU64>,
     /// Requests sent but not yet admitted into a slot (in the channel or in the queue).
     pending: Arc<AtomicUsize>,
@@ -757,7 +758,7 @@ impl Client {
             }
         }
         self.unread.fetch_add(1, Ordering::SeqCst);
-        if self.tx.send(Msg::Submit(job)).is_err() {
+        if self.send(Msg::Submit(job)).is_err() {
             self.unread.fetch_sub(1, Ordering::SeqCst);
             self.pending.fetch_sub(1, Ordering::SeqCst);
             return Err(SubmitError::Stopped);
@@ -770,8 +771,7 @@ impl Client {
     /// [`Scheduler::enable_slot_files`].
     pub fn slot_op(&self, slot: usize, op: SlotOp) -> Result<SlotInfo, String> {
         let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(Msg::Slot { slot, op, reply })
+        self.send(Msg::Slot { slot, op, reply })
             .map_err(|_| "the scheduler has stopped".to_string())?;
         rx.recv_timeout(Duration::from_secs(600))
             .map_err(|_| "no answer from the scheduler".to_string())?
@@ -792,7 +792,32 @@ impl Client {
 
     /// Asks the loop to return once the requests already submitted are done.
     pub fn shutdown(&self) {
-        let _ = self.tx.send(Msg::Shutdown);
+        let _ = self.send(Msg::Shutdown);
+    }
+
+    /// `Err` when the scheduler is gone.
+    fn send(&self, m: Msg) -> Result<(), ()> {
+        self.tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(m)
+            .map_err(|_| ())
+    }
+
+    /// A client that is not connected to any scheduler yet: every submit answers
+    /// [`SubmitError::Stopped`] until a scheduler [`Scheduler::attach`]es to it.
+    pub fn detached(max_queue: usize) -> Self {
+        let (tx, _) = mpsc::channel();
+        Self {
+            tx: Arc::new(std::sync::Mutex::new(tx)),
+            next_id: Arc::new(AtomicU64::new(0)),
+            pending: Arc::new(AtomicUsize::new(0)),
+            unread: Arc::new(AtomicUsize::new(0)),
+            rejected: Arc::new(AtomicU64::new(0)),
+            max_queue,
+            metrics: Arc::new(std::sync::Mutex::new(CacheMetrics::default())),
+            telemetry: Arc::new(std::sync::Mutex::new(Telemetry::default())),
+        }
     }
 
     fn job(&self, req: Request) -> (Job, RequestHandle) {
@@ -891,7 +916,7 @@ impl<F: Forward> Scheduler<F> {
             order: VecDeque::new(),
             rx,
             client: Client {
-                tx,
+                tx: Arc::new(std::sync::Mutex::new(tx)),
                 next_id: Arc::new(AtomicU64::new(0)),
                 pending: Arc::new(AtomicUsize::new(0)),
                 unread: Arc::new(AtomicUsize::new(0)),
@@ -916,6 +941,25 @@ impl<F: Forward> Scheduler<F> {
                 ..SpecCosts::default()
             },
         })
+    }
+
+    /// Makes `outer` talk to this scheduler and publish into its counters: the way a server that
+    /// outlives its model reloads one (the HTTP handlers keep a clone of `outer`). Call it before
+    /// [`Self::run`]; whatever the previous scheduler left queued is forgotten.
+    pub fn attach(&mut self, outer: &Client) {
+        let real = self
+            .client
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *outer.tx.lock().unwrap_or_else(|e| e.into_inner()) = real;
+        outer.pending.store(0, Ordering::SeqCst);
+        outer.unread.store(0, Ordering::SeqCst);
+        let (dummy, _) = mpsc::channel();
+        let mut mine = outer.clone();
+        mine.tx = Arc::new(std::sync::Mutex::new(dummy));
+        self.client = mine;
     }
 
     /// Turns on the prefix cache: prompts are evaluated in pieces that end on multiples of
@@ -1184,7 +1228,7 @@ impl<F: Forward> Scheduler<F> {
     pub fn run(mut self) -> SchedulerStats {
         // Drop our own sender, so the loop ends once the last external client is gone.
         let (dummy, _) = mpsc::channel();
-        self.client.tx = dummy;
+        self.client.tx = Arc::new(std::sync::Mutex::new(dummy));
         self.publish_metrics();
         loop {
             if self.idle() {
