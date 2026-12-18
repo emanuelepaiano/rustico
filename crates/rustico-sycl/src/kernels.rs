@@ -205,6 +205,16 @@ unsafe extern "C" {
         n_used: c_int,
         n: c_int,
     ) -> c_int;
+    fn rsycl_topk_parts(
+        c: *mut RawCtx,
+        x: *const f32,
+        vals: *mut f32,
+        ids: *mut u32,
+        cols: c_int,
+        rows: c_int,
+        chunk: c_int,
+        k: c_int,
+    ) -> c_int;
     fn rsycl_matvec_ids(
         c: *mut RawCtx,
         ty: c_int,
@@ -799,6 +809,44 @@ impl SyclDevice {
                 ci(n_expert),
                 ci(n_used),
                 ci(n),
+            )
+        })
+    }
+
+    /// Per row of `x` (`rows × cols`) and chunk `p` of `chunk` columns (`cols.div_ceil(chunk)`
+    /// chunks): the `k ≤ 32` best of the chunk into `vals` / `ids` at `(row × chunks + p) × k`,
+    /// best first, ties to the lower column; unused slots get id `u32::MAX`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn topk_parts(
+        &self,
+        x: &DeviceBuf,
+        vals: &DeviceBuf,
+        ids: &DeviceBuf,
+        cols: usize,
+        rows: usize,
+        chunk: usize,
+        k: usize,
+    ) -> Result<()> {
+        if k == 0 || k > 32 || chunk == 0 {
+            return Err(SyclError::Shape(format!(
+                "top-k {k} over chunks of {chunk}"
+            )));
+        }
+        let parts = cols.div_ceil(chunk);
+        need(x, rows * cols, "topk x")?;
+        need(vals, rows * parts * k, "topk vals")?;
+        need(ids, rows * parts * k, "topk ids")?;
+        // SAFETY: sizes checked above.
+        chk("topk_parts", unsafe {
+            rsycl_topk_parts(
+                self.c(),
+                f(x),
+                fm(vals),
+                um(ids),
+                ci(cols),
+                ci(rows),
+                ci(chunk),
+                ci(k),
             )
         })
     }

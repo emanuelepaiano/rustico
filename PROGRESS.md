@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), convertitore DFlash2 fatto; prossimo F2 (drafter vero, feature tap) o F3. Aperti in M5: CUDA graphs + workspace del decode (D-035). CUDA: piano `docs/piano-cuda.md` (C0–C9, da Strata) |
+| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); F2 sulla B60: matrici del drafter sul dispositivo, greedy identico, dopo tre giri (drafter 20 → 12,5 ms, top-k della testa sul dispositivo) codice 62,6 → 112–119 tok/s, matematica → 70,0, chat 45,7 e prosa 40,2 ancora sotto la baseline (passo = 3,3 decode, la verifica di 8 righe è 3/4); prossimo: verifica più economica (F1/F3). Aperti in M5: CUDA graphs + workspace del decode (D-035); F3 primo giro: nessuna idea tenuta (limite: load sul layout GGUF), prossimo passo il repacking allineato degli esperti. CUDA: piano `docs/piano-cuda.md` (C0–C9, da Strata) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -32,6 +32,85 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-18 — Merge di F2 (DFlash 2) e F3 (primo giro) in develop
+
+- `feature/f3-esimd` e `feature/f2-dflash2` mergiati in develop (non pushato), sopra il merge di
+  `feature/piano-cuda`. Conflitti risolti tenendo entrambe le parti: `SpecConfig` ha sia `mtp_min_p`
+  (develop) sia `block` (F2), e la bozza MTP spostata da F2 in `ngram_or_mtp_draft` passa `mtp_min_p`;
+  in `serve.rs` il drafter si attacca al runner creato con il batch di prefill a riposo; un test dello
+  scheduler aggiornato con `idle_chunk`. Grafo rigenerato.
+- Verifiche sull'albero mergiato: clippy -D warnings ok (con e senza sycl), fmt ok, `cargo test
+  --workspace --release` verde; sulla B60 matvec 8/8, golden_sycl 5/5 e multi_seq ok (Level Zero).
+- Identità: md5 greedy `d2425e3e…` senza drafter, con `--spec dflash2` e con `--spec-force`; i 4
+  prompt di `scripts/dflash_check.sh` (128 token, `--sycl 2`) identici.
+- Numeri (OpenCL, 128 token, forzato): codice 62,9 → 117,7 tok/s (7,06 token per passata), matematica
+  68,0, chat 42,7, prosa 37,8 (base ~62,8); drafter ~12–14 ms per passata, verifica ~40 ms. Senza
+  speculative: pp512 511,5, tg 65,6 (invariati).
+- Prossimo: rendere più economica la verifica (ora 3/4 della passata) o il repacking allineato
+  degli esperti (F3); la politica di default del drafter propone di rado e resta alla base.
+
+### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 sulla B60 (SYCL)
+
+- **Fatto**: `DFlash` generico su `DraftDevice` (`crates/rustico-cpu/src/reference/dflash.rs`): `Host` è il
+  riferimento f32 di prima, `OnBackend<B>` prepara le matrici con un `Backend` e fa ogni prodotto con
+  `Backend::matmul` (upload di x, download di y); il resto della passata resta sull'host. `run`/`serve --sycl N
+  --spec dflash2` mettono il drafter su un secondo `SyclBackend` della stessa scheda
+  (`crates/rustico-cli/src/drafter.rs`). `scripts/dflash_check.sh` accetta `FORCE=""` (politica predefinita).
+- **Test**: nuovo `a_backend_device_matches_the_host_pass` (CPU), drafter 6/6; clippy -D warnings ok con e senza
+  `sycl`. Sulla B60 (dato il via dall'utente): `rustico-sycl --release` matvec 7 + qsa 2 ok; golden SYCL 5 ok e
+  `multi_seq` ok (Level Zero, dispositivo 0).
+- **Identità**: md5 `d2425e3e…` della baseline uguale con e senza drafter (anche `--spec-force`); 4 prompt × 128
+  token identici, forzato e no.
+- **Bench** (`docs/bench/2026-12-18-f2-dflash2-sycl.md`, `--sycl 2`, forzato): codice 58,7 → **98,5** tok/s
+  (7,06 token per passo), matematica 58,2 → 57,3 (4,10), chat 57,4 → 36,4 (2,32), prosa 57,4 → 32,2 (1,90);
+  accettazione complessiva 32,4 %, 3,22 token per passo. Passata del drafter 20 ms (era 2–4 s su CPU),
+  verifica di 8 righe 46 ms, decode 17 ms: si guadagna solo sopra ~3,8 token per passo. Senza forzare il
+  modello di costo specula poco e resta alla baseline (55–61 tok/s).
+- **Secondo giro**: profilo della passata (17,5 ms: prodotti 7,2, testa del target 4,8, attenzione host 2,9,
+  top-k 1,2); `DraftDevice::matmul_many` (q/k/v, gate/up, k/v del contesto con un upload), attenzione e top-k
+  sul `ThreadPool` del drafter. Drafter 20 → 14,5 ms per passo; codice **116,9** tok/s (×1,86 su 62,8),
+  matematica 70,2 (×1,12), chat 42,5, prosa 37,5; greedy identico (4 prompt, md5), test drafter 6/6, clippy ok.
+- **Terzo giro**: `Backend::top_k_rows` (default host), `Model::head_rows_top_k`, `DraftTarget::head_top_k`;
+  su SYCL il kernel `rsycl_topk_parts` (work-group per pezzo di 16 384 colonne, albero di fusioni in memoria
+  locale) + fusione host. Top-k 7 × 248k: 0,53 ms contro 2,65 ms di solo download; la prima versione (una lane
+  per parte, niente fusione) costava 4,5 ms ed era più lenta del download. Drafter ~12,5 ms; codice 112–119
+  tok/s (3 run), matematica 70,0, chat 45,7, prosa 40,2; greedy identico; nuovi test
+  `device_top_k_matches_the_host` (L0 e OpenCL, pareggi compresi), `merged_parts_give_the_row_top_k`.
+- **Aperti**: verifica multi-riga più
+  economica (F1/F3); tap con più utenti; alberi. L'obiettivo ≥ 150 tok/s non è raggiunto.
+
+### 2026-12-18 — Piano B-Line F2: drafter DFlash 2 su CPU (feature tap, passata f32, catena), identità verificata
+
+- `crates/rustico-model/src/dflash.rs`: `DFlashConfig` dai metadati `dflash2.*` (nessuna costante cablata,
+  controlli: 2 tap, gruppi, teste, blocco, mask), `load` con le forme di tutti i tensori, `check_target`.
+- `crates/rustico-model/src/qwen4exp/graph.rs`: `Model::enable_taps` / `read_taps` (feature del layer L =
+  input del mixer del layer L + 1, cioè il mix HC dei 4 flussi: tap 1 di B-Line, verificato nel loro
+  `src/arch/qwen38/model.cpp`, `K.xa` dopo il mixer di attenzione di `id + 1`); costo nullo senza drafter.
+  `embed_rows`, `head_rows` per il drafter; `State::drafter` (contesto opaco per sequenza).
+- `crates/rustico-spec/src/block.rs`: trait `BlockDrafter`, `DraftTarget`, `DraftContext`.
+- `crates/rustico-cpu/src/reference/dflash.rs`: passata f32 (contesto K/V, 5 layer con conv a 2 tap
+  proiettate, attenzione causale 16q/2kv con finestra, SwiGLU, testa del target, top-16, selettore con
+  codebook); porting da B-Line (Apache-2.0, `THIRD_PARTY.md`).
+- `crates/rustico-engine`: `Forward::block_draft`, `SpecConfig::block` (sempre `max_draft` bozze),
+  `ModelRunner::with_drafter` (feature di ogni passata a sequenza singola nel contesto; le righe rifiutate
+  si scartano alla bozza dopo), `SchedulerStats::spec_kept` / `spec_draft_time`.
+- `crates/rustico-cli`: `run` / `serve --spec dflash2 --drafter <gguf>` (`src/drafter.rs`);
+  `scripts/dflash_check.sh` (identità greedy + accettazione).
+- Misure (`docs/bench/2026-12-17-f2-dflash2-cpu.md`, `run --cpu`, IQ3_XXS, 4 prompt × 48 token, thinking
+  spento, catena di 7, tutto verificato): **id greedy identici** con e senza drafter su tutti; token per passo
+  codice 6,71, matematica 2,56, chat 2,44, prosa 1,88, **media 2,84** (103/366 accettati); tenuti alle
+  posizioni 1/2/3/4: 73/39/23/14%. Sul riferimento CPU la verifica da 8 righe costa ~43–68 s contro 6–9 s
+  di un decode (D-040), la passata del drafter ~2,3 s: qui nessuno speedup, atteso.
+- Test: 5 unit test del drafter (contro un'implementazione f64 indipendente su un drafter GGUF casuale:
+  hidden < 2·10⁻⁴, stesse bozze; causalità bit per bit; contesto; trait; config rifiutate), 2 dello
+  scheduler (identità greedy con un drafter a blocchi finto, 1 e 2 slot). `cargo test --workspace` (esclusi
+  `rustico-cuda/sycl/vulkan`, che usano la GPU) verde; clippy -D warnings pulito (workspace e
+  `rustico-cli --features sycl` in compilazione). **GPU non usata** (B60 occupata da F3).
+- `cargo test --workspace` completo: interrotto `rustico-cuda` `backend_ops` in debug dopo 35 min (la RTX 3060
+  c'è: erano i test CUDA che giravano davvero, lenti in debug; non toccato da questa sessione).
+- Prossimo: passata del drafter sul dispositivo (SYCL; la testa del target già passa da `Backend::matmul`),
+  feature tap anche in `forward_group` (più utenti), alberi (7 nodi), poi misura tok/s sulla B60.
 
 ### 2026-12-18 — Piano B-Line F3, primo giro: profilo del decode e idee scartate
 
@@ -2271,6 +2350,14 @@
   quelle di un token da solo per l'identità dei bit → kernel DPAS in F3; la copia dei logit (2,8 ms a 8 token)
   → campionamento sul dispositivo in F4. Con la soglia a 192 tutte le righe sotto 192 usano i prodotti a
   interi su q8_1 (come llama.cpp), non più il GEMM float da 16: perplexity sul modello intero −0,09% dal float.
+- **D-051 (2026-12-18)** — Drafter DFlash 2 (F2): la feature del layer L è l'input del mixer del layer
+  L + 1 (tap 1 di B-Line), catturata solo se un drafter è attaccato. La passata di riferimento è in f32 su
+  CPU senza gli arrotondamenti bf16 di B-Line (il greedy resta identico comunque: il target verifica tutto).
+  Il contesto del drafter vive nello `State` della sequenza come `Box<dyn Any + Send>`; il trait
+  `BlockDrafter` sta in `rustico-spec` (senza dipendenze), l'implementazione in `rustico-cpu`. Con un drafter
+  a blocchi lo scheduler propone sempre `max_draft` bozze (una passata le dà tutte) e non usa n-gram/MTP.
+  Le passate di più sequenze non catturano feature: il contesto riparte al primo buco (bozze peggiori, mai
+  sbagliate).
 ## Problemi noti / domande aperte
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte

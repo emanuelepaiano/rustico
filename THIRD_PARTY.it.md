@@ -44,6 +44,26 @@ Riferimento: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 
 Il testo della licenza MIT di llama.cpp si trova nel file `LICENSE` del repository originale.
 
+## B-Line / Xenithium — Apache License 2.0
+
+B-Line (`nxtlvltech`, Copyright 2026 nxtlvltech, port non ufficiale per Qwen4-35B-A3B di Xenithium di
+Niluthon, Copyright 2026 Niluthon), Apache License 2.0. Riferimento: il checkout locale `../b-line`.
+
+| Dove in rustico | Cosa deriva da B-Line |
+|-----------------|-----------------------|
+| `crates/rustico-cli/src/convert_dflash.rs`, `crates/rustico-model/src/dflash.rs` | i controlli di `DFlashConfig::load` (`src/arch/common/dflash.cpp`): valori neutri delle chiavi extra, due tap, dimensioni di teste e blocco |
+| `crates/rustico-cpu/src/reference/dflash.rs` | la passata DFlash 2 di `DFlash::submit` (`src/arch/common/dflash.cpp`) e i riferimenti host `df_conv_ref`, `df_attn_ref`, `df_select_ref` (`src/kernels/drafter/dflash.cpp`): K/V del contesto, layout della convoluzione, attenzione causale a blocchi con finestra, selettore di candidati; in f32, senza gli arrotondamenti bf16 di B-Line |
+| `crates/rustico-model/src/qwen4exp/graph.rs` (`enable_taps`) | quale tensore legge il drafter: l'input dell'attenzione del layer L + 1, `--drafter-feat-tap 1` di B-Line (`src/arch/qwen38/model.cpp`) |
+
+Il testo della Apache License 2.0 è nel `LICENSE` di B-Line; il suo `NOTICE` vale per le parti sopra.
+
+## Drafter DFlash 2 per Qwen4-35B-A3B (RadixArk) — Apache License 2.0
+
+rustico non distribuisce pesi di `RadixArk/Qwen4-35B-A3B-Dflash2` (revisione
+`cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`); `rustico convert-dflash` converte una copia scaricata.
+Pesi e config sono di RadixArk, con la licenza della pagina del modello (Apache-2.0 dall'8 dicembre
+2026): va tenuta insieme a ogni file convertito che si condivide.
+
 ## Chat template di Qwen4-35B-A3B
 
 `tests/golden/chat-template/qwen4.jinja` è il template `tokenizer.chat_template` copiato senza

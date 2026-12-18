@@ -744,6 +744,7 @@ dependencies = [
  "rustico-gguf",
  "rustico-model",
  "rustico-quant",
+ "rustico-spec",
  "rustico-tokenizer",
  "thiserror",
 ]
@@ -840,6 +841,9 @@ dependencies = [
 [[package]]
 name = "rustico-spec"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "rustico-sycl"

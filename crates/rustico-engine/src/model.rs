@@ -1,7 +1,10 @@
 //! [`Forward`] for the production graph ([`rustico_model::qwen4exp::Model`]) on any backend.
 
 use rustico_backend::Backend;
-use rustico_model::qwen4exp::{Checkpoint, GraphError, Logits, Model, State, Workspace};
+use rustico_model::qwen4exp::{
+    Checkpoint, GraphError, LOGIT_ROWS, Logits, Model, State, Workspace,
+};
+use rustico_spec::block::{BlockDrafter, DraftError, DraftTarget};
 
 use crate::scheduler::Forward;
 
@@ -9,6 +12,45 @@ use crate::scheduler::Forward;
 pub struct ModelRunner<'a, 'm, B: Backend + 'm> {
     model: &'a Model<'m, B>,
     ws: Workspace<B>,
+    /// A block drafter fed by the model's feature taps ([`Self::with_drafter`]).
+    drafter: Option<&'a dyn BlockDrafter>,
+    /// The last pass's features (host rows).
+    feat: Vec<f32>,
+}
+
+/// The target's embedding and head, for a drafter, through the runner's workspace.
+struct Target<'r, 'm, B: Backend + 'm> {
+    model: &'r Model<'m, B>,
+    ws: &'r mut Workspace<B>,
+}
+
+impl<'m, B: Backend + 'm> DraftTarget for Target<'_, 'm, B> {
+    fn embed(&mut self, tokens: &[u32], out: &mut [f32]) -> Result<(), DraftError> {
+        let e = self.model.dims.n_embd;
+        let step = self.ws.max_batch();
+        for (t, o) in tokens.chunks(step).zip(out.chunks_mut(step * e)) {
+            self.model
+                .embed_rows(self.ws, t, o)
+                .map_err(|e| DraftError(format!("target embedding: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn head_top_k(
+        &mut self,
+        h: &[f32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), DraftError> {
+        let e = self.model.dims.n_embd;
+        let step = self.ws.max_batch().min(LOGIT_ROWS);
+        for (x, o) in h.chunks(step * e).zip(out.chunks_mut(step)) {
+            self.model
+                .head_rows_top_k(self.ws, x, k, o)
+                .map_err(|e| DraftError(format!("target head: {e}")))?;
+        }
+        Ok(())
+    }
 }
 
 impl<'a, 'm, B: Backend + 'm> ModelRunner<'a, 'm, B> {
@@ -17,7 +59,31 @@ impl<'a, 'm, B: Backend + 'm> ModelRunner<'a, 'm, B> {
         Ok(Self {
             ws: model.workspace(max_batch)?,
             model,
+            drafter: None,
+            feat: Vec::new(),
         })
+    }
+
+    /// Attaches a block drafter: the model captures its features from now on (every
+    /// single-sequence pass), and [`Forward::block_draft`] works.
+    pub fn with_drafter(mut self, d: &'a dyn BlockDrafter) -> Result<Self, GraphError<B::Error>> {
+        self.model.enable_taps(&mut self.ws, d.target_layers())?;
+        self.drafter = Some(d);
+        Ok(self)
+    }
+
+    /// The features of the pass that just ran over `st`'s last rows into its drafter context.
+    fn observe(&mut self, st: &mut State<B>) -> Result<(), GraphError<B::Error>> {
+        let Some(d) = self.drafter else {
+            return Ok(());
+        };
+        let rows = self.model.read_taps(&self.ws, &mut self.feat)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let ctx = st.drafter.get_or_insert_with(|| d.new_context());
+        d.observe(ctx, st.pos - rows, &self.feat)
+            .map_err(|e| GraphError::Usage(format!("drafter: {e}")))
     }
 
     pub fn model(&self) -> &'a Model<'m, B> {
@@ -59,6 +125,7 @@ where
                 .model
                 .forward(st, &mut self.ws, tokens, Logits::None, &mut []),
         }?;
+        self.observe(st)?;
         self.model.mtp_advance(st, &mut self.ws, tokens)
     }
 
@@ -71,8 +138,36 @@ where
         // A single sequence leaves its residuals in the workspace: the draft head follows it.
         // With several, the head falls behind (its drafts get worse, never wrong).
         if let [(st, tokens)] = items {
+            self.observe(st)?;
             self.model.mtp_advance(st, &mut self.ws, tokens)?;
         }
+        Ok(())
+    }
+
+    fn block_draft_supported(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    fn block_draft(
+        &mut self,
+        st: &mut State<B>,
+        last: u32,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Self::Error> {
+        out.clear();
+        let Some(d) = self.drafter else {
+            return Ok(());
+        };
+        let ctx = st.drafter.get_or_insert_with(|| d.new_context());
+        let mut t = Target {
+            model: self.model,
+            ws: &mut self.ws,
+        };
+        let r = d
+            .draft(ctx, &mut t, last, st.pos, k)
+            .map_err(|e| GraphError::Usage(format!("drafter: {e}")))?;
+        out.extend(r.tokens);
         Ok(())
     }
 
@@ -151,7 +246,9 @@ where
         if captured {
             self.model.spec_capture(st, tokens.len(), false)?;
         }
-        r
+        r?;
+        // every row's features: a later draft drops the rejected ones (positions ≥ its start)
+        self.observe(st)
     }
 
     fn spec_restore(

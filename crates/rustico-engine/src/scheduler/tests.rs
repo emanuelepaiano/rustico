@@ -25,6 +25,9 @@ struct Fake {
     /// `spec_advance` was told about.
     mtp: bool,
     advanced: usize,
+    /// Offers a block drafter (right except when the position is a multiple of 4); its passes.
+    block: bool,
+    block_drafts: usize,
     /// Passes of `verify` and of `spec_rollback`.
     verifies: usize,
     spec_rollbacks: usize,
@@ -148,6 +151,30 @@ impl Forward for Fake {
             let mut t = next_cyclic(&hist);
             if hist.len() % 3 == 0 {
                 t = (t + 1) % 48;
+            }
+            out.push(t);
+            hist.push(t);
+        }
+        Ok(())
+    }
+    fn block_draft_supported(&self) -> bool {
+        self.block
+    }
+    fn block_draft(
+        &mut self,
+        st: &mut FakeState,
+        last: u32,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), FakeError> {
+        self.block_drafts += 1;
+        out.clear();
+        let mut hist = st.hist.clone();
+        hist.push(last);
+        for _ in 0..k {
+            let mut t = next_cyclic(&hist);
+            if hist.len() % 4 == 0 {
+                t = (t + 5) % 48;
             }
             out.push(t);
             hist.push(t);
@@ -1054,6 +1081,68 @@ fn mtp_drafts_keep_greedy_output_identical() {
     assert!(st.spec_verifies > 0 && st.spec_accepted > 0, "{st:?}");
     assert!(st.spec_rollbacks > 0, "{st:?}");
     assert!(s.model().advanced > 0, "kept passes reach the head");
+}
+
+/// A block drafter drafts `max_draft` tokens per pass, instead of the n-gram caches; the
+/// greedy output is still the sequential one.
+#[test]
+fn block_drafts_keep_greedy_output_identical() {
+    for n_slots in [1, 2] {
+        let fake = Fake {
+            max_batch: 12,
+            cyclic: true,
+            block: true,
+            ..Fake::default()
+        };
+        let mut s = Scheduler::new(
+            fake,
+            SchedulerConfig {
+                n_slots,
+                n_ctx: 512,
+                prefill_chunk: 16,
+                idle_chunk: 0,
+                prompt_checkpoints: false,
+                max_queue: 0,
+            },
+        )
+        .unwrap();
+        s.enable_speculative(SpecConfig {
+            force: true,
+            block: true,
+            max_draft: 7,
+            ..SpecConfig::default()
+        })
+        .unwrap();
+        let prompts: Vec<Vec<u32>> = vec![(0..9).collect(), vec![4, 4, 1]];
+        let hs: Vec<_> = prompts
+            .iter()
+            .take(n_slots)
+            .map(|p| s.client().submit(req(p.clone(), 70)).unwrap())
+            .collect();
+        drain(&mut s);
+        for (p, h) in prompts.iter().zip(&hs) {
+            assert_eq!(
+                collect(h).unwrap().0,
+                reference_cyclic(p, 70),
+                "{n_slots} slots"
+            );
+        }
+        let st = s.stats();
+        assert!(st.spec_verifies > 0 && st.spec_rollbacks > 0, "{st:?}");
+        assert_eq!(s.model().block_drafts as u64, st.spec_verifies);
+        // a pass drafts the whole chain: more than 2 tokens kept per pass on this model
+        assert!(st.spec_accepted > 2 * st.spec_verifies, "{st:?}");
+    }
+}
+
+#[test]
+fn block_drafting_needs_a_drafter() {
+    let mut s = spec_sched(false);
+    let r = s.enable_speculative(SpecConfig {
+        block: true,
+        ..SpecConfig::default()
+    });
+    assert!(r.is_err());
 }
 
 #[test]
