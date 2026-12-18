@@ -26,11 +26,11 @@ sulle chiamate (lo smoke test dell'eval executive-assistant falliva proprio per 
    letterale. Lo streaming emette chunk `delta.tool_calls`; il non-streaming assembla
    `message.tool_calls`.
 3. **Forma OpenAI.** Ogni voce di `tool_calls[]` porta un id sequenziale (`call_0`, `call_1`, … — la
-   sintassi nativa non ne ha), `type: "function"` e `function.arguments` esattamente come li ha
-   scritti il modello (trimmati; vuoti diventano `{}`). Il parsing si attiva quando la richiesta
+   sintassi nativa non ne ha), `type: "function"` e `function.arguments` come stringa JSON (i blocchi parametrici nativi
+   convertiti; vuoti diventano `{}`). Il parsing si attiva quando la richiesta
    porta `tools`, e solo per `Kind::Chat`; `/v1/completions` non fa mai parsing.
 4. **Limiti v1 (documentati).** `tool_choice` non è onorato — le chiamate si estraggono quando la
-   richiesta porta `tools`; gli argomenti passano senza validazione JSON; il primo </function> chiude la
+   richiesta porta `tools`; i blocchi <parameter=NOME>valore</parameter> diventano una stringa JSON (il JSON già scritto dal modello passa come è); il primo </function> chiude la
    chiamata (una annidata dentro gli argomenti resta nel testo).
 
 ## Conseguenze

@@ -26,11 +26,11 @@ executive-assistant eval smoke test failed on exactly this).
    as literal text. Streaming emits `delta.tool_calls` chunks; non-streaming assembles
    `message.tool_calls`.
 3. **OpenAI shape.** Each `tool_calls[]` entry carries a sequential id (`call_0`, `call_1`, … — the
-   native syntax carries none), `type: "function"`, and `function.arguments` exactly as the model
-   wrote them (trimmed; empty becomes `{}`). Parsing is enabled by the request carrying `tools`, and
+   native syntax carries none), `type: "function"`, and `function.arguments` as a JSON object string (native parameter
+   blocks converted; empty becomes `{}`). Parsing is enabled by the request carrying `tools`, and
    only for `Kind::Chat`; `/v1/completions` never parses.
 4. **v1 limits (documented).** `tool_choice` is not honoured — calls are parsed whenever the request
-   carries `tools`; arguments pass through without JSON validation; the first </function> closes a call
+   carries `tools`; native <parameter=NAME>value</parameter> blocks are converted to a JSON object string (JSON the model already wrote passes through); the first </function> closes a call
    (a nested one inside the arguments stays in the argument text).
 
 ## Consequences

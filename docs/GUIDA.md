@@ -339,7 +339,7 @@ The answer comes back as:
 
 Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
 
-Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are not JSON-validated, so the harness must tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
+Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are converted from the native <parameter=name>value</parameter> blocks to a JSON object string; malformed argument text passes through, so tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
 
 ## 4b. Usage profiles (`--profile`)
 
