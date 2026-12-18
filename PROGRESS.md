@@ -33,6 +33,32 @@
 
 ## Log sessioni
 
+### 2026-12-18 — `rustico quantize`: quantizzatore in rustico, primo file Q4_K per la B60
+
+- Branch `feature/quantize`. `rustico-quant/src/encode.rs`: quantizzatori Q8_0, Q4_K, Q5_K, Q6_K portati da ggml
+  (`quantize_row_*_ref`, `make_qkx2_quants`, `make_qx_quants`), **identici byte per byte** a `ggml_quantize_chunk`
+  senza imatrix su 256 blocchi di prova (zeri, costanti, solo positivi, solo negativi, outlier): test
+  `quantizers_match_ggml` (`RUSTICO_QUANT_REF`, riferimento da `libggml-base.so` di `~/.unsloth/llama.cpp`). Un errore
+  trovato così: l'ordine `w*l*l` = `(w*l)*l` cambiava l'arrotondamento in 2 blocchi Q6_K su 256.
+  `rustico-gguf/src/writer.rs`: `StreamWriter` (header poi tensori in ordine, senza buffer del file). `rustico-cli`:
+  `safetensors.rs` (lettore a mmap) e `quantize.rs` (ricette, regole di tipo, `--verify`, 6 test).
+- Ricette ricavate e verificate contro il GGUF IQ3_XXS (`--verify`, 911 tensori): attn_qkv_gate = in_proj_qkv ++
+  in_proj_z, ssm_beta_alpha = in_proj_b ++ in_proj_a, hc_*_down_inject = input_mix_weight_down ++ block_inject,
+  indexer q/k = righe 0..512 / 512..640 di index_qk_proj, esperti gate/up = metà delle righe di `gate_up_proj` per
+  esperto, norme **+1**, teste di valore (32) riordinate da `i·2+j` a `j·16+i` per z, parte V di qkv, conv1d, a, b,
+  A_log, dt_bias e colonne di out_proj (come `_reorder_v_heads` di llama.cpp), `ssm_a = -exp(A_log)`. Esito: i 40 layer
+  normali coincidono (identici al bit dove il template è BF16/F32, entro l'errore di quantizzazione altrove).
+  **`blk.40` (MTP) no**: i pesi del template differiscono da quelli del checkpoint (errore 0,3 su Q4_K; norme
+  d'ingresso con offset +2), probabilmente riaddestrata da ISTA: per default si copia dal template (`--mtp template`).
+- Esito: `--preset b60` (esperti Q4_K, resto Q5_K, output Q6_K) in 22 minuti, 21,44 GB. Sulla B60 (`--sycl 2`): carica
+  (20,2 GB su 24), testo greedy coerente, **decode 70,9 tok/s** (2 prove su 3, la terza 62,7 per rumore) contro 65,6
+  dell'IQ3_XXS, prefill 463 contro 511. PPL su 6 blocchi di 512 token (CPU, 50 minuti) 4,6485 ± 0,28 per il Q4_K; il
+  confronto con IQ3_XXS non è stato fatto (la CPU è troppo lenta). **Qualità non misurata contro IQ3_XXS.**
+- Problemi aperti: confronto di qualità sulla GPU (probabilità dei token del prompt dal server, o `perplexity` su
+  SYCL); nessuna imatrix; tipi Q3_K/Q2_K ancora non supportati; il guadagno è +8%, non il ×1,6 sperato: ora pesano il
+  costo fisso del server, il tronco e la lettura dei pesi. Scaricati i safetensors (`Qwen/Qwen4-35B-A3B`, 114 GB) in
+  `/home/lele/models`.
+
 ### 2026-12-18 — Dashboard: stream del playground che resta, fase prefill/decode nei log, 8192, documentazione
 
 - Branch `feature/dashboard-live`. `web/js/playground.js`: la generazione in corso vive a livello di modulo

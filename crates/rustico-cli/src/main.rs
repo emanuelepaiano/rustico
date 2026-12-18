@@ -11,7 +11,9 @@ mod load;
 mod ngram_build;
 mod perplexity;
 mod profile;
+mod quantize;
 mod run;
+mod safetensors;
 mod serve;
 mod tune;
 mod vision;
@@ -104,6 +106,8 @@ enum Cmd {
     },
     /// Convert a DFlash 2 block drafter (safetensors folder) to GGUF.
     ConvertDflash(convert_dflash::Args),
+    /// Quantize a BF16 safetensors checkpoint to GGUF for a chosen backend.
+    Quantize(quantize::Args),
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
     NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
@@ -228,6 +232,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::ConvertDflash(a) => convert_dflash::run(&a),
+        Cmd::Quantize(a) => quantize::run(&a),
         Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {
