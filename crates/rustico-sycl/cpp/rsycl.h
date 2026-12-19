@@ -149,6 +149,17 @@ int rsycl_mmvq_sorted(rsycl_ctx*, int type, const void* w, const float* x, float
                       const uint32_t* offs, const uint32_t* act, int rows, int cols, int slots, int xdiv,
                       int n_expert, int max_count, const uint32_t* tables);
 
+// Vision transformer (cpp/vision.cpp, plan V1): f32 kernels of the Qwen3-VL tower.
+int rsycl_vit_convert(rsycl_ctx*, const void* src, int ty, float* dst, size_t n, int add);
+int rsycl_vit_linear(rsycl_ctx*, const float* x, const float* w, const float* b, float* y, int n, int k, int m);
+int rsycl_vit_layernorm(rsycl_ctx*, const float* x, const float* w, const float* b, float* out, int rows, int e, float eps);
+int rsycl_vit_to_half(rsycl_ctx*, const void* src, int ty, void* dst, size_t n);
+int rsycl_vit_linear_xmx(rsycl_ctx*, const void* x, const void* w, const float* b, float* y, int n, int k, int m);
+int rsycl_vit_gelu(rsycl_ctx*, float* x, size_t n);
+int rsycl_vit_add(rsycl_ctx*, float* y, const float* x, size_t n);
+int rsycl_vit_rope(rsycl_ctx*, float* qkv, const float* rope, int n, int heads, int hd);
+int rsycl_vit_attention(rsycl_ctx*, const float* qkv, float* out, int n, int heads, int hd, float scale);
+
 #ifdef __cplusplus
 }
 #endif

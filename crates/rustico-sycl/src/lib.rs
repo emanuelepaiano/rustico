@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 mod backend;
 mod kernels;
+mod vision;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
 pub use kernels::gemm_ok;
+pub use vision::{VIT_MAX_TOKENS, VitDType, VitInput, VitSpec, VitSycl, VitWeights};
 
 #[repr(C)]
 struct RawCtx {

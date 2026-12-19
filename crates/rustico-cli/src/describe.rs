@@ -3,12 +3,19 @@
 //! of the prompt, with the Qwen3-VL mRoPE positions. Greedy decoding.
 
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "cuda")]
+use anyhow::Context;
+use anyhow::{Result, bail};
+#[cfg(feature = "cuda")]
 use rustico_engine::{ModelRunner, scheduler::Forward};
+#[cfg(feature = "cuda")]
 use rustico_model::qwen4exp::Media;
+#[cfg(feature = "cuda")]
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::gpu::GpuArgs;
@@ -38,6 +45,7 @@ pub struct Args {
 }
 
 /// Prompt tokens per forward pass.
+#[cfg(feature = "cuda")]
 const BATCH: usize = 32;
 
 #[cfg(not(feature = "cuda"))]
@@ -49,7 +57,7 @@ pub fn run(_: &Args) -> Result<()> {
 pub fn run(a: &Args) -> Result<()> {
     let t0 = Instant::now();
     // 1. The image through the tower.
-    let tower = crate::vision::ImageTower::load(&a.mmproj, true)?;
+    let tower = crate::vision::ImageTower::load(&a.mmproj, true, None, 0)?;
     let enc = tower.encode(&std::fs::read(&a.image).context("read image")?)?;
     let (gh, gw, embeds) = (enc.gh, enc.gw, enc.embeds);
     eprintln!(
@@ -96,6 +104,7 @@ pub fn run(a: &Args) -> Result<()> {
     let mut runner = ModelRunner::new(&model, BATCH)?;
     let mut st = runner.new_state()?;
     st.push_media(Media {
+        hash: 0,
         start,
         gh,
         gw,

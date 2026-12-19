@@ -43,6 +43,9 @@ pub struct Live {
     started: Instant,
     started_unix_ms: u64,
     generated: AtomicUsize,
+    /// The model is inside a `<think>` block now, and the tokens it spent there so far.
+    thinking: AtomicBool,
+    think_tokens: AtomicUsize,
     /// Milliseconds from the start to the first token, plus one (0: none yet).
     first_ms: AtomicU64,
     cancel: Mutex<Arc<AtomicBool>>,
@@ -58,6 +61,12 @@ pub struct Live {
 }
 
 impl Live {
+    /// Records whether the reply is inside its reasoning block, and how many tokens that took.
+    pub fn set_thinking(&self, open: bool, tokens: usize) {
+        self.thinking.store(open, Ordering::Relaxed);
+        self.think_tokens.store(tokens, Ordering::Relaxed);
+    }
+
     pub fn set_generated(&self, n: usize) {
         self.generated.store(n, Ordering::Relaxed);
         if n > 0 {
@@ -107,12 +116,22 @@ impl Live {
     fn summary(&self) -> Value {
         let g = self.generated.load(Ordering::Relaxed);
         let first = self.first_ms.load(Ordering::Relaxed);
+        let thinking = self.thinking.load(Ordering::Relaxed);
+        // Decode speed so far: the tokens after the first over the time since the first (thinking
+        // tokens are decoded like any other, so they count).
+        let since =
+            (self.started.elapsed().as_millis() as u64).saturating_sub(first.saturating_sub(1));
+        let rate =
+            (first > 0 && g > 1 && since > 0).then(|| (g - 1) as f64 * 1000.0 / since as f64);
         json!({
             "id": self.id,
             "kind": self.kind,
             "stream": self.stream,
             "state": if self.cancelled.load(Ordering::Relaxed) { "cancelling" }
+                     else if thinking { "thinking" }
                      else if g > 0 { "decode" } else { "waiting" },
+            "think_tokens": self.think_tokens.load(Ordering::Relaxed),
+            "decode_tok_s": rate,
             "prompt_tokens": self.prompt_tokens,
             "generated": g,
             "elapsed_ms": self.started.elapsed().as_millis() as u64,
@@ -184,6 +203,8 @@ impl Registry {
             started: Instant::now(),
             started_unix_ms: unix_ms(),
             generated: AtomicUsize::new(0),
+            thinking: AtomicBool::new(false),
+            think_tokens: AtomicUsize::new(0),
             first_ms: AtomicU64::new(0),
             cancel: Mutex::new(cancel),
             cancelled: AtomicBool::new(false),
@@ -387,6 +408,15 @@ mod tests {
         g.live.set_generated(3);
         g.live.push_text("abc");
         assert_eq!(r.running_json()[0]["generated"], 3);
+        // Inside a <think> block the state says so, and the tokens it took are counted.
+        g.live.set_thinking(true, 3);
+        let j = &r.running_json()[0];
+        assert_eq!(
+            (j["state"].as_str(), j["think_tokens"].as_u64()),
+            (Some("thinking"), Some(3))
+        );
+        g.live.set_thinking(false, 3);
+        assert_eq!(r.running_json()[0]["state"], "decode");
         g.live.cancel();
         assert!(flag.load(Ordering::Relaxed));
         drop(g);

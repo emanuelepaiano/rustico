@@ -316,12 +316,12 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-fn ci(v: usize) -> c_int {
+pub(crate) fn ci(v: usize) -> c_int {
     c_int::try_from(v).expect("kernel dimension fits in an int")
 }
 
 /// `b` holds at least `floats` f32.
-fn need(b: &DeviceBuf, floats: usize, what: &str) -> Result<()> {
+pub(crate) fn need(b: &DeviceBuf, floats: usize, what: &str) -> Result<()> {
     if b.bytes < 4 * floats {
         return Err(SyclError::Shape(format!(
             "{what}: buffer of {} bytes, {} needed",
@@ -332,10 +332,10 @@ fn need(b: &DeviceBuf, floats: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn f(b: &DeviceBuf) -> *const f32 {
+pub(crate) fn f(b: &DeviceBuf) -> *const f32 {
     b.ptr as *const f32
 }
-fn fm(b: &DeviceBuf) -> *mut f32 {
+pub(crate) fn fm(b: &DeviceBuf) -> *mut f32 {
     b.ptr as *mut f32
 }
 fn um(b: &DeviceBuf) -> *mut u32 {
@@ -343,7 +343,7 @@ fn um(b: &DeviceBuf) -> *mut u32 {
 }
 
 impl SyclDevice {
-    fn c(&self) -> *mut RawCtx {
+    pub(crate) fn c(&self) -> *mut RawCtx {
         self.ctx.0
     }
 

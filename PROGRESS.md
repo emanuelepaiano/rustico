@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-19 (sera) — vision su SYCL (M15, piano `docs/piano-vision-sycl.md`, branch `feature/sycl-vision`)
+- **V1** encoder SYCL della torre `qwen3vl_merger` (`rustico-sycl/cpp/vision.cpp`, `src/vision.rs`; collegato in `rustico-cli/src/vision.rs`): GEMM f32 a tile 64×64, attenzione flash, pesi BF16 residenti sul dispositivo. Corrisponde alla CPU a 2e-5; 225 token in 0,48 s (CPU ~12 s, CUDA 0,9 s). GEMM f16 con `joint_matrix` provato (`RUSTICO_VIT_XMX=1`): non più veloce e meno preciso, spento (`docs/bench/2026-12-19-vision-sycl.md`).
+- **V2** `serve --vision-device auto|gpu|cpu`, pesi rilasciati dopo ogni immagine sotto 4 GiB liberi, warm-up all'avvio.
+- **V3** cache LRU degli embedding per contenuto (`--vision-cache-ram`) e prefix cache con chiave dal contenuto dell'immagine (`Media.hash`, `Scheduler::keyed_prompt`, `Active.key_tokens`, immagini registrate prima dell'import del KV): su B60 192 token ripristinati, prefill 1009 → 197 ms, stessa risposta.
+- **V4** URL `http://` (`--allow-remote-media`, solo indirizzi pubblici, nessun redirect, 20 MB, 10 s) e parti `video` come sequenza di frame. Dipendenza: solo la feature `io-util` di tokio nel server. `https://` non c'è (serve un client TLS: decisione aperta).
+- Test: motore 52, server 85, `cache_tests`, `sycl_matches_cpu` (B60, `--ignored`), prove dal vivo sulla B60 (descrizione di immagine, SSRF rifiutato su loopback e 169.254.169.254, video a 2 frame). Pulizia clippy del build CPU (import inutilizzati, `describe` solo CUDA).
+- **Aperto:** golden contro `llama-mtmd-debug`, `https://`, GEMM f16 con layout VNNI residente, `rustico inspect --mmproj` con la riga di memoria, `rustico describe` su SYCL. Branch non spinto né unito in `develop`.
+
 ### 2026-12-19 — release 0.2.0, docker Intel, piano Xenithium (solo analisi)
 - `main` ← `develop` (63 commit), branch `release/0.2.0` e tag `release-0.2.0` (versione del workspace 0.2.0), nessun push.
 - Docker: servizio `rustico-intel` (profilo `intel`) in `docker/compose.yaml`, variabili d'ambiente comuni, dipendenze di build in

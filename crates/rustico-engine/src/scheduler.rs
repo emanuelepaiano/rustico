@@ -617,6 +617,9 @@ struct Active {
     queued: Duration,
     /// Prefix-cache keys of the prompt's full blocks (empty without the cache).
     chain: Vec<u64>,
+    /// The prompt as the prefix cache keys it (see `keyed_prompt`): the blocks inserted into the
+    /// cache are made of these tokens. Empty: the request's own prompt.
+    key_tokens: Vec<u32>,
     /// Speculation: this request's own n-gram cache and how much of its sequence it has seen,
     /// the current draft length and the steps to wait before drafting again.
     ctx_cache: NgramCache,
@@ -1609,7 +1612,11 @@ impl<F: Forward> Scheduler<F> {
         };
         let cb = self.model.checkpoint_bytes(&cp);
         let n = kv.len();
-        let tokens = &a.job.req.prompt[pos - p.block..pos];
+        let tokens = if a.key_tokens.is_empty() {
+            &a.job.req.prompt[pos - p.block..pos]
+        } else {
+            &a.key_tokens[pos - p.block..pos]
+        };
         if let Some(d) = &p.disk
             && let Some(cpb) = self.model.encode_checkpoint(&cp)
         {
@@ -1871,6 +1878,28 @@ impl<F: Forward> Scheduler<F> {
     }
 
     /// Whether the images of `req` fit its prompt and the model takes them.
+    /// The prompt as the prefix cache keys it: each image token becomes a value above the
+    /// vocabulary derived from the image's hash and its index, so the same picture in the same
+    /// place gives the same keys and a different one does not. `None` when an image has no hash.
+    fn keyed_prompt(req: &Request) -> Option<Vec<u32>> {
+        if req.media.iter().any(|m| m.hash == 0) {
+            return None;
+        }
+        let mut k = req.prompt.clone();
+        for m in &req.media {
+            for i in 0..m.n() {
+                let mut x = m.hash ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                x ^= x >> 33;
+                x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+                x ^= x >> 33;
+                if let Some(t) = k.get_mut(m.start + i) {
+                    *t = 0x8000_0000 | (x as u32 & 0x7fff_ffff);
+                }
+            }
+        }
+        Some(k)
+    }
+
     fn check_media(&self, req: &Request) -> Result<(), String> {
         if !self.model.media_supported() {
             return Err("this model does not take images".into());
@@ -1917,21 +1946,28 @@ impl<F: Forward> Scheduler<F> {
             } else {
                 Self::reusable(&self.slots[i], &job.req.prompt)
             };
-            if !has_media {
-                self.warm_from_disk(&job.req.prompt);
+            // The prefix cache keys the prompt; with images the placeholder tokens are replaced by
+            // keys derived from the image's content (V3.2), and only when every image has a hash.
+            let keyed = if has_media {
+                Self::keyed_prompt(&job.req)
+            } else {
+                Some(job.req.prompt.clone())
+            };
+            if let Some(k) = &keyed {
+                self.warm_from_disk(k);
             }
             // The cache is worth it when it covers more than the slot does. The last prompt
             // token is never taken from it: its logits are needed.
-            let hit = match self.prefix.as_mut() {
-                Some(p) if job.req.prompt.len() > 1 && !has_media => p
+            let hit = match (self.prefix.as_mut(), &keyed) {
+                (Some(p), Some(k)) if k.len() > 1 => p
                     .cache
-                    .lookup(&job.req.prompt[..job.req.prompt.len() - 1], true)
+                    .lookup(&k[..k.len() - 1], true)
                     .filter(|m| m.tokens > reuse.tokens()),
                 _ => None,
             };
             let cached = hit.as_ref().map_or(reuse.tokens(), |m| m.tokens);
-            let chain = match &self.prefix {
-                Some(p) if !has_media => chain_keys(&job.req.prompt, p.block),
+            let chain = match (&self.prefix, &keyed) {
+                (Some(p), Some(k)) => chain_keys(k, p.block),
                 _ => Vec::new(),
             };
             let slot = &mut self.slots[i];
@@ -1940,6 +1976,11 @@ impl<F: Forward> Scheduler<F> {
                 let p = self.prefix.as_ref().expect("a hit needs the cache");
                 let restored = (|| -> Result<F::State, F::Error> {
                     let mut st = self.model.new_state()?;
+                    if has_media {
+                        // Registered while the state is still at row 0: the rows imported below
+                        // are then known to hold the images, and the positions after them follow.
+                        self.model.attach_media(&mut st, &job.req.media)?;
+                    }
                     for (b, &k) in m.keys.iter().enumerate() {
                         let kv = p.cache.payload(k).expect("matched block");
                         self.model.import_kv(&mut st, b * p.block, kv)?;
@@ -2022,6 +2063,11 @@ impl<F: Forward> Scheduler<F> {
                 first_token: None,
                 queued: job.submitted.elapsed(),
                 chain,
+                key_tokens: if has_media {
+                    keyed.unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
                 ctx_cache: NgramCache::new(self.spec.map_or(1, |c| c.ngram_n)),
                 ctx_observed: 0,
                 spec_k: self.spec.map_or(0, |c| c.max_draft.div_ceil(2)),

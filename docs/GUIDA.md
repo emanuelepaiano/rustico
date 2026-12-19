@@ -317,7 +317,7 @@ it falls back to the CPU (~12 s and 2 GB of RAM per image).
 ./target/release/rustico describe --model $M --mmproj /path/to/mmproj-BF16.gguf \
     --image photo.png -p "What is in the photo?"
 
-# Server: accepts image_url parts in chats (only base64 data: URLs; the server downloads nothing)
+# Server: accepts image_url parts in chats (base64 data: URLs; http:// ones only with --allow-remote-media)
 ./target/release/rustico serve --model $M --mmproj /path/to/mmproj-BF16.gguf --profile coding
 B64=$(base64 -w0 photo.png)
 cat > req.json <<JSON
@@ -328,8 +328,17 @@ JSON
 curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -d @req.json
 ```
 
-Formats: PNG and JPEG; sides are brought to multiples of 32 (from 8 to 2116 tokens per image). Current limits: requests with images
-neither use nor feed the prefix and disk caches (the prompt, image included, is reprocessed every turn) and the slot is emptied at the end of the request.
+Formats: PNG and JPEG; sides are brought to multiples of 32 (from 8 to 2116 tokens per image). The slot is emptied at the end of a request with images.
+
+- **Where the tower runs** (`--vision-device auto|gpu|cpu`): on the GPU of the model (CUDA, or Intel with `--sycl N`: 225 image
+  tokens in about 0.5 s on a B60, against ~12 s on the CPU). On SYCL the weights (0.9 GB) stay on the device only while 4 GiB remain free.
+- **Same picture again** (`--vision-cache-ram`, default 256M): the embeddings are cached by the content of the file, so the next turn is not
+  encoded again; with `--prefix-cache-ram` the blocks of the prompt that contain the image are cached too (keyed by the image's content),
+  and a conversation about one photo only processes the new text.
+- **URLs**: `data:` always. `http://` URLs only with `--allow-remote-media`: the server fetches only **public** addresses (loopback, private,
+  link-local, CGNAT and cloud-metadata ranges are refused), without redirects, up to 20 MB and 10 s. `https://` is not supported (no TLS client in the build).
+- **Video** (as frames): `{"type":"video","frames":[url,…],"fps":2}` (up to 32 frames) becomes a sequence of images, each preceded by its
+  time (`<0.5 seconds>`); the container is not decoded, you extract the frames (e.g. with `ffmpeg`).
 
 ### 4.6 Chat template and reasoning
 
