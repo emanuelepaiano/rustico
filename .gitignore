@@ -34,3 +34,4 @@ tools/logit-dump/logit_dump
 .DS_Store
 .env.*
 !.env.*.example
+/dist/
