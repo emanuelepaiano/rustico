@@ -59,7 +59,10 @@
 - X2, XMX: `joint_matrix` int8 funziona sulla B60 (M ≤ 8, N 16, K 32), prototipo corretto ma più lento (Q5_K 12288×2048: 312–344 µs a 1
   token, 185 a 8, contro 61 e 163 del kernel dp4a) e non può sostituirlo a 1 token senza rompere l'identità dei bit fra decode e verifica:
   non proseguito (`docs/bench/2026-12-19-xmx-probe.md`, `tools/xmx-probe/`).
-- Prossimo: `dn_delta` (2 ms a 8 righe), il download di `output`/lm_head, esperti a più righe; oppure X1 (formato dei pesi).
+- X2, `dn_delta`: caricamenti anticipati di un token, nessun guadagno (17/77 µs a 1/8 righe): il kernel è limitato dalla banda (stato 2 MB
+  letto+scritto + un'istantanea da 2 MB per token per il rollback). Annullato (`docs/bench/2026-12-19-dn-delta.md`).
+- Prossimo: X1 (formato dei pesi: W4A16 AutoRound) è la leva rimasta grossa; sui kernel del passo a 8 righe restano esperti (bandwidth
+  bound, ~10 ms), Q5_K 12288×2048 (4,9 ms), `output` (2,4 ms).
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.
