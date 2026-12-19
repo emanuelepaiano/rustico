@@ -67,7 +67,9 @@
   (Q5_K). SYCL legge ora Q4_0 (float, tile, prodotti interi; `tests/matvec.rs` verde). Wikitext 8×512: perplexity 7,189 (Q4_K) → 7,301
   (+1,56%), top-1 85,9%, KL 0,13 (modello abliterated, confronto non puro); decode ~6% sotto a profondità 0, ±3 di rumore
   (`docs/bench/2026-12-19-autoround-q4_0.md`, `tests/model_compare.rs`). Non fatto: golden CPU, tipo int4 g128 da 66 byte, riordino DPAS.
-- Prossimo: kernel per il tipo g128 nativo (−8% di byte) se il decode lo giustifica; oppure unire il branch in `develop`.
+- Decode semplice con argmax sul dispositivo (`Forward::forward_argmax`): 64,8–66,7 → 75,4–75,6 tok/s (+15%), md5 chat greedy identico.
+- Ricetta MTP del convertitore: `nextn.enorm`/`hnorm` senza `+1` (trovato con `quantize --verify`); accettazione AutoRound 9% → 32%.
+- Piano aggiornato per la ripresa: `docs/piano-xenithium.md` §7. Prossimo: matvec HC, kernel grandi del decode, costo delle bozze MTP.
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.

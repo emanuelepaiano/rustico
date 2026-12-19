@@ -239,7 +239,11 @@ fn recipe(name: &str, mtp: bool, gptq: bool) -> Option<Op> {
         return None;
     }
     let op = recipe_plain(name, gptq)?;
-    let plus_one = name.contains("_norm") && !name.contains("ssm_norm");
+    // The GGUF stores RMS-norm weights as 1 + w: the `_norm` tensors, and the MTP block's `enorm` /
+    // `hnorm` (their names have no underscore; checked against the template with --verify).
+    let plus_one = (name.contains("_norm") && !name.contains("ssm_norm"))
+        || name.ends_with(".enorm.weight")
+        || name.ends_with(".hnorm.weight");
     Some(if plus_one {
         Op::AddOne(Box::new(op))
     } else {
@@ -979,6 +983,18 @@ mod tests {
             "the MTP head is copied by default"
         );
         assert!(recipe("blk.40.attn_q.weight", true, false).is_some());
+        // the MTP block's two input norms carry the +1 like the other norms
+        for n in [
+            "blk.40.nextn.enorm.weight",
+            "blk.40.nextn.hnorm.weight",
+            "blk.40.hc_ffn_norm.weight",
+        ] {
+            assert!(matches!(recipe(n, true, false), Some(Op::AddOne(_))), "{n}");
+        }
+        assert!(!matches!(
+            recipe("blk.40.attn_q.weight", true, false),
+            Some(Op::AddOne(_))
+        ));
         assert!(recipe("blk.3.unknown.weight", true, false).is_none());
     }
 

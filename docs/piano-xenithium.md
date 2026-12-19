@@ -210,7 +210,7 @@ parte dall'MTP; (d) nessun benchmark di Xenithium va citato come risultato di ru
   --no-default-features --features "zstd sycl"` (oneAPI 2026.3; icpx vuole `--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13`).
   Dispositivi: `--sycl 2` = B60 via OpenCL (il più veloce nel decode), `--sycl 0` = Level Zero.
 - Modelli: `/home/lele/models/Qwen4-35B-A3B-B60-Q4_K/` (GGUF di riferimento, secondo split = link alla tabella n-gram),
-  `/home/lele/models/Qwen4-35B-A3B-AutoRound-Q4_0/` (AutoRound, MTP dal checkpoint: **accettazione 9%, da correggere**),
+  `/home/lele/models/Qwen4-35B-A3B-AutoRound-Q4_0/` (AutoRound, MTP dal checkpoint, ricetta corretta: accettazione 32%),
   `/home/lele/models/ar-tmpl/` (AutoRound con MTP del template: accettazione 32%), checkpoint sorgente
   `/home/lele/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound/`. Testo di prova: `~/.cache/rustico/data/wikitext-2-raw/wiki.test.raw`.
 
@@ -240,10 +240,10 @@ AutoRound (MTP del template) **72,5**, con MTP deciso dal server 71,3, forzato 6
 Dispositivo: ~13,2 ms/token occupato (decode semplice a 75 tok/s = limite del dispositivo), contro 10,5 di Xenithium.
 
 ### 7.5 Prossimi passi, in ordine (ognuno: una voce alla volta, bench salvato, identità dei bit)
-1. **Ricetta MTP del convertitore AutoRound** (`crates/rustico-cli/src/quantize.rs`, `--mtp checkpoint`): accettazione 9% contro 32%
-   con la testa del template. Controllare nomi/ordine (`nextn.eh_proj` = `CatCols(fc_embedding, fc_hidden)`, norme con/senza `+1`:
-   `nextn.enorm`/`hnorm` non contengono `_norm`), scala degli esperti MTP (`mtp-experts.safetensors`), confronto numerico con la testa
-   del template. Accettazione: ≥ 30% su `serve --spec mtp --spec-force` (vedi 7.6) e nota in `docs/bench/`.
+1. ~~**Ricetta MTP del convertitore AutoRound**~~ — **fatto 2026-12-19**: `nextn.enorm` / `hnorm` non avevano il `+1` (i loro nomi non
+   contengono `_norm`); `quantize --verify --mtp checkpoint --only nextn` ora dà exact 3, close 3. Accettazione `serve --spec mtp
+   --spec-force` su AutoRound: **9% → 32%** (1,12 → 1,76 token/passo), uguale alla testa del template. Il GGUF AutoRound in
+   `/home/lele/models/Qwen4-35B-A3B-AutoRound-Q4_0/` è già riconvertito. Resta il divario con Xenithium (2,28 token/passo): è il punto 5.
 2. **Matvec HC** (160 chiamate/token da ~9 µs: Q5_K 260×8192 e 8192×256): un solo kernel per down+low-rank+up, o persistente.
    Atteso −0,7 ms/token (~5%). Il percorso fuso c'è già (`hc_combine_mix`, `rsycl_hc_combine_norm_q8`, `rsycl_hc_low_q8`).
 3. **Kernel grandi del decode** verso 400 GB/s (ESIMD, caricamenti a blocco): Q5_K 12288×2048 (1,85 ms, 281 GB/s), esperti
