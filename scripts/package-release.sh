@@ -99,8 +99,11 @@ build() { # variante -> stampa il percorso del binario
     cd "$src"
     if [ "$v" = sycl ]; then
       # shellcheck disable=SC1090
-      source "${SYCL_SETVARS:-/opt/intel/oneapi/setvars.sh}" >/dev/null 2>&1 || {
-        echo "oneAPI non trovato (SYCL_SETVARS)" >&2; exit 1; }
+      [ -f "${SYCL_SETVARS:-/opt/intel/oneapi/setvars.sh}" ] || { echo "oneAPI non trovato (SYCL_SETVARS)" >&2; exit 1; }
+      set +eu  # setvars.sh non regge -e/-u
+      source "${SYCL_SETVARS:-/opt/intel/oneapi/setvars.sh}" >/dev/null 2>&1
+      set -eu
+      command -v icpx >/dev/null || { echo "icpx non trovato dopo setvars.sh" >&2; exit 1; }
     fi
     CARGO_TARGET_DIR="$tdir" cargo build --release --locked -p rustico-cli --no-default-features \
       --features "$feats" >&2
