@@ -9,6 +9,7 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 ## [Unreleased]
 
 - Vision on Intel: the image tower of `--mmproj` runs on the SYCL device (`serve --sycl N --mmproj …`), 225 image tokens in about 0.5 s instead of ~12 s on the CPU; `--vision-device auto|gpu|cpu`; the weights leave the device after each image when less than 4 GiB stay free (plan `docs/piano-vision-sycl.md`)
+- Dashboard: attach files in the playground (images, text; drag, paste or 📎), kept in memory only and never stored; live "Thinking…" indicator with time, tokens and tok/s; "Running now" shows the thinking state, thinking tokens and decode tok/s (thinking tokens are decoded, and counted, like any other)
 - `serve --allow-remote-media`: `http://` image URLs (public addresses only, no redirects, 20 MB, 10 s); `video` content parts as a sequence of frames with their times
 - Prefix cache with images: the blocks of a prompt with images are keyed by the image content, so the next turn of a conversation about the same picture restores them (`--prefix-cache-ram`)
 - `serve --vision-cache-ram` (default 256M): an image sent again is not encoded again (embeddings cached by content)

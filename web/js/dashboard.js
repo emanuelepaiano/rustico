@@ -204,7 +204,7 @@ export function mount(root) {
       const j = await api('/api/requests');
       const t = q('#live');
       if (!t) return;
-      t.innerHTML = '<tr><th>id</th><th>kind</th><th>state</th><th>prompt</th><th>generated</th><th>elapsed ms</th><th>TTFT ms</th><th></th></tr>' + (j.running.length ? j.running.map(r => `<tr><td>${r.id}</td><td>${r.kind}${r.stream ? ' (stream)' : ''}</td><td>${r.state}</td><td>${r.prompt_tokens}</td><td>${r.generated}</td><td>${r.elapsed_ms}</td><td>${r.ttft_ms ?? '–'}</td><td><button class="d" data-c="${r.id}">Cancel</button></td></tr>`).join('') : '<tr><td colspan="8" class="mut" style="text-align:left">nothing running</td></tr>');
+      t.innerHTML = '<tr><th>id</th><th>kind</th><th>state</th><th>prompt</th><th>generated</th><th>thinking tokens</th><th>decode tok/s</th><th>elapsed ms</th><th>TTFT ms</th><th></th></tr>' + (j.running.length ? j.running.map(r => `<tr><td>${r.id}</td><td>${r.kind}${r.stream ? ' (stream)' : ''}</td><td>${r.state}</td><td>${r.prompt_tokens}</td><td>${r.generated}</td><td>${r.think_tokens || '–'}</td><td>${r.decode_tok_s != null ? fmt(r.decode_tok_s) : '–'}</td><td>${r.elapsed_ms}</td><td>${r.ttft_ms ?? '–'}</td><td><button class="d" data-c="${r.id}">Cancel</button></td></tr>`).join('') : '<tr><td colspan="10" class="mut" style="text-align:left">nothing running</td></tr>');
     } catch { /* offline: the header shows it */ }
   }
   root.addEventListener('click', async e => {

@@ -839,6 +839,7 @@ fn read_events(
                         pending.drain(..valid);
                         let r = stop.push(&text);
                         watch.push(&r.text);
+                        guard.live.set_thinking(watch.open, think_tokens);
                         guard.live.push_text(&r.text);
                         if !r.text.is_empty() && tx.send(Piece::Text(r.text)).is_err() {
                             return;
