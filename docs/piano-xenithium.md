@@ -203,7 +203,7 @@ parte dall'MTP; (d) nessun benchmark di Xenithium va citato come risultato di ru
 
 ### 7.1 Dove sta il lavoro
 - Catena di branch (nessuno unito a `develop`, nessun push): `feature/xenithium-w4a16` → `feature/sycl-hc-launches` →
-  **`feature/sycl-verify-rows`** (HEAD `ac4fbb7`). Il lavoro da proseguire va in un branch `feature/...` staccato da quest'ultimo
+  **`feature/sycl-verify-rows`** (HEAD `ac4fbb7`). (**Aggiornamento: `feature/sycl-verify-rows` è unito in `develop` (b31b0a4), nessun push. Si prosegue su `feature/sycl-esimd-kernels`, staccato da `develop`.**) Il lavoro da proseguire va in un branch `feature/...` staccato da quest'ultimo
   (AGENTS.md §9). Ultimi commit: `ac4fbb7` argmax nel decode semplice, `69f73be`+`6a33e64` AutoRound→GGUF e Q4_0 SYCL, `198c649`
   argmax nelle bozze MTP, `be4f45f` argmax nella verifica, `5f663c2` lane degli esperti, `48886c5` fusione HC.
 - Build SYCL: `source /opt/intel/oneapi/setvars.sh; CARGO_TARGET_DIR=target/sycl cargo build --release -p rustico-cli
@@ -288,3 +288,52 @@ deve dare lo stesso md5; una chat greedy via server deve dare lo stesso md5 con 
 - Il template del convertitore (`--template`) deve essere il GGUF Q4_K; il secondo split è un link simbolico alla tabella n-gram: lo
   stesso link va messo accanto al GGUF nuovo (`-00002-of-00002.gguf`).
 - Il kernel Q4_0 usa la somma esatta dei q8 (non la forma f16 di ggml): il test di matvec lo richiede (errore < 1e-4).
+
+## 8. Piano di lavoro operativo (branch `feature/sycl-esimd-kernels`)
+
+Obiettivo: decode semplice da ~75 a ≥ 90 tok/s (13,2 → ≤ 11 ms/token) e verifica più economica. Regola: una voce alla volta,
+bench in `docs/bench/`, PROGRESS.md aggiornato, commit piccoli. Prima di ogni voce: `graphify update .` se il codice è cambiato.
+Misura di partenza (da rifare all'inizio, ±3 tok/s di rumore): Q4_K plain 75,5; AutoRound plain 72,5.
+
+### E0 — Misure preliminari (mezza giornata, nessun codice di produzione)
+- [ ] Profilo per kernel del decode e della verifica a 1/3/8 righe con `RUSTICO_SYCL_PROFILE=1 RUSTICO_PROFILE_TG=1`, salvato in
+      `docs/bench/<data>-esimd-baseline.md`: tabella kernel, chiamate, µs, GB/s, % del passo.
+- [ ] Banda massima misurata della B60 (kernel di copia/lettura pura, 1 GB): serve per sapere se 400 GB/s è realistico.
+- [ ] Capire come Xenithium carica i pesi (sorgenti nella sua cartella originale, non in `b-line`): blocchi per lane, `lsc_block_load`,
+      prefetch, layout. Annotare in `docs/` le tecniche, senza copiare codice (licenza).
+
+### E1 — Prototipo isolato di matvec ESIMD (in `tools/esimd-probe/`, come `tools/xmx-probe/`)
+- [ ] Matvec Q5_K 12288×2048, 1 token, con caricamenti a blocco (`lsc_block_load` / `block_load` 64–128 B per lane) e q8_1 in SLM.
+- [ ] Criterio: ≥ 350 GB/s in isolamento e errore < 1e-4 rispetto al riferimento CPU. **Se < 300 GB/s dopo due varianti: fermarsi**,
+      annotare il risultato negativo in §7.3 e passare a E4.
+- [ ] Stesso schema per esperti Q4_K / Q4_0 (forme con indice, 8 esperti per token, `ids_q4_k 512×2048` e `2048×512`).
+- [ ] Vincolo: pochi registri (l'unroll di `mmvq` ha dato spill: 14 tok/s). Controllare gli spill nel report di icpx.
+
+### E2 — Integrazione di un kernel alla volta in `rsycl.cpp`
+- [ ] Dietro interruttore `RUSTICO_SYCL_NO_ESIMD=1` (A/B), con dispatch per forma/tipo come `mmvq_dispatch`.
+- [ ] **Identità dei bit**: l'ordine delle somme deve restare identico fra 1 token e N righe, altrimenti la speculazione greedy non è identica.
+      Test: `tests/matvec.rs` (nuovo caso), `sorted_expert_slots_match_matvec_ids_bit_for_bit`, md5 greedy plain = `--spec ngram`.
+- [ ] Bench: `rustico bench` (kernel per kernel) e `stream_bench.py --runs 2` alternando A/B almeno 3 volte.
+- [ ] Per ogni kernel accettato: nota in `docs/bench/`, voce in PROGRESS.md, commit `perf(sycl): ...`.
+
+### E3 — Verifica più economica (costo di una riga in più: oggi ~3,9 ms)
+- [ ] Misurare prima *perché* Xenithium paga +14% a 3 righe: sovrapposizione degli esperti fra token vicini, kernel, o byte? (profilo come E0.)
+- [ ] Raggruppare le righe per esperto (già c'è `sorted`): verificare quanto è la sovrapposizione reale su testo vero.
+- [ ] Solo se E1/E2 non bastano: tipo int4 g128 nativo (66 B/128, −8% byte) con kernel suo e conversione in `quantize`.
+
+### E4 — Fusioni piccole (se E1 fallisce o in aggiunta; ~0,5 ms)
+- [ ] `rms_norm` (132 chiamate, 0,52 ms), esperto condiviso (0,68 ms), route (0,42 ms): fondere con i kernel vicini.
+- [ ] Matvec HC (160 × ~9 µs): fusione scartata (3%), riprendere solo se il resto è già fatto.
+
+### E5 — MTP (dopo E2/E3, serve un passo di verifica più economico)
+- [ ] Oggi 1,76 token/passo (Xenithium 2,28); bozza 1,7–2,3 ms. Provare: bozza più economica, accettazione con più bozze per passo.
+- [ ] Con MTP deciso dal server il guadagno è nullo: il criterio di successo è `--spec mtp` senza `--spec-force` più veloce del plain.
+
+### E6 — Chiusura
+- [ ] Golden SYCL e `multi_seq` (servono IQ3_XXS in `$RUSTICO_MODELS`, assente su questo disco) e golden CPU dell'AutoRound (DQ-X4).
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, PROGRESS.md, MILESTONES.md.
+- [ ] Merge in `develop` (nessun push senza richiesta).
+
+### Ordine consigliato e tempi
+E0 → E1 (Q5_K) → decisione go/no-go → E2 → E1/E2 per gli esperti → E3 → E4 → E5 → E6. Se E1 è negativo: E4, poi E3, poi E5.
+Stima: E0 0,5 g; E1 2–3 g; E2 2–3 g per kernel; E3 2 g; E4 1–2 g; E5 2–3 g. Ipotesi di arrivo: 85–90 tok/s plain, non garantita.
