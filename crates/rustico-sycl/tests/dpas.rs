@@ -44,7 +44,6 @@ fn dpas_i8_matches_cpu_and_is_bit_identical_across_m() {
         ("q5_k", G::Q5_K, 512, 2048),  // shared expert gate/up
         ("q5_k", G::Q5_K, 2048, 4096), // GDN out
         ("q4_k", G::Q4_K, 1024, 2048),
-        ("q6_k", G::Q6_K, 1024, 2048),
         ("q4_0", G::Q4_0, 512, 2048),
     ] {
         let (bytes, _, _) = random_weights(name, rows, cols, &mut rng);

@@ -11,6 +11,13 @@
 #include "ctx.h"
 
 
+// Enable Level Zero immediate command lists by default (before UR initializes) so mixing ESIMD
+// and regular SYCL kernels never stalls on command-list close/submit boundaries (~13 ms saved on
+// k=8 verify). Respects an explicit user override (overwrite = 0).
+__attribute__((constructor)) static void rsycl_init_env() {
+    setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
+}
+
 static std::vector<sycl::device> gpus() {
     std::vector<sycl::device> v;
     for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) v.push_back(d);

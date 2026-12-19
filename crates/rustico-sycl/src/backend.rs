@@ -711,11 +711,13 @@ impl Backend for SyclBackend {
             // Explicit load-time repacking (AGENTS.md §5) into VNNI int8 tiles for ESIMD DPAS.
             // `RUSTICO_SYCL_NO_DPAS=1` disables repacking for A/B comparison.
             let dpas_on = !crate::is_stub() && std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_none();
+            // Keep Q6_K (`output`, 248320×2048) on its 413 GB/s kernel by default until S2.4
+            // two-stage shortlist (`RUSTICO_SYCL_DPAS_Q6K=1` opts in).
             let dpas_ty = matches!(
                 ty,
                 QuantType::Q5K | QuantType::Q8_0 | QuantType::Q4K | QuantType::Q4_0
             ) || (ty == QuantType::Q6K
-                && std::env::var_os("RUSTICO_SYCL_NO_DPAS_Q6K").is_none());
+                && std::env::var_os("RUSTICO_SYCL_DPAS_Q6K").is_some());
             if dpas_on && dpas_ty && t.cols % 16 == 0 && t.rows >= 64 {
                 let n_pad = t.rows.div_ceil(16) * 16;
                 if let (Ok(w), Ok(scale)) =
