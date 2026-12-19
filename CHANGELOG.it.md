@@ -8,6 +8,8 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ## [Non rilasciato]
 
+## [0.3.0] — 2026-12-19
+
 ### Aggiunto
 - `rustico quantize --experts autoround`: checkpoint AutoRound W4A16 (GPTQ int4 g128) → GGUF con esperti Q4_0 (conversione esatta, scale di gruppo ripetute), matvec Q4_0 su SYCL; blocco MTP letto dal checkpoint (`enorm`/`hnorm` hanno il +1; accettazione 9% → 32%). Perplexity +1,56% rispetto al GGUF Q4_K (`docs/bench/2026-12-19-autoround-q4_0.md`).
 - SYCL: combine+norm+q8_1 delle hyper-connection fuso (bit identico, +0,5%), 8 lane per riga nelle forme degli esperti (verifica a 8 righe −12%), `RUSTICO_SYCL_NO_HC_FUSE=1` per confrontare.
