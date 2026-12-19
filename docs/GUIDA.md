@@ -356,7 +356,7 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 - **Embeddings:** the text plus an end-of-text token goes through the model and the vector is the final hidden state of that last token (llama.cpp's `--pooling last`), 2048 numbers. **Measured on the RTX 3060 with Q4_K: the vectors barely tell texts apart** (cosine 0.763 between "cat on the mat" and "kitten on a rug", 0.762 between the cat and "quarterly revenue"), because a generative model is not trained for this. The endpoint is there for compatibility; for search use a dedicated embedding model behind the router (`/v1/embeddings` is forwarded when a router is configured).
 - **Rerank:** each document is judged in a chat turn with thinking off ("does the document answer the query? yes / no") and the score is P(yes) / (P(yes) + P(no)) of the first token. On the same model it ranked the right document first (0.57 against 0.02 and 0.001). One request per document, up to 128; the common head is served by the prefix cache.
 
-### 4.7 Tool calls
+### 4.9 Tool calls
 
 Send `tools` in a `/v1/chat/completions` request and the template renders them into the prompt; the model answers with its native call syntax (Qwen4: a <function=name> block, the arguments, </function>) and the server parses it into the OpenAI shape. Calls leave `content` — the prose around them stays — `finish_reason` becomes `tool_calls`, and streaming sends `delta.tool_calls` chunks (`index`, an `id` like `call_0`, `function.name`, `function.arguments` as the model wrote them).
 
