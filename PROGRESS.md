@@ -36,7 +36,8 @@
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.
 - Misure (RTX 3060, Q4_K; la B60 non è più collegata a questa macchina): embeddings poco discriminanti (0,763 gatto~gattino, 0,762 gatto~fatturato); rerank: documento giusto primo, 0,57 vs 0,02 e 0,001; 11 s per 3 documenti (294 token) sulla 3060.
-- Aperto: pooling medio, embeddings con modello dedicato; requantizzazione degli esperti non iniziata.
+- Requantizzazione esperti: solo misura (`docs/bench/2026-12-19-expert-cache-size-3060.md`): 13→27 slot/layer = tg 1,64→5,29 tok/s sulla 3060. Non implementata: manca la perplexity del formato basso.
+- Aperto: pooling medio, embeddings con modello dedicato.
 
 ### 2026-12-19 — decoding vincolato (grammatiche e JSON schema), reasoning effort chiuso
 - `rustico-engine::grammar`: parser GBNF su byte, matcher a pile con stati internati e transizioni in cache, maschere di token per stato (trie del vocabolario), convertitore JSON schema → GBNF (`schema_to_gbnf`, `json_object_gbnf`); `Sampler::set_constraint`, `Request.constraint`; server: `response_format`, `json_schema`, `grammar` (400 su errori), thinking spento di default per richieste vincolate, grammatiche compilate in cache (32).
