@@ -513,123 +513,190 @@ int rsycl_repack_moe_q4_0(rsycl_ctx* c, const void* src_q4_0, void* dst_blobs, i
     }
 }
 
-// Single-WG softmax + top-k + unique active-expert packing (+ optional shared `gate_inp` f32 dot).
+// Parallel sub-group softmax + top-k + unique active-expert packing (+ optional shared `gate_inp` f32 dot).
+// Each token t in [0, n) runs on its own 16-lane sub-group in parallel with ZERO work-group barriers
+// during softmax/top-k/dot, keeping probabilities in registers (`n_expert <= 256`: 16 floats/lane) and
+// synchronizing once before lane 0 packs `rt` using an SLM lookup table (O(n * n_used), ~3-4 us total).
 int rsycl_moe_route_pack(rsycl_ctx* c, const float* logits, const float* x, const float* shared_gate_w, float* wts,
                          float* gl, void* route_buf, int n_expert, int n_used, int n_embd, int n) {
     if (n <= 0 || n > kMaxRouteRows || n_expert <= 0 || n_expert > 1024 || n * n_used > kMaxActiveSlots) return 2;
-    constexpr int WG = 256;
+    constexpr int SG = 16;
+    const int wg_size = n * SG;
     MoeRoutePack* rt = static_cast<MoeRoutePack*>(route_buf);
     try {
         rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> prob(sycl::range<1>(1024), h);
-            sycl::local_accessor<float, 1> sv(sycl::range<1>(WG), h);
-            sycl::local_accessor<uint32_t, 1> si(sycl::range<1>(WG), h);
             sycl::local_accessor<uint32_t, 1> sel_ids(sycl::range<1>(kMaxActiveSlots), h);
-            h.parallel_for(sycl::nd_range<1>(sycl::range<1>(WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
-                auto grp = it.get_group();
-                const uint32_t lane = (uint32_t)it.get_local_id(0);
-                for (int t = 0; t < n; ++t) {
+            sycl::local_accessor<int16_t, 1> exp_to_u(sycl::range<1>(1024), h);
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t)wg_size), sycl::range<1>((size_t)wg_size)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    auto grp = it.get_group();
+                    auto sg = it.get_sub_group();
+                    const int gid = (int)it.get_local_id(0);
+                    const int t = gid / SG;
+                    const int lane = gid % SG;
                     const size_t base = (size_t)t * (size_t)n_expert;
-                    float m = -3.4e38f;
-                    for (uint32_t i = lane; i < (uint32_t)n_expert; i += WG) m = sycl::fmax(m, logits[base + i]);
-                    sv[lane] = m;
-                    sycl::group_barrier(grp);
-                    for (uint32_t s = 128; s > 0; s >>= 1) {
-                        if (lane < s) sv[lane] = sycl::fmax(sv[lane], sv[lane + s]);
-                        sycl::group_barrier(grp);
-                    }
-                    m = sv[0];
-                    sycl::group_barrier(grp);
-                    float sum = 0.f;
-                    for (uint32_t i = lane; i < (uint32_t)n_expert; i += WG) {
-                        const float e = sycl::exp(logits[base + i] - m);
-                        prob[i] = e;
-                        sum += e;
-                    }
-                    sv[lane] = sum;
-                    sycl::group_barrier(grp);
-                    for (uint32_t s = 128; s > 0; s >>= 1) {
-                        if (lane < s) sv[lane] += sv[lane + s];
-                        sycl::group_barrier(grp);
-                    }
-                    const float inv = 1.f / sv[0];
-                    sycl::group_barrier(grp);
-                    for (uint32_t i = lane; i < (uint32_t)n_expert; i += WG) prob[i] *= inv;
-                    sycl::group_barrier(grp);
-                    float total = 0.f;
-                    for (int k = 0; k < n_used; ++k) {
-                        float bv = -2.f;
-                        uint32_t bi = 0xFFFFFFFFu;
-                        for (uint32_t i = lane; i < (uint32_t)n_expert; i += WG) {
-                            if (prob[i] > bv) {
-                                bv = prob[i];
-                                bi = i;
+
+                    // Clear SLM map in parallel while keeping register footprint tiny.
+                    for (int i = gid; i < n_expert; i += wg_size) exp_to_u[i] = -1;
+
+                    // Fast path (`n_expert <= 256`, Qwen4 = 256): keep all 16 logits/probs per lane in registers.
+                    if (n_expert <= 256) {
+                        float vals[16];
+                        float m = -3.4e38f;
+                        const int chunks = (n_expert + SG - 1) / SG;
+                        for (int j = 0; j < chunks; ++j) {
+                            const int idx = j * SG + lane;
+                            const float v = (idx < n_expert) ? logits[base + idx] : -3.4e38f;
+                            vals[j] = v;
+                            if (idx < n_expert) m = sycl::fmax(m, v);
+                        }
+                        m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                        float sum = 0.f;
+                        for (int j = 0; j < chunks; ++j) {
+                            const int idx = j * SG + lane;
+                            if (idx < n_expert) {
+                                const float e = sycl::exp(vals[j] - m);
+                                vals[j] = e;
+                                sum += e;
+                            } else {
+                                vals[j] = -1.f;
                             }
                         }
-                        sv[lane] = bv;
-                        si[lane] = bi;
-                        sycl::group_barrier(grp);
-                        for (uint32_t s = 128; s > 0; s >>= 1) {
-                            if (lane < s) {
-                                const float ov = sv[lane + s];
-                                const uint32_t oi = si[lane + s];
-                                if (ov > sv[lane] || (ov == sv[lane] && oi < si[lane])) {
-                                    sv[lane] = ov;
-                                    si[lane] = oi;
-                                }
-                            }
-                            sycl::group_barrier(grp);
+                        const float inv = 1.f / sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                        for (int j = 0; j < chunks; ++j) {
+                            if (j * SG + lane < n_expert) vals[j] *= inv;
                         }
-                        if (lane == 0) {
-                            sel_ids[t * n_used + k] = si[0];
-                            wts[t * n_used + k] = sv[0];
-                            prob[si[0]] = -1.f;
-                        }
-                        total += sv[0];
-                        sycl::group_barrier(grp);
-                    }
-                    if (lane < (uint32_t)n_used) wts[t * n_used + lane] /= sycl::fmax(total, 1.f / 16384.f);
-                    // Fuse shared expert scalar gate dot product `gl[t] = dot(shared_gate_w, x[t])`.
-                    if (shared_gate_w) {
-                        float acc = 0.f;
-                        const float* xt = x + (size_t)t * n_embd;
-                        for (int i = (int)lane; i < n_embd; i += WG) acc += shared_gate_w[i] * xt[i];
-                        sv[lane] = acc;
-                        sycl::group_barrier(grp);
-                        for (uint32_t s = 128; s > 0; s >>= 1) {
-                            if (lane < s) sv[lane] += sv[lane + s];
-                            sycl::group_barrier(grp);
-                        }
-                        if (lane == 0) gl[t] = sv[0];
-                        sycl::group_barrier(grp);
-                    }
-                }
-                // Lane 0 packs unique active experts into `rt` (at most 64 slots: ~0.5 us).
-                if (lane == 0) {
-                    int cnt = 0;
-                    for (int t = 0; t < n; ++t) {
+                        float total = 0.f;
+                        float my_wt = 0.f;
                         for (int k = 0; k < n_used; ++k) {
-                            const int e = (int)sel_ids[t * n_used + k];
-                            const int slot = t * n_used + k;
-                            int u = -1;
-                            for (int q = 0; q < cnt; ++q) {
-                                if (rt->expert[q] == e) {
-                                    u = q;
-                                    break;
+                            float bv = -2.f;
+                            uint32_t bi = 0xFFFFFFFFu;
+                            for (int j = 0; j < chunks; ++j) {
+                                const uint32_t idx = (uint32_t)(j * SG + lane);
+                                if (vals[j] > bv) {
+                                    bv = vals[j];
+                                    bi = idx;
                                 }
                             }
-                            if (u < 0) {
-                                u = cnt++;
-                                rt->expert[u] = e;
-                                rt->mask[u] = 0u;
+                            // Sub-group argmax (ties to lowest index) via 4 shuffle steps (no SLM, no barrier).
+#pragma unroll
+                            for (uint32_t off = SG / 2; off > 0; off >>= 1) {
+                                const float ov = sycl::shift_group_left(sg, bv, off);
+                                const uint32_t oi = sycl::shift_group_left(sg, bi, off);
+                                if (ov > bv || (ov == bv && oi < bi)) {
+                                    bv = ov;
+                                    bi = oi;
+                                }
                             }
-                            rt->mask[u] |= (1u << t);
-                            rt->slot_of[u * kMaxRouteRows + t] = slot;
+                            const float win_v = sycl::group_broadcast(sg, bv, 0);
+                            const uint32_t win_i = sycl::group_broadcast(sg, bi, 0);
+                            if (lane == 0) sel_ids[t * n_used + k] = win_i;
+                            if (lane == k) my_wt = win_v;
+                            total += win_v;
+                            if ((int)(win_i % SG) == lane) vals[win_i / SG] = -1.f;
                         }
+                        if (lane < n_used) wts[t * n_used + lane] = my_wt / sycl::fmax(total, 1.f / 16384.f);
+                    } else {
+                        // General fallback for 256 < n_expert <= 1024 (up to 64 values/lane).
+                        float vals[64];
+                        float m = -3.4e38f;
+                        const int chunks = (n_expert + SG - 1) / SG;
+                        for (int j = 0; j < chunks; ++j) {
+                            const int idx = j * SG + lane;
+                            const float v = (idx < n_expert) ? logits[base + idx] : -3.4e38f;
+                            vals[j] = v;
+                            if (idx < n_expert) m = sycl::fmax(m, v);
+                        }
+                        m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                        float sum = 0.f;
+                        for (int j = 0; j < chunks; ++j) {
+                            const int idx = j * SG + lane;
+                            if (idx < n_expert) {
+                                const float e = sycl::exp(vals[j] - m);
+                                vals[j] = e;
+                                sum += e;
+                            } else {
+                                vals[j] = -1.f;
+                            }
+                        }
+                        const float inv = 1.f / sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                        for (int j = 0; j < chunks; ++j) {
+                            if (j * SG + lane < n_expert) vals[j] *= inv;
+                        }
+                        float total = 0.f;
+                        float my_wt = 0.f;
+                        for (int k = 0; k < n_used; ++k) {
+                            float bv = -2.f;
+                            uint32_t bi = 0xFFFFFFFFu;
+                            for (int j = 0; j < chunks; ++j) {
+                                const uint32_t idx = (uint32_t)(j * SG + lane);
+                                if (vals[j] > bv) {
+                                    bv = vals[j];
+                                    bi = idx;
+                                }
+                            }
+#pragma unroll
+                            for (uint32_t off = SG / 2; off > 0; off >>= 1) {
+                                const float ov = sycl::shift_group_left(sg, bv, off);
+                                const uint32_t oi = sycl::shift_group_left(sg, bi, off);
+                                if (ov > bv || (ov == bv && oi < bi)) {
+                                    bv = ov;
+                                    bi = oi;
+                                }
+                            }
+                            const float win_v = sycl::group_broadcast(sg, bv, 0);
+                            const uint32_t win_i = sycl::group_broadcast(sg, bi, 0);
+                            if (lane == 0) sel_ids[t * n_used + k] = win_i;
+                            if (lane == k) my_wt = win_v;
+                            total += win_v;
+                            if ((int)(win_i % SG) == lane) vals[win_i / SG] = -1.f;
+                        }
+                        if (lane < n_used) wts[t * n_used + lane] = my_wt / sycl::fmax(total, 1.f / 16384.f);
                     }
-                    rt->count = cnt;
-                }
-            });
+
+                    // Shared expert scalar gate dot product `gl[t] = dot(shared_gate_w, x[t])` in parallel per token.
+                    if (shared_gate_w) {
+                        const float* xt = x + (size_t)t * n_embd;
+                        float acc = 0.f;
+                        if ((n_embd & 3) == 0) {
+                            const int n4 = n_embd >> 2;
+                            const sycl::float4* w4 = reinterpret_cast<const sycl::float4*>(shared_gate_w);
+                            const sycl::float4* x4 = reinterpret_cast<const sycl::float4*>(xt);
+                            for (int i = lane; i < n4; i += SG) {
+                                const sycl::float4 a = w4[i];
+                                const sycl::float4 b = x4[i];
+                                acc += a.x() * b.x() + a.y() * b.y() + a.z() * b.z() + a.w() * b.w();
+                            }
+                        } else {
+                            for (int i = lane; i < n_embd; i += SG) acc += shared_gate_w[i] * xt[i];
+                        }
+                        const float dot = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                        if (lane == 0) gl[t] = dot;
+                    }
+
+                    // Single work-group barrier before lane 0 packs unique experts via O(1) SLM map.
+                    sycl::group_barrier(grp);
+                    if (gid == 0) {
+                        int cnt = 0;
+                        for (int tt = 0; tt < n; ++tt) {
+                            for (int k = 0; k < n_used; ++k) {
+                                const int slot = tt * n_used + k;
+                                const int e = (int)sel_ids[slot];
+                                int u = (int)exp_to_u[e];
+                                if (u < 0) {
+                                    u = cnt++;
+                                    exp_to_u[e] = (int16_t)u;
+                                    rt->expert[u] = e;
+                                    rt->mask[u] = 0u;
+                                }
+                                rt->mask[u] |= (1u << tt);
+                                rt->slot_of[u * kMaxRouteRows + tt] = slot;
+                            }
+                        }
+                        rt->count = cnt;
+                    }
+                });
         }));
         return 0;
     } catch (...) {

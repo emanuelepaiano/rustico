@@ -1266,6 +1266,67 @@ impl Backend for SyclBackend {
         inject: Option<&mut SyclBuf>,
         n: usize,
     ) -> Result<()> {
+        // rows of `ne` per stream; the weight is `count` rows: row % count = stream
+        if res.len < n * d.width() || y.len < n * d.n_embd {
+            return Err(other("hc_mix buffers too small"));
+        }
+        static NO_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_fuse =
+            *NO_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_HC_FUSE").is_some());
+        if !no_fuse
+            && d.count <= 8
+            && d.n_embd % 16 == 0
+            && d.low_rank % 128 == 0
+            && let (
+                SyclMatrix::DpasI8 {
+                    w: dw,
+                    scale: dsc,
+                    rows: drows,
+                    cols: dcols,
+                    ..
+                },
+                SyclMatrix::DpasI8 {
+                    w: uw,
+                    scale: usc,
+                    rows: urows,
+                    cols: ucols,
+                    ..
+                },
+            ) = (&w.down, &w.up)
+            && *dcols == d.width()
+            && *urows == d.width()
+            && *ucols == d.low_rank
+        {
+            let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
+            let (xn, lo2) = (b(0, n * d.width())?, b(2, n * d.low_rank)?);
+            let inj_out = if w.down_rows == d.low_rank + d.count {
+                match inject {
+                    Some(inj) => {
+                        if inj.len < n * d.count {
+                            return Err(other("hc_mix inject buffer too small"));
+                        }
+                        Some(&inj.buf)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            self.dev.rms_norm(
+                &res.buf,
+                Some((&w.norm, d.count)),
+                &xn,
+                n * d.count,
+                d.n_embd,
+                d.eps,
+            )?;
+            self.dev.hc_down_dpas(
+                dw, dsc, &xn, &lo2, inj_out, *drows, *dcols, d.low_rank, d.count, n,
+            )?;
+            return Ok(self
+                .dev
+                .hc_up_mix_dpas(uw, usc, &lo2, &xn, &y.buf, d.n_embd, d.count, d.low_rank, n)?);
+        }
         let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
         let (xn, lo, lo2, inj, gate) = (
             b(0, n * d.width())?,
@@ -1274,10 +1335,6 @@ impl Backend for SyclBackend {
             b(3, n * d.count)?,
             b(4, n * d.width())?,
         );
-        // rows of `ne` per stream; the weight is `count` rows: row % count = stream
-        if res.len < n * d.width() || y.len < n * d.n_embd {
-            return Err(other("hc_mix buffers too small"));
-        }
         self.dev.rms_norm(
             &res.buf,
             Some((&w.norm, d.count)),
@@ -1333,6 +1390,65 @@ impl Backend for SyclBackend {
         static NO_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_fuse =
             *NO_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_HC_FUSE").is_some());
+        // S2.3: 3-launch fused HC on DpasI8 weights (`combine_norm` + `down_dpas` + `up_mix_dpas`).
+        if !no_fuse
+            && count <= 8
+            && ne % 16 == 0
+            && lr % 128 == 0
+            && w.down_rows == lr + count
+            && res.len >= n * d.width()
+            && out.len >= n * ne
+            && inject.len >= n * count
+            && x.len >= n * ne
+            && let (
+                SyclMatrix::DpasI8 {
+                    w: dw,
+                    scale: dsc,
+                    rows: drows,
+                    cols: dcols,
+                    ..
+                },
+                SyclMatrix::DpasI8 {
+                    w: uw,
+                    scale: usc,
+                    rows: urows,
+                    cols: ucols,
+                    ..
+                },
+            ) = (&w.down, &w.up)
+            && *dcols == d.width()
+            && *urows == d.width()
+            && *ucols == lr
+        {
+            let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
+            let (xn, lo2) = (b(0, n * d.width())?, b(2, n * lr)?);
+            self.dev.hc_combine_norm(
+                n,
+                ne,
+                count,
+                d.eps,
+                &res.buf,
+                &out.buf,
+                &inject.buf,
+                &w.norm,
+                &xn,
+            )?;
+            self.dev.hc_down_dpas(
+                dw,
+                dsc,
+                &xn,
+                &lo2,
+                Some(&inject.buf),
+                *drows,
+                *dcols,
+                lr,
+                count,
+                n,
+            )?;
+            return Ok(self
+                .dev
+                .hc_up_mix_dpas(uw, usc, &lo2, &xn, &x.buf, ne, count, lr, n)?);
+        }
         let fused = !no_fuse
             && (1..GEMM_MIN_TOKENS).contains(&n)
             && self.dev.mmvq_on()

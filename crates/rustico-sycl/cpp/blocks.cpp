@@ -14,6 +14,8 @@ int rsycl_rms_norm(rsycl_ctx*, const float*, const float*, float*, int, int, int
 int rsycl_swiglu(rsycl_ctx*, const float*, const float*, float*, int) STUB()
 int rsycl_rope(rsycl_ctx*, float*, const int32_t*, int, int, int, int, float, int, int, int, int, int) STUB()
 int rsycl_hc(rsycl_ctx*, int, int, int, int, int, int, const float*, const float*, float*, float*) STUB()
+int rsycl_hc_combine_norm(rsycl_ctx*, int, int, int, float, float*, const float*, const float*, const float*,
+                          float*) STUB()
 int rsycl_dn_conv(rsycl_ctx*, const float*, const float*, float*, float*, int, int, int, int, float*) STUB()
 int rsycl_dn_l2(rsycl_ctx*, float*, int, int, int, float, int) STUB()
 int rsycl_dn_delta(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, float*, int, int, int,
@@ -205,6 +207,50 @@ int rsycl_hc(rsycl_ctx* c, int mode, int n, int ne, int count, int low_rank, int
         } else {
             const size_t t = i / width, s = (i % width) / ne, cc = i % ne;
             o[i] += x[t * ne + cc] * (2.f * sigm(y[t * count + s]));
+        }
+    });
+}
+
+// Fused HC combine (`res += out * 2*sigmoid(inject)`) + per-stream RMSNorm into `xn` in one pass.
+// Keeps up to 16 elements/lane (`ne <= 4096`) in registers so `res` is read once; bit-identical to
+// `rsycl_hc(mode=4)` followed by `rsycl_rms_norm`.
+int rsycl_hc_combine_norm(rsycl_ctx* c, int n, int ne, int count, float eps, float* res, const float* out,
+                          const float* inject, const float* w, float* xn) {
+    const size_t width = (size_t)ne * (size_t)count;
+    return wg1(c, (size_t)n * (size_t)count, [=](nd_item<1> it) {
+        const size_t g = it.get_group(0);
+        const size_t t = g / (size_t)count;
+        const size_t s = g % (size_t)count;
+        const int lane = (int)it.get_local_id(0);
+        const float gate = 2.f * sigm(inject[t * (size_t)count + s]);
+        const size_t base = t * width + s * (size_t)ne;
+        const float* ob = out + t * (size_t)ne;
+        const float* wb = w + s * (size_t)ne;
+        float ss = 0.f;
+        if (ne <= (int)WG * 16) {
+            float reg[16];
+            int k = 0;
+            for (int cc = lane; cc < ne; cc += (int)WG, ++k) {
+                const float v = res[base + cc] + ob[cc] * gate;
+                res[base + cc] = v;
+                reg[k] = v;
+                ss += v * v;
+            }
+            const float sc = 1.f / sycl::sqrt(wg_sum(it, ss) / (float)ne + eps);
+            k = 0;
+            for (int cc = lane; cc < ne; cc += (int)WG, ++k) {
+                xn[base + cc] = reg[k] * sc * wb[cc];
+            }
+        } else {
+            for (int cc = lane; cc < ne; cc += (int)WG) {
+                const float v = res[base + cc] + ob[cc] * gate;
+                res[base + cc] = v;
+                ss += v * v;
+            }
+            const float sc = 1.f / sycl::sqrt(wg_sum(it, ss) / (float)ne + eps);
+            for (int cc = lane; cc < ne; cc += (int)WG) {
+                xn[base + cc] = res[base + cc] * sc * wb[cc];
+            }
         }
     });
 }

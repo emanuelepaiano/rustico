@@ -365,7 +365,9 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
   - Fondere `beta_alpha + conv1d + L2 + delta + rms_norm + silu_gate` con `L1 streaming / L2 uncached` sullo store di stato e commit lazy.
 - [ ] **S2.2 — `qsa_prep` fuso + KV `int8-v4` + skip `scores/select` (`pos ≤ 2048`)**:
   - QKV in 1 GEMM, `idx_q+idx_k` in 1 GEMM, `split + norm + rope + quant/store + pool` in 1 kernel, KV quantizzata (4× meno banda/VRAM).
-- [ ] **S2.3 — `hc_fused` in 3 lanci** (`combine_norm` in registri + `down` + `silu/up/mix` fuso) su tutti i pesi repacked.
+- [x] **S2.3 — `hc_fused` in 3 lanci + `moe_route_pack` parallelo a sub-group** (completato e misurato su B60 2026-12-19):
+  - `rsycl_hc_combine_norm` (`blocks.cpp`: combine + RMSNorm per-stream in registri, 1 lettura di `res`), `rsycl_hc_down_dpas` e `rsycl_hc_up_mix_dpas` (`dpas.cpp`: `count` stream in parallelo = 512 thread, prefetch del gruppo successivo, zero buffer `gate`/`lo`/`inj` e zero `copy`), e `rsycl_moe_route_pack` riscritto a 1 sub-group di 16 lane/token in registri (da ~80 barriere seriali a 1 barriera + tabella SLM O(1)).
+  - Risultati B60 (`AutoRound-Q4_0`, `--sycl 0`): comandi/passo ~1.550 → **~907**; `verify k=4` 20,24 → **17,28 ms (1,40×)**; `verify k=8` 29,28 → **23,44 ms (1,89×)**; `plain` warm **83,9 tok/s** (`tg 128` 70,5 → **79,1**); `--spec mtp` **`code` 113,3 tok/s**; `--spec mtp --spec-force` **89,2 tok/s** mediana (`essay2` 91,3, `essay3` identico `[420]` tok su tutte le modalità).
 - [ ] **S2.4 — `lm_head` a due stadi** (shortlist int4 + rescore int8 dei top-K candidati, come `Xenithium/src/kernels/head/head.cpp`).
 - [ ] **S2.5 — Grafi SYCL su Level Zero** (riesame di D-045):
   - Con ~450–500 lanci fusi, zero sync intermedi e upload pinned dei parametri del passo, attivare grafi per decode 1-row, verify e MTP.

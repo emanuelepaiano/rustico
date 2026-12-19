@@ -23,6 +23,18 @@ unsafe extern "C" {
         w: *const f32,
         xn: *mut f32,
     ) -> c_int;
+    fn rsycl_hc_combine_norm(
+        c: *mut RawCtx,
+        n: c_int,
+        ne: c_int,
+        count: c_int,
+        eps: f32,
+        res: *mut f32,
+        out: *const f32,
+        inject: *const f32,
+        w: *const f32,
+        xn: *mut f32,
+    ) -> c_int;
     fn rsycl_hc_low_q8(
         c: *mut RawCtx,
         n: c_int,
@@ -79,6 +91,31 @@ unsafe extern "C" {
         cols: c_int,
         tokens: c_int,
         stream_l2: c_int,
+    ) -> c_int;
+    fn rsycl_hc_down_dpas(
+        c: *mut RawCtx,
+        w_vnni: *const i8,
+        scale: *const f32,
+        xn: *const f32,
+        lo2: *mut f32,
+        inj_out: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        low_rank: c_int,
+        count: c_int,
+        tokens: c_int,
+    ) -> c_int;
+    fn rsycl_hc_up_mix_dpas(
+        c: *mut RawCtx,
+        w_vnni: *const i8,
+        scale: *const f32,
+        lo2: *const f32,
+        xn: *const f32,
+        y: *mut f32,
+        ne: c_int,
+        count: c_int,
+        low_rank: c_int,
+        tokens: c_int,
     ) -> c_int;
     fn rsycl_repack_moe_q4_0(
         c: *mut RawCtx,
@@ -1782,6 +1819,125 @@ impl SyclDevice {
                 expert_stride,
                 dn_codes_off,
                 dn_scales_off,
+            )
+        })
+    }
+
+    /// Fused HC combine + per-stream RMSNorm into `xn` (no q8_1 side-effects, S2.3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm(
+        &self,
+        n: usize,
+        ne: usize,
+        count: usize,
+        eps: f32,
+        res: &DeviceBuf,
+        out: &DeviceBuf,
+        inject: &DeviceBuf,
+        w: &DeviceBuf,
+        xn: &DeviceBuf,
+    ) -> Result<()> {
+        let width = count * ne;
+        need(res, n * width, "hc_combine_norm res")?;
+        need(out, n * ne, "hc_combine_norm out")?;
+        need(inject, n * count, "hc_combine_norm inject")?;
+        need(w, width, "hc_combine_norm w")?;
+        need(xn, n * width, "hc_combine_norm xn")?;
+        // SAFETY: sizes checked above.
+        chk("hc_combine_norm", unsafe {
+            rsycl_hc_combine_norm(
+                self.c(),
+                ci(n),
+                ci(ne),
+                ci(count),
+                eps,
+                fm(res),
+                f(out),
+                f(inject),
+                f(w),
+                fm(xn),
+            )
+        })
+    }
+
+    /// Fused HC `down` projection (`DpasI8`) + `/count` + SiLU -> `lo2` + optional `inject` store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_dpas(
+        &self,
+        w_vnni: &DeviceBuf,
+        scale: &DeviceBuf,
+        xn: &DeviceBuf,
+        lo2: &DeviceBuf,
+        inj_out: Option<&DeviceBuf>,
+        rows: usize,
+        cols: usize,
+        low_rank: usize,
+        count: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_vnni.bytes < n_pad * cols {
+            return Err(SyclError::Shape("hc_down_dpas w_vnni too small".into()));
+        }
+        need(scale, n_pad, "hc_down_dpas scale")?;
+        need(xn, tokens * cols, "hc_down_dpas xn")?;
+        need(lo2, tokens * low_rank, "hc_down_dpas lo2")?;
+        if let Some(inj) = inj_out {
+            need(inj, tokens * count, "hc_down_dpas inj_out")?;
+        }
+        // SAFETY: sizes checked above.
+        chk("hc_down_dpas", unsafe {
+            rsycl_hc_down_dpas(
+                self.c(),
+                w_vnni.ptr as *const i8,
+                f(scale),
+                f(xn),
+                fm(lo2),
+                inj_out.map_or(std::ptr::null_mut(), fm),
+                ci(rows),
+                ci(cols),
+                ci(low_rank),
+                ci(count),
+                ci(tokens),
+            )
+        })
+    }
+
+    /// Fused HC `up` projection (`DpasI8`) + sigmoid gate + stream mix directly into `y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_up_mix_dpas(
+        &self,
+        w_vnni: &DeviceBuf,
+        scale: &DeviceBuf,
+        lo2: &DeviceBuf,
+        xn: &DeviceBuf,
+        y: &DeviceBuf,
+        ne: usize,
+        count: usize,
+        low_rank: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let width = count * ne;
+        if w_vnni.bytes < width * low_rank {
+            return Err(SyclError::Shape("hc_up_mix_dpas w_vnni too small".into()));
+        }
+        need(scale, width, "hc_up_mix_dpas scale")?;
+        need(lo2, tokens * low_rank, "hc_up_mix_dpas lo2")?;
+        need(xn, tokens * width, "hc_up_mix_dpas xn")?;
+        need(y, tokens * ne, "hc_up_mix_dpas y")?;
+        // SAFETY: sizes checked above.
+        chk("hc_up_mix_dpas", unsafe {
+            rsycl_hc_up_mix_dpas(
+                self.c(),
+                w_vnni.ptr as *const i8,
+                f(scale),
+                f(lo2),
+                f(xn),
+                fm(y),
+                ci(ne),
+                ci(count),
+                ci(low_rank),
+                ci(tokens),
             )
         })
     }

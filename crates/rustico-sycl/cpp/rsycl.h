@@ -92,6 +92,9 @@ int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, 
 // Elementwise parts of the hyper-connections (see hc.comp for the modes).
 int rsycl_hc(rsycl_ctx*, int mode, int n, int ne, int count, int low_rank, int down_rows, const float* x,
              const float* y, float* o, float* o2);
+// Fused HC combine + per-stream RMSNorm without q8_1 side-effects (for DpasI8 path, S2.3).
+int rsycl_hc_combine_norm(rsycl_ctx*, int n, int ne, int count, float eps, float* res, const float* out,
+                          const float* inject, const float* w, float* xn);
 // `snap` (or null): the state after every token (n x state size), for the speculative rollback.
 int rsycl_dn_conv(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k,
                   float* snap);
@@ -178,6 +181,12 @@ int rsycl_repack_i8(rsycl_ctx*, int type, const void* w_src, int8_t* w_dst, floa
 // Bit-identical per row across tokens = 1..8 (fixed K-split per shape).
 int rsycl_dpas_i8(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows, int cols,
                   int tokens, int stream_l2);
+// Fused HC down projection + `/count` + SiLU (`[0..low_rank)`) + direct `inject` store (`[low_rank..rows)`).
+int rsycl_hc_down_dpas(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* xn, float* lo2,
+                       float* inj_out, int rows, int cols, int low_rank, int count, int tokens);
+// Fused HC up projection + sigmoid gate + stream mix across `count` streams directly into `y` (zero `gate` buffer).
+int rsycl_hc_up_mix_dpas(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* lo2, const float* xn,
+                         float* y, int ne, int count, int low_rank, int tokens);
 
 // Fused MoE ESIMD XMX/DPAS bf16 kernels (cpp/moe_dpas.cpp, Fase 1 S1.4).
 #define RSYCL_MOE_ROUTE_BYTES 4096
