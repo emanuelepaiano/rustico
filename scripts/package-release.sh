@@ -26,6 +26,8 @@
 # piccolo script di avvio (LD_LIBRARY_PATH): non serve patchelf. I driver (Level Zero/OpenCL di Intel,
 # libcuda di NVIDIA) restano a carico del sistema, e sono dichiarati come Recommends nel .deb.
 #
+# cuda: architetture di default 75,80,86,89 (+PTX); cambiarle con CUDA_ARCHS. cudarc carica libcuda/libcublas/libnvrtc a runtime
+# (dynamic-loading): nel pacchetto non finisce nessuna libreria NVIDIA, restano a carico del sistema.
 # Variabili: CARGO_TARGET_DIR (default: target/package nel worktree), CUDA_ARCHS/NVCC (come AGENTS.md §3),
 # SYCL_SETVARS (default /opt/intel/oneapi/setvars.sh).
 set -euo pipefail
@@ -105,6 +107,8 @@ build() { # variante -> stampa il percorso del binario
       set -eu
       command -v icpx >/dev/null || { echo "icpx non trovato dopo setvars.sh" >&2; exit 1; }
     fi
+    # Un pacchetto va su GPU diverse dalla mia: fatbin per Turing..Ada e PTX per le successive.
+    [ "$v" != cuda ] || export CUDA_ARCHS="${CUDA_ARCHS:-75,80,86,89}"
     CARGO_TARGET_DIR="$tdir" cargo build --release --locked -p rustico-cli --no-default-features \
       --features "$feats" >&2
   )
@@ -195,7 +199,7 @@ EOF
         install -d "$dd/DEBIAN"
         case "$v" in
           cpu) desc="rustico, CPU only"; rec="" ;;
-          cuda) desc="rustico with the NVIDIA CUDA backend"; rec="Recommends: nvidia-driver-570 | nvidia-driver" ;;
+          cuda) desc="rustico with the NVIDIA CUDA backend"; rec="Recommends: nvidia-driver-570 | nvidia-driver, libcublas12 | nvidia-cuda-toolkit" ;;
           sycl) desc="rustico with the Intel SYCL backend (Arc / Xe2)"
                 rec="Recommends: intel-opencl-icd | libze-intel-gpu1, libze1" ;;
         esac
