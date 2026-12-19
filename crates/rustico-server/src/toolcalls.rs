@@ -149,7 +149,9 @@ impl Parser {
 /// <parameter=NAME>value</parameter> blocks; those are collected into an object (a repeated name keeps
 /// the last value). Text that already looks like a JSON object is kept (re-serialised
 /// compactly); argument text with no parameter blocks at all passes through trimmed, so
-/// nothing the model wrote is silently lost.
+/// nothing the model wrote is silently lost. A value that looks like a JSON object or
+/// array is embedded as structured data (nested arguments round-trip for strict clients);
+/// numbers and booleans stay strings, since the native format carries no types.
 fn arguments_to_json(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
@@ -191,7 +193,17 @@ fn arguments_to_json(raw: &str) -> String {
             v = &v[CLOSEP.len()..];
         }
         if !name.is_empty() {
-            map.insert(name, Value::String(value));
+            // Values that look like JSON objects or arrays are embedded as structured
+            // data: the native format carries no types, and this is what keeps nested
+            // arguments (dates, attendee lists) round-tripping for strict OpenAI clients.
+            // Numbers and booleans stay strings — "15" renders identically for both, and
+            // guessing wrong would corrupt string-typed parameters.
+            let val = if value.starts_with('{') || value.starts_with('[') {
+                serde_json::from_str::<Value>(&value).unwrap_or(Value::String(value.clone()))
+            } else {
+                Value::String(value)
+            };
+            map.insert(name, val);
         }
         rest = v;
     }
@@ -511,5 +523,23 @@ trailing text
         let mut m = vec![json!({"role": "user", "content": "hi"})];
         normalize_tool_arguments(&mut m);
         assert_eq!(m[0], json!({"role": "user", "content": "hi"}));
+    }
+
+    #[test]
+    fn structured_values_embed_as_native_json() {
+        let mut p = Parser::new();
+        let raw = r#"<function=create_event>
+<parameter=title>Team Sync</parameter>
+<parameter=date>{"day": 15, "month": 3}</parameter>
+<parameter=attendees>["alice@example.com", "bob@example.com"]</parameter>
+</function>"#;
+        assert_eq!(
+            p.push(raw),
+            vec![Event::Call {
+                name: "create_event".into(),
+                arguments: r#"{"title":"Team Sync","date":{"day":15,"month":3},"attendees":["alice@example.com","bob@example.com"]}"#.into(),
+            }]
+        );
+        assert!(p.finish().is_empty());
     }
 }
