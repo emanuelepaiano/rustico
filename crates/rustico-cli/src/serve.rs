@@ -601,7 +601,7 @@ where
         let state = match &a.mmproj {
             Some(p) => {
                 let t = std::time::Instant::now();
-                let enc = crate::vision::ImageTower::load(p, !a.cpu)?;
+                let enc = crate::vision::ImageTower::load(p, !a.cpu, a.sycl)?;
                 eprintln!(
                     "vision: {} on the {}, loaded in {:.1} s",
                     p.display(),

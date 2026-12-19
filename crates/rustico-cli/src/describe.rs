@@ -49,7 +49,7 @@ pub fn run(_: &Args) -> Result<()> {
 pub fn run(a: &Args) -> Result<()> {
     let t0 = Instant::now();
     // 1. The image through the tower.
-    let tower = crate::vision::ImageTower::load(&a.mmproj, true)?;
+    let tower = crate::vision::ImageTower::load(&a.mmproj, true, None)?;
     let enc = tower.encode(&std::fs::read(&a.image).context("read image")?)?;
     let (gh, gw, embeds) = (enc.gh, enc.gw, enc.embeds);
     eprintln!(
