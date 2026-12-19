@@ -61,8 +61,13 @@
   non proseguito (`docs/bench/2026-12-19-xmx-probe.md`, `tools/xmx-probe/`).
 - X2, `dn_delta`: caricamenti anticipati di un token, nessun guadagno (17/77 µs a 1/8 righe): il kernel è limitato dalla banda (stato 2 MB
   letto+scritto + un'istantanea da 2 MB per token per il rollback). Annullato (`docs/bench/2026-12-19-dn-delta.md`).
-- Prossimo: X1 (formato dei pesi: W4A16 AutoRound) è la leva rimasta grossa; sui kernel del passo a 8 righe restano esperti (bandwidth
-  bound, ~10 ms), Q5_K 12288×2048 (4,9 ms), `output` (2,4 ms).
+- X1 (formato dei pesi, resta GGUF; lettura diretta dei safetensors esclusa su richiesta, non sarebbe più veloce): `rustico quantize
+  --experts autoround --mtp checkpoint` converte il checkpoint AutoRound in GGUF (21,45 GB, ~2 min); DQ-X1: esperti Q4_0 con la scala del
+  gruppo da 128 ripetuta sui 4 blocchi da 32 (esatto, nessuna riquantizzazione, test `gptq_becomes_q4_0_exactly`); DQ-X2: tronco dai preset
+  (Q5_K). SYCL legge ora Q4_0 (float, tile, prodotti interi; `tests/matvec.rs` verde). Wikitext 8×512: perplexity 7,189 (Q4_K) → 7,301
+  (+1,56%), top-1 85,9%, KL 0,13 (modello abliterated, confronto non puro); decode ~6% sotto a profondità 0, ±3 di rumore
+  (`docs/bench/2026-12-19-autoround-q4_0.md`, `tests/model_compare.rs`). Non fatto: golden CPU, tipo int4 g128 da 66 byte, riordino DPAS.
+- Prossimo: kernel per il tipo g128 nativo (−8% di byte) se il decode lo giustifica; oppure unire il branch in `develop`.
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.

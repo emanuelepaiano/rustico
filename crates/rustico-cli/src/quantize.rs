@@ -42,6 +42,12 @@ pub struct Args {
     /// from the checkpoint's, so the recipes cannot be checked) or `checkpoint` (unverified).
     #[arg(long, default_value = "template")]
     mtp: String,
+    /// Where the routed experts come from: `bf16` (the checkpoint's fused `gate_up_proj` /
+    /// `down_proj`, quantized by the preset) or `autoround` (a W4A16 checkpoint: per-expert GPTQ
+    /// `qweight`/`qzeros`/`scales`, int4 group 128 symmetric, written as Q4_0 with each group's
+    /// scale repeated on its four 32-value blocks: the same values, no re-quantization).
+    #[arg(long, default_value = "bf16")]
+    experts: String,
     /// Worker threads (default: all).
     #[arg(long)]
     threads: Option<usize>,
@@ -68,6 +74,13 @@ enum Op {
     CatCols(Vec<Op>),
     /// `[experts, 2·m, k]` → the `which`-th half of the `2·m` rows of every expert (0 gate, 1 up).
     ExpertHalf(String, usize),
+    /// The `n_expert` GPTQ int4 matrices `{prefix}{e}.{proj}.{qweight,qzeros,scales}` stacked
+    /// (written as Q4_0 blocks; as f32 only for `--verify`).
+    Gptq {
+        prefix: String,
+        proj: &'static str,
+        n_expert: usize,
+    },
     /// `-exp(x)`, the form in which the GGUF stores the state decay `A_log`.
     NegExp(String),
     /// `x + 1`: the GGUF stores RMS-norm weights as `1 + w`.
@@ -196,6 +209,7 @@ impl Op {
                     shape: a.shape,
                 }
             }
+            Op::Gptq { .. } => bail!("GPTQ experts are written as Q4_0 blocks, not as f32"),
             Op::NegExp(n) => {
                 let mut w = Op::Whole(n.clone()).eval(st)?;
                 for v in &mut w.data {
@@ -220,11 +234,11 @@ fn head_rows(inner: Op, start: usize, unit: usize) -> Op {
 }
 
 /// The recipe of a GGUF tensor, or `None` for the ones that are copied from the template.
-fn recipe(name: &str, mtp: bool) -> Option<Op> {
+fn recipe(name: &str, mtp: bool, gptq: bool) -> Option<Op> {
     if !mtp && name.starts_with("blk.40.") {
         return None;
     }
-    let op = recipe_plain(name)?;
+    let op = recipe_plain(name, gptq)?;
     let plus_one = name.contains("_norm") && !name.contains("ssm_norm");
     Some(if plus_one {
         Op::AddOne(Box::new(op))
@@ -233,7 +247,7 @@ fn recipe(name: &str, mtp: bool) -> Option<Op> {
     })
 }
 
-fn recipe_plain(name: &str) -> Option<Op> {
+fn recipe_plain(name: &str, gptq: bool) -> Option<Op> {
     const LM: &str = "model.language_model.";
     match name {
         "token_embd.weight" => return Some(whole(format!("{LM}embed_tokens.weight"))),
@@ -301,6 +315,17 @@ fn recipe_plain(name: &str) -> Option<Op> {
         "ffn_gate_shexp.weight" => w("mlp.shared_expert.gate_proj.weight"),
         "ffn_up_shexp.weight" => w("mlp.shared_expert.up_proj.weight"),
         "ffn_down_shexp.weight" => w("mlp.shared_expert.down_proj.weight"),
+        "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" if gptq => {
+            Op::Gptq {
+                prefix: format!("{p}mlp.experts."),
+                proj: match tail {
+                    "ffn_gate_exps.weight" => "gate_proj",
+                    "ffn_up_exps.weight" => "up_proj",
+                    _ => "down_proj",
+                },
+                n_expert: 256,
+            }
+        }
         "ffn_gate_exps.weight" => Op::ExpertHalf(format!("{p}mlp.experts.gate_up_proj"), 0),
         "ffn_up_exps.weight" => Op::ExpertHalf(format!("{p}mlp.experts.gate_up_proj"), 1),
         "ffn_down_exps.weight" => w("mlp.experts.down_proj"),
@@ -341,11 +366,105 @@ fn recipe_plain(name: &str) -> Option<Op> {
     })
 }
 
+// ---- GPTQ int4 → Q4_0 --------------------------------------------------------------------------
+
+/// One GPTQ matrix (AutoGPTQ packing: `qweight` `[in/8, out]` holds 8 input rows per int32, 4 bits
+/// each, low nibble first; `qzeros` `[in/128, out/8]` holds zero-point − 1 per output, 8 per int32;
+/// `scales` `[in/128, out]` f16) as the Q4_0 blocks of an `out × in` row-major matrix. Symmetric
+/// quantization only (zero point 8): a block is `(q − 8)·scale` exactly as Q4_0 dequantizes it, the
+/// group's scale repeated on its four blocks of 32.
+fn gptq_to_q4_0(
+    qweight: &[u8],
+    qzeros: &[u8],
+    scales: &[u8],
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<Vec<u8>> {
+    const G: usize = 128;
+    if in_dim % G != 0 || out_dim % 8 != 0 {
+        bail!("GPTQ {in_dim}×{out_dim}: input must be a multiple of {G}, output of 8");
+    }
+    let groups = in_dim / G;
+    if qweight.len() != in_dim / 8 * out_dim * 4
+        || qzeros.len() != groups * (out_dim / 8) * 4
+        || scales.len() != groups * out_dim * 2
+    {
+        bail!("GPTQ {in_dim}×{out_dim}: tensor sizes do not match");
+    }
+    for z in qzeros.chunks_exact(4) {
+        // AutoGPTQ stores the zero point minus one: 7 in every nibble is the symmetric 8
+        if u32::from_le_bytes([z[0], z[1], z[2], z[3]]) != 0x7777_7777 {
+            bail!("GPTQ zero points are not all 8: not a symmetric checkpoint");
+        }
+    }
+    let qw = |i: usize, o: usize| -> u8 {
+        let w = (i / 8) * out_dim + o;
+        let word = u32::from_le_bytes(qweight[4 * w..4 * w + 4].try_into().expect("4 bytes"));
+        ((word >> (4 * (i % 8))) & 15) as u8
+    };
+    let mut out = Vec::with_capacity(out_dim * in_dim / 32 * 18);
+    for o in 0..out_dim {
+        for b in 0..in_dim / 32 {
+            let g = b * 32 / G;
+            let s = (g * out_dim + o) * 2;
+            out.extend_from_slice(&scales[s..s + 2]);
+            for j in 0..16 {
+                out.push(qw(b * 32 + j, o) | (qw(b * 32 + j + 16, o) << 4));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The stacked experts of a `Gptq` op as Q4_0 blocks: `n_expert` matrices of `rows × cols`.
+fn gptq_experts(
+    st: &StDir,
+    prefix: &str,
+    proj: &str,
+    n_expert: usize,
+    rows: usize,
+    cols: usize,
+    threads: usize,
+) -> Result<Vec<u8>> {
+    let one = |e: usize| -> Result<Vec<u8>> {
+        let get = |what: &str| -> Result<&[u8]> {
+            let n = format!("{prefix}{e}.{proj}.{what}");
+            let t = st
+                .get(&n)
+                .with_context(|| format!("{n} is not in the checkpoint"))?;
+            Ok(st.bytes(t))
+        };
+        gptq_to_q4_0(get("qweight")?, get("qzeros")?, get("scales")?, cols, rows)
+            .with_context(|| format!("{prefix}{e}.{proj}"))
+    };
+    let per = n_expert.div_ceil(threads.max(1)).max(1);
+    let parts: Vec<Result<Vec<Vec<u8>>>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..n_expert)
+            .step_by(per)
+            .map(|a| {
+                let one = &one;
+                s.spawn(move || (a..(a + per).min(n_expert)).map(one).collect())
+            })
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().expect("GPTQ thread"))
+            .collect()
+    });
+    let mut out = Vec::new();
+    for p in parts {
+        for e in p? {
+            out.extend(e);
+        }
+    }
+    Ok(out)
+}
+
 // ---- types ------------------------------------------------------------------------------------
 
 fn parse_type(s: &str) -> Result<GgmlType> {
     let t = match s.to_ascii_lowercase().as_str() {
         "q8_0" => GgmlType::Q8_0,
+        "q4_0" => GgmlType::Q4_0,
         "q4_k" => GgmlType::Q4_K,
         "q5_k" => GgmlType::Q5_K,
         "q6_k" => GgmlType::Q6_K,
@@ -504,6 +623,11 @@ pub fn run(a: &Args) -> Result<()> {
         "checkpoint" => true,
         o => bail!("--mtp {o}: template or checkpoint"),
     };
+    let gptq = match a.experts.as_str() {
+        "bf16" => false,
+        "autoround" => true,
+        o => bail!("--experts {o}: bf16 or autoround"),
+    };
     let infos: Vec<&TensorInfo> = tpl
         .header
         .tensors()
@@ -511,7 +635,7 @@ pub fn run(a: &Args) -> Result<()> {
         .filter(|t| a.only.as_ref().is_none_or(|o| t.name.contains(o.as_str())))
         .collect();
     if a.verify {
-        return verify(&tpl, &st, &infos, mtp);
+        return verify(&tpl, &st, &infos, mtp, gptq);
     }
     let out = a.out.as_ref().expect("--out");
     let plan: Vec<(String, Vec<u64>, GgmlType)> = infos
@@ -520,7 +644,9 @@ pub fn run(a: &Args) -> Result<()> {
             (
                 t.name.clone(),
                 t.dims.clone(),
-                if recipe(&t.name, mtp).is_some() {
+                if gptq && t.name.contains("_exps.") && recipe(&t.name, mtp, gptq).is_some() {
+                    GgmlType::Q4_0
+                } else if recipe(&t.name, mtp, gptq).is_some() {
                     policy.choose(&t.name, &t.dims, t.ty)
                 } else {
                     t.ty
@@ -548,7 +674,18 @@ pub fn run(a: &Args) -> Result<()> {
     let t0 = std::time::Instant::now();
     let (mut bytes, mut copied) = (0u64, 0usize);
     for (i, (t, (name, dims, ty))) in infos.iter().zip(&plan).enumerate() {
-        let data = match recipe(name, mtp) {
+        let data = match recipe(name, mtp, gptq) {
+            Some(Op::Gptq {
+                prefix,
+                proj,
+                n_expert,
+            }) => {
+                let (cols, rows) = (dims[0] as usize, dims[1] as usize);
+                if dims.get(2).copied() != Some(n_expert as u64) {
+                    bail!("{name}: the template has {dims:?}, the checkpoint {n_expert} experts");
+                }
+                gptq_experts(&st, &prefix, proj, n_expert, rows, cols, threads)?
+            }
             Some(op) => {
                 let arr = op.eval(&st)?;
                 let want: Vec<usize> = dims.iter().rev().map(|&d| d as usize).collect();
@@ -609,10 +746,10 @@ fn data_is_big(dims: &[u64]) -> bool {
     dims.iter().product::<u64>() > 100_000_000
 }
 
-fn verify(tpl: &GgufFile, st: &StDir, infos: &[&TensorInfo], mtp: bool) -> Result<()> {
+fn verify(tpl: &GgufFile, st: &StDir, infos: &[&TensorInfo], mtp: bool, gptq: bool) -> Result<()> {
     let (mut exact, mut close, mut bad, mut missing, mut norecipe) = (0, 0, 0, 0, Vec::new());
     for t in infos {
-        let Some(op) = recipe(&t.name, mtp) else {
+        let Some(op) = recipe(&t.name, mtp, gptq) else {
             norecipe.push(t.name.clone());
             continue;
         };
@@ -835,14 +972,14 @@ mod tests {
             "blk.39.ssm_out.weight",
             "blk.2.hc_ffn_down_inject.weight",
         ] {
-            assert!(recipe(n, false).is_some(), "{n}");
+            assert!(recipe(n, false, false).is_some(), "{n}");
         }
         assert!(
-            recipe("blk.40.attn_q.weight", false).is_none(),
+            recipe("blk.40.attn_q.weight", false, false).is_none(),
             "the MTP head is copied by default"
         );
-        assert!(recipe("blk.40.attn_q.weight", true).is_some());
-        assert!(recipe("blk.3.unknown.weight", true).is_none());
+        assert!(recipe("blk.40.attn_q.weight", true, false).is_some());
+        assert!(recipe("blk.3.unknown.weight", true, false).is_none());
     }
 
     #[test]
@@ -853,5 +990,48 @@ mod tests {
             to_bf16(&[1.0 + 3.0 * 2f32.powi(-9)]),
             0x3f81u16.to_le_bytes()
         );
+    }
+
+    /// GPTQ int4 g128 symmetric → Q4_0: every value equals `(q − 8)·scale` of the checkpoint.
+    #[test]
+    fn gptq_becomes_q4_0_exactly() {
+        let (in_dim, out_dim) = (256usize, 16usize);
+        let mut x = 0x1234_5678u32;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let q: Vec<u8> = (0..in_dim * out_dim).map(|_| (rnd() & 15) as u8).collect(); // q[i * out + o]
+        let sc: Vec<u16> = (0..in_dim / 128 * out_dim)
+            .map(|_| encode::f32_to_f16((rnd() % 1000) as f32 / 4000.0 + 0.01))
+            .collect();
+        let mut qweight = vec![0u8; in_dim / 8 * out_dim * 4];
+        for r in 0..in_dim / 8 {
+            for o in 0..out_dim {
+                let mut w = 0u32;
+                for k in 0..8 {
+                    w |= (q[(r * 8 + k) * out_dim + o] as u32) << (4 * k);
+                }
+                qweight[4 * (r * out_dim + o)..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let qzeros = vec![0x77u8; in_dim / 128 * (out_dim / 8) * 4];
+        let scales: Vec<u8> = sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let blocks = gptq_to_q4_0(&qweight, &qzeros, &scales, in_dim, out_dim).unwrap();
+        let mut y = vec![0f32; in_dim * out_dim];
+        dequantize(GgmlType::Q4_0, &blocks, &mut y).unwrap();
+        for o in 0..out_dim {
+            for i in 0..in_dim {
+                let s = rustico_quant::f16_to_f32(sc[(i / 128) * out_dim + o]);
+                let want = (q[i * out_dim + o] as i32 - 8) as f32 * s;
+                assert_eq!(y[o * in_dim + i], want, "o {o} i {i}");
+            }
+        }
+        // an asymmetric zero point is refused
+        let mut z = qzeros.clone();
+        z[0] = 0x78;
+        assert!(gptq_to_q4_0(&qweight, &z, &scales, in_dim, out_dim).is_err());
     }
 }

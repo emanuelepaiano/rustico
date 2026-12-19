@@ -352,6 +352,35 @@ inline float q8_0_dotp(const Q8Part& k, const uint8_t* q) {
     return k.d * h2f(q) * (float)sumi;
 }
 
+// Part iqs (0, 2) of a Q4_0 block (vec_dot_q4_0_q8_1: two words of nibbles; the low nibbles meet the
+// first q8_1 words, the high ones the words 4 further; the -8 offset is folded in with the q8_1 sum).
+struct Q40Part {
+    int v[2];
+    int iqs;
+    float d;
+};
+
+inline Q40Part q4_0_pre(const uint8_t* b, int iqs) {
+    Q40Part k;
+    for (int i = 0; i < 2; ++i) k.v[i] = int_b2(b + 2, iqs + i);
+    k.iqs = iqs;
+    k.d = h2f(b);
+    return k;
+}
+
+inline float q4_0_dotp(const Q40Part& k, const uint8_t* q) {
+    const int* q8 = reinterpret_cast<const int*>(q + 4);
+    int sumi = 0, sumq = 0;
+    for (int i = 0; i < 2; ++i) {
+        const int u0 = q8[k.iqs + i], u1 = q8[k.iqs + i + 4];
+        sumi = dp4a(k.v[i] & 0x0F0F0F0F, u0, sumi);
+        sumi = dp4a((k.v[i] >> 4) & 0x0F0F0F0F, u1, sumi);
+        sumq = dp4a(0x01010101, u0, sumq);  // the -8 offset of the 16 values of this part,
+        sumq = dp4a(0x01010101, u1, sumq);  // with the exact sum (not ggml's f16 d8 · sum)
+    }
+    return k.d * h2f(q) * (float)(sumi - 8 * sumq);
+}
+
 // Part iqs (0, 2, 4, 6) of Q8_0 block b against its q8_1 block q.
 inline float vec_dot_q8_0(const uint8_t* b, const uint8_t* q, int iqs) { return q8_0_dotp(q8_0_pre(b, iqs), q); }
 
@@ -735,6 +764,7 @@ template <int T> struct Mv;
     };
 MV_PRE(Q6_K, 256, 210, 16, 2, Q6Part, q6_k_pre, q6_k_dotp)
 MV_PRE(Q8_0, 32, 34, 4, 2, Q8Part, q8_0_pre, q8_0_dotp)
+MV_PRE(Q4_0, 32, 18, 2, 2, Q40Part, q4_0_pre, q4_0_dotp)
 MV_PRE(Q4_K, 256, 144, 16, 2, KPart, q4_k_pre, q4_k_dotp)
 MV_PRE(Q5_K, 256, 176, 16, 2, KPart, q5_k_pre, q5_k_dotp)
 MV_PRE(IQ4_XS, 256, 136, 8, 4, Iq4Part, iq4_xs_pre, iq4_xs_dotp)
@@ -1053,7 +1083,7 @@ static void mmvq_shape(int parts, int rows, int floor, int& lpr, int& nw) {
 
 // The types with an integer-dot matvec (mmvq): the dense and the expert-indexed forms use the same
 // list, and the tests (tests/matvec.rs) the same one for their q8_1 reference.
-#define MMVQ_TYPES(X) X(Q8_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ1_M)
+#define MMVQ_TYPES(X) X(Q8_0) X(Q4_0) X(Q4_K) X(Q5_K) X(Q6_K) X(IQ4_XS) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS) X(IQ3_S) X(IQ1_M)
 
 // Integer-dot matvec, dense (ids == nullptr: tokens rows of x) or expert-indexed (tokens = slots, slot s
 // multiplies expert ids[s] by x row s / xdiv); -1 for a type without one or when it is off (the caller

@@ -199,6 +199,7 @@ fn quant_type(t: G) -> Option<QuantType> {
         G::IQ3_S => QuantType::Iq3S,
         G::IQ1_S => QuantType::Iq1S,
         G::IQ1_M => QuantType::Iq1M,
+        G::Q4_0 => QuantType::Q4_0,
         _ => return None,
     })
 }
