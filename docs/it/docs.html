@@ -146,6 +146,9 @@ rustico tune --model $M --profile coding               <span class="c"># fino a 
       <tr><th>Endpoint</th><th>Note</th></tr>
       <tr><td><code class="i">POST /v1/chat/completions</code></td><td>streaming SSE, <code class="i">logprobs</code>, <code class="i">top_logprobs</code>, parti <code class="i">image_url</code>, controlli del reasoning</td></tr>
       <tr><td><code class="i">POST /v1/completions</code></td><td>completamento di testo grezzo</td></tr>
+      <tr><td><code class="i">tools</code> in <code class="i">/v1/chat/completions</code></td><td>la sintassi nativa del modello (<code class="i">&lt;function=…&gt;</code>) diventa <code class="i">tool_calls</code> OpenAI, anche in streaming; <code class="i">finish_reason</code> è <code class="i">tool_calls</code></td></tr>
+      <tr><td><code class="i">response_format</code>, <code class="i">json_schema</code>, <code class="i">grammar</code></td><td>output strutturato: JSON schema e grammatiche GBNF</td></tr>
+      <tr><td><code class="i">POST /v1/embeddings</code>, <code class="i">POST /v1/rerank</code></td><td>embeddings (stato nascosto dell'ultimo token) e reranking puntuale</td></tr>
       <tr><td><code class="i">GET /v1/models</code></td><td>modelli esposti (anche quelli del router)</td></tr>
       <tr><td><code class="i">/health</code>, <code class="i">/props</code></td><td>stato e proprietà del server</td></tr>
       <tr><td><code class="i">/tokenize</code>, <code class="i">/detokenize</code></td><td>tokenizer del modello</td></tr>

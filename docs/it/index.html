@@ -27,7 +27,7 @@
     <div class="max-w-6xl mx-auto px-4 pt-16 pb-20 grid lg:grid-cols-2 gap-12 items-center">
       <div class="min-w-0">
         <span class="inline-flex items-center gap-2 rounded-full bg-rust-100 text-rust-700 text-xs font-semibold px-3 py-1">
-          Apache 2.0 · v0.1.0 · Linux x86-64
+          Apache 2.0 · v0.3.0 · Linux x86-64
         </span>
         <h1 class="mt-5 text-4xl sm:text-5xl font-extrabold tracking-tight text-stone-900 leading-[1.1]">
           Un modello da <span class="text-rust-600">35 miliardi</span> di parametri<br>sulla tua GPU da 6&nbsp;GB.
@@ -114,7 +114,7 @@ listening on http://127.0.0.1:8080
       <div class="rounded-xl bg-white border border-lecce-200 p-6">
         <div class="text-2xl">🔷</div>
         <h3 class="mt-3 font-semibold text-stone-900">Intel Arc Pro B60</h3>
-        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Tutto il modello su una scheda da 24&nbsp;GB con SYCL: circa 66&nbsp;tok/s in decode con IQ3_XXS, circa 71 con esperti Q4_K. <a class="underline hover:text-rust-700" href="tutorial-b60.html">Tutorial</a>.</p>
+        <p class="mt-2 text-sm text-stone-600 leading-relaxed">Tutto il modello su una scheda da 24&nbsp;GB con SYCL: circa 66&nbsp;tok/s in decode con IQ3_XXS, 72–75 con esperti Q4_K e 72 con un checkpoint AutoRound W4A16 (<code class="i">rustico quantize --experts autoround</code>). <a class="underline hover:text-rust-700" href="tutorial-b60.html">Tutorial</a>.</p>
       </div>
       <div class="rounded-xl bg-white border border-lecce-200 p-6">
         <div class="text-2xl">🛠️</div>

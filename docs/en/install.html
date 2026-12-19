@@ -25,6 +25,7 @@
   <aside class="hidden lg:block">
     <nav class="toc sticky top-24">
       <a href="#requisiti">Requirements</a>
+      <a href="#pacchetti">Release package</a>
       <a href="#build">Build</a>
       <a href="#modello">Download the model</a>
       <a href="#avvio">First run</a>
@@ -52,7 +53,16 @@ sudo apt install build-essential git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   <span class="c"># then reopen your shell</span>
 <span class="c"># + NVIDIA driver and CUDA Toolkit from NVIDIA's site (recommended for the optimized kernels)</span></pre>
 
-    <h2 id="build">2. Build</h2>
+    <h2 id="pacchetti">2. Or install a release package (no build)</h2>
+    <p>Each <a class="underline" href="https://github.com/emanuelepaiano/rustico/releases/latest">release</a> (current: <strong>0.3.0</strong>) ships Linux x86-64 packages in three variants: <code class="i">cpu</code>, <code class="i">cuda</code> (NVIDIA, sm_75–89 plus PTX) and <code class="i">sycl</code> (Intel Arc, oneAPI libraries included), as <code class="i">.deb</code>, <code class="i">.tar.gz</code> and <code class="i">.zip</code>, with a <code class="i">SHA256SUMS</code> file.</p>
+    <pre class="code">sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./rustico-cuda_0.3.0_amd64.deb   <span class="c"># or rustico_… (cpu) / rustico-sycl_…: install one only</span>
+rustico --version                                  <span class="c"># rustico 0.3.0</span>
+<span class="c"># without installing:</span>
+tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz &amp;&amp; ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico hw</pre>
+    <p>The packages do not include the NVIDIA driver or the Intel compute runtime. <code class="i">cpu</code> and <code class="i">cuda</code> need <code class="i">libc6 ≥ 2.35</code> (Ubuntu 22.04+); <code class="i">sycl</code> is built on Ubuntu 24.04 (<code class="i">libc6 ≥ 2.39</code>).</p>
+
+    <h2 id="build">3. Build</h2>
     <pre class="code">git clone https://github.com/emanuelepaiano/rustico.git
 cd rustico
 make check     <span class="c"># tells you what is missing (cargo, cc, nvcc, GPU, RAM) without building</span>
@@ -74,7 +84,7 @@ cargo build --release --no-default-features --features cpu   <span class="c"># C
     <pre class="code">./target/release/rustico --version
 ./target/release/rustico hw     <span class="c"># measures RAM, PCIe and VRAM bandwidth on your machine</span></pre>
 
-    <h2 id="modello">3. Download the model</h2>
+    <h2 id="modello">4. Download the model</h2>
     <p>rustico runs a single architecture: <strong>Qwen4-35B-A3B</strong> in GGUF format (<code class="i">qwen4exp</code>). Any other model will not load.
        The reference quant is <code class="i">GSQ-RCO-IQ3_XXS</code>, in <strong>two files</strong>; alternatively, the quants from <code class="i">unsloth/Qwen4-35B-A3B-GGUF</code>
        (for example <code class="i">UD-Q4_K_M</code>, ~35&nbsp;GB: better quality, a bit slower: ~27–29&nbsp;tok/s on the reference machine).</p>
@@ -86,7 +96,7 @@ huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_M*" --lo
     <pre class="code">M=$RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ./target/release/rustico inspect --model $M --config    <span class="c"># confirms the architecture and the tensor shapes</span></pre>
 
-    <h2 id="avvio">4. First run</h2>
+    <h2 id="avvio">5. First run</h2>
     <p>First check whether the memory plan fits your GPU:</p>
     <pre class="code">./target/release/rustico inspect --model $M --vram-budget 5.8G --ctx 16384</pre>
     <p>Then a generation from the command line:</p>
@@ -99,7 +109,7 @@ huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_M*" --lo
     <div class="note warn">To use the server from other machines you need <code class="i">--host 0.0.0.0</code> <strong>and</strong> <code class="i">--api-key &lt;key&gt;</code>. Never expose the server without a key, and never run it with <code class="i">sudo</code>.</div>
     <p>Ready to really try it? Go to the <a href="examples.html">examples for RTX 3060 with 6 and 12&nbsp;GB</a>.</p>
 
-    <h2 id="docker">5. Docker</h2>
+    <h2 id="docker">6. Docker</h2>
     <p>You need the NVIDIA Container Toolkit and your user in the <code class="i">docker</code> group.</p>
     <pre class="code">docker build -f docker/Dockerfile -t rustico .
 docker run --rm --gpus all rustico --version
@@ -111,14 +121,14 @@ docker run --rm --gpus all -p 8080:8080 \
     <div class="note">Mount the <strong>real</strong> models folder: if the <code class="i">.gguf</code> files are symlinks pointing elsewhere, inside the container the links point to paths that do not exist.
        Status: the image builds (verified); starting with a GPU still has to be confirmed with <code class="i">docker run --gpus all</code>.</div>
 
-    <h2 id="altre-gpu">6. Intel, SYCL and Vulkan</h2>
+    <h2 id="altre-gpu">7. Intel, SYCL and Vulkan</h2>
     <p>No CUDA type leaves <code class="i">rustico-cuda</code>, so other backends plug in. Today there are two:</p>
     <ul>
       <li><strong>SYCL</strong> (Intel oneAPI, <code class="i">--features sycl</code>, <code class="i">--sycl N</code>): the whole model runs on an Intel Arc / Xe2 card. On an Arc Pro B60 (24&nbsp;GB) about 66&nbsp;tok/s decode and 510&nbsp;tok/s prefill with the IQ3_XXS file, and about 71&nbsp;tok/s decode with a Q4_K-experts file made by <code class="i">rustico quantize</code>. Complete guide: <a href="tutorial-b60.html">Intel Arc Pro B60 tutorial</a>.</li>
       <li><strong>Vulkan</strong> (in development): <code class="i">cargo build --release --features vulkan</code>, then <code class="i">--vulkan &lt;index&gt;</code>; slower than SYCL on the B60 (about 30&nbsp;tok/s). <code class="i">rustico hw</code> lists the devices.</li>
     </ul>
 
-    <h2 id="problemi">7. If something goes wrong</h2>
+    <h2 id="problemi">8. If something goes wrong</h2>
     <table>
       <tr><th>Symptom</th><th>What to do</th></tr>
       <tr><td><code class="i">nvcc not found</code></td><td><code class="i">make check</code> shows it; set <code class="i">NVCC=/path/to/nvcc</code> or <code class="i">RUSTICO_NVRTC=1</code>.</td></tr>

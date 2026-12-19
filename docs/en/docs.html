@@ -146,6 +146,9 @@ rustico tune --model $M --profile coding               <span class="c"># up to 4
       <tr><th>Endpoint</th><th>Notes</th></tr>
       <tr><td><code class="i">POST /v1/chat/completions</code></td><td>SSE streaming, <code class="i">logprobs</code>, <code class="i">top_logprobs</code>, <code class="i">image_url</code> parts, reasoning controls</td></tr>
       <tr><td><code class="i">POST /v1/completions</code></td><td>raw text completion</td></tr>
+      <tr><td><code class="i">tools</code> in <code class="i">/v1/chat/completions</code></td><td>the model's native call syntax (<code class="i">&lt;function=…&gt;</code>) becomes OpenAI <code class="i">tool_calls</code>, also while streaming; <code class="i">finish_reason</code> is <code class="i">tool_calls</code></td></tr>
+      <tr><td><code class="i">response_format</code>, <code class="i">json_schema</code>, <code class="i">grammar</code></td><td>structured output: JSON schema and GBNF grammars</td></tr>
+      <tr><td><code class="i">POST /v1/embeddings</code>, <code class="i">POST /v1/rerank</code></td><td>embeddings (last-token hidden state) and pointwise reranking</td></tr>
       <tr><td><code class="i">GET /v1/models</code></td><td>exposed models (including the router's)</td></tr>
       <tr><td><code class="i">/health</code>, <code class="i">/props</code></td><td>server status and properties</td></tr>
       <tr><td><code class="i">/tokenize</code>, <code class="i">/detokenize</code></td><td>the model's tokenizer</td></tr>
