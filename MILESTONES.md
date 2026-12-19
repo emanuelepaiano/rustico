@@ -281,10 +281,10 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
       - [ ] Passata del drafter sul dispositivo (SYCL) e misura tok/s sulla B60 (≥ 150 tok/s)
       - [ ] Feature tap nelle passate di più sequenze (`forward_group`)
       - [ ] Alberi (7 nodi)
-    - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
-    - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
-    - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)
-    - [ ] F6 Prefill con XMX (≥ 3.000 tok/s)
+    - [ ] F3 Kernel di decode ESIMD/DPAS (con repacking esplicito al caricamento) e fusioni (≥ 95 tok/s) — **piano operativo dettagliato v2 (S0.1–S3.2): `docs/piano-xenithium.md` §8, branch `feature/sycl-xenithium-perf`**
+    - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo (`S0.2`, `S2.4`)
+    - [ ] F5 Grafo del passo su Level Zero (rivedere D-045 dopo le fusioni, `S2.5`)
+    - [ ] F6 Prefill con XMX (≥ 3.000–4.500 tok/s, `S3.1`)
     - [ ] F7 Throughput con più utenti (≥ 300 tok/s a 4 utenti)
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.

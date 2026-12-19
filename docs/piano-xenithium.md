@@ -289,51 +289,94 @@ deve dare lo stesso md5; una chat greedy via server deve dare lo stesso md5 con 
   stesso link va messo accanto al GGUF nuovo (`-00002-of-00002.gguf`).
 - Il kernel Q4_0 usa la somma esatta dei q8 (non la forma f16 di ggml): il test di matvec lo richiede (errore < 1e-4).
 
-## 8. Piano di lavoro operativo (branch `feature/sycl-esimd-kernels`)
+## 8. Piano di lavoro operativo rivisto (v2, 2026-12-19 — branch `feature/sycl-xenithium-perf`)
 
-Obiettivo: decode semplice da ~75 a ≥ 90 tok/s (13,2 → ≤ 11 ms/token) e verifica più economica. Regola: una voce alla volta,
-bench in `docs/bench/`, PROGRESS.md aggiornato, commit piccoli. Prima di ogni voce: `graphify update .` se il codice è cambiato.
-Misura di partenza (da rifare all'inizio, ±3 tok/s di rumore): Q4_K plain 75,5; AutoRound plain 72,5.
+### 8.1 Perché la vecchia §8 (E1–E2 su GGUF raw + `q8_1`/`dp4a`) va rivista
+Il confronto diretto fra il codice di `rustico` (`crates/rustico-sycl`, `crates/rustico-model/src/qwen4exp/graph.rs`,
+`crates/rustico-engine/src/scheduler.rs`) e quello di `../Xenithium` evidenzia 6 cause concrete del divario su B60
+(plain **75,5 vs 96,2 tok/s**, MTP **66,6–71,3 vs 130,4–157 tok/s**, prefill **~500 vs 4.400–5.500 tok/s**):
 
-### E0 — Misure preliminari (mezza giornata, nessun codice di produzione)
-- [ ] Profilo per kernel del decode e della verifica a 1/3/8 righe con `RUSTICO_SYCL_PROFILE=1 RUSTICO_PROFILE_TG=1`, salvato in
-      `docs/bench/<data>-esimd-baseline.md`: tabella kernel, chiamate, µs, GB/s, % del passo.
-- [ ] Banda massima misurata della B60 (kernel di copia/lettura pura, 1 GB): serve per sapere se 400 GB/s è realistico.
-- [ ] Capire come Xenithium carica i pesi (sorgenti nella sua cartella originale, non in `b-line`): blocchi per lane, `lsc_block_load`,
-      prefetch, layout. Annotare in `docs/` le tecniche, senza copiare codice (licenza).
+1. **GGUF raw + `dp4a` non scala in verifica**: i blocchi GGUF (`176 B`, `144 B`, `18 B`) sono row-major e allineati a 2 byte
+   (niente `block_load` ESIMD da 256/512 B), e `mmvq` esegue un ciclo `dp4a` scalare per ogni riga `t` (costo lineare con `N`).
+   Il risultato negativo di §7.3 (`tools/xmx-probe/`) era dovuto a `joint_matrix` int8 con decodifica `Q5_K` via SLM e confronto fra
+   `dp4a` (1 riga) e `joint_matrix` (8 righe). In Xenithium, i pesi vengono **repackati al caricamento** (consentito da `AGENTS.md` §5,
+   mantenendo GGUF su disco) in tile VNNI `[128 k × 16 n]` e **tutte le cardinalità (`M = 1, 2, 3, 4, 8`) usano la stessa catena
+   `xmx::dpas<8, M, float, float, bf16, bf16>`** sullo stesso ordine di K: ogni riga resta **bit-identica** fra decode 1-row e verify N-row
+   (vedi `by_row_tier` in `Xenithium/src/kernels/moe/moe.cpp`), e 3–8 righe leggono i pesi una sola volta.
+2. **5 colli di bottiglia reali sul percorso MTP di `rustico`** (non coperti dalla vecchia §8):
+   - `MTP_BATCH = 16` (`graph.rs:85`) tronca la KV cache di MTP agli ultimi 16 token del prompt durante il prefill, degradando l'accettazione.
+   - `mtp_draft` (`graph.rs:935–998`) fa `mark_attention` (D2H) → `k` giri con `top_k_rows` bloccante ad ogni passo → `rewind_attention` (H2D)
+     scartando la KV appena calcolata, poi `mtp_advance` la ricalcola sui token accettati.
+   - `scheduler.rs` parte con `max_draft = 8` (`spec_k` 4→6→8), mette `spec_skip = 2` quando `m == 0`, e non combina dinamicamente `ngram`
+     lookup + MTP. Xenithium usa profondità adattiva **≤ 3** (media 3,1 righe/passo) + lookup n-gram dinamico (`XEN_LOOKUP=4`).
+   - Ogni passo di `mtp_draft` esegue `output` sul vocabolario intero da 248k (~1,1 ms/bozza) invece di una draft vocab head ridotta.
+3. **Snapshot SSM da 2 MB/token in `dn_delta`** (`crates/rustico-sycl/cpp/blocks.cpp:287`): in verifica a 8 righe scrive **480 MB/passo**
+   di snapshot (180 MB a 3 righe), portando `dn_delta` da 0,49 ms a 2,0 ms. Xenithium (`gdn_core.hpp`) logga solo `q, k, v, a, b` (pochi KB)
+   e committa `S` in modo lazy allo step successivo sulle sole righe accettate (una sola scrittura di `S` per layer).
+4. **Attivazioni e KV cache tutte `f32` in `rustico-sycl` + doppia D2H su `top_k_rows`**:
+   2× traffico su tutte le attivazioni/residual/HC, 4× banda e VRAM sulla KV cache QSA (nessuna quantizzazione KV su SYCL), più
+   `top_k_rows` (`backend.rs:852`) che fa 2 trasferimenti D2H sincroni (`vals` + `ids`) invece di un `PickMerge` da 4 byte (`int32_t`).
+5. **Frammentazione dei lanci (~1.550 vs ~450–500) e grafi Level Zero**: MoE fa 10–13 lanci/layer (~4,0 ms vs 2,4–2,8 ms di Xenithium che
+   fonde lo shared expert come slot aggiuntivo dentro `gate_up+SwiGLU` e `down`), GDN fa 7–8 lanci (vs 3), QSA ~15 (vs 4–5 e skip di
+   `scores/select` per `pos ≤ 2048`), HC 5 (vs 3, senza supporto `Q4_0`). I grafi L0 (D-045) vanno rivalutati una volta scesi a ~450–500
+   lanci senza sync intermedi.
+6. **Build Xe2 e dettagli hardware mancanti** (`crates/rustico-sycl/build.rs`): `-O2` senza `-O3`, nessun target AOT Battlemage di default
+   (`-device bmg`), nessuna libreria separata `-doubleGRF` (256 GRF per i kernel ESIMD DPAS, perché `grf_size<256>` non raggiunge ESIMD
+   in AOT), nessun cache hint `L1 streaming / L2 uncached` sui pesi one-shot degli esperti e store di stato GDN, nessun `esimd::prefetch`
+   (zero registri, evitando lo spill dell'unroll 4× di §7.5).
 
-### E1 — Prototipo isolato di matvec ESIMD (in `tools/esimd-probe/`, come `tools/xmx-probe/`)
-- [ ] Matvec Q5_K 12288×2048, 1 token, con caricamenti a blocco (`lsc_block_load` / `block_load` 64–128 B per lane) e q8_1 in SLM.
-- [ ] Criterio: ≥ 350 GB/s in isolamento e errore < 1e-4 rispetto al riferimento CPU. **Se < 300 GB/s dopo due varianti: fermarsi**,
-      annotare il risultato negativo in §7.3 e passare a E4.
-- [ ] Stesso schema per esperti Q4_K / Q4_0 (forme con indice, 8 esperti per token, `ids_q4_k 512×2048` e `2048×512`).
-- [ ] Vincolo: pochi registri (l'unroll di `mmvq` ha dato spill: 14 tok/s). Controllare gli spill nel report di icpx.
+---
 
-### E2 — Integrazione di un kernel alla volta in `rsycl.cpp`
-- [ ] Dietro interruttore `RUSTICO_SYCL_NO_ESIMD=1` (A/B), con dispatch per forma/tipo come `mmvq_dispatch`.
-- [ ] **Identità dei bit**: l'ordine delle somme deve restare identico fra 1 token e N righe, altrimenti la speculazione greedy non è identica.
-      Test: `tests/matvec.rs` (nuovo caso), `sorted_expert_slots_match_matvec_ids_bit_for_bit`, md5 greedy plain = `--spec ngram`.
-- [ ] Bench: `rustico bench` (kernel per kernel) e `stream_bench.py --runs 2` alternando A/B almeno 3 volte.
-- [ ] Per ogni kernel accettato: nota in `docs/bench/`, voce in PROGRESS.md, commit `perf(sycl): ...`.
+### 8.2 Checklist operativa (una voce alla volta, bench in `docs/bench/`, identità bit-per-bit)
 
-### E3 — Verifica più economica (costo di una riga in più: oggi ~3,9 ms)
-- [ ] Misurare prima *perché* Xenithium paga +14% a 3 righe: sovrapposizione degli esperti fra token vicini, kernel, o byte? (profilo come E0.)
-- [ ] Raggruppare le righe per esperto (già c'è `sorted`): verificare quanto è la sovrapposizione reale su testo vero.
-- [ ] Solo se E1/E2 non bastano: tipo int4 g128 nativo (66 B/128, −8% byte) con kernel suo e conversione in `quantize`.
+Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–150 tok/s**, **prefill ≥ 3.500–4.500 tok/s**.
 
-### E4 — Fusioni piccole (se E1 fallisce o in aggiunta; ~0,5 ms)
-- [ ] `rms_norm` (132 chiamate, 0,52 ms), esperto condiviso (0,68 ms), route (0,42 ms): fondere con i kernel vicini.
-- [ ] Matvec HC (160 × ~9 µs): fusione scartata (3%), riprendere solo se il resto è già fatto.
+#### Fase 0 — Quick wins ad alto ROI (prima di scrivere ESIMD)
+- [ ] **S0.1 — Fix `MTP_BATCH` e profondità/scheduler MTP**:
+  - Alimentare la KV cache di MTP su tutto il prompt a chunk in `mtp_advance` (`graph.rs`, togliere il taglio agli ultimi 16 token).
+  - Ridurre il default adattivo di MTP (`max_draft` ≤ 3 per `SpecMode::Mtp`, rimuovere `spec_skip = 2` punitivo quando `m == 0`) e
+    combinare dinamicamente n-gram lookup + MTP nello scheduler.
+  - Verificare `tests` di equivalenza greedy + misura accettazione e tok/s con `stream_bench.py`.
+- [ ] **S0.2 — `PickMerge` / argmax a singolo D2H (4 byte)** in `rustico-sycl`:
+  - Sostituire le 2 copie D2H (`vals` + `ids`) + merge host di `top_k_rows` (`backend.rs:852`) con riduzione finale su GPU + singola lettura
+    di `n × 4` byte (`i32` id); riutilizzare anche per `Logits::Argmax` e `mtp_draft`.
+- [ ] **S0.3 — `mtp_draft` senza `mark/rewind` e senza sync per-passo**:
+  - Tenere i `k` passi di bozza in coda su device (un solo D2H finale dei `k` token id) ed evitare di buttare e ricalcolare la KV MTP.
+  - Aggiungere supporto opzionale per draft vocab head ridotta in `mtp_draft`.
+- [ ] **S0.4 — Eliminare gli snapshot da 2 MB/token in `dn_delta`**:
+  - Sostituire `snap` per-token in `blocks.cpp:287` con replay log leggero di `(q, k, v, a, b)` + commit lazy delle righe accettate allo
+    step successivo (target: −1,5 ms a 8 righe, bit-identico).
+- [ ] **S0.5 — Build Xe2 (`crates/rustico-sycl/build.rs`)**:
+  - Passare a `-O3`, supporto target AOT Battlemage (`-device bmg`), predisporre seconda libreria condivisa `-doubleGRF` per i kernel
+    ESIMD a 256 GRF.
 
-### E5 — MTP (dopo E2/E3, serve un passo di verifica più economico)
-- [ ] Oggi 1,76 token/passo (Xenithium 2,28); bozza 1,7–2,3 ms. Provare: bozza più economica, accettazione con più bozze per passo.
-- [ ] Con MTP deciso dal server il guadagno è nullo: il criterio di successo è `--spec mtp` senza `--spec-force` più veloce del plain.
+#### Fase 1 — Repacking al caricamento + ESIMD `xmx::dpas<8, M>` bf16 (cuore delle prestazioni)
+- [ ] **S1.1 — Attivazioni `bf16` nel percorso caldo di `rustico-sycl`**:
+  - Buffer residuali/scratch in `bf16` (con accumulo `f32`), eliminando la quantizzazione `f32 → q8_1` prima delle matmul repacked.
+- [ ] **S1.2 — Repacking esplicito e testato al caricamento (`AGENTS.md` §5)**:
+  - Tile VNNI `[128 k × 16 n]` allineati a 256/512 B: `w4` per esperti (`Q4_0` / `Q4_K` / opzionale `int4 g128` GGUF) e `i8` per-row per il
+    tronco (`Q8_0` / `Q5_K`), con test unitario di equivalenza contro i pesi GGUF originali e flag `RUSTICO_SYCL_NO_REPACK=1` per A/B.
+- [ ] **S1.3 — GEMV/GEMM denso ESIMD `xmx::dpas<8, M>` bf16 (`M ∈ {1, 2, 3, 4, 8}`)**:
+  - In libreria `-doubleGRF`, `block_load<256>` + `esimd::prefetch` del tile successivo (zero registri), stesso ordine di K per tutti gli `M`
+    → **bit-identico** tra 1 riga e N righe. Misura `RUSTICO_SYCL_PROFILE=1` e test `tests/matvec.rs`.
+- [ ] **S1.4 — MoE fuso ESIMD in 4 lanci**:
+  - `router` → `route` (bitset + pack righe) → **`gate_up + SwiGLU` fuso** (shared expert come slot `u = slots`, `by_row_tier<1, 2, 4, 8>`,
+    `w4::load_block` 2×512 B con cache hint `L1 streaming / L2 uncached`) → **`down` fuso** (con shared expert) → `combine`.
+  - Target: MoE 1-row ≤ 2,8 ms, verify 3–4 righe ≤ 3,8 ms; greedy bit-identico con e senza speculazione.
 
-### E6 — Chiusura
-- [ ] Golden SYCL e `multi_seq` (servono IQ3_XXS in `$RUSTICO_MODELS`, assente su questo disco) e golden CPU dell'AutoRound (DQ-X4).
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, PROGRESS.md, MILESTONES.md.
-- [ ] Merge in `develop` (nessun push senza richiesta).
+#### Fase 2 — Fusione blocchi, KV `int8`, `lm_head` a due stadi e Grafi Level Zero
+- [ ] **S2.1 — `gdn_core` fuso (6 lanci → 1 kernel ESIMD)**:
+  - Fondere `beta_alpha + conv1d + L2 + delta + rms_norm + silu_gate` con `L1 streaming / L2 uncached` sullo store di stato e commit lazy.
+- [ ] **S2.2 — `qsa_prep` fuso + KV `int8-v4` + skip `scores/select` (`pos ≤ 2048`)**:
+  - QKV in 1 GEMM, `idx_q+idx_k` in 1 GEMM, `split + norm + rope + quant/store + pool` in 1 kernel, KV quantizzata (4× meno banda/VRAM).
+- [ ] **S2.3 — `hc_fused` in 3 lanci** (`combine_norm` in registri + `down` + `silu/up/mix` fuso) su tutti i pesi repacked.
+- [ ] **S2.4 — `lm_head` a due stadi** (shortlist int4 + rescore int8 dei top-K candidati, come `Xenithium/src/kernels/head/head.cpp`).
+- [ ] **S2.5 — Grafi SYCL su Level Zero** (riesame di D-045):
+  - Con ~450–500 lanci fusi, zero sync intermedi e upload pinned dei parametri del passo, attivare grafi per decode 1-row, verify e MTP.
 
-### Ordine consigliato e tempi
-E0 → E1 (Q5_K) → decisione go/no-go → E2 → E1/E2 per gli esperti → E3 → E4 → E5 → E6. Se E1 è negativo: E4, poi E3, poi E5.
-Stima: E0 0,5 g; E1 2–3 g; E2 2–3 g per kernel; E3 2 g; E4 1–2 g; E5 2–3 g. Ipotesi di arrivo: 85–90 tok/s plain, non garantita.
+#### Fase 3 — Prefill XMX e chiusura
+- [ ] **S3.1 — Prefill XMX DPAS (`M = 16 / 32 / 64`)** sui pesi già repacked di S1.2 + `qsa_attend` flash-prefill + GDN chunked
+  (target: ≥ 3.500–4.500 tok/s su B60).
+- [ ] **S3.2 — Chiusura e validazione**:
+  - Golden SYCL, `multi_seq`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, aggiornamento `PROGRESS.md`
+    e `MILESTONES.md`, merge in `develop` (senza push).
