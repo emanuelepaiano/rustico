@@ -53,6 +53,11 @@ pub struct Args {
     /// device for the model; ~12 s for a photo).
     #[arg(long, value_enum, default_value = "auto", requires = "mmproj")]
     vision_device: VisionDevice,
+    /// Fetch `http://` image URLs of chat requests (public addresses only: loopback, private and
+    /// link-local ranges are refused, no redirects, 20 MB, 10 s); `https://` is not supported.
+    /// Off: only `data:` URLs.
+    #[arg(long, requires = "mmproj")]
+    allow_remote_media: bool,
     /// RAM for the embeddings of the images already seen (an image sent again, as in the next turn
     /// of a conversation, is not encoded again); 0 turns it off.
     #[arg(long, default_value = "256M", requires = "mmproj")]
@@ -631,7 +636,9 @@ where
                     if enc.on_gpu() { "GPU" } else { "CPU" },
                     t.elapsed().as_secs_f64()
                 );
-                state.with_vision(std::sync::Arc::new(enc))
+                state
+                    .with_vision(std::sync::Arc::new(enc))
+                    .with_remote_media(a.allow_remote_media)
             }
             None => state,
         };

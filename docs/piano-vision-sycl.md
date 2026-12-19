@@ -60,13 +60,21 @@ del proiettore `qwen3vl_merger` esiste come riferimento CPU f32 (`rustico-vision
   192 token dalla cache e 40 da calcolare in 197 e 209 ms, stessa risposta (greedy).
 
 ## V4 — URL e video
-- [ ] V4.1 `image_url` con `http(s)://` (client `reqwest` già dipendenza; timeout, limite di dimensione, solo con flag
+- [x] V4.1 `image_url` con `http(s)://` (client `reqwest` già dipendenza; timeout, limite di dimensione, solo con flag
       `--allow-remote-media` e senza reti private per default: SSRF).
-- [ ] V4.2 Video: sequenza di fotogrammi come immagini con posizioni temporali mRoPE (campionamento `--video-fps`);
+- [x] V4.2 Video: sequenza di fotogrammi come immagini con posizioni temporali mRoPE (campionamento `--video-fps`);
       prima solo elenco di frame (`image_url` multipli), decodifica del contenitore in un secondo momento.
-- [ ] V4.3 Documentare in GUIDA/README (it/en) e sul sito (`website`).
+- [x] V4.3 Documentare in GUIDA/README (it/en) e sul sito (`website`).
 
 ## Ordine e uscita
 V1 → V2 → V3 → V4. **Uscita:** `rustico serve --sycl 2 --mmproj …` risponde a una foto con descrizione corretta sulla B60,
 l'encoder impiega < 0,3 s per 225 token, e il numero di token coincide con llama.cpp.
 Misurare sempre su B60 con il comando di `docs/sycl-setup.md`; ricordare il lavoro ESIMD (E0–E6) come alternativa per l'attenzione.
+
+## Stato finale (2026-12-19)
+V1–V4 fatti. Note di V4: `https://` non c'è (richiede un client TLS, cioè una dipendenza nuova: `rustls`/`reqwest`; da decidere);
+`http://` va con `--allow-remote-media`, risolve il nome nel server, rifiuta ogni indirizzo non pubblico (anche mappato IPv4 in IPv6),
+si collega all'indirizzo già controllato (niente rebinding del DNS), HTTP/1.0 senza redirect, 20 MB, 10 s. Il video è una sequenza di
+`image_url` con il tempo prima di ogni frame (`{"type":"video","frames":[…],"fps":n}`, fino a 32): nessuna decodifica del contenitore.
+Prove dal vivo sulla B60: loopback e `169.254.169.254` rifiutati (400); due frame con `fps` → il modello risponde «2».
+Aperto: GEMM f16 con `joint_matrix` più veloce di f32 (vedi bench), golden contro `llama-mtmd-debug`, `https://`.

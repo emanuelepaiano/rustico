@@ -328,8 +328,17 @@ JSON
 curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -d @req.json
 ```
 
-Formati: PNG e JPEG; i lati vengono portati a multipli di 32 (da 8 a 2116 token per immagine). Limiti attuali: le richieste con immagini
-non usano né alimentano le cache del prefisso e del disco (il prompt, immagine compresa, si rielabora a ogni turno) e lo slot torna vuoto a fine richiesta.
+Formati: PNG e JPEG; i lati vengono portati a multipli di 32 (da 8 a 2116 token per immagine). Lo slot viene svuotato alla fine di una richiesta con immagini.
+
+- **Dove gira la torre** (`--vision-device auto|gpu|cpu`): sulla GPU del modello (CUDA, oppure Intel con `--sycl N`: 225 token d'immagine in circa
+  0,5 s su una B60, contro ~12 s sulla CPU). Su SYCL i pesi (0,9 GB) restano sul dispositivo solo finché ne restano 4 GiB liberi.
+- **La stessa foto di nuovo** (`--vision-cache-ram`, default 256M): gli embedding sono in cache per contenuto del file, quindi il turno successivo non
+  ricodifica; con `--prefix-cache-ram` si mettono in cache anche i blocchi del prompt che contengono l'immagine (chiave: il contenuto dell'immagine),
+  e una conversazione su una foto elabora solo il testo nuovo.
+- **URL**: `data:` sempre. Gli URL `http://` solo con `--allow-remote-media`: il server scarica solo da indirizzi **pubblici** (loopback, privati,
+  link-local, CGNAT e i servizi di metadati dei cloud sono rifiutati), senza redirect, fino a 20 MB e 10 s. `https://` non è supportato (la build non ha un client TLS).
+- **Video** (come fotogrammi): `{"type":"video","frames":[url,…],"fps":2}` (fino a 32 frame) diventa una sequenza di immagini, ciascuna preceduta
+  dal suo istante (`<0.5 seconds>`); il contenitore non viene decodificato, i fotogrammi si estraggono prima (per esempio con `ffmpeg`).
 
 ### 4.6 Template di chat e reasoning
 

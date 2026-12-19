@@ -86,6 +86,8 @@ pub struct AppState {
     pub router: Option<Arc<router::Router>>,
     /// Turns the images of chat requests into embeddings (`--mmproj`); `None`: no vision.
     pub vision: Option<Arc<dyn vision::ImageEncoder>>,
+    /// Whether `http://` image URLs of chat requests are fetched (`--allow-remote-media`).
+    pub remote_media: bool,
     /// Template variables and reasoning settings of chat requests that do not give their own.
     pub chat_defaults: reasoning::ChatDefaults,
     /// The captured log (see [`logs::install`]); `None`: the log page is empty.
@@ -147,6 +149,7 @@ impl AppState {
             next_id: AtomicU64::new(0),
             router: None,
             vision: None,
+            remote_media: false,
             chat_defaults: reasoning::ChatDefaults::default(),
             logs: logs::global(),
             requests: Arc::new(inflight::Registry::new(0)),
@@ -182,6 +185,12 @@ impl AppState {
     /// Sets the chat defaults (`--chat-template-kwargs`, `--reasoning-*`).
     pub fn with_chat_defaults(mut self, d: reasoning::ChatDefaults) -> Self {
         self.chat_defaults = d;
+        self
+    }
+
+    /// Fetches `http://` image URLs of chat requests (public addresses only, see [`vision::fetch`]).
+    pub fn with_remote_media(mut self, on: bool) -> Self {
+        self.remote_media = on;
         self
     }
 
@@ -1221,7 +1230,21 @@ async fn chat_completions(
         .params(st.tokenizer.n_vocab())
         .map_err(ApiError::bad)?;
     let mut messages = r.messages;
-    let images = vision::extract_images(&mut messages).map_err(ApiError::bad)?;
+    let refs = vision::extract_images(&mut messages).map_err(ApiError::bad)?;
+    let mut images = Vec::with_capacity(refs.len());
+    for r in refs {
+        images.push(match r {
+            vision::ImageRef::Data(b) => b,
+            vision::ImageRef::Url(u) if st.remote_media => {
+                vision::fetch(&u, false).await.map_err(ApiError::bad)?
+            }
+            vision::ImageRef::Url(_) => {
+                return Err(ApiError::bad(
+                    "http:// image URLs are not fetched (start the server with --allow-remote-media), send a data: URL",
+                ));
+            }
+        });
+    }
     toolcalls::normalize_tool_arguments(&mut messages);
     let encoded = if images.is_empty() {
         Vec::new()
