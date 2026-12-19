@@ -2478,6 +2478,7 @@
 - **D-052 (2026-12-19)** — Il checkpoint AutoRound W4A16 entra come **GGUF** con esperti **Q4_0 a scala replicata** (DQ-X1) e tronco dai
   preset esistenti (DQ-X2). — Il GPTQ simmetrico int4 g128 è esattamente `(q−8)·scala`: nessuna riquantizzazione, nessun tipo nuovo, kernel
   Q4_0 minimo. — Scartati: lettura diretta dei safetensors (APP.md; non più veloce, avvio più lento), tipo da 66 byte/128 (rimandato, serve un kernel).
+- **D-053 (2026-12-19)** — `APP.md` aggiornato su richiesta esplicita dell'utente (nuova §14 e ritocchi a §4.1, §8.1, §9, §11, §12): backend SYCL/Vulkan, tool calling, quantize, distribuzione con `scripts/package-release.sh` e `release.yml`. Il branch `website` (GitHub Pages) non va mai cancellato (AGENTS.md §9).
 ## Problemi noti / domande aperte
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte

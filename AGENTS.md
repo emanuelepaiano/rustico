@@ -99,6 +99,11 @@ Aggiorna anche **Stato corrente** e, se serve, **Decisioni** e **Problemi noti**
   (`feat(gguf): parse tensor info`, `perf(cuda): …`, `test(moe): …`).
 - Non committare modelli, cache, file `.env` o output di benchmark grezzi pesanti.
 - Non fare push / tag senza richiesta esplicita dell'utente.
+- **Il branch `website` serve a GitHub Pages: NON va mai cancellato**, né in locale né sul remoto
+  (niente `git branch -D website`, niente `git push Github :website`, niente pulizia dei branch
+  "vecchi" che lo includa). Il sito sta in `docs/` di quel branch (`docs/index.html`, `docs/it/`,
+  `docs/en/`, `docs/assets/`); si aggiorna facendo `git merge develop` nel branch e poi ritoccando le
+  pagine HTML. Prima di pulire branch, controlla sempre che `website` sia escluso.
 - **Nuove feature**: staccare un branch da `develop` con nome `feature/NOME_FEATURE`, fare gli
   sviluppi lì e, a lavoro finito, mergiare tutto in `develop`.
 
