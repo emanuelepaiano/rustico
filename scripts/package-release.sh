@@ -28,6 +28,7 @@
 #
 # cuda: architetture di default 75,80,86,89 (+PTX); cambiarle con CUDA_ARCHS. cudarc carica libcuda/libcublas/libnvrtc a runtime
 # (dynamic-loading): nel pacchetto non finisce nessuna libreria NVIDIA, restano a carico del sistema.
+# DEB_LIBC_MIN: versione minima di libc6 dichiarata nei .deb (default 2.35 = Ubuntu 22.04; con una build su Ubuntu 24.04 mettere 2.39).
 # Variabili: CARGO_TARGET_DIR (default: target/package nel worktree), CUDA_ARCHS/NVCC (come AGENTS.md §3),
 # SYCL_SETVARS (default /opt/intel/oneapi/setvars.sh).
 set -euo pipefail
@@ -211,7 +212,7 @@ EOF
           echo "Architecture: $deb_arch"
           echo "Maintainer: rustico <noreply@localhost>"
           echo "Installed-Size: $size_kb"
-          echo "Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6"
+          echo "Depends: libc6 (>= ${DEB_LIBC_MIN:-2.35}), libgcc-s1, libstdc++6"
           [ -z "$rec" ] || echo "$rec"
           others=""
           for o in rustico rustico-cuda rustico-sycl; do [ "$o" = "$pkg" ] || others="$others${others:+, }$o"; done
