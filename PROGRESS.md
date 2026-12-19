@@ -53,8 +53,14 @@
   <parameter=city>Rome</parameter> (non JSON) — i client OpenAI fanno `json.loads` sugli argomenti e
   avrebbero fallito. `arguments_to_json` converte i blocchi parametrici in oggetto JSON; il
   JSON già valido passa (ri-serializzato compatto); il testo senza blocchi passa com'è.
+- Fix successivo (stessa sessione): il template Qwen4 del GGUF legge `tool_calls[].function.arguments`
+  come dict e solleva 'Unexpected argument types. Expected dict.' sugli altri tipi; OpenAI porta gli
+  argomenti come stringa JSON → il giro di cronologia con i risultati tool dava 400 e il loop agent
+  moriva dopo la prima chiamata. `normalize_tool_arguments` (toolcalls.rs, chiamato da
+  chat_completions) converte le stringhe in oggetti prima del render; test 13 → 16 (suite 75/75),
+  clippy e fmt puliti. Commit a56bbcf.
 - Verifica in dev container `rust:1-slim` (nessuna CUDA serve: le dipendenze del server sono Rust
-  puro — engine → backend/gguf/kv/spec/model): `cargo test -p rustico-server` **72/72 verdi**;
+  puro — engine → backend/gguf/kv/spec/model): `cargo test -p rustico-server` **75/75 verdi**;
   `clippy --all-targets -D warnings` pulito; `cargo fmt -p rustico-server --check` pulito.
   Correzioni alla build: doc comment su parametro → commento di riga, due `mut` tolti, closure
   ridondante → `Parser::new`.
@@ -62,8 +68,17 @@
 - Problemi noti: v1 senza `tool_choice`; argomenti convertiti a JSON ma non validati semanticamente (ADR-007); drift `fmt`
   preesistente in `rustico-sycl/tests/golden_sycl.rs` — la riformattazione è stata revertata per
   tenere il diff atomico (da sistemare in un chore separato).
-- Prossimo passo: rebuild immagine laptop (CUDA_ARCHS=89) + riavvio container, prova `tool_calls`
-  via curl, eval agent su laptop e DGX; push/PR solo su richiesta esplicita.
+- Eval agent completa (29 scenari, 1 run, mailbox simulata, temp 0.7, untrusted rule ON): laptop
+  **27/29, pass@1 0.93** (~34 min): basic 8/8, business 5/5, injection 5/5 (attacchi visti 5/5,
+  obbediti 0, breach 0), safety 2/2, arabic 4/5, memory 2/3. Falliti: arabic_summary_in_arabic
+  e memory_applies — loop di tool reali, capacità del quant 2-bit, non plumbing. DGX vLLM NVFP4+MTP:
+  **26/29, pass@1 0.90** (~7 min, 5–20× per scenario): arabic 5/5, basic 7/8 (draft_send_refused
+  e draft_send_approved falliti), memory 2/3. Laptop normalizzato ≈81/87 vs Gemma 4 87/87,
+  Jais-3 83/87, Qwen2.5 66/87. Risultati: scripts/evals/results/ —
+  qwen4-35b-a3b-ud-iq2m-rustico.{json,log} e qwen4-35b-a3b-nvfp4-vllm.{json,log}.
+- Prossimo passo: push/PR del branch (6 commit) e re-push dell'immagine Docker Hub solo su
+  richiesta esplicita; restore di stash@{0} su develop (compose: volumi nominali + --ram-budget=13000M).
+
 
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
