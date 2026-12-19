@@ -32,3 +32,5 @@ tools/logit-dump/logit_dump
 /tools/vulkan-spike/target
 
 .DS_Store
+.env.*
+!.env.*.example
