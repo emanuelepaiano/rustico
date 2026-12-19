@@ -24,7 +24,7 @@ using sycl::range;
 namespace {
 
 constexpr size_t WG = 256;
-constexpr int T = 16;  // tile of the linear kernel: T x T outputs, T values of k per step
+constexpr int T = 32;  // values of k per step of the linear kernel
 
 inline size_t up(size_t n, size_t m) { return (n + m - 1) / m * m; }
 
@@ -81,7 +81,7 @@ int rsycl_vit_linear(rsycl_ctx* c, const float* x, const float* w, const float* 
             const long bt = (long)it.get_group(0) * 64, br = (long)it.get_group(1) * 64;
             float acc[4][4] = {};
             for (int k0 = 0; k0 < k; k0 += T) {
-                for (int q = 0; q < 4; q++) {
+                for (int q = 0; q < 64 * T / 256; q++) {
                     const int idx = lin + q * 256, row = idx / T, kk = idx % T;
                     const long tt = bt + row, rr = br + row;
                     xs[row][kk] = (tt < n && k0 + kk < k) ? x[(size_t)tt * k + k0 + kk] : 0.f;

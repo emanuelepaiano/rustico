@@ -449,7 +449,8 @@ impl VitSycl {
         out.read(bytes)?;
         if std::env::var_os("RUSTICO_VIT_TIMING").is_some() {
             let up = UPLOAD_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
-            let ph = |i: usize| PHASE_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+            let ph =
+                |i: usize| PHASE_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
             eprintln!(
                 "vision: uploads {:.0} ms, linear {:.0} ms, attention {:.0} ms",
                 up as f64 / 1e6,
