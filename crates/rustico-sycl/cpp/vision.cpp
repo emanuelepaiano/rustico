@@ -175,53 +175,92 @@ int rsycl_vit_rope(rsycl_ctx* c, float* qkv, const float* rope, int n, int heads
     });
 }
 
-// Full attention, one work-group per (query, head); the scores of the query live in local memory
-// (hd <= 256, n limited by the local memory: the caller checks).
+// Full attention in the flash form: a work-group of 256 threads takes 32 queries of one head and walks the
+// keys in tiles of 32 with an online softmax, so every K/V tile is read from memory once per 32 queries
+// instead of once per query. hd <= 256 (the caller checks). Thread t owns row t / 8 of the tile and the
+// output columns (t % 8) + 8 i.
 int rsycl_vit_attention(rsycl_ctx* c, const float* qkv, float* out, int n, int heads, int hd, float scale) {
+    constexpr int BQ = 32, BK = 32, MAXO = 32;
     if (n == 0) return 0;
+    const size_t qtiles = ((size_t)n + BQ - 1) / BQ;
     return run(c, [&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sm((size_t)hd + n + WG, h);
-        h.parallel_for(nd_range<2>(range<2>((size_t)n, (size_t)heads * WG), range<2>(1, WG)), [=](nd_item<2> it) {
-            float* q = sm.get_pointer();
-            float* sc = q + hd;
-            float* part = sc + n;
-            const int e = heads * hd;
-            const size_t t = it.get_group(0);
-            const int hh = (int)it.get_group(1);
+        const int hs = hd + 1;
+        sycl::local_accessor<float, 1> qs((size_t)BQ * hs, h);
+        sycl::local_accessor<float, 1> ks((size_t)BK * hs, h);
+        sycl::local_accessor<float, 1> vs((size_t)BK * hd, h);
+        sycl::local_accessor<float, 1> ss((size_t)BQ * (BK + 1), h);
+        sycl::local_accessor<float, 1> pm((size_t)BQ * 8, h);
+        sycl::local_accessor<float, 1> ps((size_t)BQ * 8, h);
+        sycl::local_accessor<float, 1> ms(BQ, h);
+        sycl::local_accessor<float, 1> ls(BQ, h);
+        h.parallel_for(nd_range<2>(range<2>(qtiles, (size_t)heads * WG), range<2>(1, WG)), [=](nd_item<2> it) {
             const int lid = (int)it.get_local_id(1);
+            const int hh = (int)it.get_group(1);
+            const int e = heads * hd;
             const size_t stride = 3ull * e;
-            for (int i = lid; i < hd; i += (int)WG) q[i] = qkv[t * stride + (size_t)hh * hd + i];
-            it.barrier(sycl::access::fence_space::local_space);
-            float mx = -3.0e38f;
-            for (int j = lid; j < n; j += (int)WG) {
-                const float* kp = qkv + (size_t)j * stride + e + (size_t)hh * hd;
-                float s = 0.f;
-                for (int i = 0; i < hd; i++) s = sycl::fma(q[i], kp[i], s);
-                s *= scale;
-                sc[j] = s;
-                mx = sycl::fmax(mx, s);
+            const int q0 = (int)it.get_group(0) * BQ;
+            const int row = lid / 8, sub = lid % 8;
+            auto bar = [&] { it.barrier(sycl::access::fence_space::local_space); };
+            for (int i = lid; i < BQ * hd; i += (int)WG) {
+                const int r = i / hd, d = i % hd;
+                qs[r * hs + d] = (q0 + r < n) ? qkv[(size_t)(q0 + r) * stride + (size_t)hh * hd + d] : 0.f;
             }
-            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
-            float sum = 0.f;
-            for (int j = lid; j < n; j += (int)WG) {
-                const float p = sycl::exp(sc[j] - mx);
-                sc[j] = p;
-                sum += p;
+            if (lid < BQ) {
+                ms[lid] = -3.0e38f;
+                ls[lid] = 0.f;
             }
-            sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-            it.barrier(sycl::access::fence_space::local_space);
-            // weighted sum of the values: WG / hd groups of threads each take every G-th key
-            const int groups = (int)WG / hd, d = lid % hd, g = lid / hd;
-            if (g < groups) {
-                float acc = 0.f;
-                for (int j = g; j < n; j += groups) acc = sycl::fma(sc[j], qkv[(size_t)j * stride + 2ull * e + (size_t)hh * hd + d], acc);
-                part[g * hd + d] = acc;
+            float o[MAXO];
+            for (int i = 0; i < MAXO; i++) o[i] = 0.f;
+            for (int k0 = 0; k0 < n; k0 += BK) {
+                for (int i = lid; i < BK * hd; i += (int)WG) {
+                    const int r = i / hd, d = i % hd;
+                    const bool ok = k0 + r < n;
+                    const size_t base = (size_t)(k0 + r) * stride + (size_t)hh * hd + d;
+                    ks[r * hs + d] = ok ? qkv[base + e] : 0.f;
+                    vs[r * hd + d] = ok ? qkv[base + 2 * (size_t)e] : 0.f;
+                }
+                bar();
+                for (int u = 0; u < (BQ * BK) / (int)WG; u++) {
+                    const int idx = lid + u * (int)WG, r = idx / BK, cidx = idx % BK;
+                    float acc = 0.f;
+                    for (int d = 0; d < hd; d++) acc = sycl::fma(qs[r * hs + d], ks[cidx * hs + d], acc);
+                    ss[r * (BK + 1) + cidx] = (k0 + cidx < n) ? acc * scale : -3.0e38f;
+                }
+                bar();
+                float mx = -3.0e38f;
+                for (int j = 0; j < BK / 8; j++) mx = sycl::fmax(mx, ss[row * (BK + 1) + sub * (BK / 8) + j]);
+                pm[row * 8 + sub] = mx;
+                bar();
+                float tmax = pm[row * 8];
+                for (int j = 1; j < 8; j++) tmax = sycl::fmax(tmax, pm[row * 8 + j]);
+                const float m_old = ms[row], m_new = sycl::fmax(m_old, tmax);
+                const float alpha = sycl::exp(m_old - m_new);
+                float psum = 0.f;
+                for (int j = 0; j < BK / 8; j++) {
+                    float& sv = ss[row * (BK + 1) + sub * (BK / 8) + j];
+                    sv = sycl::exp(sv - m_new);
+                    psum += sv;
+                }
+                ps[row * 8 + sub] = psum;
+                bar();
+                if (sub == 0) {
+                    float tot = 0.f;
+                    for (int j = 0; j < 8; j++) tot += ps[row * 8 + j];
+                    ls[row] = ls[row] * alpha + tot;
+                    ms[row] = m_new;
+                }
+                for (int i = 0; i * 8 + sub < hd; i++) {
+                    const int d = i * 8 + sub;
+                    float acc = o[i] * alpha;
+                    for (int j = 0; j < BK; j++) acc = sycl::fma(ss[row * (BK + 1) + j], vs[j * hd + d], acc);
+                    o[i] = acc;
+                }
+                bar();
             }
-            it.barrier(sycl::access::fence_space::local_space);
-            if (lid < hd) {
-                float o = 0.f;
-                for (int k2 = 0; k2 < groups; k2++) o += part[k2 * hd + lid];
-                out[t * e + (size_t)hh * hd + lid] = o / sum;
+            if (q0 + row < n) {
+                const float inv = 1.f / ls[row];
+                for (int i = 0; i * 8 + sub < hd; i++)
+                    out[(size_t)(q0 + row) * e + (size_t)hh * hd + i * 8 + sub] = o[i] * inv;
             }
         });
     });

@@ -104,6 +104,11 @@ pub struct VitInput<'a> {
 pub const VIT_MAX_TOKENS: usize = 10_000;
 
 /// Time spent uploading weights (diagnostics: `RUSTICO_VIT_TIMING=1`).
+static PHASE_NS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
 static UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The encoder on one device (shares the language model's queue only through the device index).
@@ -146,6 +151,23 @@ impl VitSycl {
             pool: Default::default(),
             resident: Default::default(),
         })
+    }
+
+    /// Runs `f`; with `RUSTICO_VIT_TIMING` the queue is drained around it and the time is added to
+    /// the phase `cat` (0: linear, 1: attention) of the report (diagnostics only: it serializes).
+    fn timed(&self, cat: usize, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        if std::env::var_os("RUSTICO_VIT_TIMING").is_none() {
+            return f();
+        }
+        self.dev.wait()?;
+        let t0 = std::time::Instant::now();
+        f()?;
+        self.dev.wait()?;
+        PHASE_NS[cat].fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(())
     }
 
     /// Frees the pooled weight buffers (between images, to give the memory back).
@@ -254,9 +276,11 @@ impl VitSycl {
         need(w, m * k, "vit linear w")?;
         need(b, m, "vit linear b")?;
         need(y, n * m, "vit linear y")?;
-        // SAFETY: sizes checked above.
-        chk("vit_linear", unsafe {
-            rsycl_vit_linear(self.dev.c(), f(x), f(w), f(b), fm(y), ci(n), ci(k), ci(m))
+        self.timed(0, || {
+            // SAFETY: sizes checked above.
+            chk("vit_linear", unsafe {
+                rsycl_vit_linear(self.dev.c(), f(x), f(w), f(b), fm(y), ci(n), ci(k), ci(m))
+            })
         })
     }
 
@@ -368,17 +392,19 @@ impl VitSycl {
                     ci(hd),
                 )
             })?;
-            // SAFETY: `qkv` is `n × 3e`, `ctx` `n × e`.
-            chk("vit_attention", unsafe {
-                rsycl_vit_attention(
-                    self.dev.c(),
-                    f(&qkv),
-                    fm(&ctx),
-                    ci(n),
-                    ci(spec.n_head),
-                    ci(hd),
-                    scale,
-                )
+            self.timed(1, || {
+                // SAFETY: `qkv` is `n × 3e`, `ctx` `n × e`.
+                chk("vit_attention", unsafe {
+                    rsycl_vit_attention(
+                        self.dev.c(),
+                        f(&qkv),
+                        fm(&ctx),
+                        ci(n),
+                        ci(spec.n_head),
+                        ci(hd),
+                        scale,
+                    )
+                })
             })?;
             let (ow, ob) = (t("attn_out.weight", e * e)?, t("attn_out.bias", e)?);
             self.linear(&proj, &ctx, &ow, &ob, n, e, e)?;
@@ -423,7 +449,13 @@ impl VitSycl {
         out.read(bytes)?;
         if std::env::var_os("RUSTICO_VIT_TIMING").is_some() {
             let up = UPLOAD_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("vision: weight uploads {:.0} ms", up as f64 / 1e6);
+            let ph = |i: usize| PHASE_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+            eprintln!(
+                "vision: uploads {:.0} ms, linear {:.0} ms, attention {:.0} ms",
+                up as f64 / 1e6,
+                ph(0),
+                ph(1)
+            );
         }
         Ok(host)
     }
