@@ -356,6 +356,32 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 - **Embeddings:** the text plus an end-of-text token goes through the model and the vector is the final hidden state of that last token (llama.cpp's `--pooling last`), 2048 numbers. **Measured on the RTX 3060 with Q4_K: the vectors barely tell texts apart** (cosine 0.763 between "cat on the mat" and "kitten on a rug", 0.762 between the cat and "quarterly revenue"), because a generative model is not trained for this. The endpoint is there for compatibility; for search use a dedicated embedding model behind the router (`/v1/embeddings` is forwarded when a router is configured).
 - **Rerank:** each document is judged in a chat turn with thinking off ("does the document answer the query? yes / no") and the score is P(yes) / (P(yes) + P(no)) of the first token. On the same model it ranked the right document first (0.57 against 0.02 and 0.001). One request per document, up to 128; the common head is served by the prefix cache.
 
+### 4.7 Tool calls
+
+Send `tools` in a `/v1/chat/completions` request and the template renders them into the prompt; the model answers with its native call syntax (Qwen4: a <function=name> block, the arguments, </function>) and the server parses it into the OpenAI shape. Calls leave `content` — the prose around them stays — `finish_reason` becomes `tool_calls`, and streaming sends `delta.tool_calls` chunks (`index`, an `id` like `call_0`, `function.name`, `function.arguments` as the model wrote them).
+
+```json
+{"messages": [{"role": "user", "content": "Weather in Rome?"}],
+ "tools": [{"type": "function",
+            "function": {"name": "get_weather",
+                         "parameters": {"type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]}}}],
+ "max_tokens": 200}
+```
+
+The answer comes back as:
+
+```json
+{"role": "assistant", "content": "Sure!",
+ "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
+```
+
+Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
+
+Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are converted from the native <parameter=name>value</parameter> blocks to a JSON object string; malformed argument text passes through, so tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
+
 ## 4b. Usage profiles (`--profile`)
 
 A profile sets the flags that depend on **how** you use the server. The flags you write always win.
