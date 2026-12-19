@@ -1325,6 +1325,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             }
         }
         b.hc_init(hc, x, res, n).map_err(be)?;
+        let mut mixed = false;
         for (il, l) in self.layers.iter().enumerate() {
             if let Some((el, p, w)) = &self.engram
                 && *el == il
@@ -1337,8 +1338,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     b.copy_rows(sres, 0, res, o, m, hc.width()).map_err(be)?;
                 }
             }
-            b.hc_mix(hc, &l.attn_mix, res, x, Some(inject), n)
-                .map_err(be)?;
+            if !mixed {
+                b.hc_mix(hc, &l.attn_mix, res, x, Some(inject), n)
+                    .map_err(be)?;
+            }
+            mixed = false;
             for ((st, toks), &o) in seqs.iter_mut().zip(&offs) {
                 let m = toks.len();
                 b.copy_rows(x, o, sx, 0, m, d.n_embd).map_err(be)?;
@@ -1353,14 +1357,20 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 }
                 b.copy_rows(sy, 0, y, o, m, d.n_embd).map_err(be)?;
             }
-            b.hc_combine(hc, res, y, inject, n).map_err(be)?;
-            b.hc_mix(hc, &l.ffn_mix, res, x, Some(inject), n)
+            b.hc_combine_mix(hc, &l.ffn_mix, res, y, inject, x, n)
                 .map_err(be)?;
             if let Some(next) = self.layers.get(il + 1) {
                 b.moe_prefetch(&d.moe, &next.ffn, x, n).map_err(be)?;
             }
             b.moe_ffn(&d.moe, &l.ffn, x, y, n).map_err(be)?;
-            b.hc_combine(hc, res, y, inject, n).map_err(be)?;
+            match self.layers.get(il + 1) {
+                Some(next) if self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) => {
+                    b.hc_combine_mix(hc, &next.attn_mix, res, y, inject, x, n)
+                        .map_err(be)?;
+                    mixed = true;
+                }
+                _ => b.hc_combine(hc, res, y, inject, n).map_err(be)?,
+            }
         }
         for (st, toks) in seqs.iter_mut() {
             st.pos += toks.len();
@@ -1437,14 +1447,21 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             self.set_positions(st, a, n)?;
         }
         b.hc_init(hc, &ws.x, &mut ws.res, n).map_err(be)?;
+        // The attention mixer of a layer follows the last combine of the one before it: a backend
+        // may do both in one go (`hc_combine_mix`), unless the Engram block changes the residual
+        // between them.
+        let mut mixed = false;
         for (il, (l, ls)) in self.layers.iter().zip(&mut st.layers).enumerate() {
             if let (Some((el, p, w)), Some(es)) = (&self.engram, &mut st.engram)
                 && *el == il
             {
                 b.engram(p, w, tokens, es, &mut ws.res).map_err(be)?;
             }
-            b.hc_mix(hc, &l.attn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
-                .map_err(be)?;
+            if !mixed {
+                b.hc_mix(hc, &l.attn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
+                    .map_err(be)?;
+            }
+            mixed = false;
             if let Some(t) = &mut ws.taps
                 && let Some(j) = t.at[il]
             {
@@ -1460,16 +1477,38 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     .map_err(be)?,
                 _ => unreachable!("state built by new_state"),
             }
-            b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
-                .map_err(be)?;
-            b.hc_mix(hc, &l.ffn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
-                .map_err(be)?;
+            b.hc_combine_mix(
+                hc,
+                &l.ffn_mix,
+                &mut ws.res,
+                &ws.y,
+                &mut ws.inject,
+                &mut ws.x,
+                n,
+            )
+            .map_err(be)?;
             if let Some(next) = self.layers.get(il + 1) {
                 b.moe_prefetch(&d.moe, &next.ffn, &ws.x, n).map_err(be)?;
             }
             b.moe_ffn(&d.moe, &l.ffn, &ws.x, &mut ws.y, n).map_err(be)?;
-            b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
-                .map_err(be)?;
+            match self.layers.get(il + 1) {
+                Some(next) if self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) => {
+                    b.hc_combine_mix(
+                        hc,
+                        &next.attn_mix,
+                        &mut ws.res,
+                        &ws.y,
+                        &mut ws.inject,
+                        &mut ws.x,
+                        n,
+                    )
+                    .map_err(be)?;
+                    mixed = true;
+                }
+                _ => b
+                    .hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
+                    .map_err(be)?,
+            }
         }
         st.pos += n;
         if let Some(t) = &mut ws.taps {

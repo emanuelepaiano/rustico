@@ -779,51 +779,152 @@ static int quantize_q8_1(rsycl_ctx* c, const float* x, int tokens, int cols, uin
     *out = c->q8;
     return 0;
 }
+// One q8_1 block (32 values, one per lane of the sub-group) of `xi` at float index `i`, written to `y`.
+// The arithmetic of ggml's quantize_q8_1, shared by the standalone quantization and by the fused
+// hyper-connection kernels below, so that both give the same bits.
+static inline void q8_1_store(sycl::sub_group sg, uint8_t* y, size_t i, float xi) {
+    const float amax = sycl::reduce_over_group(sg, sycl::fabs(xi), sycl::maximum<float>());
+    const float d = amax / 127.0f;
+    // The device division is not correctly rounded (OpenCL allows 2.5 ulp, and neither
+    // -fp-model=precise nor a float_control pragma changes it): one correction step with
+    // the exact residual (fma) gives IEEE's x / d, so round() takes the same side of a .5
+    // as ggml's quantize_q8_1 and the host reference (without it: 1 value of 3840 in the
+    // IQ3_XXS 9×768×5 case of tests/matvec.rs, one q8 step off).
+    const float q0 = xi / d;
+    const float qd = sycl::fma(sycl::fma(-q0, d, xi), 1.0f / d, q0);
+    const int qv = amax == 0.0f ? 0 : (int)sycl::round(qd);
+    const int sum = sycl::reduce_over_group(sg, qv, sycl::plus<int>());
+    uint8_t* blk = y + (i / 32) * Q8_1_BYTES;
+    reinterpret_cast<int8_t*>(blk)[4 + i % 32] = (int8_t)qv;
+    if (i % 32 == 0) {
+        uint16_t* ds = reinterpret_cast<uint16_t*>(blk);
+        ds[0] = sycl::bit_cast<uint16_t>(sycl::half(d));
+        ds[1] = sycl::bit_cast<uint16_t>(sycl::half(d * (float)sum));
+    }
+}
+
+// Grows a q8_1 scratch buffer to `bytes` (a free drains the queue). 0 on success.
+static int q8_reserve(rsycl_ctx* c, uint8_t*& buf, size_t& cap, size_t bytes) {
+    if (bytes <= cap) return 0;
+    if (buf) {
+        c->q.wait();
+        sycl::free(buf, c->q);
+    }
+    const size_t ncap = std::max(bytes, 2 * cap);
+    buf = sycl::malloc_device<uint8_t>(ncap, c->q);
+    if (!buf) {
+        cap = 0;
+        return 1;
+    }
+    cap = ncap;
+    return 0;
+}
+
 static int quantize_into(rsycl_ctx* c, const float* x, int tokens, int cols, uint8_t*& buf, size_t& cap) {
     const size_t nblk = (size_t)tokens * cols / 32, bytes = nblk * Q8_1_BYTES;
     c->q8_quantized++;
-    if (bytes > cap) {
-        if (buf) {
-            c->q.wait();
-            sycl::free(buf, c->q);
-        }
-        const size_t ncap = std::max(bytes, 2 * cap);
-        buf = sycl::malloc_device<uint8_t>(ncap, c->q);
-        if (!buf) {
-            cap = 0;
-            return 1;
-        }
-        cap = ncap;
-    }
+    if (q8_reserve(c, buf, cap, bytes)) return 1;
     uint8_t* y = buf;
     rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>(nblk * 32), sycl::range<1>(32)),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-            auto sg = it.get_sub_group();
             const size_t i = it.get_global_id(0);
-            const float xi = x[i];
-            const float amax = sycl::reduce_over_group(sg, sycl::fabs(xi), sycl::maximum<float>());
-            const float d = amax / 127.0f;
-            // The device division is not correctly rounded (OpenCL allows 2.5 ulp, and neither
-            // -fp-model=precise nor a float_control pragma changes it): one correction step with
-            // the exact residual (fma) gives IEEE's x / d, so round() takes the same side of a .5
-            // as ggml's quantize_q8_1 and the host reference (without it: 1 value of 3840 in the
-            // IQ3_XXS 9×768×5 case of tests/matvec.rs, one q8 step off).
-            const float q0 = xi / d;
-            const float qd = sycl::fma(sycl::fma(-q0, d, xi), 1.0f / d, q0);
-            const int qv = amax == 0.0f ? 0 : (int)sycl::round(qd);
-            const int sum = sycl::reduce_over_group(sg, qv, sycl::plus<int>());
-            uint8_t* blk = y + (i / 32) * Q8_1_BYTES;
-            reinterpret_cast<int8_t*>(blk)[4 + i % 32] = (int8_t)qv;
-            if (i % 32 == 0) {
-                uint16_t* ds = reinterpret_cast<uint16_t*>(blk);
-                ds[0] = sycl::bit_cast<uint16_t>(sycl::half(d));
-                ds[1] = sycl::bit_cast<uint16_t>(sycl::half(d * (float)sum));
-            }
+            q8_1_store(it.get_sub_group(), y, i, x[i]);
         });
     }));
     return 0;
 }
+
+// Fused hyper-connection kernels (decode and short verification passes). They produce, besides
+// their float outputs, the q8_1 copy that the integer-dot matvec reading that output would make, and
+// register it as the kept input (rsycl_q8_keep, released by rsycl_q8_release), so the matvec's own
+// quantization command is skipped. Same arithmetic as the separate commands (rsycl_hc modes 2 and 4,
+// rsycl_rms_norm, quantize_into): same bits.
+static inline float hcs_sigm(float v) { return 1.f / (1.f + sycl::exp(-v)); }
+static inline float hcs_silu(float v) { return v / (1.f + sycl::exp(-v)); }
+
+// res[t][s] += out[t] * 2σ(inject[t][s]) (rsycl_hc mode 4), then xn[t][s] = rms_norm(res[t][s]) * w[s]
+// (rsycl_rms_norm over n·count rows of ne with `count` weight rows), then xn's q8_1 copy as the kept
+// input of a matvec of `n` rows of count·ne columns. ne must be a multiple of 32.
+int rsycl_hc_combine_norm_q8(rsycl_ctx* c, int n, int ne, int count, float eps, float* res, const float* out,
+                             const float* inject, const float* w, float* xn) {
+    if (ne % 32 != 0 || n <= 0) return 2;
+    try {
+        const size_t rows = (size_t)n * count, width = (size_t)ne * count;
+        if (q8_reserve(c, c->q8k, c->q8k_cap, rows * ne / 32 * Q8_1_BYTES)) return 1;
+        uint8_t* q8 = c->q8k;
+        c->q8_quantized++;
+        c->keep_x = xn;
+        c->keep_rows = n;
+        c->keep_cols = (int)width;
+        c->keep_ready = true;
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(sycl::range<1>(rows * 256), sycl::range<1>(256)),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const size_t row = it.get_group(0), base = row * (size_t)ne;
+                const size_t t = row / count, s = row % count;
+                const int lane = (int)it.get_local_id(0);
+                const float g = 2.f * hcs_sigm(inject[t * count + s]);
+                float sum = 0.f;
+                for (int k = lane; k < ne; k += 256) {
+                    const float v = res[base + k] + out[t * (size_t)ne + k] * g;
+                    res[base + k] = v;
+                    sum += v * v;
+                }
+                sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+                const float scale = 1.f / sycl::sqrt(sum / (float)ne + eps);
+                const float* wr = w + s * (size_t)ne;
+                for (int k = lane; k < ne; k += 256) {
+                    const float yv = res[base + k] * scale * wr[k];
+                    xn[base + k] = yv;
+                    q8_1_store(it.get_sub_group(), q8, base + k, yv);
+                }
+            });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+// The low-rank step of a layer mixer (rsycl_hc mode 2): lo2[t][r] = silu(x[t][r] / count) for the
+// `low_rank` first outputs of the down matvec, inj[t][s] = x[t][low_rank + s] / count for the last
+// `count` (written straight to `inj`, the layer's inject buffer), and the q8_1 copy of lo2 as the kept
+// input of the up matvec. low_rank must be a multiple of 32 and down_rows = low_rank + count.
+int rsycl_hc_low_q8(rsycl_ctx* c, int n, int count, int low_rank, const float* x, float* lo2, float* inj) {
+    if (low_rank % 32 != 0 || n <= 0 || count > 32) return 2;
+    try {
+        const int down_rows = low_rank + count, nbl = low_rank / 32;
+        if (q8_reserve(c, c->q8k, c->q8k_cap, (size_t)n * nbl * Q8_1_BYTES)) return 1;
+        uint8_t* q8 = c->q8k;
+        c->q8_quantized++;
+        c->keep_x = lo2;
+        c->keep_rows = n;
+        c->keep_cols = low_rank;
+        c->keep_ready = true;
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)n * (nbl + 1) * 32), sycl::range<1>(32)),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const size_t g = it.get_group(0);
+                const size_t t = g / (nbl + 1);
+                const int b = (int)(g % (nbl + 1)), lane = (int)it.get_local_id(0);
+                if (b == nbl) {
+                    if (lane < count) inj[t * count + lane] = x[t * down_rows + low_rank + lane] / (float)count;
+                    return;
+                }
+                const size_t r = (size_t)b * 32 + lane;
+                const float v = hcs_silu(x[t * down_rows + r] / (float)count);
+                lo2[t * low_rank + r] = v;
+                q8_1_store(it.get_sub_group(), q8, t * low_rank + r, v);
+            });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int rsycl_mmvq_on(rsycl_ctx* c) { return c->mmvq ? 1 : 0; }
 
 // y[t][r] = W[r] · x[t] with integer dot products. A row is handled by `lpr` lanes of each of `nw`
 // sub-groups of a work-group (lpr · nw threads; a sub-group of 32 holds 32 / lpr rows); thread j of
@@ -1153,6 +1254,9 @@ int rsycl_device_mem(int, unsigned long long*, unsigned long long*) { return 1; 
 rsycl_ctx* rsycl_ctx_new(int device, int) { return device == 0 ? new rsycl_ctx{} : nullptr; }
 void rsycl_set_mmvq(rsycl_ctx*, int) {}
 int rsycl_graph_begin(rsycl_ctx*, int) { return 1; }
+int rsycl_hc_combine_norm_q8(rsycl_ctx*, int, int, int, float, float*, const float*, const float*, const float*, float*) { return 3; }
+int rsycl_hc_low_q8(rsycl_ctx*, int, int, int, const float*, float*, float*) { return 3; }
+int rsycl_mmvq_on(rsycl_ctx*) { return 0; }
 void rsycl_q8_keep(rsycl_ctx*, const float*, int, int) {}
 int rsycl_mmvq_sorted(rsycl_ctx*, int, const void*, const float*, float*, const uint32_t*, const uint32_t*,
                       const uint32_t*, int, int, int, int, int, int, const uint32_t*) {

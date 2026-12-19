@@ -22,6 +22,11 @@ const char* rsycl_device_backend(int i);
 // Shared q8_1 input: the caller promises that x (rows × cols floats) is not written until
 // rsycl_q8_release; the integer-dot matvecs that read it then quantize it once. Counters for tests.
 void rsycl_q8_keep(rsycl_ctx* c, const float* x, int rows, int cols);
+// Fused hyper-connection steps with the q8_1 copy of their output registered as the kept input (see rsycl.cpp).
+int rsycl_hc_combine_norm_q8(rsycl_ctx* c, int n, int ne, int count, float eps, float* res, const float* out,
+                             const float* inject, const float* w, float* xn);
+int rsycl_hc_low_q8(rsycl_ctx* c, int n, int count, int low_rank, const float* x, float* lo2, float* inj);
+int rsycl_mmvq_on(rsycl_ctx* c);
 void rsycl_q8_release(rsycl_ctx* c);
 void rsycl_q8_stats(rsycl_ctx* c, uint64_t* quantized, uint64_t* reused);
 // Graph probe (measurement only): the commands enqueued after begin are recorded into a SYCL graph

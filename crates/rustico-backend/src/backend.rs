@@ -270,6 +270,25 @@ pub trait Backend {
         n: usize,
     ) -> Result<(), Self::Error>;
 
+    /// `hc_combine` immediately followed by `hc_mix` of the next mixer (`w`) on the same residual,
+    /// with the mixer's scatter logits written to `inject` (which `hc_combine` reads first). The
+    /// result is that of the two calls in turn, which is the default; a backend may fuse them into
+    /// fewer commands as long as it gives the same values.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_combine_mix(
+        &self,
+        d: &HcDims,
+        w: &Self::HcMix<'_>,
+        res: &mut Self::Buffer,
+        out: &Self::Buffer,
+        inject: &mut Self::Buffer,
+        x: &mut Self::Buffer,
+        n: usize,
+    ) -> Result<(), Self::Error> {
+        self.hc_combine(d, res, out, inject, n)?;
+        self.hc_mix(d, w, res, x, Some(inject), n)
+    }
+
     /// Gated DeltaNet on `n` consecutive tokens (`x`, `y`: `n × n_embd`).
     fn delta_net(
         &self,

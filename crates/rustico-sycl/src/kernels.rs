@@ -11,6 +11,28 @@ use crate::{DeviceBuf, RawCtx, Result, SyclDevice, SyclError, chk};
 pub const ATTEND_SPLIT_TOKENS: usize = 32;
 
 unsafe extern "C" {
+    fn rsycl_hc_combine_norm_q8(
+        c: *mut RawCtx,
+        n: c_int,
+        ne: c_int,
+        count: c_int,
+        eps: f32,
+        res: *mut f32,
+        out: *const f32,
+        inject: *const f32,
+        w: *const f32,
+        xn: *mut f32,
+    ) -> c_int;
+    fn rsycl_hc_low_q8(
+        c: *mut RawCtx,
+        n: c_int,
+        count: c_int,
+        low_rank: c_int,
+        x: *const f32,
+        lo2: *mut f32,
+        inj: *mut f32,
+    ) -> c_int;
+    fn rsycl_mmvq_on(c: *mut RawCtx) -> c_int;
     fn rsycl_gemm(
         c: *mut RawCtx,
         ty: c_int,
@@ -456,6 +478,72 @@ impl SyclDevice {
                 fm(o),
                 fm(o2),
             )
+        })
+    }
+
+    /// Whether the integer-dot matvec is on (the fused hyper-connection kernels below only pay off then).
+    pub fn mmvq_on(&self) -> bool {
+        // SAFETY: `ctx` is live; reads a flag.
+        unsafe { rsycl_mmvq_on(self.c()) != 0 }
+    }
+
+    /// Fused hyper-connection combine + mixer norm: `res[t][s] += out[t] * 2σ(inject[t][s])`, then
+    /// `xn = rms_norm(res) * w[s]` over the `n · count` rows of `ne`, and the q8_1 copy of `xn` registered
+    /// as the kept input of the matvec that follows (the caller releases it with `release_q8`). The same
+    /// bits as `hc` mode 4 followed by `rms_norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_norm_q8(
+        &self,
+        n: usize,
+        ne: usize,
+        count: usize,
+        eps: f32,
+        res: &DeviceBuf,
+        out: &DeviceBuf,
+        inject: &DeviceBuf,
+        w: &DeviceBuf,
+        xn: &DeviceBuf,
+    ) -> Result<()> {
+        need(res, n * count * ne, "hc_combine_norm res")?;
+        need(out, n * ne, "hc_combine_norm out")?;
+        need(inject, n * count, "hc_combine_norm inject")?;
+        need(w, count * ne, "hc_combine_norm w")?;
+        need(xn, n * count * ne, "hc_combine_norm xn")?;
+        // SAFETY: sizes checked above; `res` and `xn` are distinct buffers.
+        chk("hc_combine_norm_q8", unsafe {
+            rsycl_hc_combine_norm_q8(
+                self.c(),
+                ci(n),
+                ci(ne),
+                ci(count),
+                eps,
+                fm(res),
+                f(out),
+                f(inject),
+                f(w),
+                fm(xn),
+            )
+        })
+    }
+
+    /// Fused low-rank step of a layer mixer (`hc` mode 2 and the copy of its scatter logits): `lo2` gets
+    /// `silu(x / count)` of the `low_rank` first down outputs, `inj` the `count` last ones (`/ count`),
+    /// and the q8_1 copy of `lo2` is registered as the kept input of the up matvec.
+    pub fn hc_low_q8(
+        &self,
+        n: usize,
+        count: usize,
+        low_rank: usize,
+        x: &DeviceBuf,
+        lo2: &DeviceBuf,
+        inj: &DeviceBuf,
+    ) -> Result<()> {
+        need(x, n * (low_rank + count), "hc_low x")?;
+        need(lo2, n * low_rank, "hc_low lo2")?;
+        need(inj, n * count, "hc_low inj")?;
+        // SAFETY: sizes checked above.
+        chk("hc_low_q8", unsafe {
+            rsycl_hc_low_q8(self.c(), ci(n), ci(count), ci(low_rank), f(x), fm(lo2), fm(inj))
         })
     }
 
