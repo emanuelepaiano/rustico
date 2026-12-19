@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-backend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustico-gguf",
  "thiserror",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-cpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rustico-backend",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-cuda"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cudarc",
  "rustico-backend",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustico-backend",
  "rustico-kv",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-gguf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memmap2",
  "thiserror",
@@ -786,14 +786,14 @@ dependencies = [
 
 [[package]]
 name = "rustico-kv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "zstd",
 ]
 
 [[package]]
 name = "rustico-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustico-backend",
  "rustico-gguf",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-moe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustico-backend",
  "rustico-gguf",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-quant"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustico-gguf",
  "thiserror",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -842,14 +842,14 @@ dependencies = [
 
 [[package]]
 name = "rustico-spec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "rustico-sycl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustico-backend",
  "rustico-cpu",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-tokenizer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-vision"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "rustico-gguf",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-vulkan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "rustico-backend",
