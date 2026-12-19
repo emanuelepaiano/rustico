@@ -42,7 +42,8 @@
 - X0 fatto per Xenithium (`../Xenithium`, build con icpx 2026.3 e GCC 13; `libze-dev` installato): **157 tok/s con MTP self, 94,6 senza
   drafter** sulla B60 (rustico 66,8); profilo per modulo e confronto in `docs/bench/2026-12-19-xenithium-b60.md`: il divario non sono gli
   esperti ma lanci, HC, kernel piccoli e verifica a più righe; piano riordinato. I 120 tok/s dell'utente non riprodotti.
-- Prossimo: rustico sugli stessi prompt (fine di X0), poi DQ-X1 (formato del checkpoint) e X1.
+- X0 chiusa: con `scripts/stream_bench.py` sulla B60 rustico (Q4_K, `--sycl 2`) 64,0 tok/s; Xenithium 96,2 senza drafter (1,50×) e 130,4 con MTP self (2,04×; codice 170,7). I ~120 dell'utente sono coerenti. Build SYCL di rustico in `target/sycl` (ignorata da git).
+- Prossimo: DQ-X1 (formato del checkpoint) e X1, oppure X5+X3 (meno comandi, HC) che non dipendono dal formato.
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.

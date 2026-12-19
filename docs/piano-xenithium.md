@@ -94,7 +94,7 @@ Si esegue **una voce alla volta, in ordine** (AGENTS.md §2.1). I guadagni sono 
 misura salvata in `docs/bench/`. Le verifiche obbligatorie restano quelle di `piano-prestazioni-b60.md` (test dei
 matvec, golden SYCL, `clippy -D warnings`, identità dello speculative, bench su `--sycl 0` e `--sycl 2`).
 
-### X0 — Riferimento sulla stessa macchina (prerequisito) — Xenithium misurato 2026-12-19
+### X0 — Riferimento sulla stessa macchina (prerequisito) — chiusa 2026-12-19
 
 **Esito** (`docs/bench/2026-12-19-xenithium-b60.md`): sulla B60, con il tuo file di impostazioni, **157 tok/s** (mix,
 MTP self, 2,28 token a passo, passo 14–15,7 ms) e **94,6 tok/s senza drafter** (10,5 ms a token); rustico: 66,8 e 16 ms.
@@ -103,7 +103,7 @@ gli esperti di rustico (2,9 ms) sono già vicini; il divario di 1,42× sul decod
 nei lanci (~2 ms fra dispositivo e passo, X5 sale), in HC (1,9 contro 1,36) e nella testa sul dispositivo (X4); la
 verifica a più righe è la parte che pesa di più (3,1 righe = +14% in Xenithium, 8 righe = ×2,46 in rustico). Dopo X1
 (formato) l'ordine consigliato diventa X5+X3 (meno comandi, HC), X4, poi X2 per la verifica a più righe, poi X6.
-Resta da fare: rustico con gli stessi prompt e client.
+**Stesso client (`stream_bench.py`, B60): rustico 64,0; Xenithium senza drafter 96,2 (1,50×); Xenithium MTP self 130,4 (2,04×; codice 170,7).** X0 chiusa.
 - Compilare Xenithium in una cartella di build fuori dal repo (oneAPI ≥ 2026.2: `scripts/install-deps.sh`,
   `scripts/build-host.sh xenithium-server`), avviare il preset `qwen4-35b-a3b.tp1.env` con `XEN_MTP=self` e
   `xenithium-bench run --suite quick`; poi `XEN_DEC_PROFILE=1` (mai per i numeri di velocità) per il tempo per
