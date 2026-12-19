@@ -349,6 +349,13 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 - **Thinking:** un output vincolato parte dal primo token, quindi se non dici come pensare (`enable_thinking`, `reasoning_effort`) il server spegne il thinking per queste richieste; altrimenti la grammatica varrebbe per i pensieri.
 - **Costo:** la prima volta che una grammatica passa per uno stato, i token ammessi si calcolano su tutto il vocabolario (circa 10 s per il generico `json_object` su 300 token, 2 s per uno schema piccolo sulla B60); stati e maschere restano in memoria, quindi i token successivi e le richieste con la stessa grammatica vanno a velocità normale (64 tok/s sulla B60 con Q4_K).
 
+### 4.8 Embeddings e reranking
+
+`POST /v1/embeddings` (forma OpenAI: `input` come stringa, lista di stringhe, id di token o lista di queste; `encoding_format` `float` / `base64`; `dimensions` accorcia il vettore; `normalize`, di default vero) e `POST /v1/rerank` (anche `/rerank`; forma Cohere / Jina: `query`, `documents`, `top_n`, `return_documents`, `instruction` opzionale). Usano entrambi il modello di chat stesso, quindi non c'è nulla da scaricare.
+
+- **Embeddings:** il testo più un token di fine testo passa dal modello e il vettore è lo stato nascosto finale dell'ultimo token (il `--pooling last` di llama.cpp), 2048 numeri. **Misurato sulla RTX 3060 con Q4_K: i vettori distinguono a malapena i testi** (coseno 0,763 tra "il gatto sul tappeto" e "un gattino su una stuoia", 0,762 tra il gatto e "il fatturato trimestrale"), perché un modello generativo non è addestrato per questo. L'endpoint c'è per compatibilità; per la ricerca usa un modello di embedding dedicato dietro il router (`/v1/embeddings` viene inoltrato se c'è un router).
+- **Rerank:** ogni documento viene giudicato in un turno di chat senza thinking ("il documento risponde alla query? sì / no") e il punteggio è P(sì) / (P(sì) + P(no)) del primo token. Sullo stesso modello ha messo per primo il documento giusto (0,57 contro 0,02 e 0,001). Una richiesta per documento, fino a 128; la parte comune la serve la prefix cache.
+
 ## 4b. Profili d'uso (`--profile`)
 
 Un profilo imposta i flag che dipendono da **come** usi il server. I flag che scrivi tu vincono sempre.

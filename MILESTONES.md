@@ -356,7 +356,7 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
-- [ ] Embeddings / reranking endpoint
+- [x] Embeddings / reranking endpoint — `/v1/embeddings` (stato nascosto dell'ultimo token, `Logits::Hidden`) e `/v1/rerank` (sì/no per documento); provato sulla RTX 3060 Q4_K: rerank corretto, embeddings poco discriminanti (coseno 0,763 vs 0,762) — per la ricerca serve un modello dedicato dietro il router (2026-12-19)
 - [ ] Multi-GPU (pipeline per layer, esperti distribuiti)
 - [ ] Supporto altre architetture MoE (DeepSeek, GLM, gpt-oss, Mixtral)
 - [ ] Quantizzazione on-the-fly degli esperti (es. ricompressione per la cache VRAM)

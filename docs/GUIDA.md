@@ -349,6 +349,13 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 - **Thinking:** a constrained output starts at the first token, so when you do not say how to think (`enable_thinking`, `reasoning_effort`) the server turns thinking off for these requests; otherwise the grammar would apply to the thoughts.
 - **Cost:** the first time a grammar visits a state, the allowed tokens are computed from the whole vocabulary (about 10 s for the generic `json_object` over 300 tokens, 2 s for a small schema on the B60); states and masks are kept, so later tokens and requests with the same grammar run at the normal speed (64 tok/s on the B60 with Q4_K).
 
+### 4.8 Embeddings and reranking
+
+`POST /v1/embeddings` (OpenAI's form: `input` as a string, a list of strings, token ids or a list of those; `encoding_format` `float` / `base64`; `dimensions` cuts the vector; `normalize`, default true) and `POST /v1/rerank` (also `/rerank`; Cohere / Jina form: `query`, `documents`, `top_n`, `return_documents`, optional `instruction`). Both use the chat model itself, so there is nothing to download.
+
+- **Embeddings:** the text plus an end-of-text token goes through the model and the vector is the final hidden state of that last token (llama.cpp's `--pooling last`), 2048 numbers. **Measured on the RTX 3060 with Q4_K: the vectors barely tell texts apart** (cosine 0.763 between "cat on the mat" and "kitten on a rug", 0.762 between the cat and "quarterly revenue"), because a generative model is not trained for this. The endpoint is there for compatibility; for search use a dedicated embedding model behind the router (`/v1/embeddings` is forwarded when a router is configured).
+- **Rerank:** each document is judged in a chat turn with thinking off ("does the document answer the query? yes / no") and the score is P(yes) / (P(yes) + P(no)) of the first token. On the same model it ranked the right document first (0.57 against 0.02 and 0.001). One request per document, up to 128; the common head is served by the prefix cache.
+
 ## 4b. Usage profiles (`--profile`)
 
 A profile sets the flags that depend on **how** you use the server. The flags you write always win.

@@ -106,6 +106,22 @@ impl Forward for Fake {
         }
         Ok(())
     }
+    fn embed_dim(&self) -> usize {
+        3
+    }
+    fn forward_embed(
+        &mut self,
+        st: &mut FakeState,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<(), FakeError> {
+        self.forward(st, tokens, None)?;
+        // length, sum and last token of the whole sequence: wrong chunking or state shows up
+        out[0] = st.hist.len() as f32;
+        out[1] = st.hist.iter().sum::<u32>() as f32;
+        out[2] = *st.hist.last().unwrap() as f32;
+        Ok(())
+    }
     fn forward_batch(
         &mut self,
         items: &mut [(&mut FakeState, &[u32])],
@@ -564,6 +580,40 @@ fn a_grammar_keeps_the_generated_text_inside_it() {
     );
     // a request without a grammar next to it is untouched
     assert_eq!(collect(&free).unwrap().0, reference(&[5, 6, 7], 40, &[0]));
+}
+
+#[test]
+fn embeddings_run_on_idle_slots_beside_generation() {
+    let s = sched(2, 256, 4);
+    let c = s.client();
+    // one slot is busy generating; the other takes the embeddings, 20 tokens in 3 chunks of 8
+    let gen_prompt = vec![1, 2, 3];
+    let g = c.submit(req(gen_prompt.clone(), 30)).unwrap();
+    let toks: Vec<u32> = (0..20).map(|i| (i * 3 % 40) as u32).collect();
+    let (want_len, want_sum, want_last) = (
+        20.0,
+        toks.iter().sum::<u32>() as f32,
+        *toks.last().unwrap() as f32,
+    );
+    let got = std::thread::scope(|sc| {
+        let h = sc.spawn(move || s.run());
+        let e1 = c.embed(toks.clone());
+        let e2 = c.embed(toks.clone()); // the same again: the slot was reset, same answer
+        let bad = [
+            c.embed(vec![]),
+            c.embed(vec![V as u32]),
+            c.embed(vec![1; 300]),
+        ];
+        assert_eq!(collect(&g).unwrap().0, reference(&gen_prompt, 30, &[]));
+        c.shutdown();
+        h.join().unwrap();
+        (e1, e2, bad)
+    });
+    assert_eq!(got.0.unwrap(), vec![want_len, want_sum, want_last]);
+    assert_eq!(got.1.unwrap(), vec![want_len, want_sum, want_last]);
+    for e in got.2 {
+        assert!(e.is_err());
+    }
 }
 
 #[test]

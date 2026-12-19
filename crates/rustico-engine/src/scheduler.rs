@@ -57,6 +57,19 @@ pub trait Forward {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error>;
+    /// Size of the vectors [`Self::forward_embed`] writes (0: the model cannot embed).
+    fn embed_dim(&self) -> usize {
+        0
+    }
+    /// Like [`Self::forward`], but writes the last token's final hidden state (`embed_dim`).
+    fn forward_embed(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _out: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        unreachable!("embed_dim is 0")
+    }
     /// The sequence `st` at its current position.
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
@@ -664,8 +677,15 @@ enum Msg {
         op: SlotOp,
         reply: Sender<Result<SlotInfo, String>>,
     },
+    Embed {
+        tokens: Vec<u32>,
+        reply: Sender<Result<Vec<f32>, String>>,
+    },
     Shutdown,
 }
+
+/// An embedding request: the tokens and where the answer goes.
+type EmbedJob = (Vec<u32>, Sender<Result<Vec<f32>, String>>);
 
 /// What to do with an idle slot's sequence (see [`Client::slot_op`]).
 #[derive(Clone, Debug)]
@@ -769,6 +789,17 @@ impl Client {
         Ok(h)
     }
 
+    /// The embedding of `tokens`: the final hidden state of the last one, after the whole text
+    /// went through the model (`Err` when the model cannot embed, the text is too long, or the
+    /// scheduler stopped). Runs on an idle slot's memory, between scheduling steps; blocks.
+    pub fn embed(&self, tokens: Vec<u32>) -> Result<Vec<f32>, String> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Msg::Embed { tokens, reply })
+            .map_err(|_| "the scheduler has stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(600))
+            .map_err(|_| "no answer from the scheduler".to_string())?
+    }
+
     /// Saves, restores or erases the sequence of an **idle** slot and waits for the result
     /// (the scheduler loop must be running). Save and restore need
     /// [`Scheduler::enable_slot_files`].
@@ -849,6 +880,8 @@ pub struct Scheduler<F: Forward> {
     cfg: SchedulerConfig,
     slots: Vec<Slot<F::State, F::Checkpoint>>,
     queue: VecDeque<Job>,
+    /// Embedding requests waiting for an idle slot.
+    embeds: VecDeque<EmbedJob>,
     /// Admission order of the busy slots (prefill goes to the oldest).
     order: VecDeque<usize>,
     logits: Vec<f32>,
@@ -916,6 +949,7 @@ impl<F: Forward> Scheduler<F> {
             cfg,
             slots,
             queue: VecDeque::new(),
+            embeds: VecDeque::new(),
             order: VecDeque::new(),
             rx,
             client: Client {
@@ -1222,6 +1256,7 @@ impl<F: Forward> Scheduler<F> {
     /// Whether there is nothing submitted, queued or running.
     pub fn idle(&self) -> bool {
         self.queue.is_empty()
+            && self.embeds.is_empty()
             && self.order.is_empty()
             && self.client.unread.load(Ordering::SeqCst) == 0
     }
@@ -1260,6 +1295,7 @@ impl<F: Forward> Scheduler<F> {
         }
         self.drop_cancelled();
         self.admit();
+        self.run_embeds();
         self.publish_metrics();
         let max = self.model.max_batch();
         // Slots with a draft run their own verification pass and are done for this step.
@@ -1621,12 +1657,74 @@ impl<F: Forward> Scheduler<F> {
         }
     }
 
+    /// Runs the waiting embedding requests on idle slots (the slot's cached sequence is lost).
+    fn run_embeds(&mut self) {
+        while !self.embeds.is_empty() {
+            // the idle slot with the least to lose
+            let Some(i) = (0..self.slots.len())
+                .filter(|&i| self.slots[i].active.is_none())
+                .min_by_key(|&i| self.slots[i].tokens.len())
+            else {
+                return;
+            };
+            let (tokens, reply) = self.embeds.pop_front().expect("not empty");
+            let r = self.embed_on(i, &tokens);
+            let _ = reply.send(r);
+        }
+    }
+
+    fn embed_on(&mut self, i: usize, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        self.slots[i].reset();
+        let mut st = self
+            .model
+            .new_state()
+            .map_err(|e| format!("new state: {e}"))?;
+        let max = self.model.max_batch();
+        let mut out = vec![0.0f32; self.model.embed_dim()];
+        let mut at = 0;
+        while at < tokens.len() {
+            let end = (at + max).min(tokens.len());
+            let r = if end == tokens.len() {
+                self.model
+                    .forward_embed(&mut st, &tokens[at..end], &mut out)
+            } else {
+                self.model.forward(&mut st, &tokens[at..end], None)
+            };
+            r.map_err(|e| format!("embedding: {e}"))?;
+            at = end;
+        }
+        Ok(out)
+    }
+
     fn accept(&mut self, m: Msg) {
         match m {
             Msg::Shutdown => self.shutdown = true,
             Msg::Slot { slot, op, reply } => {
                 let r = self.slot_op(slot, op);
                 let _ = reply.send(r);
+            }
+            Msg::Embed { tokens, reply } => {
+                let err = if self.model.embed_dim() == 0 {
+                    Some("this model cannot make embeddings".to_string())
+                } else if tokens.is_empty() {
+                    Some("empty input".to_string())
+                } else if tokens.len() > self.cfg.n_ctx {
+                    Some(format!(
+                        "input of {} tokens does not fit the slot context of {}",
+                        tokens.len(),
+                        self.cfg.n_ctx
+                    ))
+                } else if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.logits.len()) {
+                    Some(format!("token {t} ≥ n_vocab {}", self.logits.len()))
+                } else {
+                    None
+                };
+                match err {
+                    Some(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                    None => self.embeds.push_back((tokens, reply)),
+                }
             }
             Msg::Submit(job) => {
                 self.client.unread.fetch_sub(1, Ordering::SeqCst);
