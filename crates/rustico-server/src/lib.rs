@@ -1105,6 +1105,7 @@ async fn chat_completions(
         .map_err(ApiError::bad)?;
     let mut messages = r.messages;
     let images = vision::extract_images(&mut messages).map_err(ApiError::bad)?;
+    toolcalls::normalize_tool_arguments(&mut messages);
     let encoded = if images.is_empty() {
         Vec::new()
     } else {

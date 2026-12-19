@@ -235,6 +235,32 @@ pub fn tool_calls(calls: impl IntoIterator<Item = (String, String)>) -> Vec<Valu
         .collect()
 }
 
+/// The OpenAI world carries `tool_calls[].function.arguments` as a JSON *string*; the Qwen4
+/// chat template reads it as a dict and raises on anything else ("Unexpected argument types").
+/// Parse those strings into objects before rendering, so a conversation with tool history can
+/// go back through the template. Strings that are not a JSON object stay as they are: the
+/// template skips a blank one and raises on the rest, as designed. Messages without
+/// `tool_calls` are untouched.
+pub fn normalize_tool_arguments(messages: &mut [Value]) {
+    for m in messages.iter_mut() {
+        let Some(calls) = m.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for c in calls.iter_mut() {
+            let Some(slot) = c.get_mut("function").and_then(|f| f.get_mut("arguments")) else {
+                continue;
+            };
+            if let Some(s) = slot.as_str() {
+                if let Ok(v) = serde_json::from_str::<Value>(s) {
+                    if v.is_object() {
+                        *slot = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +463,53 @@ trailing text
         assert_eq!(v[0]["function"]["arguments"], "{}");
         assert_eq!(v[1]["index"], 1);
         assert_eq!(v[1]["function"]["arguments"], r#"{"x": 1}"#);
+    }
+
+    #[test]
+    fn normalizes_string_arguments_to_objects() {
+        let mut m = vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"index": 0, "id": "call_0", "type": "function",
+                 "function": {"name": "get_weather", "arguments": r#"{"city": "Rome"}"#}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "call_0", "content": "Sunny, 25C."}),
+        ];
+        normalize_tool_arguments(&mut m);
+        assert_eq!(
+            m[0]["tool_calls"][0]["function"]["arguments"],
+            json!({"city": "Rome"})
+        );
+        assert_eq!(m[1]["content"], json!("Sunny, 25C."));
+    }
+
+    #[test]
+    fn leaves_non_object_and_unparseable_arguments() {
+        let mut m = vec![json!({"role": "assistant", "tool_calls": [
+            {"function": {"name": "a", "arguments": "just text"}},
+            {"function": {"name": "b", "arguments": "[1,2]"}},
+            {"function": {"name": "c", "arguments": ""}},
+            {"function": {"name": "d", "arguments": {"already": "dict"}}}
+        ]})];
+        normalize_tool_arguments(&mut m);
+        assert_eq!(
+            m[0]["tool_calls"][0]["function"]["arguments"],
+            json!("just text")
+        );
+        assert_eq!(
+            m[0]["tool_calls"][1]["function"]["arguments"],
+            json!("[1,2]")
+        );
+        assert_eq!(m[0]["tool_calls"][2]["function"]["arguments"], json!(""));
+        assert_eq!(
+            m[0]["tool_calls"][3]["function"]["arguments"],
+            json!({"already": "dict"})
+        );
+    }
+
+    #[test]
+    fn messages_without_tool_calls_are_untouched() {
+        let mut m = vec![json!({"role": "user", "content": "hi"})];
+        normalize_tool_arguments(&mut m);
+        assert_eq!(m[0], json!({"role": "user", "content": "hi"}));
     }
 }
