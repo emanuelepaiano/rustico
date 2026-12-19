@@ -9,7 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
-| Aggiornamento 2026-12-19 | Piano SYCL/Xenithium rivisto (`docs/piano-xenithium.md` §8 v2, S0.1–S3.2) sul branch `feature/sycl-xenithium-perf`; `PROMPT.md` aggiornato; S0.1 implementata e verificata con unit test + clippy (manca misura B60) |
+| Aggiornamento 2026-12-19 | Piano SYCL/Xenithium v2 (`docs/piano-xenithium.md` §8, `feature/sycl-xenithium-perf`): **S0.1, S0.2, S0.4, S0.5 completate e verificate su B60** (`docs/bench/2026-12-19-sycl-fase0.md`): `--spec mtp` auto batte plain (**73,9** vs 71,2 mediana, **`code` 91,6–95,0 tok/s**), `dn_delta` senza snapshot (−540 MB VRAM), argmax single-D2H, build `-O3` AOT `bmg`; prossimo: **S0.3** (`mtp_draft` senza rewind/sync) e **Fase 1** (`bf16` + repacking + ESIMD DPAS) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -45,11 +45,18 @@
 - **S0.4 completata (`crates/rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `src/{kernels.rs,backend.rs}`, `tests/dn_lazy.rs`)**:
   - Eliminati gli snapshot `ssm` da 2 MB/token in `rsycl_dn_delta` (−540 MB di VRAM e ~5,5× meno traffico SSM in verifica): sostituiti con log leggero `conv`+`ba` (~32 KB/token) e replay lazy in registri nel kernel successivo (con flush su `save_delta_net`/`copy_delta_net`).
   - Verificato sulla B60 reale (`cargo test --release -p rustico-sycl --test dn_lazy --target-dir target/sycl`): `delta_net_lazy_replay_matches_sequential_bit_for_bit` ✅ (`to_bits()` identico su tutti gli output e stati salvati tra partial accept, full accept, verify consecutive e checkpoint).
+- **S0.5 completata (`crates/rustico-sycl/build.rs`)**:
+  - Passato a `-O3 -std=c++20`, aggiunto `RUSTICO_SYCL_AOT=bmg` (`-fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg"`, `-fsycl-max-parallel-link-jobs=8`), e predisposta seconda libreria condivisa `librsycl_xl.so` (`-doubleGRF`) per i kernel ESIMD a 256 GRF della Fase 1.
+  - Verificato: 13/13 test `rustico-sycl` verdi su B60 reale con `RUSTICO_SYCL_AOT=bmg`.
+- **Benchmark live su B60 (`docs/bench/2026-12-19-sycl-fase0.md`, `AutoRound-Q4_0` + `B60-Q4_K`, `--sycl 2`)**:
+  - Fix aggiuntivo `has_prev` in `MtpState` (`graph.rs`) per eliminare la riga `(x_0, zeros)` a pos 0 di MTP.
+  - `stream_bench.py --runs 2` su `AutoRound-Q4_0`: `plain` 71,2 (warm 75,3); **`--spec mtp` auto 73,9 mediana (`code` 91,6–95,0 tok/s, 61,6% acc., 2,02 tok/step — batte plain per la prima volta!)**; `--spec mtp --spec-force` 66,6 → **70,5 tok/s** (`draft_ms` 1,61 ms, 38,3% acc., 3.806 token greedy identici).
+  - Confermato il collo di bottiglia chiave da `/api/stats`: `verify_extra_ms = 3,44–5,84 ms/tok` (da `mmvq`/`dp4a` lineare in `N`) → serve **Fase 1** (`bf16` + repacking + ESIMD `xmx::dpas<8, M>` + MoE fuso).
 - **Test eseguiti**:
   - `cargo clippy --workspace --all-targets -- -D warnings`: ✅ 0 warning.
-  - `cargo test --workspace --exclude rustico-cuda`: ✅ tutti verdi (inclusi i 3 nuovi test `mtp_advance_long_prompt_matches_token_by_token`, `spec_costs_conditional_accept_and_separate_sources`, `mtp_miss_does_not_skip_next_step`; `rustico-cuda` in debug rallentava sui test `flash_attention_matches`/`sparse_attention_matches` su CPU f32).
-  - **Non eseguiti in questa sessione**: build SYCL con `icpx` (non presente nella sandbox) e benchmark live su B60 (`stream_bench.py` con `--spec mtp` per misurare il guadagno di S0.1).
-- **Prossimo passo**: misurare S0.1 sulla B60 (confronto accettazione e tok/s `--spec mtp` con e senza `--spec-force` in `docs/bench/`), poi passare a **S0.2** (`PickMerge` / argmax a singolo D2H da 4 byte in `rustico-sycl`).
+  - `cargo test --workspace --exclude rustico-cuda`: ✅ tutti verdi (inclusi i 3 nuovi test S0.1).
+  - `RUSTICO_SYCL_AOT=bmg cargo test --release -p rustico-sycl --target-dir target/sycl`: ✅ **13/13 verdi sulla B60 reale** (`argmax`, `dn_lazy`, `hc_fuse`, `matvec` 8/8, `qsa` 2/2).
+- **Prossimo passo**: completare **S0.3** (`mtp_draft` senza `mark/rewind` + sync unico) o avviare subito **Fase 1** (**S1.1–S1.4**: attivazioni `bf16` + repacking VNNI esplicito al caricamento + ESIMD `xmx::dpas<8, M>` dense e MoE fuso in 4 lanci in `librsycl_xl.so`).
 
 ### 2026-12-19 (sera) — vision su SYCL (M15, piano `docs/piano-vision-sycl.md`, branch `feature/sycl-vision`)
 - **V1** encoder SYCL della torre `qwen3vl_merger` (`rustico-sycl/cpp/vision.cpp`, `src/vision.rs`; collegato in `rustico-cli/src/vision.rs`): GEMM f32 a tile 64×64, attenzione flash, pesi BF16 residenti sul dispositivo. Corrisponde alla CPU a 2e-5; 225 token in 0,48 s (CPU ~12 s, CUDA 0,9 s). GEMM f16 con `joint_matrix` provato (`RUSTICO_VIT_XMX=1`): non più veloce e meno preciso, spento (`docs/bench/2026-12-19-vision-sycl.md`).

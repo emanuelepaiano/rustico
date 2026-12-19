@@ -90,8 +90,11 @@ pub const MTP_BATCH: usize = 64;
 pub struct MtpState<B: Backend> {
     attn: B::AttentionState,
     zero: AttentionMark,
-    /// `count × n_embd`: the residual `h` that goes with the next token (zeros at the start).
+    /// `count × n_embd`: the residual `h` that goes with the next token.
     h_prev: B::Buffer,
+    /// True once at least one token has run so `h_prev` holds a real residual (no garbage
+    /// `(x_0, zeros)` entry is written to MTP's attention cache at position 0).
+    has_prev: bool,
 }
 
 /// Buffers of the MTP block (at most [`MTP_BATCH`] tokens).
@@ -449,7 +452,12 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 let mut h_prev = b.alloc(d.hc.width()).map_err(GraphError::Backend)?;
                 let zeros = vec![0.0; d.hc.width()];
                 b.upload(&zeros, &mut h_prev).map_err(GraphError::Backend)?;
-                Some(MtpState { attn, zero, h_prev })
+                Some(MtpState {
+                    attn,
+                    zero,
+                    h_prev,
+                    has_prev: false,
+                })
             }
             None => None,
         };
@@ -833,6 +841,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         b.rewind_attention(&m.dims, &mut ms.attn, &ms.zero)
             .map_err(GraphError::Backend)?;
         let zeros = vec![0.0; self.dims.hc.width()];
+        ms.has_prev = false;
         b.upload(&zeros, &mut ms.h_prev)
             .map_err(GraphError::Backend)
     }
@@ -925,8 +934,10 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
         let w = ws.mtp.as_mut().expect("made above");
         let chunk = MTP_BATCH.min(ws.max_batch);
-        // Row j goes with the residual of the position before it (`ms.h_prev` for j == 0).
-        let mut start = 0;
+        // Qwen4 MTP pairs `(token[j], h[j - 1])` at MTP position `j - 1` (no `(token[0], 0)` row):
+        // on the very first pass (`!ms.has_prev`), skip `tokens[0]` and start at `tokens[1..]`
+        // paired with `ws.res[0..n - 1]`.
+        let mut start = if ms.has_prev { 0 } else { 1 };
         while start < n {
             let k = (n - start).min(chunk);
             if start == 0 {
@@ -945,6 +956,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
         b.copy_rows(&ws.res, n - 1, &mut ms.h_prev, 0, 1, wd)
             .map_err(be)?;
+        ms.has_prev = true;
         Ok(())
     }
 

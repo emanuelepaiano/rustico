@@ -332,10 +332,10 @@ Il confronto diretto fra il codice di `rustico` (`crates/rustico-sycl`, `crates/
 Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–150 tok/s**, **prefill ≥ 3.500–4.500 tok/s**.
 
 #### Fase 0 — Quick wins ad alto ROI (prima di scrivere ESIMD)
-- [~] **S0.1 — Fix `MTP_BATCH` e profondità/scheduler MTP** (codice + unit test verdi 2026-12-19; resta misura B60 con `stream_bench.py`):
-  - Alimentare la KV cache di MTP su tutto il prompt a chunk in `mtp_advance` (`graph.rs`, rimosso taglio agli ultimi 16 token, `MTP_BATCH = 64`, azzeramento esplicito `h_prev` in `new_state`, saltata metà FFN/MoE morta in `mtp_advance` via `mtp_attn_step`).
-  - Ridurre il default adattivo di MTP (`mtp_max_draft = 3` in `SpecConfig`, rimosso `spec_skip = 2` su miss MTP, fix stimatore condizionale `m / min(m + 1, k)` in `SpecCosts` con EMA separate per `Ngram` e `Mtp` e fallback pulito da `ngram` a `mtp`).
-  - Verificato: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --exclude rustico-cuda`, nuovi test `mtp_advance_long_prompt_matches_token_by_token`, `spec_costs_conditional_accept_and_separate_sources`, `mtp_miss_does_not_skip_next_step`. Da eseguire su B60: A/B `serve --spec mtp` (con e senza `--spec-force`) con `stream_bench.py`.
+- [x] **S0.1 — Fix `MTP_BATCH`, `has_prev` (pos 0) e profondità/scheduler MTP** (completato e misurato su B60 2026-12-19, `docs/bench/2026-12-19-sycl-fase0.md`):
+  - Alimentare la KV cache di MTP su tutto il prompt a chunk in `mtp_advance` (`graph.rs`, `MTP_BATCH = 64`), eliminata la riga fittizia `(x_0, zeros)` (`has_prev`) e saltata la metà FFN/MoE morta in `mtp_advance` via `mtp_attn_step`.
+  - `mtp_max_draft = 3` in `SpecConfig`, rimosso `spec_skip = 2` su miss MTP, stimatore condizionale `m / min(m + 1, k)` in `SpecCosts` con EMA separate `Ngram`/`Mtp` e fallback pulito da `ngram` a `mtp`.
+  - Misura B60 (`AutoRound-Q4_0`, `stream_bench.py --runs 2`): `--spec mtp` (auto) batte il plain (**73,9** vs 71,2 mediana; **`code` 91,6–95,0 tok/s**, +25%; accettazione 61,6%, 2,02 tok/step); `--spec mtp --spec-force` 66,6 → **70,5 tok/s** (accettazione 32% → 38,3%, `draft_ms` 1,7–2,3 → **1,61 ms**).
 - [x] **S0.2 — `PickMerge` / argmax a singolo D2H (8 byte/riga)** in `rustico-sycl` (verificato su B60 2026-12-19):
   - Aggiunto kernel dedicato `rsycl_argmax_rows` (`blocks.cpp`: 2 KB SLM invece di 64 KB, 1 solo lancio se `cols ≤ chunk`, Stage 2 `PickMerge` su GPU per `cols > chunk`), impacchettando `(u32 id, f32 val)` in `8 × rows` byte letti in un singolo trasferimento D2H in `SyclBackend::top_k_rows(..., k = 1)` (A/B via `RUSTICO_SYCL_OLD_ARGMAX=1`).
   - Test `crates/rustico-sycl/tests/argmax.rs` (`argmax_rows_matches_host_reference`, fino a `2 × 248.320` con pareggi a cavallo dei chunk e righe negative) compilato con `icpx` e verde sulla B60 reale.
