@@ -33,6 +33,14 @@
 
 ## Log sessioni
 
+### 2026-12-19 — release 0.2.0, docker Intel, piano Xenithium (solo analisi)
+- `main` ← `develop` (63 commit), branch `release/0.2.0` e tag `release-0.2.0` (versione del workspace 0.2.0), nessun push.
+- Docker: servizio `rustico-intel` (profilo `intel`) in `docker/compose.yaml`, variabili d'ambiente comuni, dipendenze di build in
+  `Dockerfile.intel` (non costruita), `docker/.env.{cuda,intel}.example`.
+- Analisi di `../Xenithium` (= B-Line, Qwen4 W4A16 AutoRound) e piano `docs/piano-xenithium.md` (X0–X8), branch
+  `feature/xenithium-w4a16`. Nessun codice, nessuna GPU usata; i 120 tok/s riferiti dall'utente non sono riprodotti (X0).
+- Prossimo: X0 (build e misura di Xenithium sulla B60), poi DQ-X1 (formato del checkpoint) e X1.
+
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.
 - Misure (RTX 3060, Q4_K; la B60 non è più collegata a questa macchina): embeddings poco discriminanti (0,763 gatto~gattino, 0,762 gatto~fatturato); rerank: documento giusto primo, 0,57 vs 0,02 e 0,001; 11 s per 3 documenti (294 token) sulla 3060.
