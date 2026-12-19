@@ -179,6 +179,21 @@ int rsycl_repack_i8(rsycl_ctx*, int type, const void* w_src, int8_t* w_dst, floa
 int rsycl_dpas_i8(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows, int cols,
                   int tokens, int stream_l2);
 
+// Fused MoE ESIMD XMX/DPAS bf16 kernels (cpp/moe_dpas.cpp, Fase 1 S1.4).
+#define RSYCL_MOE_ROUTE_BYTES 4096
+int rsycl_repack_moe_q4_0(rsycl_ctx*, const void* src_q4_0, void* dst_blobs, int n_expert, int rows, int cols,
+                          int dst_total_rows, int dst_row_off, int g32, size_t expert_stride, size_t codes_off,
+                          size_t scales_off);
+int rsycl_moe_route_pack(rsycl_ctx*, const float* logits, const float* x, const float* shared_gate_w, float* wts,
+                         float* gl, void* route_buf, int n_expert, int n_used, int n_embd, int n);
+int rsycl_moe_dpas_gu(rsycl_ctx*, const float* x, const void* blobs, const int8_t* sgu_w, const float* sgu_sc,
+                      const void* route_buf, float* h_out, float* sh_h_out, int n, int n_used, int H, int I, int SI,
+                      int has_shared, int g32, size_t expert_stride, size_t gu_codes_off, size_t gu_scales_off);
+int rsycl_moe_dpas_dn(rsycl_ctx*, const float* h_in, const float* sh_h_in, const void* blobs, const int8_t* sdn_w,
+                      const float* sdn_sc, const void* route_buf, float* out, float* sh_out, int n, int n_used, int H,
+                      int I, int SI, int has_shared, int g32, size_t expert_stride, size_t dn_codes_off,
+                      size_t dn_scales_off);
+
 #ifdef __cplusplus
 }
 #endif

@@ -80,6 +80,74 @@ unsafe extern "C" {
         tokens: c_int,
         stream_l2: c_int,
     ) -> c_int;
+    fn rsycl_repack_moe_q4_0(
+        c: *mut RawCtx,
+        src_q4_0: *const c_void,
+        dst_blobs: *mut c_void,
+        n_expert: c_int,
+        rows: c_int,
+        cols: c_int,
+        dst_total_rows: c_int,
+        dst_row_off: c_int,
+        g32: c_int,
+        expert_stride: usize,
+        codes_off: usize,
+        scales_off: usize,
+    ) -> c_int;
+    fn rsycl_moe_route_pack(
+        c: *mut RawCtx,
+        logits: *const f32,
+        x: *const f32,
+        shared_gate_w: *const f32,
+        wts: *mut f32,
+        gl: *mut f32,
+        route_buf: *mut c_void,
+        n_expert: c_int,
+        n_used: c_int,
+        n_embd: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_moe_dpas_gu(
+        c: *mut RawCtx,
+        x: *const f32,
+        blobs: *const c_void,
+        sgu_w: *const i8,
+        sgu_sc: *const f32,
+        route_buf: *const c_void,
+        h_out: *mut f32,
+        sh_h_out: *mut f32,
+        n: c_int,
+        n_used: c_int,
+        h: c_int,
+        i: c_int,
+        si: c_int,
+        has_shared: c_int,
+        g32: c_int,
+        expert_stride: usize,
+        gu_codes_off: usize,
+        gu_scales_off: usize,
+    ) -> c_int;
+    fn rsycl_moe_dpas_dn(
+        c: *mut RawCtx,
+        h_in: *const f32,
+        sh_h_in: *const f32,
+        blobs: *const c_void,
+        sdn_w: *const i8,
+        sdn_sc: *const f32,
+        route_buf: *const c_void,
+        out: *mut f32,
+        sh_out: *mut f32,
+        n: c_int,
+        n_used: c_int,
+        h: c_int,
+        i: c_int,
+        si: c_int,
+        has_shared: c_int,
+        g32: c_int,
+        expert_stride: usize,
+        dn_codes_off: usize,
+        dn_scales_off: usize,
+    ) -> c_int;
     fn rsycl_moe_sort(
         c: *mut RawCtx,
         ids: *const u32,
@@ -1504,6 +1572,216 @@ impl SyclDevice {
                 ci(cols),
                 ci(tokens),
                 c_int::from(stream_l2),
+            )
+        })
+    }
+
+    /// Repacks a stacked Q4_0 expert matrix (`n_expert × rows × cols`) into contiguous per-expert
+    /// W4 VNNI blobs (`g32 = false`: W4G128 lossless for AutoRound; `g32 = true`: W4G32 lossless).
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_moe_q4_0(
+        &self,
+        src_q4_0: &DeviceBuf,
+        dst_blobs: &DeviceBuf,
+        n_expert: usize,
+        rows: usize,
+        cols: usize,
+        dst_total_rows: usize,
+        dst_row_off: usize,
+        g32: bool,
+        expert_stride: usize,
+        codes_off: usize,
+        scales_off: usize,
+    ) -> Result<()> {
+        if rows % 16 != 0 || cols % 128 != 0 || dst_total_rows % 16 != 0 || dst_row_off % 16 != 0 {
+            return Err(SyclError::Shape(format!(
+                "repack_moe_q4_0 {n_expert}×{rows}×{cols}"
+            )));
+        }
+        if src_q4_0.bytes < n_expert * rows * (cols / 32) * 18
+            || dst_blobs.bytes < n_expert * expert_stride
+        {
+            return Err(SyclError::Shape("repack_moe_q4_0 buffer too small".into()));
+        }
+        // SAFETY: sizes checked above.
+        chk("repack_moe_q4_0", unsafe {
+            rsycl_repack_moe_q4_0(
+                self.c(),
+                src_q4_0.ptr,
+                dst_blobs.ptr,
+                ci(n_expert),
+                ci(rows),
+                ci(cols),
+                ci(dst_total_rows),
+                ci(dst_row_off),
+                c_int::from(g32),
+                expert_stride,
+                codes_off,
+                scales_off,
+            )
+        })
+    }
+
+    /// Single-WG softmax + top-k + unique active-expert table (+ optional shared `gate_inp` dot).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_pack(
+        &self,
+        logits: &DeviceBuf,
+        x: &DeviceBuf,
+        shared_gate_w: Option<&DeviceBuf>,
+        wts: &DeviceBuf,
+        gl: &DeviceBuf,
+        route_buf: &DeviceBuf,
+        n_expert: usize,
+        n_used: usize,
+        n_embd: usize,
+        n: usize,
+    ) -> Result<()> {
+        need(logits, n * n_expert, "moe_route_pack logits")?;
+        need(x, n * n_embd, "moe_route_pack x")?;
+        need(wts, n * n_used, "moe_route_pack wts")?;
+        if let Some(gw) = shared_gate_w {
+            need(gw, n_embd, "moe_route_pack shared_gate_w")?;
+            need(gl, n, "moe_route_pack gl")?;
+        }
+        if route_buf.bytes < 4096 {
+            return Err(SyclError::Shape("moe_route_pack route_buf < 4096".into()));
+        }
+        // SAFETY: sizes checked above.
+        chk("moe_route_pack", unsafe {
+            rsycl_moe_route_pack(
+                self.c(),
+                f(logits),
+                f(x),
+                shared_gate_w.map_or(std::ptr::null(), f),
+                fm(wts),
+                shared_gate_w.map_or(std::ptr::null_mut(), |_| fm(gl)),
+                route_buf.ptr,
+                ci(n_expert),
+                ci(n_used),
+                ci(n_embd),
+                ci(n),
+            )
+        })
+    }
+
+    /// Fused MoE `gate + up + SwiGLU` ESIMD DPAS (routed W4 + shared RepackI8 in one launch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dpas_gu(
+        &self,
+        x: &DeviceBuf,
+        blobs: &DeviceBuf,
+        shared: Option<(&DeviceBuf, &DeviceBuf, usize)>,
+        route_buf: &DeviceBuf,
+        h_out: &DeviceBuf,
+        sh_h_out: &DeviceBuf,
+        n: usize,
+        n_used: usize,
+        h: usize,
+        i: usize,
+        g32: bool,
+        expert_stride: usize,
+        gu_codes_off: usize,
+        gu_scales_off: usize,
+    ) -> Result<()> {
+        let (sgu_w, sgu_sc, si, has_shared) = match shared {
+            Some((w, sc, si)) => (w.ptr as *const i8, f(sc), si, 1),
+            None => (std::ptr::null(), std::ptr::null(), 0, 0),
+        };
+        need(x, n * h, "moe_dpas_gu x")?;
+        need(h_out, n * n_used * i, "moe_dpas_gu h_out")?;
+        if has_shared != 0 {
+            need(sh_h_out, n * si, "moe_dpas_gu sh_h_out")?;
+        }
+        // SAFETY: sizes checked above; route_buf produced by `moe_route_pack`.
+        chk("moe_dpas_gu", unsafe {
+            rsycl_moe_dpas_gu(
+                self.c(),
+                f(x),
+                blobs.ptr,
+                sgu_w,
+                sgu_sc,
+                route_buf.ptr,
+                fm(h_out),
+                if has_shared != 0 {
+                    fm(sh_h_out)
+                } else {
+                    std::ptr::null_mut()
+                },
+                ci(n),
+                ci(n_used),
+                ci(h),
+                ci(i),
+                ci(si),
+                has_shared,
+                c_int::from(g32),
+                expert_stride,
+                gu_codes_off,
+                gu_scales_off,
+            )
+        })
+    }
+
+    /// Fused MoE `down` ESIMD DPAS (routed W4 + shared RepackI8 in one launch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dpas_dn(
+        &self,
+        h_in: &DeviceBuf,
+        sh_h_in: &DeviceBuf,
+        blobs: &DeviceBuf,
+        shared: Option<(&DeviceBuf, &DeviceBuf, usize)>,
+        route_buf: &DeviceBuf,
+        out: &DeviceBuf,
+        sh_out: &DeviceBuf,
+        n: usize,
+        n_used: usize,
+        h: usize,
+        i: usize,
+        g32: bool,
+        expert_stride: usize,
+        dn_codes_off: usize,
+        dn_scales_off: usize,
+    ) -> Result<()> {
+        let (sdn_w, sdn_sc, si, has_shared) = match shared {
+            Some((w, sc, si)) => (w.ptr as *const i8, f(sc), si, 1),
+            None => (std::ptr::null(), std::ptr::null(), 0, 0),
+        };
+        need(h_in, n * n_used * i, "moe_dpas_dn h_in")?;
+        need(out, n * n_used * h, "moe_dpas_dn out")?;
+        if has_shared != 0 {
+            need(sh_h_in, n * si, "moe_dpas_dn sh_h_in")?;
+            need(sh_out, n * h, "moe_dpas_dn sh_out")?;
+        }
+        // SAFETY: sizes checked above; route_buf produced by `moe_route_pack`.
+        chk("moe_dpas_dn", unsafe {
+            rsycl_moe_dpas_dn(
+                self.c(),
+                f(h_in),
+                if has_shared != 0 {
+                    f(sh_h_in)
+                } else {
+                    std::ptr::null()
+                },
+                blobs.ptr,
+                sdn_w,
+                sdn_sc,
+                route_buf.ptr,
+                fm(out),
+                if has_shared != 0 {
+                    fm(sh_out)
+                } else {
+                    std::ptr::null_mut()
+                },
+                ci(n),
+                ci(n_used),
+                ci(h),
+                ci(i),
+                ci(si),
+                has_shared,
+                c_int::from(g32),
+                expert_stride,
+                dn_codes_off,
+                dn_scales_off,
             )
         })
     }

@@ -190,7 +190,30 @@ struct SyclShared<'m> {
     gate_inp: SyclMatrix<'m>,
 }
 
-struct DevMoe<'m> {
+struct W4SharedDpas {
+    sgu_w: DeviceBuf,
+    sgu_sc: DeviceBuf,
+    sdn_w: DeviceBuf,
+    sdn_sc: DeviceBuf,
+    gate_inp_w: DeviceBuf,
+    inter: usize,
+}
+
+struct W4DpasMoe<'m> {
+    router: SyclMatrix<'m>,
+    blobs: DeviceBuf,
+    shared: Option<W4SharedDpas>,
+    hidden: usize,
+    inter: usize,
+    g32: bool,
+    expert_stride: usize,
+    gu_codes_off: usize,
+    gu_scales_off: usize,
+    dn_codes_off: usize,
+    dn_scales_off: usize,
+}
+
+struct RawDevMoe<'m> {
     router: SyclMatrix<'m>,
     up: SyclExperts,
     gate: SyclExperts,
@@ -198,11 +221,42 @@ struct DevMoe<'m> {
     shared: Option<SyclShared<'m>>,
 }
 
+enum DevMoe<'m> {
+    W4Dpas(Box<W4DpasMoe<'m>>),
+    Raw(Box<RawDevMoe<'m>>),
+}
+
 /// The MoE of a layer: on the device when every weight made it there, always with the host weights
 /// as the fallback.
 pub struct SyclMoe<'m> {
     dev: Option<DevMoe<'m>>,
     host: MoeWeights<'m>,
+}
+
+fn is_q4_0_g128(data: &[u8], n_expert: usize, rows: usize, cols: usize) -> bool {
+    if cols % 128 != 0 {
+        return false;
+    }
+    let nb_row = cols / 32;
+    let total_rows = n_expert * rows;
+    if data.len() < total_rows * nb_row * 18 {
+        return false;
+    }
+    let groups = cols / 128;
+    for r in 0..total_rows {
+        let row = &data[r * nb_row * 18..];
+        for g in 0..groups {
+            let b0 = g * 4 * 18;
+            let d0 = &row[b0..b0 + 2];
+            for s in 1..4 {
+                let bs = (g * 4 + s) * 18;
+                if &row[bs..bs + 2] != d0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn quant_type(t: G) -> Option<QuantType> {
@@ -385,6 +439,193 @@ impl SyclBackend {
         };
         buf.write(data)?;
         Ok(Some(buf))
+    }
+
+    fn prepare_moe_w4_dpas<'m>(
+        &self,
+        d: &MoeDims,
+        v: &MoeViews<'m>,
+    ) -> Result<Option<W4DpasMoe<'m>>> {
+        if crate::is_stub() || std::env::var_os("RUSTICO_SYCL_NO_MOE_DPAS").is_some() {
+            return Ok(None);
+        }
+        if v.gate.ty != G::Q4_0 || v.up.ty != G::Q4_0 || v.down.ty != G::Q4_0 {
+            return Ok(None);
+        }
+        let (h, inter, ne_x) = (v.gate.cols, v.gate.rows, d.n_expert);
+        if ne_x == 0
+            || ne_x > 1024
+            || d.n_used == 0
+            || d.n_used > 8
+            || h % 128 != 0
+            || inter % 128 != 0
+            || v.up.rows != inter
+            || v.up.cols != h
+            || v.down.rows != h
+            || v.down.cols != inter
+        {
+            return Ok(None);
+        }
+        let router = self.prepare_matrix(&v.router)?;
+        if !matches!(
+            router,
+            SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. }
+        ) {
+            return Ok(None);
+        }
+        let shared = match &v.shared {
+            Some(s) => {
+                let (Some(gu_ty), Some(dn_ty)) = (quant_type(s.gate.ty), quant_type(s.down.ty))
+                else {
+                    return Ok(None);
+                };
+                let si = s.gate.rows;
+                if s.gate.ty != s.up.ty
+                    || s.up.rows != si
+                    || s.gate.cols != h
+                    || s.up.cols != h
+                    || s.down.rows != h
+                    || s.down.cols != si
+                    || si % 128 != 0
+                    || h % gu_ty.block().1 != 0
+                    || si % dn_ty.block().1 != 0
+                {
+                    return Ok(None);
+                }
+                let mut gu_bytes = Vec::with_capacity(s.gate.data().len() + s.up.data().len());
+                gu_bytes.extend_from_slice(s.gate.data());
+                gu_bytes.extend_from_slice(s.up.data());
+                let Some(gu_tmp) = self.upload_weights(&gu_bytes)? else {
+                    return Ok(None);
+                };
+                let (Ok(sgu_w), Ok(sgu_sc)) =
+                    (self.dev.alloc(2 * si * h), self.dev.alloc(4 * 2 * si))
+                else {
+                    return Ok(None);
+                };
+                self.dev.repack_i8(
+                    gu_ty,
+                    &gu_tmp,
+                    &sgu_w,
+                    &sgu_sc,
+                    2 * si,
+                    h,
+                    Some(&self.tables),
+                )?;
+                drop(gu_tmp);
+                let Some(dn_tmp) = self.upload_weights(s.down.data())? else {
+                    return Ok(None);
+                };
+                let (Ok(sdn_w), Ok(sdn_sc)) = (self.dev.alloc(h * si), self.dev.alloc(4 * h))
+                else {
+                    return Ok(None);
+                };
+                self.dev
+                    .repack_i8(dn_ty, &dn_tmp, &sdn_w, &sdn_sc, h, si, Some(&self.tables))?;
+                drop(dn_tmp);
+                let gi_host = self.cpu.prepare_vector(&s.gate_inp)?;
+                if gi_host.len() != h {
+                    return Ok(None);
+                }
+                let gate_inp_w = self.vec_buf(&gi_host)?;
+                Some(W4SharedDpas {
+                    sgu_w,
+                    sgu_sc,
+                    sdn_w,
+                    sdn_sc,
+                    gate_inp_w,
+                    inter: si,
+                })
+            }
+            None => None,
+        };
+
+        let all_g128 = is_q4_0_g128(v.gate.data(), ne_x, inter, h)
+            && is_q4_0_g128(v.up.data(), ne_x, inter, h)
+            && is_q4_0_g128(v.down.data(), ne_x, h, inter);
+        let g32 = !all_g128;
+        let s_per_g = if g32 { 4usize } else { 1usize };
+        let (g_h, g_i) = (h / 128, inter / 128);
+        let (tiles_i, tiles_h) = (inter / 16, h / 16);
+        let gu_codes_off = 0usize;
+        let gu_codes_bytes = g_h * (2 * tiles_i) * 1024;
+        let gu_scales_off = gu_codes_bytes;
+        let gu_scales_bytes = g_h * s_per_g * (2 * inter) * 2;
+        let dn_codes_off = (gu_scales_off + gu_scales_bytes).div_ceil(1024) * 1024;
+        let dn_codes_bytes = g_i * tiles_h * 1024;
+        let dn_scales_off = dn_codes_off + dn_codes_bytes;
+        let dn_scales_bytes = g_i * s_per_g * h * 2;
+        let expert_stride = (dn_scales_off + dn_scales_bytes).div_ceil(4096) * 4096;
+
+        let Ok(blobs) = self.dev.alloc(ne_x * expert_stride) else {
+            return Ok(None);
+        };
+        // Repack gate -> up -> down one tensor at a time so peak temp VRAM stays ~144 MB.
+        let Some(tmp_gate) = self.upload_weights(v.gate.data())? else {
+            return Ok(None);
+        };
+        self.dev.repack_moe_q4_0(
+            &tmp_gate,
+            &blobs,
+            ne_x,
+            inter,
+            h,
+            2 * inter,
+            0,
+            g32,
+            expert_stride,
+            gu_codes_off,
+            gu_scales_off,
+        )?;
+        drop(tmp_gate);
+        let Some(tmp_up) = self.upload_weights(v.up.data())? else {
+            return Ok(None);
+        };
+        self.dev.repack_moe_q4_0(
+            &tmp_up,
+            &blobs,
+            ne_x,
+            inter,
+            h,
+            2 * inter,
+            inter,
+            g32,
+            expert_stride,
+            gu_codes_off,
+            gu_scales_off,
+        )?;
+        drop(tmp_up);
+        let Some(tmp_down) = self.upload_weights(v.down.data())? else {
+            return Ok(None);
+        };
+        self.dev.repack_moe_q4_0(
+            &tmp_down,
+            &blobs,
+            ne_x,
+            h,
+            inter,
+            h,
+            0,
+            g32,
+            expert_stride,
+            dn_codes_off,
+            dn_scales_off,
+        )?;
+        drop(tmp_down);
+
+        Ok(Some(W4DpasMoe {
+            router,
+            blobs,
+            shared,
+            hidden: h,
+            inter,
+            g32,
+            expert_stride,
+            gu_codes_off,
+            gu_scales_off,
+            dn_codes_off,
+            dn_scales_off,
+        }))
     }
 
     fn experts(&self, t: &QTensor<'_>) -> Result<Option<SyclExperts>> {
@@ -794,6 +1035,12 @@ impl Backend for SyclBackend {
 
     fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<SyclMoe<'m>> {
         let host = self.cpu.prepare_moe(d, v)?;
+        if let Some(w4) = self.prepare_moe_w4_dpas(d, v)? {
+            return Ok(SyclMoe {
+                dev: Some(DevMoe::W4Dpas(Box::new(w4))),
+                host,
+            });
+        }
         let dev = match (
             self.experts(&v.up)?,
             self.experts(&v.gate)?,
@@ -818,13 +1065,13 @@ impl Backend for SyclBackend {
                     && shared.as_ref().is_none_or(|s| {
                         on_dev(&s.up) && on_dev(&s.gate) && on_dev(&s.down) && on_dev(&s.gate_inp)
                     });
-                ok.then_some(DevMoe {
+                ok.then_some(DevMoe::Raw(Box::new(RawDevMoe {
                     router,
                     up,
                     gate,
                     down,
                     shared,
-                })
+                })))
             }
             _ => None,
         };
@@ -1405,11 +1652,146 @@ impl Backend for SyclBackend {
         y: &mut SyclBuf,
         n: usize,
     ) -> Result<()> {
-        let Some(g) = &w.dev else {
+        let Some(dev_moe) = &w.dev else {
             let ne = w.host.router.cols;
             return self.on_host(&[(x, n * ne)], &mut [(y, n * ne)], |i, o| {
                 self.cpu.moe_ffn(d, &w.host, &i[0], &mut o[0], n)
             });
+        };
+        if let DevMoe::W4Dpas(m) = dev_moe {
+            let (ne, ne_x, nu, inter) = (m.hidden, d.n_expert, d.n_used, m.inter);
+            if x.len < n * ne || y.len < n * ne {
+                return Err(other("moe_ffn buffers too small"));
+            }
+            let b = |slot: usize, floats: usize| self.scratch(slot, floats);
+            let max_c = n.min(8);
+            let max_slots = max_c * nu;
+            let (logits, wts, h_buf, out_buf) = (
+                b(0, max_c * ne_x)?,
+                b(2, max_slots)?,
+                b(5, max_slots * inter)?,
+                b(6, max_slots * ne)?,
+            );
+            let (sh_out, gl, route_buf) = (b(7, max_c * ne)?, b(8, max_c)?, b(14, 1024)?);
+            let si = m.shared.as_ref().map_or(1, |s| s.inter);
+            let sh_h = b(11, max_c * si)?;
+            let shared_gu = m.shared.as_ref().map(|s| (&s.sgu_w, &s.sgu_sc, s.inter));
+            let shared_dn = m.shared.as_ref().map(|s| (&s.sdn_w, &s.sdn_sc, s.inter));
+            let shared_gw = m.shared.as_ref().map(|s| &s.gate_inp_w);
+            for r0 in (0..n).step_by(8) {
+                let mc = (n - r0).min(8);
+                let (x_chunk, y_chunk) = if r0 == 0 && mc == n {
+                    (&x.buf, &y.buf)
+                } else {
+                    let xc = b(16, mc * ne)?;
+                    let yc = b(17, mc * ne)?;
+                    self.dev.copy(&x.buf, 4 * r0 * ne, &xc, 0, 4 * mc * ne)?;
+                    // Run directly into `yc` and copy back below.
+                    self.matmul_raw(&m.router, &xc, &logits, mc)?;
+                    self.dev.moe_route_pack(
+                        &logits, &xc, shared_gw, &wts, &gl, &route_buf, ne_x, nu, ne, mc,
+                    )?;
+                    self.dev.moe_dpas_gu(
+                        &xc,
+                        &m.blobs,
+                        shared_gu,
+                        &route_buf,
+                        &h_buf,
+                        &sh_h,
+                        mc,
+                        nu,
+                        ne,
+                        inter,
+                        m.g32,
+                        m.expert_stride,
+                        m.gu_codes_off,
+                        m.gu_scales_off,
+                    )?;
+                    self.dev.moe_dpas_dn(
+                        &h_buf,
+                        &sh_h,
+                        &m.blobs,
+                        shared_dn,
+                        &route_buf,
+                        &out_buf,
+                        &sh_out,
+                        mc,
+                        nu,
+                        ne,
+                        inter,
+                        m.g32,
+                        m.expert_stride,
+                        m.dn_codes_off,
+                        m.dn_scales_off,
+                    )?;
+                    self.dev.moe_combine(
+                        &out_buf,
+                        &wts,
+                        &sh_out,
+                        &gl,
+                        &yc,
+                        ne,
+                        nu,
+                        m.shared.is_some(),
+                        mc,
+                    )?;
+                    self.dev.copy(&yc, 0, &y.buf, 4 * r0 * ne, 4 * mc * ne)?;
+                    continue;
+                };
+                // Fast path (`n <= 8`): 5 launches total, zero copies.
+                self.matmul_raw(&m.router, x_chunk, &logits, mc)?;
+                self.dev.moe_route_pack(
+                    &logits, x_chunk, shared_gw, &wts, &gl, &route_buf, ne_x, nu, ne, mc,
+                )?;
+                self.dev.moe_dpas_gu(
+                    x_chunk,
+                    &m.blobs,
+                    shared_gu,
+                    &route_buf,
+                    &h_buf,
+                    &sh_h,
+                    mc,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.gu_codes_off,
+                    m.gu_scales_off,
+                )?;
+                self.dev.moe_dpas_dn(
+                    &h_buf,
+                    &sh_h,
+                    &m.blobs,
+                    shared_dn,
+                    &route_buf,
+                    &out_buf,
+                    &sh_out,
+                    mc,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.dn_codes_off,
+                    m.dn_scales_off,
+                )?;
+                self.dev.moe_combine(
+                    &out_buf,
+                    &wts,
+                    &sh_out,
+                    &gl,
+                    y_chunk,
+                    ne,
+                    nu,
+                    m.shared.is_some(),
+                    mc,
+                )?;
+            }
+            return Ok(());
+        }
+        let DevMoe::Raw(g) = dev_moe else {
+            unreachable!()
         };
         let (ne, nu) = match &g.router {
             SyclMatrix::Device { cols, .. } | SyclMatrix::DpasI8 { cols, .. } => (*cols, d.n_used),
