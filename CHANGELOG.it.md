@@ -8,10 +8,11 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ## [Non rilasciato]
 
+- Vision su Intel: la torre delle immagini di `--mmproj` gira sul dispositivo SYCL (`serve --sycl N --mmproj …`), 225 token d'immagine in circa 0,5 s invece di ~12 s sulla CPU; `--vision-device auto|gpu|cpu`; i pesi lasciano il dispositivo dopo ogni immagine se restano meno di 4 GiB liberi (piano `docs/piano-vision-sycl.md`)
+
 ## [0.3.0] — 2026-12-19
 
 ### Aggiunto
-- Vision su Intel: la torre delle immagini di `--mmproj` gira sul dispositivo SYCL (`serve --sycl N --mmproj …`), 225 token d'immagine in circa 0,5 s invece di ~12 s sulla CPU; `--vision-device auto|gpu|cpu`; i pesi lasciano il dispositivo dopo ogni immagine se restano meno di 4 GiB liberi (piano `docs/piano-vision-sycl.md`)
 - `scripts/package-release.sh`: compila un branch o tag di release in `.deb` (`rustico`, `rustico-cuda`, `rustico-sycl`), `.tar.gz` e `.zip`, con `SHA256SUMS`; le librerie condivise oneAPI/CUDA sono incluse, senza patchelf.
 - `rustico quantize --experts autoround`: checkpoint AutoRound W4A16 (GPTQ int4 g128) → GGUF con esperti Q4_0 (conversione esatta, scale di gruppo ripetute), matvec Q4_0 su SYCL; blocco MTP letto dal checkpoint (`enorm`/`hnorm` hanno il +1; accettazione 9% → 32%). Perplexity +1,56% rispetto al GGUF Q4_K (`docs/bench/2026-12-19-autoround-q4_0.md`).
 - SYCL: combine+norm+q8_1 delle hyper-connection fuso (bit identico, +0,5%), 8 lane per riga nelle forme degli esperti (verifica a 8 righe −12%), `RUSTICO_SYCL_NO_HC_FUSE=1` per confrontare.
