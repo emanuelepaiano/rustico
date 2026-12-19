@@ -14,7 +14,7 @@ ARG UBUNTU=ubuntu24.04
 # ---- chef: cargo + cargo-chef sopra l'immagine devel ----
 FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS chef
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config \
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config cmake ninja-build git python3 \
     && rm -rf /var/lib/apt/lists/* \
     && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
     && cargo install cargo-chef --locked
