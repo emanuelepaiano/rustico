@@ -106,6 +106,22 @@ impl Forward for Fake {
         }
         Ok(())
     }
+    fn embed_dim(&self) -> usize {
+        3
+    }
+    fn forward_embed(
+        &mut self,
+        st: &mut FakeState,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<(), FakeError> {
+        self.forward(st, tokens, None)?;
+        // length, sum and last token of the whole sequence: wrong chunking or state shows up
+        out[0] = st.hist.len() as f32;
+        out[1] = st.hist.iter().sum::<u32>() as f32;
+        out[2] = *st.hist.last().unwrap() as f32;
+        Ok(())
+    }
     fn forward_batch(
         &mut self,
         items: &mut [(&mut FakeState, &[u32])],
@@ -211,6 +227,22 @@ impl Forward for Fake {
             out[self.next(&st.hist) as usize] = 10.0;
         }
         Ok(())
+    }
+    fn verify_argmax(
+        &mut self,
+        st: &mut FakeState,
+        tokens: &[u32],
+        ids: &mut [u32],
+    ) -> Result<bool, FakeError> {
+        let mut lg = vec![0.0f32; tokens.len() * V];
+        self.verify(st, tokens, &mut lg)?;
+        for (o, row) in ids.iter_mut().zip(lg.chunks(V)) {
+            *o = row
+                .iter()
+                .enumerate()
+                .fold(0, |b, (i, &x)| if x > row[b] { i } else { b }) as u32;
+        }
+        Ok(true)
     }
     fn prefix_cache_supported(&self) -> bool {
         true
@@ -517,6 +549,86 @@ fn a_new_scheduler_takes_over_the_clients_of_the_old_one() {
             outer.submit(req(vec![1], 1)).err(),
             Some(SubmitError::Stopped)
         );
+    }
+}
+
+#[test]
+fn a_grammar_keeps_the_generated_text_inside_it() {
+    use crate::grammar::{Constraint, Grammar, TokenTable};
+    // token 0 ends the generation, the others are letters and digits
+    let bytes: Vec<Vec<u8>> = (0..V)
+        .map(|i| {
+            if i == 0 || i == POISON as usize {
+                Vec::new()
+            } else {
+                vec![b"abcdefghijklmnopqrstuvwxyz0123456789"[i % 36]]
+            }
+        })
+        .collect();
+    let table = std::sync::Arc::new(TokenTable::new(&bytes, vec![0]));
+    let c = Constraint::new(
+        Grammar::parse("root ::= [a-c]{3} [0-9]+").unwrap(),
+        table.clone(),
+    );
+    let mut s = sched(2, 256, 4);
+    let cl = s.client();
+    let mut r = req(vec![5, 6, 7], 40);
+    r.stop_tokens = vec![0];
+    let free = cl.submit(r.clone()).unwrap();
+    r.constraint = Some(c);
+    let con = cl.submit(r).unwrap();
+    drain(&mut s);
+    let text = |t: &[u32]| -> Vec<u8> { t.iter().flat_map(|&i| table.bytes(i).to_vec()).collect() };
+    let (toks, fin) = collect(&con).unwrap();
+    let out = text(&toks);
+    assert!(
+        Grammar::parse("root ::= [a-c]{3} [0-9]+")
+            .unwrap()
+            .viable(&out),
+        "{out:?}"
+    );
+    assert!(out.len() >= 4 && out[..3].iter().all(|b| (b'a'..=b'c').contains(b)));
+    assert!(out[3..].iter().all(u8::is_ascii_digit));
+    // it can only stop once the grammar is complete, or run into max_tokens
+    assert!(
+        matches!(fin.reason, FinishReason::Stop | FinishReason::Length),
+        "{fin:?}"
+    );
+    // a request without a grammar next to it is untouched
+    assert_eq!(collect(&free).unwrap().0, reference(&[5, 6, 7], 40, &[0]));
+}
+
+#[test]
+fn embeddings_run_on_idle_slots_beside_generation() {
+    let s = sched(2, 256, 4);
+    let c = s.client();
+    // one slot is busy generating; the other takes the embeddings, 20 tokens in 3 chunks of 8
+    let gen_prompt = vec![1, 2, 3];
+    let g = c.submit(req(gen_prompt.clone(), 30)).unwrap();
+    let toks: Vec<u32> = (0..20).map(|i| (i * 3 % 40) as u32).collect();
+    let (want_len, want_sum, want_last) = (
+        20.0,
+        toks.iter().sum::<u32>() as f32,
+        *toks.last().unwrap() as f32,
+    );
+    let got = std::thread::scope(|sc| {
+        let h = sc.spawn(move || s.run());
+        let e1 = c.embed(toks.clone());
+        let e2 = c.embed(toks.clone()); // the same again: the slot was reset, same answer
+        let bad = [
+            c.embed(vec![]),
+            c.embed(vec![V as u32]),
+            c.embed(vec![1; 300]),
+        ];
+        assert_eq!(collect(&g).unwrap().0, reference(&gen_prompt, 30, &[]));
+        c.shutdown();
+        h.join().unwrap();
+        (e1, e2, bad)
+    });
+    assert_eq!(got.0.unwrap(), vec![want_len, want_sum, want_last]);
+    assert_eq!(got.1.unwrap(), vec![want_len, want_sum, want_last]);
+    for e in got.2 {
+        assert!(e.is_err());
     }
 }
 

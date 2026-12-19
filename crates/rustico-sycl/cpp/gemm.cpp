@@ -137,7 +137,7 @@ int gemm_dispatch(rsycl_ctx* c, int type, const void* w, const float* x, float* 
 #define G(T) case rd::T: return gemm_t<rd::T>(c, wb, x, y, perm, offs, rows, cols, count, xdiv, ngroups, tab)
     switch (type) {
         G(F32); G(F16); G(BF16); G(Q8_0); G(Q4_K); G(Q5_K); G(Q6_K); G(IQ4_XS); G(IQ2_XXS); G(IQ2_XS);
-        G(IQ2_S); G(IQ3_XXS); G(IQ3_S); G(IQ1_S);
+        G(IQ2_S); G(IQ3_XXS); G(IQ3_S); G(IQ1_S); G(Q4_0);
         default: return gemm_t<rd::IQ1_M>(c, wb, x, y, perm, offs, rows, cols, count, xdiv, ngroups, tab);
     }
 #undef G

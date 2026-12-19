@@ -5,8 +5,11 @@
 **Sito web:** <https://emanuelepaiano.github.io/rustico>
 
 Motore di inferenza in Rust per **Qwen4-35B-A3B** (MoE) su una GPU piccola: gli esperti vivono in
-RAM, quelli caldi in una cache VRAM, il resto gira sulla CPU. Pensato per una RTX 3060 da 6 GB.
-Espone un'API compatibile OpenAI, una dashboard e un router verso altri motori.
+RAM, quelli caldi in una cache VRAM, il resto gira sulla CPU. Pensato per una RTX 3060 da 6 GB,
+gira anche per intero su una Intel Arc Pro B60 (24 GB) con SYCL.
+Espone un'API compatibile OpenAI (chat, tool calls, JSON schema e grammatiche, embeddings), una dashboard e un router verso altri motori.
+
+**Ultima versione: 0.3.0** — [pacchetti](https://github.com/emanuelepaiano/rustico/releases/latest) per Linux: `.deb` (Ubuntu/Debian), `.tar.gz` e `.zip`, in tre varianti: CPU, CUDA (NVIDIA) e SYCL (Intel Arc). [CHANGELOG.it.md](CHANGELOG.it.md)
 
 **Documentazione**
 - [docs/GUIDA.it.md](docs/GUIDA.it.md) — installazione, setup, avvio del server, esempi, tuning su hardware diverso, problemi comuni
@@ -14,6 +17,18 @@ Espone un'API compatibile OpenAI, una dashboard e un router verso altri motori.
 - Libri: [docs/libro/](docs/libro/) — guida per principianti e guida per sviluppatori che passano all'AI engineering (PDF in italiano e inglese)
 
 Specifiche: [APP.md](APP.md) · piano: [MILESTONES.md](MILESTONES.md) · stato: [PROGRESS.md](PROGRESS.md).
+
+## Installare da una release
+
+```bash
+sudo apt install ./rustico_0.3.0_amd64.deb            # CPU; oppure rustico-cuda_… / rustico-sycl_… (uno solo)
+# oppure: tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico --version
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+I pacchetti `cuda` e `sycl` richiedono il driver NVIDIA o il runtime di calcolo Intel sul sistema (le librerie
+oneAPI sono incluse). Il `.deb` di `sycl` è costruito su Ubuntu 24.04. Per fare i pacchetti da soli:
+`scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip`.
 
 ## Quickstart
 
@@ -39,7 +54,7 @@ Solo CPU: `cargo build --release --no-default-features --features cpu` e `--cpu`
 Intel Arc / Xe2 (SYCL, tutto il modello sulla scheda): `source /opt/intel/oneapi/setvars.sh`, poi
 `cargo build --release --features sycl -p rustico-cli`; `rustico hw` mostra l'indice del dispositivo, poi
 `rustico serve --sycl <indice> …`. Su una Arc Pro B60 (24 GB) il modello IQ3_XXS va a circa 66 tok/s
-(decode) e 510 tok/s (prefill), circa 71 tok/s in decode con un file a esperti Q4_K fatto da `rustico quantize`; vedi [docs/GUIDA.it.md §7.5](docs/GUIDA.it.md).
+(decode) e 510 tok/s (prefill), circa 72–75 tok/s in decode (client in streaming, 2026-12-19) con un file a esperti Q4_K fatto da `rustico quantize`, 72 con il checkpoint AutoRound W4A16 convertito da `rustico quantize --experts autoround`; vedi [docs/GUIDA.it.md §7.5](docs/GUIDA.it.md).
 
 ## Docker
 
@@ -84,7 +99,7 @@ Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, 
 
 ## Endpoint
 
-`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`,
+`/v1/chat/completions` e `/v1/completions` (con `response_format` json_schema / json_object, `json_schema`, `grammar`: [guida §4.7](docs/GUIDA.it.md)), `/v1/models`, `/health`, `/props`, `/tokenize`,
 `/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
 (SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`, `/{id}/live` SSE di una richiesta in corso), `/api/config`,
 `/api/model` (+ `POST /load`, `POST /unload`),

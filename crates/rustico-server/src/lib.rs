@@ -11,6 +11,7 @@
 
 mod advice;
 pub mod api;
+mod embed;
 mod hw;
 mod inflight;
 pub mod lifecycle;
@@ -18,6 +19,7 @@ pub mod logs;
 mod monitor;
 pub mod reasoning;
 pub mod router;
+pub mod toolcalls;
 mod ui;
 pub mod vision;
 
@@ -72,6 +74,12 @@ pub struct AppState {
     pub cfg: ServerConfig,
     /// End-of-generation tokens: they end a request and are not shown.
     eog: Vec<u32>,
+    /// Bytes of every token (built at the first constrained request) and the grammars compiled
+    /// so far, by text.
+    token_table: std::sync::OnceLock<Arc<rustico_engine::grammar::TokenTable>>,
+    constraints: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<rustico_engine::grammar::Constraint>>,
+    >,
     created: u64,
     next_id: AtomicU64,
     /// Routes requests to other engines too (see [`router`]).
@@ -92,6 +100,31 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The compiled constraint for a GBNF text (kept for the next requests that use it).
+    fn constraint(&self, gbnf: &str) -> Result<Arc<rustico_engine::grammar::Constraint>, ApiError> {
+        use rustico_engine::grammar::{Constraint, Grammar, TokenTable};
+        let mut c = self.constraints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = c.get(gbnf) {
+            return Ok(x.clone());
+        }
+        let table = self
+            .token_table
+            .get_or_init(|| {
+                let bytes: Vec<Vec<u8>> = (0..self.tokenizer.n_vocab() as u32)
+                    .map(|t| self.tokenizer.token_bytes(t, false))
+                    .collect();
+                Arc::new(TokenTable::new(&bytes, self.eog.clone()))
+            })
+            .clone();
+        let g = Grammar::parse(gbnf).map_err(|e| ApiError::bad(e.to_string()))?;
+        let x = Constraint::new(g, table);
+        if c.len() >= 32 {
+            c.clear();
+        }
+        c.insert(gbnf.to_string(), x.clone());
+        Ok(x)
+    }
+
     pub fn new(
         client: Client,
         tokenizer: Tokenizer,
@@ -108,6 +141,8 @@ impl AppState {
             chat,
             cfg,
             eog,
+            token_table: std::sync::OnceLock::new(),
+            constraints: std::sync::Mutex::new(std::collections::HashMap::new()),
             created: unix_now(),
             next_id: AtomicU64::new(0),
             router: None,
@@ -243,10 +278,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     let api = if state.router.is_some() {
         api.route("/v1/completions", post(routed_completions))
             .route("/v1/chat/completions", post(routed_chat))
+            .route("/rerank", post(routed_other))
             .route("/v1/{*rest}", post(routed_other))
     } else {
         api.route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/embeddings", post(embed::embeddings))
+            .route("/v1/rerank", post(embed::rerank))
+            .route("/rerank", post(embed::rerank))
     }
     .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
@@ -676,7 +715,12 @@ async fn start(
         )));
     }
     let n_prompt = prompt.len();
+    let constraint = match &p.grammar {
+        Some(g) => Some(st.constraint(g)?),
+        None => None,
+    };
     let req = Request {
+        constraint,
         stop_tokens: st.eog.clone(),
         logit_bias: p.logit_bias.clone(),
         priority: p.priority,
@@ -1053,6 +1097,8 @@ impl Kind {
 enum LocalKind {
     Completion,
     Chat,
+    Embeddings,
+    Rerank,
     None,
 }
 
@@ -1074,6 +1120,14 @@ async fn routed(
                 },
                 LocalKind::Chat => match serde_json::from_slice(&b) {
                     Ok(req) => chat_completions(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::Embeddings => match serde_json::from_slice(&b) {
+                    Ok(req) => embed::embeddings(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::Rerank => match serde_json::from_slice(&b) {
+                    Ok(req) => embed::rerank(State(st), JsonBody(req)).await,
                     Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
                 },
                 LocalKind::None => {
@@ -1124,7 +1178,12 @@ async fn routed_other(State(st): State<Arc<AppState>>, req: HttpRequest) -> Resp
     let Ok(body) = axum::body::to_bytes(body, 32 << 20).await else {
         return ApiError::bad("body too large").into_response();
     };
-    routed(st, LocalKind::None, path, parts.headers, body).await
+    let kind = match path.as_str() {
+        "/v1/embeddings" => LocalKind::Embeddings,
+        "/v1/rerank" | "/rerank" => LocalKind::Rerank,
+        _ => LocalKind::None,
+    };
+    routed(st, kind, path, parts.headers, body).await
 }
 
 async fn completions(
@@ -1141,7 +1200,16 @@ async fn completions(
         Prompt::Texts(v) if v.len() == 1 => st.tokenizer.encode(&v[0], true, true),
         Prompt::Texts(_) => return Err(ApiError::bad("only one prompt per request")),
     };
-    respond(st, Kind::Completion, prompt, Vec::new(), Think::off(), p).await
+    respond(
+        st,
+        Kind::Completion,
+        prompt,
+        Vec::new(),
+        Think::off(),
+        false,
+        p,
+    )
+    .await
 }
 
 async fn chat_completions(
@@ -1154,6 +1222,7 @@ async fn chat_completions(
         .map_err(ApiError::bad)?;
     let mut messages = r.messages;
     let images = vision::extract_images(&mut messages).map_err(ApiError::bad)?;
+    toolcalls::normalize_tool_arguments(&mut messages);
     let encoded = if images.is_empty() {
         Vec::new()
     } else {
@@ -1186,6 +1255,7 @@ async fn chat_completions(
         None => d.budget,
     };
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
+    let has_tools = r.tools.is_some();
     if let Some(t) = r.tools {
         vars["tools"] = t;
     }
@@ -1195,8 +1265,19 @@ async fn chat_completions(
     if budget == Some(0) {
         vars["enable_thinking"] = false.into();
     }
-    if let Some(e) = r.reasoning_effort {
-        vars["reasoning_effort"] = reasoning::effort_alias(&e).into();
+    if let Some(e) = &r.reasoning_effort {
+        vars["reasoning_effort"] = reasoning::effort_alias(e).into();
+    }
+    // Constrained output starts at the first token: with the thinking block open the grammar
+    // would apply to the thoughts. Unless the request says how to think, it does not.
+    if p.grammar.is_some()
+        && r.enable_thinking.is_none()
+        && r.reasoning_effort.is_none()
+        && !r.chat_template_kwargs.as_ref().is_some_and(|k| {
+            k.contains_key("enable_thinking") || k.contains_key("reasoning_effort")
+        })
+    {
+        vars["enable_thinking"] = false.into();
     }
     if let Some(b) = r.enable_thinking {
         vars["enable_thinking"] = b.into();
@@ -1236,7 +1317,7 @@ async fn chat_completions(
             })
             .collect();
     }
-    respond(st, Kind::Chat, prompt, media, think, p).await
+    respond(st, Kind::Chat, prompt, media, think, has_tools, p).await
 }
 
 async fn respond(
@@ -1245,11 +1326,15 @@ async fn respond(
     prompt: Vec<u32>,
     media: Vec<rustico_engine::scheduler::Media>,
     think: Think,
+    // The request carried `tools`: parse the model's native call syntax out of the answer.
+    tools: bool,
     p: GenParams,
 ) -> Result<Response, ApiError> {
     let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
     let mut splitter =
         (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
+    let mut tool_parser = (tools && kind == Kind::Chat).then(toolcalls::Parser::new);
+    let mut calls: Vec<(String, String)> = Vec::new();
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
     if !p.stream {
@@ -1257,10 +1342,19 @@ async fn respond(
         let mut thinking = String::new();
         while let Some(piece) = rx.recv().await {
             match piece {
-                Piece::Text(t) => match &mut splitter {
-                    Some(sp) => collect(sp.push(&t), &mut thinking, &mut text),
-                    None => text.push_str(&t),
-                },
+                Piece::Text(t) => {
+                    let parts = match &mut splitter {
+                        Some(sp) => sp.push(&t),
+                        None => vec![(reasoning::Part::Content, t)],
+                    };
+                    route(
+                        parts,
+                        &mut thinking,
+                        &mut text,
+                        &mut calls,
+                        &mut tool_parser,
+                    );
+                }
                 Piece::Probs { .. } => {}
                 Piece::Done {
                     reason,
@@ -1268,9 +1362,27 @@ async fn respond(
                     timings,
                 } => {
                     if let Some(sp) = &mut splitter {
-                        collect(sp.finish(), &mut thinking, &mut text);
+                        route(
+                            sp.finish(),
+                            &mut thinking,
+                            &mut text,
+                            &mut calls,
+                            &mut tool_parser,
+                        );
                     }
+                    if let Some(tp) = &mut tool_parser {
+                        tool_events(tp.finish(), &mut text, &mut calls);
+                    }
+                    let reason = if calls.is_empty() {
+                        reason
+                    } else {
+                        "tool_calls"
+                    };
                     let mut v = kind.full(&id, &model, text, reason, usage, timings);
+                    if !calls.is_empty() {
+                        v["choices"][0]["message"]["tool_calls"] =
+                            toolcalls::tool_calls(calls).into();
+                    }
                     if splitter.is_some() && !thinking.is_empty() {
                         v["choices"][0]["message"]["reasoning_content"] = thinking.trim().into();
                     }
@@ -1307,12 +1419,23 @@ async fn respond(
                         None => vec![(reasoning::Part::Content, t)],
                     };
                     for (part, t) in parts {
-                        let mut c = kind.chunk(&id, &model, Some(&t), None);
                         if part == reasoning::Part::Reasoning {
+                            let mut c = kind.chunk(&id, &model, Some(&t), None);
                             c["choices"][0]["delta"] = json!({"reasoning_content": t});
-                        }
-                        if !send(c) {
-                            return;
+                            if !send(c) {
+                                return;
+                            }
+                        } else if let Some(tp) = &mut tool_parser {
+                            for ev in tp.push(&t) {
+                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let c = kind.chunk(&id, &model, Some(&t), None);
+                            if !send(c) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1335,15 +1458,39 @@ async fn respond(
                     usage,
                     timings,
                 } => {
-                    for (part, t) in splitter.as_mut().map(|s| s.finish()).unwrap_or_default() {
-                        let mut c = kind.chunk(&id, &model, Some(&t), None);
+                    let parts = splitter.as_mut().map(|s| s.finish()).unwrap_or_default();
+                    for (part, t) in parts {
                         if part == reasoning::Part::Reasoning {
+                            let mut c = kind.chunk(&id, &model, Some(&t), None);
                             c["choices"][0]["delta"] = json!({"reasoning_content": t});
-                        }
-                        if !send(c) {
-                            return;
+                            if !send(c) {
+                                return;
+                            }
+                        } else if let Some(tp) = &mut tool_parser {
+                            for ev in tp.push(&t) {
+                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let c = kind.chunk(&id, &model, Some(&t), None);
+                            if !send(c) {
+                                return;
+                            }
                         }
                     }
+                    if let Some(tp) = &mut tool_parser {
+                        for ev in tp.finish() {
+                            if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                return;
+                            }
+                        }
+                    }
+                    let reason = if calls.is_empty() {
+                        reason
+                    } else {
+                        "tool_calls"
+                    };
                     let mut last = kind.chunk(&id, &model, None, Some(reason));
                     last["timings"] = json!(timings);
                     if !send(last) {
@@ -1372,11 +1519,52 @@ async fn respond(
         .into_response())
 }
 
-fn collect(parts: Vec<(reasoning::Part, String)>, thinking: &mut String, text: &mut String) {
-    for (p, t) in parts {
-        match p {
-            reasoning::Part::Reasoning => thinking.push_str(&t),
-            reasoning::Part::Content => text.push_str(&t),
+/// Routes think-split parts into the accumulators, through the tool parser when there is one.
+fn route(
+    parts: Vec<(reasoning::Part, String)>,
+    thinking: &mut String,
+    text: &mut String,
+    calls: &mut Vec<(String, String)>,
+    tp: &mut Option<toolcalls::Parser>,
+) {
+    for (part, s) in parts {
+        match part {
+            reasoning::Part::Reasoning => thinking.push_str(&s),
+            reasoning::Part::Content => match tp {
+                Some(p) => tool_events(p.push(&s), text, calls),
+                None => text.push_str(&s),
+            },
+        }
+    }
+}
+
+/// Routes tool-parser events into the accumulators (non-streaming path).
+fn tool_events(ves: Vec<toolcalls::Event>, text: &mut String, calls: &mut Vec<(String, String)>) {
+    for ev in ves {
+        match ev {
+            toolcalls::Event::Content(c) => text.push_str(&c),
+            toolcalls::Event::Call { name, arguments } => calls.push((name, arguments)),
+        }
+    }
+}
+
+/// Emits one tool-parser event as an SSE chunk (streaming path). `false` = the client is gone.
+fn emit_one(
+    send: &dyn Fn(Value) -> bool,
+    kind: Kind,
+    id: &str,
+    model: &str,
+    ev: toolcalls::Event,
+    calls: &mut Vec<(String, String)>,
+) -> bool {
+    match ev {
+        toolcalls::Event::Content(c) => send(kind.chunk(id, model, Some(&c), None)),
+        toolcalls::Event::Call { name, arguments } => {
+            calls.push((name.clone(), arguments.clone()));
+            let tc = toolcalls::delta_call(calls.len() - 1, &name, &arguments);
+            let mut ch = kind.chunk(id, model, None, None);
+            ch["choices"][0]["delta"] = json!({"tool_calls": [tc]});
+            send(ch)
         }
     }
 }

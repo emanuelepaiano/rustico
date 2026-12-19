@@ -67,6 +67,7 @@ pub fn random_weights(
     // (bytes per block, values per block, offsets of the f16 scales)
     let (bytes, vals, scales): (usize, usize, &[usize]) = match name {
         "q8_0" => (34, 32, &[0]),
+        "q4_0" => (18, 32, &[0]),
         "q4_k" => (144, 256, &[0, 2]),
         "q5_k" => (176, 256, &[0, 2]),
         "q6_k" => (210, 256, &[208]),

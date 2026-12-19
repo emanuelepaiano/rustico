@@ -8,7 +8,17 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ## [Non rilasciato]
 
+## [0.3.0] — 2026-12-19
+
 ### Aggiunto
+- `scripts/package-release.sh`: compila un branch o tag di release in `.deb` (`rustico`, `rustico-cuda`, `rustico-sycl`), `.tar.gz` e `.zip`, con `SHA256SUMS`; le librerie condivise oneAPI/CUDA sono incluse, senza patchelf.
+- `rustico quantize --experts autoround`: checkpoint AutoRound W4A16 (GPTQ int4 g128) → GGUF con esperti Q4_0 (conversione esatta, scale di gruppo ripetute), matvec Q4_0 su SYCL; blocco MTP letto dal checkpoint (`enorm`/`hnorm` hanno il +1; accettazione 9% → 32%). Perplexity +1,56% rispetto al GGUF Q4_K (`docs/bench/2026-12-19-autoround-q4_0.md`).
+- SYCL: combine+norm+q8_1 delle hyper-connection fuso (bit identico, +0,5%), 8 lane per riga nelle forme degli esperti (verifica a 8 righe −12%), `RUSTICO_SYCL_NO_HC_FUSE=1` per confrontare.
+- Il decoding greedy sceglie l'argmax sul dispositivo: decode semplice (+15%, 64,8–66,7 → 75,4–75,6 tok/s sulla B60), verifica speculativa (+28% con `--spec ngram`) e bozze MTP (+16%) non scaricano più i logit; `RUSTICO_VERIFY_LOGITS=1` / `RUSTICO_MTP_LOGITS=1` ripristinano il percorso con i logit. Stesso testo greedy.
+- `tests/model_compare.rs` (due GGUF su wikitext: perplexity, top-1, KL), `tools/xmx-probe/` (sonda XMX/joint_matrix, più lenta del dp4a: risultato negativo documentato).
+- `docs/piano-xenithium.md` §7–8: stato, risultati negativi, ricette di misura e piano operativo (E0–E6) per i kernel ESIMD grandi.
+- `/v1/embeddings` (stato nascosto dell'ultimo token del modello di chat; misurato: discrimina poco) e `/v1/rerank` (giudizio sì/no per documento; nella prova ha messo per primo il documento giusto). `Forward::forward_embed`, `Client::embed`, `Logits::Hidden`.
+- Output strutturato: `response_format` (`json_schema`, `json_object`), `json_schema` e `grammar` (GBNF) di llama.cpp su entrambi gli endpoint di completion; i token che non possono continuare la grammatica vengono tolti prima del campionamento, quindi l'output è valido per costruzione. Un convertitore da JSON schema a GBNF per le parole chiave usuali, errori come 400. Circa 64 tok/s sulla B60 con Q4_K quando lo stato è già noto. In più: un test sui quattro livelli di reasoning effort.
 - Dashboard: carica/scarica il modello a mano (`GET /api/model`, `POST /api/model/load|unload`) e `--idle-unload SECONDI` per liberare RAM e memoria del dispositivo dopo quel tempo senza lavoro; una richiesta che arriva a modello scaricato lo ricarica e aspetta. Il playground segue una generazione che non ha avviato (`GET /api/requests/{id}/live`); il tasto Refresh è allineato al suo menu.
 - `rustico quantize`: checkpoint BF16 safetensors → GGUF con un GGUF modello per nomi e metadati, `--preset b60|keep`, `--type NOME=TIPO`, `--verify`; quantizzatori Q8_0/Q4_K/Q5_K/Q6_K identici byte per byte a ggml (senza imatrix) e scrittore GGUF in streaming. Sulla Arc Pro B60 il file con esperti Q4_K fa 70,9 tok/s in decode (IQ3_XXS: 65,6).
 - Backend SYCL per Intel Arc / Xe2 (M13, `--features sycl`, `--sycl N`): tutto il modello sul dispositivo, matvec a prodotti interi per ogni tipo quantizzato, slot degli esperti raggruppati per esperto nei batch, GEMM a tile per il prefill; circa 66 tok/s in decode e 510 tok/s in prefill su una Arc Pro B60 con il modello IQ3_XXS.
@@ -21,6 +31,7 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 - `rustico serve --profile chat|coding|agent|batch` e `rustico profiles`.
 - Suggerimenti online (`/api/advice`, scheda nella dashboard) dalle richieste reali.
 - `rustico tune`: candidati dal planner, misura su un carico sintetico del profilo, verdetto con margine di rumore.
+- OpenAI `tool_calls` dalla sintassi tool nativa del modello (Qwen4 emette blocchi <function=name> con gli argomenti, chiusi da </function>): le chat con `tools` restituiscono chiamate strutturate (`message.tool_calls`, in streaming `delta.tool_calls`, `finish_reason: "tool_calls"`) invece della sintassi grezza dentro `content` (ADR-007).
 
 ## [0.1.0] — 2026-12-11
 

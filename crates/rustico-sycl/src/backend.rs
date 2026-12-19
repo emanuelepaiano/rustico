@@ -199,6 +199,7 @@ fn quant_type(t: G) -> Option<QuantType> {
         G::IQ3_S => QuantType::Iq3S,
         G::IQ1_S => QuantType::Iq1S,
         G::IQ1_M => QuantType::Iq1M,
+        G::Q4_0 => QuantType::Q4_0,
         _ => return None,
     })
 }
@@ -948,6 +949,74 @@ impl Backend for SyclBackend {
         n: usize,
     ) -> Result<()> {
         self.hc_op(4, d, n, 0, &out.buf, &inject.buf, &res.buf, &res.buf)
+    }
+
+    fn hc_combine_mix(
+        &self,
+        d: &HcDims,
+        w: &SyclHcMix<'_>,
+        res: &mut SyclBuf,
+        out: &SyclBuf,
+        inject: &mut SyclBuf,
+        x: &mut SyclBuf,
+        n: usize,
+    ) -> Result<()> {
+        let (ne, count, lr) = (d.n_embd, d.count, d.low_rank);
+        // The fused kernels make the q8_1 copy that the integer-dot matvecs read, so they need those
+        // (decode and short verification passes, matrices of a type that has one) and aligned sizes.
+        let int_dot = |m: &SyclMatrix<'_>, cols: usize| {
+            matches!(m, SyclMatrix::Device { ty, cols: c, .. }
+                if *c == cols && matches!(ty, QuantType::Q8_0 | QuantType::Q4K | QuantType::Q5K | QuantType::Q6K))
+        };
+        // RUSTICO_SYCL_NO_HC_FUSE=1 runs the two separate calls (A/B measurements, bit comparisons).
+        static NO_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_fuse =
+            *NO_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_HC_FUSE").is_some());
+        let fused = !no_fuse
+            && (1..GEMM_MIN_TOKENS).contains(&n)
+            && self.dev.mmvq_on()
+            && ne % 32 == 0
+            && lr % 32 == 0
+            && w.down_rows == lr + count
+            && count <= 32
+            && int_dot(&w.down, d.width())
+            && int_dot(&w.up, lr)
+            && res.len >= n * d.width()
+            && out.len >= n * ne
+            && inject.len >= n * count
+            && x.len >= n * ne;
+        if !fused {
+            self.hc_combine(d, res, out, inject, n)?;
+            return self.hc_mix(d, w, res, x, Some(inject), n);
+        }
+        let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
+        let (xn, lo, lo2, gate) = (
+            b(0, n * d.width())?,
+            b(1, n * w.down_rows)?,
+            b(2, n * lr)?,
+            b(4, n * d.width())?,
+        );
+        self.dev.hc_combine_norm_q8(
+            n,
+            ne,
+            count,
+            d.eps,
+            &res.buf,
+            &out.buf,
+            &inject.buf,
+            &w.norm,
+            &xn,
+        )?;
+        {
+            let _kept = KeptQ8(&self.dev);
+            self.matmul_raw(&w.down, &xn, &lo, n)?;
+        }
+        self.dev.hc_low_q8(n, count, lr, &lo, &lo2, &inject.buf)?;
+        {
+            let _kept = KeptQ8(&self.dev);
+            self.matmul_raw(&w.up, &lo2, &gate, n)?;
+        }
+        self.hc_op(3, d, n, 0, &xn, &gate, &x.buf, &x.buf)
     }
 
     fn delta_net(

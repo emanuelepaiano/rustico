@@ -5,14 +5,29 @@
 **Website:** <https://emanuelepaiano.github.io/rustico>
 
 An inference engine in Rust for **Qwen4-35B-A3B** (MoE) on a small GPU: the experts live in
-RAM, the hot ones in a VRAM cache, and the rest runs on the CPU. Designed for a 6 GB RTX 3060.
-It exposes an OpenAI-compatible API, a dashboard and a router towards other engines.
+RAM, the hot ones in a VRAM cache, and the rest runs on the CPU. Designed for a 6 GB RTX 3060,
+and also running whole on an Intel Arc Pro B60 (24 GB) through SYCL.
+It exposes an OpenAI-compatible API (chat, tool calls, JSON schema and grammars, embeddings), a dashboard and a router towards other engines.
+
+**Latest release: 0.3.0** — [packages](https://github.com/emanuelepaiano/rustico/releases/latest) for Linux: `.deb` (Ubuntu/Debian), `.tar.gz` and `.zip`, in three variants: CPU, CUDA (NVIDIA) and SYCL (Intel Arc). [CHANGELOG.md](CHANGELOG.md)
 
 **Documentation**
 - [docs/GUIDA.md](docs/GUIDA.md) — installation, setup, starting the server, examples, tuning on different hardware, common problems
 - [docs/tecnica.html](docs/tecnica.html) — technical documentation (architecture, memory, flows, API, extending); Italian only
 
 Specifications: [APP.md](APP.md) · plan: [MILESTONES.md](MILESTONES.md) · status: [PROGRESS.md](PROGRESS.md) (project documents, in Italian).
+
+## Install from a release
+
+```bash
+sudo apt install ./rustico_0.3.0_amd64.deb            # CPU; or rustico-cuda_… / rustico-sycl_… (one only)
+# or: tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico --version
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+The `cuda` and `sycl` packages need the NVIDIA driver or the Intel compute runtime on the system (the oneAPI
+libraries are bundled). The `.deb` of `sycl` is built on Ubuntu 24.04. Build your own packages with
+`scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip`.
 
 ## Quickstart
 
@@ -38,7 +53,7 @@ CPU only: `cargo build --release --no-default-features --features cpu` and `--cp
 Intel Arc / Xe2 (SYCL, the whole model on the card): `source /opt/intel/oneapi/setvars.sh`, then
 `cargo build --release --features sycl -p rustico-cli`; `rustico hw` shows the device index, then
 `rustico serve --sycl <index> …`. On an Arc Pro B60 (24 GB) the IQ3_XXS model runs at about 66 tok/s
-(decode) and 510 tok/s (prefill), about 71 tok/s decode with a Q4_K-experts file made by `rustico quantize`; see [docs/GUIDA.md §7.5](docs/GUIDA.md).
+(decode) and 510 tok/s (prefill), about 72–75 tok/s decode (streaming client, 2026-12-19) with a Q4_K-experts file made by `rustico quantize`, 72 with the AutoRound W4A16 checkpoint converted by `rustico quantize --experts autoround`; see [docs/GUIDA.md §7.5](docs/GUIDA.md).
 
 ## Docker
 
@@ -53,6 +68,28 @@ FALLBACK_MODEL=small.gguf … docker compose -f docker/compose.yaml --profile ro
 
 The image has a non-root user, volumes `/models` (read-only) and `/cache` (disk KV, statistics),
 and a `HEALTHCHECK` on `/health`. Kernel architectures: `--build-arg CUDA_ARCHS=86,89` (default `86`).
+
+### Windows (Docker Desktop): models on a named volume
+
+rustico `mmap`s the GGUF files (the Engram table in particular). Docker Desktop for Windows
+serves bind mounts over 9P, whose page faults do not complete: the model *loads* (sequential
+reads work) but the **first inference request hangs forever** — no error is logged and
+`/health` keeps answering green (inside the container the process sits in uninterruptible
+sleep, `wchan: p9_client_rpc`). Use a named volume instead — it lives on the VM-native
+filesystem, where `mmap` works (and model load gets much faster):
+
+```bash
+docker compose -f docker/compose.yaml build          # build the image first
+docker volume create rustico-models
+docker run -d --name model-copy -v rustico-models:/dst --entrypoint sleep rustico:latest 3600
+docker cp "$MODELS_DIR"/Qwen4-35B-A3B-…-00001-of-00002.gguf model-copy:/dst/
+docker cp "$MODELS_DIR"/Qwen4-35B-A3B-…-00002-of-00002.gguf model-copy:/dst/
+docker rm -f model-copy
+MODEL_FILE=Qwen4-35B-A3B-…-00001-of-00002.gguf \
+  docker compose -f docker/compose.yaml -f docker/compose.models-volume.yaml up -d
+```
+
+(`docker cp` reads the host files natively, so the copy does not go through 9P either.)
 
 ## Main flags of `rustico serve`
 
@@ -83,7 +120,7 @@ All flags: `rustico serve --help`. Other commands: `bench`, `run`, `inspect`, `t
 
 ## Endpoints
 
-`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/props`, `/tokenize`,
+`/v1/chat/completions` and `/v1/completions` (with `response_format` json_schema / json_object, `json_schema`, `grammar`: [guide §4.7](docs/GUIDA.md)), `/v1/models`, `/health`, `/props`, `/tokenize`,
 `/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
 (SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`, `/{id}/live` SSE of a running request), `/api/config`,
 `/api/model` (+ `POST /load`, `POST /unload`),

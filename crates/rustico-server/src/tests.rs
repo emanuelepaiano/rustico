@@ -107,6 +107,21 @@ impl Forward for Fake {
         }
         Ok(())
     }
+    fn embed_dim(&self) -> usize {
+        2
+    }
+    fn forward_embed(
+        &mut self,
+        st: &mut Vec<u32>,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<(), Never> {
+        st.extend_from_slice(tokens);
+        // length and last token: enough to see what was embedded
+        out[0] = st.len() as f32;
+        out[1] = *st.last().unwrap() as f32;
+        Ok(())
+    }
     fn checkpoint(&mut self, st: &Vec<u32>) -> Result<Vec<u32>, Never> {
         Ok(st.clone())
     }
@@ -887,4 +902,131 @@ fn streaming_sends_reasoning_deltas() {
             );
         },
     );
+}
+
+#[test]
+fn constrained_output_grammar_schema_and_response_format() {
+    with_server(None, async |app| {
+        let ask = async |extra: Value| {
+            // (the toy model likes no token: break its ties away from the whitespace the grammars allow)
+            let mut b = json!({"prompt": [1, 2, 3], "max_tokens": 200, "temperature": 0,
+                "logit_bias": {"9": -100, "10": -100, "13": -100, "32": -100}});
+            b.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            call(&app, "POST", "/v1/completions", b).await
+        };
+        // llama.cpp's `grammar`: the model would write "defgh…", the grammar says "ab" and two digits
+        let (s, body) = ask(json!({"grammar": r#"root ::= "ab" [0-9]{2}"#})).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["choices"][0]["text"], "ab00");
+        assert_eq!(
+            v["choices"][0]["finish_reason"], "stop",
+            "ended by itself once complete"
+        );
+
+        // `json_schema` (llama.cpp) and `response_format` (OpenAI) with a schema
+        let schema =
+            json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]});
+        for extra in [
+            json!({"json_schema": schema}),
+            json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}}),
+        ] {
+            let (s, body) = ask(extra).await;
+            assert_eq!(s, StatusCode::OK, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let text = v["choices"][0]["text"].as_str().unwrap();
+            let j: Value =
+                serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"));
+            assert!(j["n"].is_number(), "{text}");
+        }
+        // `json_object`: any object, and plain text is not constrained
+        let (_, body) = ask(json!({"response_format": {"type": "json_object"},
+            "logit_bias": {"9": -100, "10": -100, "13": -100, "32": -100, "125": 50}}))
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            serde_json::from_str::<Value>(v["choices"][0]["text"].as_str().unwrap())
+                .unwrap()
+                .is_object()
+        );
+        let (_, body) = ask(json!({"response_format": {"type": "text"}, "max_tokens": 5})).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["choices"][0]["text"], expected(3, 5));
+
+        // a broken grammar or schema is a 400 with the reason, before anything runs
+        for bad in [
+            json!({"grammar": "root ::= nope"}),
+            json!({"json_schema": {"type": "tuple"}}),
+            json!({"response_format": {"type": "xml"}}),
+        ] {
+            let (s, body) = ask(bad).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        }
+    });
+}
+
+#[test]
+fn embeddings_and_their_options() {
+    with_server(None, async |app| {
+        // a text: its tokens (the toy tokenizer has one per byte) plus the end token
+        let (s, body) = call(
+            &app,
+            "POST",
+            "/v1/embeddings",
+            json!({"input": "abc", "normalize": false}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"][0]["embedding"], json!([4.0, EOG as f64]));
+        assert_eq!(v["usage"]["prompt_tokens"], 4);
+        // several inputs, token ids, normalized by default, shortened
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/embeddings",
+            json!({"input": [[1, 2, 3], [9]]}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let e0: Vec<f64> = serde_json::from_value(v["data"][0]["embedding"].clone()).unwrap();
+        assert!((e0.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 1e-6);
+        assert_eq!(v["data"][1]["index"], 1);
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/embeddings",
+            json!({"input": [1, 2], "dimensions": 1, "normalize": false}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["data"][0]["embedding"], json!([2.0]));
+        // base64 of the little-endian floats
+        let (_, body) = call(
+            &app,
+            "POST",
+            "/v1/embeddings",
+            json!({"input": [1], "normalize": false, "encoding_format": "base64"}),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        // [1.0, 1.0] as f32 LE = 00 00 80 3f 00 00 80 3f
+        assert_eq!(v["data"][0]["embedding"], "AACAPwAAgD8=");
+        for bad in [
+            json!({}),
+            json!({"input": ""}),
+            json!({"input": []}),
+            json!({"input": 5}),
+            json!({"input": "x", "encoding_format": "hex"}),
+            json!({"input": [99999]}),
+        ] {
+            let (s, body) = call(&app, "POST", "/v1/embeddings", bad.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} {body}");
+        }
+        let (s, _) = call(&app, "POST", "/v1/rerank", json!({"query": "q"})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    });
 }

@@ -129,6 +129,37 @@ where
         self.model.mtp_advance(st, &mut self.ws, tokens)
     }
 
+    fn forward_argmax(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+    ) -> Result<Option<u32>, Self::Error> {
+        if tokens.len() != 1 {
+            return Ok(None);
+        }
+        let mut best = [0.0f32];
+        self.model
+            .forward(st, &mut self.ws, tokens, Logits::Argmax, &mut best)?;
+        self.observe(st)?;
+        self.model.mtp_advance(st, &mut self.ws, tokens)?;
+        Ok(Some(best[0] as u32))
+    }
+
+    fn embed_dim(&self) -> usize {
+        self.model.dims.n_embd
+    }
+
+    fn forward_embed(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        // The state is thrown away afterwards: no drafter features, no MTP step.
+        self.model
+            .forward(st, &mut self.ws, tokens, Logits::Hidden, out)
+    }
+
     fn forward_batch(
         &mut self,
         items: &mut [(&mut State<B>, &[u32])],
@@ -249,6 +280,28 @@ where
         r?;
         // every row's features: a later draft drops the rejected ones (positions ≥ its start)
         self.observe(st)
+    }
+
+    fn verify_argmax(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        ids: &mut [u32],
+    ) -> Result<bool, Self::Error> {
+        let mut best = vec![0.0f32; tokens.len()];
+        let captured = self.model.spec_capture(st, tokens.len(), true)?;
+        let r = self
+            .model
+            .forward(st, &mut self.ws, tokens, Logits::Argmax, &mut best);
+        if captured {
+            self.model.spec_capture(st, tokens.len(), false)?;
+        }
+        r?;
+        for (o, &b) in ids.iter_mut().zip(&best) {
+            *o = b as u32;
+        }
+        self.observe(st)?;
+        Ok(true)
     }
 
     fn spec_restore(

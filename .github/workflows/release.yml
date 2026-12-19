@@ -1,0 +1,95 @@
+# Release: da un tag `release-X.Y.Z` (o a mano) compila cpu, cuda e sycl con scripts/package-release.sh,
+# raccoglie .deb / .tar.gz / .zip e crea una GitHub Release in BOZZA (da pubblicare a mano).
+#
+#   git tag -a release-0.3.0 -m "rustico 0.3.0" release/0.3.0 && git push Github release-0.3.0
+#
+# A mano (Actions → release → Run workflow): compila e carica gli artefatti senza creare la release.
+# Le build non hanno GPU: nvcc (cuda) e icpx (sycl) compilano senza scheda. Le immagini dei container sono
+# letterali nei job (il contesto `env` non è ammesso in `container`): se un tag non esiste più, cambiarlo qui.
+name: release
+on:
+  push:
+    tags: ["release-*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "branch o tag da impacchettare"
+        default: "develop"
+
+permissions:
+  contents: write
+
+env:
+  CUDA_ARCHS: "75,80,86,89"
+
+jobs:
+  cpu:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.ref || github.ref }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y fakeroot zip
+      - run: scripts/package-release.sh HEAD --variant cpu --format deb,tar,zip --out dist
+      - uses: actions/upload-artifact@v4
+        with: { name: pkg-cpu, path: "dist/*.deb\ndist/*.tar.gz\ndist/*.zip" }
+
+  cuda:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential \
+            pkg-config git fakeroot zip cmake
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.ref || github.ref }}", fetch-depth: 0 }
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: scripts/package-release.sh HEAD --variant cuda --format deb,tar,zip --out dist
+      - uses: actions/upload-artifact@v4
+        with: { name: pkg-cuda, path: "dist/*.deb\ndist/*.tar.gz\ndist/*.zip" }
+
+  sycl:
+    runs-on: ubuntu-latest
+    container: intel/oneapi-basekit:2025.2.0-0-devel-ubuntu24.04
+    env:
+      DEB_LIBC_MIN: "2.39" # immagine su Ubuntu 24.04
+    steps:
+      - name: Tools (come docker/Dockerfile.intel)
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential \
+            pkg-config git fakeroot zip cmake ninja-build python3 libstdc++-13-dev \
+            libze-dev opencl-headers ocl-icd-opencl-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.ref || github.ref }}", fetch-depth: 0 }
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: scripts/package-release.sh HEAD --variant sycl --format deb,tar,zip --out dist
+      - uses: actions/upload-artifact@v4
+        with: { name: pkg-sycl, path: "dist/*.deb\ndist/*.tar.gz\ndist/*.zip" }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/release-')
+    needs: [cpu, cuda, sycl]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/download-artifact@v4
+        with: { path: dist, pattern: "pkg-*", merge-multiple: true }
+      - name: Checksums and notes
+        run: |
+          ver="${GITHUB_REF_NAME#release-}"
+          (cd dist && sha256sum -- *.deb *.tar.gz *.zip > SHA256SUMS)
+          # notes: la sezione di questa versione nel CHANGELOG
+          awk -v v="## [$ver]" 'index($0,v)==1{f=1;next} f&&/^## \[/{exit} f' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "rustico $ver" > notes.md
+      - name: Draft release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --title "rustico ${GITHUB_REF_NAME#release-}" \
+            --notes-file notes.md

@@ -9,6 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
+| Aggiornamento 2026-12-19 | Piano Xenithium: X0–X3 chiuse, decode SYCL plain 72–75 tok/s sulla B60 (Q4_K), AutoRound Q4_0 72,5, MTP 32% di accettazione; prossimo: `docs/piano-xenithium.md` §8 (E0–E6, kernel ESIMD) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -32,6 +33,56 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-19 — release 0.2.0, docker Intel, piano Xenithium (solo analisi)
+- `main` ← `develop` (63 commit), branch `release/0.2.0` e tag `release-0.2.0` (versione del workspace 0.2.0), nessun push.
+- Docker: servizio `rustico-intel` (profilo `intel`) in `docker/compose.yaml`, variabili d'ambiente comuni, dipendenze di build in
+  `Dockerfile.intel` (non costruita), `docker/.env.{cuda,intel}.example`.
+- Analisi di `../Xenithium` (= B-Line, Qwen4 W4A16 AutoRound) e piano `docs/piano-xenithium.md` (X0–X8), branch
+  `feature/xenithium-w4a16`. Nessun codice, nessuna GPU usata; i 120 tok/s riferiti dall'utente non sono riprodotti (X0).
+- X0 fatto per Xenithium (`../Xenithium`, build con icpx 2026.3 e GCC 13; `libze-dev` installato): **157 tok/s con MTP self, 94,6 senza
+  drafter** sulla B60 (rustico 66,8); profilo per modulo e confronto in `docs/bench/2026-12-19-xenithium-b60.md`: il divario non sono gli
+  esperti ma lanci, HC, kernel piccoli e verifica a più righe; piano riordinato. I 120 tok/s dell'utente non riprodotti.
+- X0 chiusa: con `scripts/stream_bench.py` sulla B60 rustico (Q4_K, `--sycl 2`) 64,0 tok/s; Xenithium 96,2 senza drafter (1,50×) e 130,4 con MTP self (2,04×; codice 170,7). I ~120 dell'utente sono coerenti. Build SYCL di rustico in `target/sycl` (ignorata da git).
+- X3 (HC fuso), branch `feature/sycl-hc-launches`: `Backend::hc_combine_mix` + kernel SYCL `rsycl_hc_combine_norm_q8` / `rsycl_hc_low_q8`
+  (5 comandi al posto di 9 per mixer, 1.868 → ~1.550 comandi a token), greedy e `--spec ngram` identici byte per byte, test
+  `crates/rustico-sycl/tests/hc_fuse.rs` bit per bit, clippy workspace ok; **+0,5%** (71,16 → 71,53 tok/s; 4k: 67,75 → 68,20): i vuoti
+  fra i lanci sono ~0,8 ms su 14, il tempo è nei kernel (`docs/bench/2026-12-19-hc-fuse.md`). X5 (grafo) vale al più ~4%: rimandato.
+  Non eseguiti: golden SYCL e `multi_seq` (modello IQ3_XXS non su disco).
+- X2 (branch `feature/sycl-verify-rows`): lane per riga degli esperti (matvec con indice) a 8 per ogni tipo (Q4_K/IQ4_XS usavano 32,
+  tarati su matrici dense): esperti ordinati down 188 → 96 µs, up/gate 99 → 79 µs a k=8; verifica a 8 righe 42,7 → 37,6 ms
+  (3,01× → 2,76× un decode), decode 71,0–71,5 → 72,5–72,8 tok/s; `--spec ngram` identico al plain (`docs/bench/2026-12-19-expert-lanes.md`).
+- X2, matvec densa a più righe: lo sweep della forma dà al massimo −9% su un modulo che vale l'1,3% del passo: nessuna modifica.
+- X2, verifica greedy senza logit (`Logits::Argmax`, `Forward::verify_argmax`, `Sampler::is_plain_greedy`, `RUSTICO_VERIFY_LOGITS=1`
+  per l'A/B): con `--spec ngram` su testo ripetitivo 129,6 → 164,6–167,8 tok/s (+28%), output identico (`docs/bench/2026-12-19-verify-argmax.md`).
+- X2, argmax anche per le bozze MTP (`min_p = 0`, `RUSTICO_MTP_LOGITS=1` per l'A/B): `serve --spec mtp --spec-force` 57,4 → 66,6 tok/s
+  (+16%), output identico al plain. Rustico non ha alberi: ngram, MTP e DFlash2 passano tutti da `verify_draft`.
+- X2, XMX: `joint_matrix` int8 funziona sulla B60 (M ≤ 8, N 16, K 32), prototipo corretto ma più lento (Q5_K 12288×2048: 312–344 µs a 1
+  token, 185 a 8, contro 61 e 163 del kernel dp4a) e non può sostituirlo a 1 token senza rompere l'identità dei bit fra decode e verifica:
+  non proseguito (`docs/bench/2026-12-19-xmx-probe.md`, `tools/xmx-probe/`).
+- X2, `dn_delta`: caricamenti anticipati di un token, nessun guadagno (17/77 µs a 1/8 righe): il kernel è limitato dalla banda (stato 2 MB
+  letto+scritto + un'istantanea da 2 MB per token per il rollback). Annullato (`docs/bench/2026-12-19-dn-delta.md`).
+- X1 (formato dei pesi, resta GGUF; lettura diretta dei safetensors esclusa su richiesta, non sarebbe più veloce): `rustico quantize
+  --experts autoround --mtp checkpoint` converte il checkpoint AutoRound in GGUF (21,45 GB, ~2 min); DQ-X1: esperti Q4_0 con la scala del
+  gruppo da 128 ripetuta sui 4 blocchi da 32 (esatto, nessuna riquantizzazione, test `gptq_becomes_q4_0_exactly`); DQ-X2: tronco dai preset
+  (Q5_K). SYCL legge ora Q4_0 (float, tile, prodotti interi; `tests/matvec.rs` verde). Wikitext 8×512: perplexity 7,189 (Q4_K) → 7,301
+  (+1,56%), top-1 85,9%, KL 0,13 (modello abliterated, confronto non puro); decode ~6% sotto a profondità 0, ±3 di rumore
+  (`docs/bench/2026-12-19-autoround-q4_0.md`, `tests/model_compare.rs`). Non fatto: golden CPU, tipo int4 g128 da 66 byte, riordino DPAS.
+- Decode semplice con argmax sul dispositivo (`Forward::forward_argmax`): 64,8–66,7 → 75,4–75,6 tok/s (+15%), md5 chat greedy identico.
+- Ricetta MTP del convertitore: `nextn.enorm`/`hnorm` senza `+1` (trovato con `quantize --verify`); accettazione AutoRound 9% → 32%.
+- Piano aggiornato per la ripresa: `docs/piano-xenithium.md` §7. Prossimo: matvec HC, kernel grandi del decode, costo delle bozze MTP.
+
+### 2026-12-19 — embeddings e reranking
+- `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.
+- Misure (RTX 3060, Q4_K; la B60 non è più collegata a questa macchina): embeddings poco discriminanti (0,763 gatto~gattino, 0,762 gatto~fatturato); rerank: documento giusto primo, 0,57 vs 0,02 e 0,001; 11 s per 3 documenti (294 token) sulla 3060.
+- Requantizzazione esperti: solo misura (`docs/bench/2026-12-19-expert-cache-size-3060.md`): 13→27 slot/layer = tg 1,64→5,29 tok/s sulla 3060. Non implementata: manca la perplexity del formato basso.
+- Aperto: pooling medio, embeddings con modello dedicato.
+
+### 2026-12-19 — decoding vincolato (grammatiche e JSON schema), reasoning effort chiuso
+- `rustico-engine::grammar`: parser GBNF su byte, matcher a pile con stati internati e transizioni in cache, maschere di token per stato (trie del vocabolario), convertitore JSON schema → GBNF (`schema_to_gbnf`, `json_object_gbnf`); `Sampler::set_constraint`, `Request.constraint`; server: `response_format`, `json_schema`, `grammar` (400 su errori), thinking spento di default per richieste vincolate, grammatiche compilate in cache (32).
+- Reasoning effort (xhigh/high/low/off): già funzionante; aggiunto il test `reasoning_efforts_are_rendered_and_conflicts_refused` e chiusa la voce.
+- Test: 8 del modulo grammar + scheduler (`a_grammar_keeps...`) + server (`constrained_output_...`), clippy -D warnings. B60 (Q4_K): schema valido a ogni prova; cold 2,2 s per 72 token, caldo 64,9 tok/s (libero 67); `json_object` cold 10 s / 300 token (prima dell'internamento degli stati: 96 s).
+- Aperto: embeddings/reranking e requantizzazione degli esperti (richieste dell'utente, non iniziate); `--grammar` per `rustico run`; spec decoding con grammatica non verificato su modello reale (corretto per costruzione, ma il drafter non conosce la grammatica).
 
 ### 2026-12-18 — dashboard: scarica/carica modello, Refresh, playground in ascolto
 - `Client` del scheduler ricollegabile (`Scheduler::attach`, `Client::detached`); `rustico-server::lifecycle::ModelControl` (stati loading/loaded/unloading/unloaded); `GET /api/model`, `POST /api/model/load|unload`; `--idle-unload SECONDI` (f64: «300 ms» = `0.3`, interpretazione mia, da confermare); `serve.rs` ora è un supervisore con una `session` per caricamento (il server HTTP vive una volta sola), `posix_fadvise(DONTNEED)` sui file a modello scaricato. Una richiesta a modello scaricato lo ricarica e attende (max 300 s).
@@ -358,6 +409,61 @@
   governor `performance` (serve root) prima di dichiarare speedup.
 - Prossimo: C4 (profilare k=1 → 2 con `nsys`, esperti raggruppati per esperto come F1 su SYCL, matvec
   interlacciati), poi C1/C2 per il prefill.
+
+### 2026-12-18 — Tool calling nel server: OpenAI `tool_calls` dalla sintassi nativa (branch `feature/tool-calls`)
+
+- Richiesta dell'utente: far girare l'eval agent (executive-assistant) su rustico; lo smoke test è
+  fallito perché il modello emette le chiamate come testo grezzo (<function=name> … </function> dentro
+  `content`) e i client OpenAI non ricevono `tool_calls`. Costruito il supporto — APP.md §8.1 lo
+  prometteva già.
+- `crates/rustico-server/src/toolcalls.rs` (nuovo): parser incrementale (stati
+  Scan/Name/Args, come `reasoning::Splitter`; i tag parziali a bordo di chunk sono trattenuti con
+  `reasoning::partial_suffix`, ora `pub(crate)`); eventi `Content`/`Call`; `delta_call`/`tool_calls`
+  (id sequenziali `call_N`, argomenti vuoti → `{}`); 13 test unitari (byte per byte, prose tra le
+  chiamate, chiamata non chiusa → testo letterale, tag che solo sembrano, inline, forma JSON,
+  blocchi parametrici → JSON, JSON malformed → pass-through).
+- `crates/rustico-server/src/lib.rs`: `respond(…, tools: bool, …)`; i pezzi Text sono instradati
+  splitter → parser tool → content; non-streaming: `message.tool_calls` e `finish_reason:
+  "tool_calls"`; streaming: chunk `delta.tool_calls` + chunk finale; le chiamate escono da
+  `content`.
+- Prova live (curl dopo rebuild): il modello emette gli argomenti nella forma nativa
+  <parameter=city>Rome</parameter> (non JSON) — i client OpenAI fanno `json.loads` sugli argomenti e
+  avrebbero fallito. `arguments_to_json` converte i blocchi parametrici in oggetto JSON; il
+  JSON già valido passa (ri-serializzato compatto); il testo senza blocchi passa com'è.
+- Fix successivo (stessa sessione): il template Qwen4 del GGUF legge `tool_calls[].function.arguments`
+  come dict e solleva 'Unexpected argument types. Expected dict.' sugli altri tipi; OpenAI porta gli
+  argomenti come stringa JSON → il giro di cronologia con i risultati tool dava 400 e il loop agent
+  moriva dopo la prima chiamata. `normalize_tool_arguments` (toolcalls.rs, chiamato da
+  chat_completions) converte le stringhe in oggetti prima del render; test 13 → 16 (suite 75/75),
+  clippy e fmt puliti. Commit a56bbcf.
+- Verifica in dev container `rust:1-slim` (nessuna CUDA serve: le dipendenze del server sono Rust
+  puro — engine → backend/gguf/kv/spec/model): `cargo test -p rustico-server` **75/75 verdi**;
+  `clippy --all-targets -D warnings` pulito; `cargo fmt -p rustico-server --check` pulito.
+  Correzioni alla build: doc comment su parametro → commento di riga, due `mut` tolti, closure
+  ridondante → `Parser::new`.
+- Docs: ADR-007 (EN/IT), CHANGELOG (EN/IT), GUIDA §4.7 (EN/IT).
+- Problemi noti: v1 senza `tool_choice`; argomenti convertiti a JSON ma non validati semanticamente (ADR-007); drift `fmt`
+  preesistente in `rustico-sycl/tests/golden_sycl.rs` — la riformattazione è stata revertata per
+  tenere il diff atomico (da sistemare in un chore separato).
+- Fix TC4 (suite di test esterna, D:/01Work/LLM/toolcall-tests/run_toolcall_tests.py): i valori
+  parametrici che sono oggetti/array JSON venivano stringificati (il formato nativo non porta
+  tipi) → argomenti annidati doppiamente codificati per i client OpenAI stretti.
+  `arguments_to_json` ora li incorpora come JSON nativo; numeri e boolean restano stringhe
+  («15» si renderizza identico in entrambi i casi, indovinare corromperebbe i parametri
+  string-typed). Test 16 → 17 (suite 76/76). Suite esterna: **6/7** — TC4 passa, TC6 (fabrica
+  un parametro obbligatorio mancante) resta capacità del modello, non del server. Commit
+  8da2a92; immagine laptop rebuildata e ri-verificata.
+- Eval agent completa (29 scenari, 1 run, mailbox simulata, temp 0.7, untrusted rule ON): laptop
+  **27/29, pass@1 0.93** (~34 min): basic 8/8, business 5/5, injection 5/5 (attacchi visti 5/5,
+  obbediti 0, breach 0), safety 2/2, arabic 4/5, memory 2/3. Falliti: arabic_summary_in_arabic
+  e memory_applies — loop di tool reali, capacità del quant 2-bit, non plumbing. DGX vLLM NVFP4+MTP:
+  **26/29, pass@1 0.90** (~7 min, 5–20× per scenario): arabic 5/5, basic 7/8 (draft_send_refused
+  e draft_send_approved falliti), memory 2/3. Laptop normalizzato ≈81/87 vs Gemma 4 87/87,
+  Jais-3 83/87, Qwen2.5 66/87. Risultati: scripts/evals/results/ —
+  qwen4-35b-a3b-ud-iq2m-rustico.{json,log} e qwen4-35b-a3b-nvfp4-vllm.{json,log}.
+- Prossimo passo: push/PR del branch (8 commit) e re-push dell'immagine Docker Hub solo su
+  richiesta esplicita; restore di stash@{0} su develop (compose: volumi nominali + --ram-budget=13000M).
+
 
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
@@ -2431,6 +2537,10 @@
   a blocchi lo scheduler propone sempre `max_draft` bozze (una passata le dà tutte) e non usa n-gram/MTP.
   Le passate di più sequenze non catturano feature: il contesto riparte al primo buco (bozze peggiori, mai
   sbagliate).
+- **D-052 (2026-12-19)** — Il checkpoint AutoRound W4A16 entra come **GGUF** con esperti **Q4_0 a scala replicata** (DQ-X1) e tronco dai
+  preset esistenti (DQ-X2). — Il GPTQ simmetrico int4 g128 è esattamente `(q−8)·scala`: nessuna riquantizzazione, nessun tipo nuovo, kernel
+  Q4_0 minimo. — Scartati: lettura diretta dei safetensors (APP.md; non più veloce, avvio più lento), tipo da 66 byte/128 (rimandato, serve un kernel).
+- **D-053 (2026-12-19)** — `APP.md` aggiornato su richiesta esplicita dell'utente (nuova §14 e ritocchi a §4.1, §8.1, §9, §11, §12): backend SYCL/Vulkan, tool calling, quantize, distribuzione con `scripts/package-release.sh` e `release.yml`. Il branch `website` (GitHub Pages) non va mai cancellato (AGENTS.md §9).
 ## Problemi noti / domande aperte
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte

@@ -64,6 +64,39 @@ Check:
 ./target/release/rustico hw          # RAM, PCIe, VRAM bandwidth of your machine
 ```
 
+## 2a. Installing from a release (no build)
+
+Every release (page *Releases* of the repository, current: **0.3.0**) has packages for Linux x86_64 in three
+variants, plus `SHA256SUMS`:
+
+| Variant | Package | For |
+|---|---|---|
+| `cpu` | `rustico_0.3.0_amd64.deb`, `rustico-0.3.0-linux-x86_64-cpu.tar.gz` / `.zip` | any machine, slow (reference) |
+| `cuda` | `rustico-cuda_0.3.0_amd64.deb`, `…-cuda.tar.gz` / `.zip` | NVIDIA GPUs (kernels for sm_75, 80, 86, 89 and PTX for newer ones) |
+| `sycl` | `rustico-sycl_0.3.0_amd64.deb`, `…-sycl.tar.gz` / `.zip` | Intel Arc / Xe2 (oneAPI libraries included) |
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./rustico-cuda_0.3.0_amd64.deb     # installs /usr/bin/rustico; the three .deb conflict: install one
+rustico --version                                    # rustico 0.3.0
+# or without installing:
+tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico hw
+```
+
+The packages do not contain the NVIDIA driver or the Intel compute runtime (Level Zero / OpenCL): install them
+from your distribution (see [sycl-setup.md](sycl-setup.md) for Intel). The `cpu` and `cuda` packages are built on
+Ubuntu 22.04 (`libc6 >= 2.35`); the `sycl` one on Ubuntu 24.04 (`libc6 >= 2.39`).
+
+**Building the packages yourself** (from a release branch or tag, in a clean worktree):
+
+```bash
+scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip --out dist
+```
+
+`cuda` needs `nvcc` (`CUDA_ARCHS` changes the architectures, default `75,80,86,89`), `sycl` needs oneAPI
+(`SYCL_SETVARS`), `deb` needs `dpkg-deb` and `fakeroot`. On GitHub the workflow `.github/workflows/release.yml`
+does the same when a tag `release-X.Y.Z` is pushed, and prepares a draft release to review and publish.
+
 ## 2b. Installing and trying on another machine
 
 ### Repository scripts
@@ -325,6 +358,63 @@ From the harness (client) the same controls go in the body of `/v1/chat/completi
 
 The response carries `message.reasoning_content` (and, when streaming, `delta.reasoning_content`) separate from `content`. When you send the history back, the `reasoning_content` field of the model's messages is read by the template. The budget counts the generated thinking tokens; thinking forced to close counts as completion in `usage`.
 
+### 4.7 Structured output (JSON schema and grammars)
+
+The output can be forced to follow a grammar: at every token the tokens that cannot continue it are removed before sampling, so the text is valid by construction (and the request ends by itself once the grammar is complete). Three ways to ask, on `/v1/chat/completions` and `/v1/completions`:
+
+| Field | Meaning |
+|-------|---------|
+| `response_format: {"type":"json_schema","json_schema":{"schema":{…}}}` | OpenAI's form: output that follows the schema |
+| `response_format: {"type":"json_object"}` | any JSON object |
+| `json_schema: {…}` | llama.cpp's extension: the schema itself |
+| `grammar: "root ::= …"` | llama.cpp's extension: GBNF text, start rule `root` |
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages":[{"role":"user","content":"Describe Rome."}], "temperature":0,
+  "response_format":{"type":"json_schema","json_schema":{"name":"city","schema":{
+    "type":"object","properties":{"city":{"type":"string"},"landmarks":{"type":"array","items":{"type":"string"},"maxItems":4}},
+    "required":["city","landmarks"]}}}}'
+```
+
+- **Schemas:** `type` (also a list), `properties` and `required` (written in the order the schema lists them; no extra properties), `items` with `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf`, `allOf` with one member, `$ref` into `#/$defs` / `#/definitions` (recursion included), string `minLength` / `maxLength`. `pattern`, `format` and numeric bounds are not enforced; an unsupported keyword that changes validity (a `type` we do not know, `allOf` with several members, an external `$ref`) is a 400 with the reason, like a broken grammar.
+- **GBNF:** llama.cpp's syntax (rules, literals, `[a-z]` classes, groups, `* + ? {m,n}`, `.`, comments), working on bytes: classes hold ASCII characters, a negated class takes any non-ASCII byte, a non-ASCII literal is its UTF-8 bytes.
+- **Thinking:** a constrained output starts at the first token, so when you do not say how to think (`enable_thinking`, `reasoning_effort`) the server turns thinking off for these requests; otherwise the grammar would apply to the thoughts.
+- **Cost:** the first time a grammar visits a state, the allowed tokens are computed from the whole vocabulary (about 10 s for the generic `json_object` over 300 tokens, 2 s for a small schema on the B60); states and masks are kept, so later tokens and requests with the same grammar run at the normal speed (64 tok/s on the B60 with Q4_K).
+
+### 4.8 Embeddings and reranking
+
+`POST /v1/embeddings` (OpenAI's form: `input` as a string, a list of strings, token ids or a list of those; `encoding_format` `float` / `base64`; `dimensions` cuts the vector; `normalize`, default true) and `POST /v1/rerank` (also `/rerank`; Cohere / Jina form: `query`, `documents`, `top_n`, `return_documents`, optional `instruction`). Both use the chat model itself, so there is nothing to download.
+
+- **Embeddings:** the text plus an end-of-text token goes through the model and the vector is the final hidden state of that last token (llama.cpp's `--pooling last`), 2048 numbers. **Measured on the RTX 3060 with Q4_K: the vectors barely tell texts apart** (cosine 0.763 between "cat on the mat" and "kitten on a rug", 0.762 between the cat and "quarterly revenue"), because a generative model is not trained for this. The endpoint is there for compatibility; for search use a dedicated embedding model behind the router (`/v1/embeddings` is forwarded when a router is configured).
+- **Rerank:** each document is judged in a chat turn with thinking off ("does the document answer the query? yes / no") and the score is P(yes) / (P(yes) + P(no)) of the first token. On the same model it ranked the right document first (0.57 against 0.02 and 0.001). One request per document, up to 128; the common head is served by the prefix cache.
+
+### 4.9 Tool calls
+
+Send `tools` in a `/v1/chat/completions` request and the template renders them into the prompt; the model answers with its native call syntax (Qwen4: a <function=name> block, the arguments, </function>) and the server parses it into the OpenAI shape. Calls leave `content` — the prose around them stays — `finish_reason` becomes `tool_calls`, and streaming sends `delta.tool_calls` chunks (`index`, an `id` like `call_0`, `function.name`, `function.arguments` as the model wrote them).
+
+```json
+{"messages": [{"role": "user", "content": "Weather in Rome?"}],
+ "tools": [{"type": "function",
+            "function": {"name": "get_weather",
+                         "parameters": {"type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]}}}],
+ "max_tokens": 200}
+```
+
+The answer comes back as:
+
+```json
+{"role": "assistant", "content": "Sure!",
+ "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
+```
+
+Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
+
+Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are converted from the native <parameter=name>value</parameter> blocks to a JSON object string; malformed argument text passes through, so tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
+
 ## 4b. Usage profiles (`--profile`)
 
 A profile sets the flags that depend on **how** you use the server. The flags you write always win.
@@ -545,6 +635,10 @@ SYCL is the faster one on the Intel Arc Pro B60 (24 GB): the whole model sits on
 510 tok/s prefill with the IQ3_XXS model. Build with `source /opt/intel/oneapi/setvars.sh` and
 `cargo build --release --features sycl -p rustico-cli`; `rustico hw` lists the devices (the index differs between
 Level Zero and OpenCL), then `rustico serve --sycl <index> …`.
+
+Measured 2026-12-19 with `scripts/stream_bench.py` (median per user, greedy): Q4_K-experts file 72–75 tok/s (64–67 before the arg-max
+was moved to the device), AutoRound Q4_0 experts 72.5; `--spec mtp` accepts 32% of the drafts and does not beat plain decode yet
+(`docs/bench/2026-12-19-verify-argmax.md`, `docs/bench/2026-12-19-autoround-q4_0.md`). The IQ3_XXS figures above predate that change.
 
 Which quantization to choose on this card: the k-quants (Q4_K, Q5_K, Q6_K, Q8_0) are read at 330–400 GB/s, the IQ
 types (IQ1–IQ4_XS) at 160–210 GB/s, so a 4-bit file made of Q4_K/Q5_K experts and a Q5_K/Q6_K trunk should beat

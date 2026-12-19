@@ -57,6 +57,29 @@ pub trait Forward {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error>;
+    /// Like [`Self::forward`] for one token, but returns only the index of the largest logit (ties
+    /// to the lower index), selected on the device: no logits download. `Ok(None)`: not supported
+    /// (nothing was run), use [`Self::forward`].
+    fn forward_argmax(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+    ) -> Result<Option<u32>, Self::Error> {
+        Ok(None)
+    }
+    /// Size of the vectors [`Self::forward_embed`] writes (0: the model cannot embed).
+    fn embed_dim(&self) -> usize {
+        0
+    }
+    /// Like [`Self::forward`], but writes the last token's final hidden state (`embed_dim`).
+    fn forward_embed(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _out: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        unreachable!("embed_dim is 0")
+    }
     /// The sequence `st` at its current position.
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
@@ -92,6 +115,18 @@ pub trait Forward {
         _logits: &mut [f32],
     ) -> Result<(), Self::Error> {
         unreachable!("spec_supported is false")
+    }
+
+    /// Like [`Self::verify`] but only the greedy choice of every position: `ids[j]` is the
+    /// index of the largest logit after `tokens[j]` (ties to the lower index). `Ok(false)`: not
+    /// supported (nothing was run), use [`Self::verify`].
+    fn verify_argmax(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _ids: &mut [u32],
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
     }
 
     /// Whether [`Self::mtp_draft`] works (the model has an MTP block and states made now have
@@ -238,6 +273,8 @@ pub struct Request {
     /// Images: their embeddings replace the prompt tokens at `start ..` (see [`Media`]). A request
     /// with images starts from an empty state and neither uses nor feeds the prefix caches.
     pub media: Vec<Media>,
+    /// The generated text must follow this grammar (JSON schema, GBNF).
+    pub constraint: Option<std::sync::Arc<crate::grammar::Constraint>>,
 }
 
 impl Request {
@@ -251,6 +288,7 @@ impl Request {
             priority: 0,
             top_logprobs: 0,
             media: Vec::new(),
+            constraint: None,
         }
     }
 }
@@ -661,8 +699,15 @@ enum Msg {
         op: SlotOp,
         reply: Sender<Result<SlotInfo, String>>,
     },
+    Embed {
+        tokens: Vec<u32>,
+        reply: Sender<Result<Vec<f32>, String>>,
+    },
     Shutdown,
 }
+
+/// An embedding request: the tokens and where the answer goes.
+type EmbedJob = (Vec<u32>, Sender<Result<Vec<f32>, String>>);
 
 /// What to do with an idle slot's sequence (see [`Client::slot_op`]).
 #[derive(Clone, Debug)]
@@ -766,6 +811,17 @@ impl Client {
         Ok(h)
     }
 
+    /// The embedding of `tokens`: the final hidden state of the last one, after the whole text
+    /// went through the model (`Err` when the model cannot embed, the text is too long, or the
+    /// scheduler stopped). Runs on an idle slot's memory, between scheduling steps; blocks.
+    pub fn embed(&self, tokens: Vec<u32>) -> Result<Vec<f32>, String> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Msg::Embed { tokens, reply })
+            .map_err(|_| "the scheduler has stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(600))
+            .map_err(|_| "no answer from the scheduler".to_string())?
+    }
+
     /// Saves, restores or erases the sequence of an **idle** slot and waits for the result
     /// (the scheduler loop must be running). Save and restore need
     /// [`Scheduler::enable_slot_files`].
@@ -846,6 +902,8 @@ pub struct Scheduler<F: Forward> {
     cfg: SchedulerConfig,
     slots: Vec<Slot<F::State, F::Checkpoint>>,
     queue: VecDeque<Job>,
+    /// Embedding requests waiting for an idle slot.
+    embeds: VecDeque<EmbedJob>,
     /// Admission order of the busy slots (prefill goes to the oldest).
     order: VecDeque<usize>,
     logits: Vec<f32>,
@@ -913,6 +971,7 @@ impl<F: Forward> Scheduler<F> {
             cfg,
             slots,
             queue: VecDeque::new(),
+            embeds: VecDeque::new(),
             order: VecDeque::new(),
             rx,
             client: Client {
@@ -1219,6 +1278,7 @@ impl<F: Forward> Scheduler<F> {
     /// Whether there is nothing submitted, queued or running.
     pub fn idle(&self) -> bool {
         self.queue.is_empty()
+            && self.embeds.is_empty()
             && self.order.is_empty()
             && self.client.unread.load(Ordering::SeqCst) == 0
     }
@@ -1257,6 +1317,7 @@ impl<F: Forward> Scheduler<F> {
         }
         self.drop_cancelled();
         self.admit();
+        self.run_embeds();
         self.publish_metrics();
         let max = self.model.max_batch();
         // Slots with a draft run their own verification pass and are done for this step.
@@ -1371,6 +1432,13 @@ impl<F: Forward> Scheduler<F> {
             [Work::Prefill { slot, end, .. }] => end == self.prompt_len(slot),
             _ => true,
         };
+        // One plain-greedy decode token: the device picks it, the logits stay there.
+        let mut picked: Option<u32> = None;
+        let argmax_ok = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+            && matches!(*batch, [Work::Decode { slot, .. }]
+            if self.slots[slot].active.as_ref().is_some_and(|a| {
+                a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0
+            }));
         let t_pass = Instant::now();
         let r = {
             let mut states: Vec<Option<&mut F::State>> =
@@ -1386,8 +1454,22 @@ impl<F: Forward> Scheduler<F> {
             match (&mut items[..], batch) {
                 // One sequence: logits only where they are used.
                 ([(st, t)], [_]) => {
-                    let out = want.then_some(&mut self.batch_logits[..v]);
-                    self.model.forward(st, t, out)
+                    let first = if argmax_ok {
+                        self.model.forward_argmax(st, t)
+                    } else {
+                        Ok(None)
+                    };
+                    match first {
+                        Ok(Some(id)) => {
+                            picked = Some(id);
+                            Ok(())
+                        }
+                        Ok(None) => {
+                            let out = want.then_some(&mut self.batch_logits[..v]);
+                            self.model.forward(st, t, out)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 (items, _) => self.model.forward_batch(items, &mut self.batch_logits),
             }
@@ -1417,8 +1499,12 @@ impl<F: Forward> Scheduler<F> {
             match *w {
                 Work::Decode { slot, last } => {
                     self.slots[slot].tokens.push(last);
-                    self.logits.copy_from_slice(out);
-                    self.sample(slot);
+                    if let Some(t) = picked {
+                        self.emit(slot, t);
+                    } else {
+                        self.logits.copy_from_slice(out);
+                        self.sample(slot);
+                    }
                     n += 1;
                 }
                 Work::Prefill { slot, next, end } => {
@@ -1618,12 +1704,74 @@ impl<F: Forward> Scheduler<F> {
         }
     }
 
+    /// Runs the waiting embedding requests on idle slots (the slot's cached sequence is lost).
+    fn run_embeds(&mut self) {
+        while !self.embeds.is_empty() {
+            // the idle slot with the least to lose
+            let Some(i) = (0..self.slots.len())
+                .filter(|&i| self.slots[i].active.is_none())
+                .min_by_key(|&i| self.slots[i].tokens.len())
+            else {
+                return;
+            };
+            let (tokens, reply) = self.embeds.pop_front().expect("not empty");
+            let r = self.embed_on(i, &tokens);
+            let _ = reply.send(r);
+        }
+    }
+
+    fn embed_on(&mut self, i: usize, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        self.slots[i].reset();
+        let mut st = self
+            .model
+            .new_state()
+            .map_err(|e| format!("new state: {e}"))?;
+        let max = self.model.max_batch();
+        let mut out = vec![0.0f32; self.model.embed_dim()];
+        let mut at = 0;
+        while at < tokens.len() {
+            let end = (at + max).min(tokens.len());
+            let r = if end == tokens.len() {
+                self.model
+                    .forward_embed(&mut st, &tokens[at..end], &mut out)
+            } else {
+                self.model.forward(&mut st, &tokens[at..end], None)
+            };
+            r.map_err(|e| format!("embedding: {e}"))?;
+            at = end;
+        }
+        Ok(out)
+    }
+
     fn accept(&mut self, m: Msg) {
         match m {
             Msg::Shutdown => self.shutdown = true,
             Msg::Slot { slot, op, reply } => {
                 let r = self.slot_op(slot, op);
                 let _ = reply.send(r);
+            }
+            Msg::Embed { tokens, reply } => {
+                let err = if self.model.embed_dim() == 0 {
+                    Some("this model cannot make embeddings".to_string())
+                } else if tokens.is_empty() {
+                    Some("empty input".to_string())
+                } else if tokens.len() > self.cfg.n_ctx {
+                    Some(format!(
+                        "input of {} tokens does not fit the slot context of {}",
+                        tokens.len(),
+                        self.cfg.n_ctx
+                    ))
+                } else if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.logits.len()) {
+                    Some(format!("token {t} ≥ n_vocab {}", self.logits.len()))
+                } else {
+                    None
+                };
+                match err {
+                    Some(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                    None => self.embeds.push_back((tokens, reply)),
+                }
             }
             Msg::Submit(job) => {
                 self.client.unread.fetch_sub(1, Ordering::SeqCst);
@@ -1862,6 +2010,9 @@ impl<F: Forward> Scheduler<F> {
             for &t in &job.req.prompt {
                 sampler.accept(t);
             }
+            if let Some(c) = &job.req.constraint {
+                sampler.set_constraint(c.clone());
+            }
             slot.active = Some(Active {
                 sampler,
                 phase: Phase::Prefill { next: cached },
@@ -2067,11 +2218,26 @@ impl<F: Forward> Scheduler<F> {
         let mut lg = std::mem::take(&mut self.spec_logits);
         lg.resize(tokens.len() * v, 0.0);
         let st = slot.state.as_mut().expect("busy slot has a state");
+        // A plain greedy request needs only the index of each position's largest logit: the
+        // device selects it and the logits are not downloaded.
+        // (`RUSTICO_VERIFY_LOGITS=1` forces the logits path, for A/B runs)
+        let greedy = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+            && slot
+                .active
+                .as_ref()
+                .is_some_and(|a| a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0);
+        let mut picked: Option<Vec<u32>> = None;
         let t_verify = Instant::now();
-        let r = self
-            .model
-            .spec_begin(st)
-            .and_then(|()| self.model.verify(st, &tokens, &mut lg));
+        let r = self.model.spec_begin(st).and_then(|()| {
+            if greedy {
+                let mut ids = vec![0u32; tokens.len()];
+                if self.model.verify_argmax(st, &tokens, &mut ids)? {
+                    picked = Some(ids);
+                    return Ok(());
+                }
+            }
+            self.model.verify(st, &tokens, &mut lg)
+        });
         let took = t_verify.elapsed();
         self.stats.spec_verify_time += took;
         SpecCosts::ema(
@@ -2095,9 +2261,13 @@ impl<F: Forward> Scheduler<F> {
         let mut m = 0;
         for j in 0..=k {
             self.slots[i].tokens.push(tokens[j]);
-            self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
-            let a = self.slots[i].active.as_mut().expect("busy slot");
-            let t = a.sampler.sample(&self.logits);
+            let t = if let Some(ids) = &picked {
+                ids[j]
+            } else {
+                self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
+                let a = self.slots[i].active.as_mut().expect("busy slot");
+                a.sampler.sample(&self.logits)
+            };
             let finished = self.emit(i, t);
             m = j;
             if finished || j == k || t != tokens[j + 1] {
