@@ -11,6 +11,7 @@
 
 mod advice;
 pub mod api;
+mod embed;
 mod hw;
 mod inflight;
 pub mod lifecycle;
@@ -276,10 +277,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     let api = if state.router.is_some() {
         api.route("/v1/completions", post(routed_completions))
             .route("/v1/chat/completions", post(routed_chat))
+            .route("/rerank", post(routed_other))
             .route("/v1/{*rest}", post(routed_other))
     } else {
         api.route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/embeddings", post(embed::embeddings))
+            .route("/v1/rerank", post(embed::rerank))
+            .route("/rerank", post(embed::rerank))
     }
     .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
@@ -1091,6 +1096,8 @@ impl Kind {
 enum LocalKind {
     Completion,
     Chat,
+    Embeddings,
+    Rerank,
     None,
 }
 
@@ -1112,6 +1119,14 @@ async fn routed(
                 },
                 LocalKind::Chat => match serde_json::from_slice(&b) {
                     Ok(req) => chat_completions(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::Embeddings => match serde_json::from_slice(&b) {
+                    Ok(req) => embed::embeddings(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::Rerank => match serde_json::from_slice(&b) {
+                    Ok(req) => embed::rerank(State(st), JsonBody(req)).await,
                     Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
                 },
                 LocalKind::None => {
@@ -1162,7 +1177,12 @@ async fn routed_other(State(st): State<Arc<AppState>>, req: HttpRequest) -> Resp
     let Ok(body) = axum::body::to_bytes(body, 32 << 20).await else {
         return ApiError::bad("body too large").into_response();
     };
-    routed(st, LocalKind::None, path, parts.headers, body).await
+    let kind = match path.as_str() {
+        "/v1/embeddings" => LocalKind::Embeddings,
+        "/v1/rerank" | "/rerank" => LocalKind::Rerank,
+        _ => LocalKind::None,
+    };
+    routed(st, kind, path, parts.headers, body).await
 }
 
 async fn completions(

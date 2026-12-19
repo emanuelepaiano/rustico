@@ -36,6 +36,8 @@ pub enum Logits {
     Last,
     /// Every token's (`n × n_vocab`).
     All,
+    /// Not logits: the last token's final hidden state (`n_embd`), what the output matrix reads.
+    Hidden,
 }
 
 enum Mixer<'m, B: Backend + 'm> {
@@ -1408,6 +1410,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             Logits::None => 0,
             Logits::Last => d.n_vocab,
             Logits::All => n * d.n_vocab,
+            Logits::Hidden => d.n_embd,
         };
         if out.len() != want {
             return Err(GraphError::Usage(format!(
@@ -1483,6 +1486,13 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 b.matmul(&self.output, &ws.x, &mut ws.logits, 1)
                     .map_err(be)?;
                 b.download(&ws.logits, out).map_err(be)?;
+            }
+            Logits::Hidden => {
+                b.copy_rows(&ws.res, n - 1, &mut ws.last, 0, 1, hc.width())
+                    .map_err(be)?;
+                b.hc_mix(hc, &self.head_mix, &ws.last, &mut ws.x, None, 1)
+                    .map_err(be)?;
+                b.download(&ws.x, out).map_err(be)?;
             }
             Logits::All => {
                 b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)

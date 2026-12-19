@@ -129,6 +129,21 @@ where
         self.model.mtp_advance(st, &mut self.ws, tokens)
     }
 
+    fn embed_dim(&self) -> usize {
+        self.model.dims.n_embd
+    }
+
+    fn forward_embed(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        // The state is thrown away afterwards: no drafter features, no MTP step.
+        self.model
+            .forward(st, &mut self.ws, tokens, Logits::Hidden, out)
+    }
+
     fn forward_batch(
         &mut self,
         items: &mut [(&mut State<B>, &[u32])],
