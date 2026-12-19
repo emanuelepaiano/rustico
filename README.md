@@ -5,14 +5,29 @@
 **Website:** <https://emanuelepaiano.github.io/rustico>
 
 An inference engine in Rust for **Qwen4-35B-A3B** (MoE) on a small GPU: the experts live in
-RAM, the hot ones in a VRAM cache, and the rest runs on the CPU. Designed for a 6 GB RTX 3060.
-It exposes an OpenAI-compatible API, a dashboard and a router towards other engines.
+RAM, the hot ones in a VRAM cache, and the rest runs on the CPU. Designed for a 6 GB RTX 3060,
+and also running whole on an Intel Arc Pro B60 (24 GB) through SYCL.
+It exposes an OpenAI-compatible API (chat, tool calls, JSON schema and grammars, embeddings), a dashboard and a router towards other engines.
+
+**Latest release: 0.3.0** — [packages](https://github.com/emanuelepaiano/rustico/releases/latest) for Linux: `.deb` (Ubuntu/Debian), `.tar.gz` and `.zip`, in three variants: CPU, CUDA (NVIDIA) and SYCL (Intel Arc). [CHANGELOG.md](CHANGELOG.md)
 
 **Documentation**
 - [docs/GUIDA.md](docs/GUIDA.md) — installation, setup, starting the server, examples, tuning on different hardware, common problems
 - [docs/tecnica.html](docs/tecnica.html) — technical documentation (architecture, memory, flows, API, extending); Italian only
 
 Specifications: [APP.md](APP.md) · plan: [MILESTONES.md](MILESTONES.md) · status: [PROGRESS.md](PROGRESS.md) (project documents, in Italian).
+
+## Install from a release
+
+```bash
+sudo apt install ./rustico_0.3.0_amd64.deb            # CPU; or rustico-cuda_… / rustico-sycl_… (one only)
+# or: tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico --version
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+The `cuda` and `sycl` packages need the NVIDIA driver or the Intel compute runtime on the system (the oneAPI
+libraries are bundled). The `.deb` of `sycl` is built on Ubuntu 24.04. Build your own packages with
+`scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip`.
 
 ## Quickstart
 

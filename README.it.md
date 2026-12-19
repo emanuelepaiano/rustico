@@ -5,8 +5,11 @@
 **Sito web:** <https://emanuelepaiano.github.io/rustico>
 
 Motore di inferenza in Rust per **Qwen4-35B-A3B** (MoE) su una GPU piccola: gli esperti vivono in
-RAM, quelli caldi in una cache VRAM, il resto gira sulla CPU. Pensato per una RTX 3060 da 6 GB.
-Espone un'API compatibile OpenAI, una dashboard e un router verso altri motori.
+RAM, quelli caldi in una cache VRAM, il resto gira sulla CPU. Pensato per una RTX 3060 da 6 GB,
+gira anche per intero su una Intel Arc Pro B60 (24 GB) con SYCL.
+Espone un'API compatibile OpenAI (chat, tool calls, JSON schema e grammatiche, embeddings), una dashboard e un router verso altri motori.
+
+**Ultima versione: 0.3.0** — [pacchetti](https://github.com/emanuelepaiano/rustico/releases/latest) per Linux: `.deb` (Ubuntu/Debian), `.tar.gz` e `.zip`, in tre varianti: CPU, CUDA (NVIDIA) e SYCL (Intel Arc). [CHANGELOG.it.md](CHANGELOG.it.md)
 
 **Documentazione**
 - [docs/GUIDA.it.md](docs/GUIDA.it.md) — installazione, setup, avvio del server, esempi, tuning su hardware diverso, problemi comuni
@@ -14,6 +17,18 @@ Espone un'API compatibile OpenAI, una dashboard e un router verso altri motori.
 - Libri: [docs/libro/](docs/libro/) — guida per principianti e guida per sviluppatori che passano all'AI engineering (PDF in italiano e inglese)
 
 Specifiche: [APP.md](APP.md) · piano: [MILESTONES.md](MILESTONES.md) · stato: [PROGRESS.md](PROGRESS.md).
+
+## Installare da una release
+
+```bash
+sudo apt install ./rustico_0.3.0_amd64.deb            # CPU; oppure rustico-cuda_… / rustico-sycl_… (uno solo)
+# oppure: tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico --version
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+I pacchetti `cuda` e `sycl` richiedono il driver NVIDIA o il runtime di calcolo Intel sul sistema (le librerie
+oneAPI sono incluse). Il `.deb` di `sycl` è costruito su Ubuntu 24.04. Per fare i pacchetti da soli:
+`scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip`.
 
 ## Quickstart
 

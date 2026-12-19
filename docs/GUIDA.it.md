@@ -64,6 +64,39 @@ Verifica:
 ./target/release/rustico hw          # banda RAM, PCIe, VRAM della tua macchina
 ```
 
+## 2a. Installare da una release (senza compilare)
+
+Ogni release (pagina *Releases* del repository, attuale: **0.3.0**) ha pacchetti per Linux x86_64 in tre
+varianti, più `SHA256SUMS`:
+
+| Variante | Pacchetto | Per |
+|---|---|---|
+| `cpu` | `rustico_0.3.0_amd64.deb`, `rustico-0.3.0-linux-x86_64-cpu.tar.gz` / `.zip` | qualunque macchina, lento (riferimento) |
+| `cuda` | `rustico-cuda_0.3.0_amd64.deb`, `…-cuda.tar.gz` / `.zip` | GPU NVIDIA (kernel per sm_75, 80, 86, 89 e PTX per le successive) |
+| `sycl` | `rustico-sycl_0.3.0_amd64.deb`, `…-sycl.tar.gz` / `.zip` | Intel Arc / Xe2 (librerie oneAPI incluse) |
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./rustico-cuda_0.3.0_amd64.deb     # installa /usr/bin/rustico; i tre .deb sono in conflitto: uno solo
+rustico --version                                    # rustico 0.3.0
+# oppure senza installare:
+tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico hw
+```
+
+I pacchetti non contengono il driver NVIDIA né il runtime di calcolo Intel (Level Zero / OpenCL): si installano
+dalla distribuzione (per Intel vedi [sycl-setup.it.md](sycl-setup.it.md)). I pacchetti `cpu` e `cuda` sono costruiti su
+Ubuntu 22.04 (`libc6 >= 2.35`); quello `sycl` su Ubuntu 24.04 (`libc6 >= 2.39`).
+
+**Fare i pacchetti da soli** (da un branch o tag di release, in un worktree pulito):
+
+```bash
+scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip --out dist
+```
+
+`cuda` richiede `nvcc` (`CUDA_ARCHS` cambia le architetture, default `75,80,86,89`), `sycl` richiede oneAPI
+(`SYCL_SETVARS`), `deb` richiede `dpkg-deb` e `fakeroot`. Su GitHub il workflow `.github/workflows/release.yml`
+fa lo stesso quando si spinge un tag `release-X.Y.Z` e prepara una release in bozza da controllare e pubblicare.
+
 ## 2b. Installare e provare su un'altra macchina
 
 ### Script del repository

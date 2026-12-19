@@ -64,6 +64,39 @@ Check:
 ./target/release/rustico hw          # RAM, PCIe, VRAM bandwidth of your machine
 ```
 
+## 2a. Installing from a release (no build)
+
+Every release (page *Releases* of the repository, current: **0.3.0**) has packages for Linux x86_64 in three
+variants, plus `SHA256SUMS`:
+
+| Variant | Package | For |
+|---|---|---|
+| `cpu` | `rustico_0.3.0_amd64.deb`, `rustico-0.3.0-linux-x86_64-cpu.tar.gz` / `.zip` | any machine, slow (reference) |
+| `cuda` | `rustico-cuda_0.3.0_amd64.deb`, `…-cuda.tar.gz` / `.zip` | NVIDIA GPUs (kernels for sm_75, 80, 86, 89 and PTX for newer ones) |
+| `sycl` | `rustico-sycl_0.3.0_amd64.deb`, `…-sycl.tar.gz` / `.zip` | Intel Arc / Xe2 (oneAPI libraries included) |
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./rustico-cuda_0.3.0_amd64.deb     # installs /usr/bin/rustico; the three .deb conflict: install one
+rustico --version                                    # rustico 0.3.0
+# or without installing:
+tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico hw
+```
+
+The packages do not contain the NVIDIA driver or the Intel compute runtime (Level Zero / OpenCL): install them
+from your distribution (see [sycl-setup.md](sycl-setup.md) for Intel). The `cpu` and `cuda` packages are built on
+Ubuntu 22.04 (`libc6 >= 2.35`); the `sycl` one on Ubuntu 24.04 (`libc6 >= 2.39`).
+
+**Building the packages yourself** (from a release branch or tag, in a clean worktree):
+
+```bash
+scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip --out dist
+```
+
+`cuda` needs `nvcc` (`CUDA_ARCHS` changes the architectures, default `75,80,86,89`), `sycl` needs oneAPI
+(`SYCL_SETVARS`), `deb` needs `dpkg-deb` and `fakeroot`. On GitHub the workflow `.github/workflows/release.yml`
+does the same when a tag `release-X.Y.Z` is pushed, and prepares a draft release to review and publish.
+
 ## 2b. Installing and trying on another machine
 
 ### Repository scripts
