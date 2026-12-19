@@ -7,6 +7,7 @@
 //!
 //! The block kernels have no host stub (decision D-042): with the stub they return an error.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustico_backend::blocks::{
@@ -142,14 +143,28 @@ pub struct SyclDeltaState {
     ssm_len: usize,
     capture: bool,
     snap: Option<DeltaSnaps>,
+    /// Logged tokens (`0..pending`) from `snap` logically committed onto `ssm`, replayed lazily at
+    /// the start of the next `delta_net` call (or flushed before `save_delta_net` / `copy_delta_net`).
+    pending: AtomicUsize,
 }
 
-/// The DeltaNet state after each token of the last captured pass (`n` positions kept).
+/// Lightweight replay log of the last captured verification pass (`n` positions kept): replaces
+/// per-token 2 MB SSM snapshots with ~32 KB/token of post-L2 `conv` + `ba` activations.
 struct DeltaSnaps {
+    /// Conv history snapshot after each captured token (`cap × conv_len` floats).
     conv: DeviceBuf,
-    ssm: DeviceBuf,
+    /// Post-L2 `conv` activations of the captured pass (`cap × ch` floats).
+    log_conv: DeviceBuf,
+    /// `beta_alpha` activations of the captured pass (`cap × 2 * n_v` floats).
+    log_ba: DeviceBuf,
+    /// Layer constants (`n_v` floats each) for standalone flushes (`save_delta_net` / `copy_delta_net`).
+    dt_bias: DeviceBuf,
+    a: DeviceBuf,
+    dims: DeltaNetDims,
     cap: usize,
     n: usize,
+    /// True after a captured `delta_net` until `delta_net_restore` or `delta_net_capture(false)`.
+    uncommitted: bool,
 }
 
 /// Stacked expert matrices on the device (`n` matrices of `rows × cols`, one tensor).
@@ -527,6 +542,36 @@ impl SyclBackend {
             .hc(mode, n, ne, count, lr, down_rows, x, y, o, o2)?)
     }
 
+    /// Commits any lazily logged tokens in `s.snap` onto `s.ssm` (needed before reading/copying
+    /// `s.ssm` directly or reallocating `s.snap`).
+    fn flush_delta_pending(&self, s: &SyclDeltaState) -> Result<()> {
+        let p = s.pending.load(Ordering::Relaxed);
+        if p == 0 {
+            return Ok(());
+        }
+        if let Some(sn) = s.snap.as_ref() {
+            let d = &sn.dims;
+            self.dev.dn_delta(
+                None,
+                None,
+                &sn.dt_bias,
+                &sn.a,
+                &s.ssm,
+                None,
+                0,
+                d.n_v_heads,
+                d.n_k_heads,
+                d.head_dim,
+                d.conv_channels(),
+                d.qk_dim(),
+                Some((&sn.log_conv, &sn.log_ba, p)),
+                true,
+            )?;
+        }
+        s.pending.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Runs a host op over `ins` (downloaded) and `outs` (downloaded, written back after).
     fn on_host<F>(
         &self,
@@ -763,6 +808,7 @@ impl Backend for SyclBackend {
             ssm_len,
             capture: false,
             snap: None,
+            pending: AtomicUsize::new(0),
         })
     }
 
@@ -1071,20 +1117,33 @@ impl Backend for SyclBackend {
             self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
             self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
         }
-        if state.capture {
-            let fresh = state.snap.as_ref().is_none_or(|s| s.cap < n);
-            if fresh {
-                let cap = n.max(SNAP_POSITIONS);
-                state.snap = Some(DeltaSnaps {
-                    conv: self.dev.alloc(4 * cap * state.conv_len)?,
-                    ssm: self.dev.alloc(4 * cap * state.ssm_len)?,
-                    cap,
-                    n: 0,
-                });
-            }
-            if let Some(sn) = state.snap.as_mut() {
-                sn.n = n;
-            }
+        // If a previous captured pass was never restored or committed (e.g. multi-chunk capture),
+        // fold it into `pending` before running the new tokens.
+        if let Some(sn) = state.snap.as_mut()
+            && sn.uncommitted
+        {
+            state.pending.store(sn.n, Ordering::Relaxed);
+            sn.uncommitted = false;
+        }
+        if state.capture && state.snap.as_ref().is_none_or(|s| s.cap < n) {
+            // Reallocating `snap`: flush any pending replay from the old log first.
+            self.flush_delta_pending(state)?;
+            let cap = n.max(SNAP_POSITIONS);
+            let dt_bias = self.dev.alloc(4 * nv)?;
+            let a = self.dev.alloc(4 * nv)?;
+            self.dev.copy(&w.dt_bias, 0, &dt_bias, 0, 4 * nv)?;
+            self.dev.copy(&w.a, 0, &a, 0, 4 * nv)?;
+            state.snap = Some(DeltaSnaps {
+                conv: self.dev.alloc(4 * cap * state.conv_len)?,
+                log_conv: self.dev.alloc(4 * cap * ch)?,
+                log_ba: self.dev.alloc(4 * cap * 2 * nv)?,
+                dt_bias,
+                a,
+                dims: *d,
+                cap,
+                n: 0,
+                uncommitted: false,
+            });
         }
         let snaps = if state.capture {
             state.snap.as_ref()
@@ -1103,21 +1162,43 @@ impl Backend for SyclBackend {
             snaps.map(|s| &s.conv),
         )?;
         self.dev.dn_l2(&conv, 2 * d.n_k_heads, hd, ch, d.eps, n)?;
+        let pending = state.pending.load(Ordering::Relaxed);
+        let prev = (pending > 0)
+            .then(|| {
+                state
+                    .snap
+                    .as_ref()
+                    .map(|sn| (&sn.log_conv, &sn.log_ba, pending))
+            })
+            .flatten();
+        // When `state.capture` is true, leave `state.ssm` at the committed pre-pass state (writing
+        // only the replayed `pending` state if `pending > 0`) and log the tiny `conv`+`ba` inputs
+        // instead of writing 2 MB/token SSM snapshots.
         self.dev.dn_delta(
-            &conv,
-            &ba,
+            Some(&conv),
+            Some(&ba),
             &w.dt_bias,
             &w.a,
             &state.ssm,
-            &o,
+            Some(&o),
             n,
             nv,
             d.n_k_heads,
             hd,
             ch,
             d.qk_dim(),
-            snaps.map(|s| &s.ssm),
+            prev,
+            !state.capture,
         )?;
+        state.pending.store(0, Ordering::Relaxed);
+        if state.capture
+            && let Some(sn) = state.snap.as_mut()
+        {
+            self.dev.copy(&conv, 0, &sn.log_conv, 0, 4 * n * ch)?;
+            self.dev.copy(&ba, 0, &sn.log_ba, 0, 4 * n * 2 * nv)?;
+            sn.n = n;
+            sn.uncommitted = true;
+        }
         self.dev
             .rms_norm(&o, Some((&w.norm, 1)), &normed, n * nv, hd, d.eps)?;
         self.dev.dn_gate(&normed, &qkvz, n, vd, stride, ch)?;
@@ -1486,6 +1567,7 @@ impl Backend for SyclBackend {
     }
 
     fn save_delta_net(&self, s: &SyclDeltaState) -> Result<Vec<f32>> {
+        self.flush_delta_pending(s)?;
         let mut v = self.read_f32(&s.conv, s.conv_len)?;
         v.extend(self.read_f32(&s.ssm, s.ssm_len)?);
         Ok(v)
@@ -1499,6 +1581,11 @@ impl Backend for SyclBackend {
                 s.conv_len + s.ssm_len
             )));
         }
+        s.pending.store(0, Ordering::Relaxed);
+        if let Some(sn) = s.snap.as_mut() {
+            sn.n = 0;
+            sn.uncommitted = false;
+        }
         self.write_f32(&data[..s.conv_len], &s.conv)?;
         self.write_f32(&data[s.conv_len..], &s.ssm)
     }
@@ -1506,6 +1593,12 @@ impl Backend for SyclBackend {
     fn copy_delta_net(&self, dst: &mut SyclDeltaState, src: &SyclDeltaState) -> Result<()> {
         if dst.conv_len != src.conv_len || dst.ssm_len != src.ssm_len {
             return Err(other("states of other dims"));
+        }
+        self.flush_delta_pending(src)?;
+        dst.pending.store(0, Ordering::Relaxed);
+        if let Some(sn) = dst.snap.as_mut() {
+            sn.n = 0;
+            sn.uncommitted = false;
         }
         self.dev
             .copy(&src.conv, 0, &dst.conv, 0, 4 * src.conv_len)?;
@@ -1518,18 +1611,28 @@ impl Backend for SyclBackend {
     }
 
     fn delta_net_capture(&self, s: &mut SyclDeltaState, on: bool) -> Result<()> {
+        if !on
+            && s.capture
+            && let Some(sn) = s.snap.as_mut()
+            && sn.uncommitted
+        {
+            // Full accept (`spec_commit`): defer advancing `ssm` by `sn.n` tokens to the next pass.
+            s.pending.store(sn.n, Ordering::Relaxed);
+            sn.uncommitted = false;
+        }
         s.capture = on;
         Ok(())
     }
 
     fn delta_net_restore(&self, s: &mut SyclDeltaState, j: usize) -> Result<bool> {
-        let Some(sn) = s.snap.as_ref().filter(|sn| j < sn.n) else {
+        let Some(sn) = s.snap.as_mut().filter(|sn| j < sn.n) else {
             return Ok(false);
         };
         self.dev
             .copy(&sn.conv, 4 * j * s.conv_len, &s.conv, 0, 4 * s.conv_len)?;
-        self.dev
-            .copy(&sn.ssm, 4 * j * s.ssm_len, &s.ssm, 0, 4 * s.ssm_len)?;
+        // `s.ssm` is still at the pre-pass state; replay tokens `0..=j` lazily on the next step.
+        s.pending.store(j + 1, Ordering::Relaxed);
+        sn.uncommitted = false;
         Ok(true)
     }
 

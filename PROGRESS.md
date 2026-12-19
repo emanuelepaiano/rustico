@@ -42,6 +42,9 @@
 - **S0.2 completata (`crates/rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `src/{kernels.rs,backend.rs}`, `tests/argmax.rs`)**:
   - Implementato `rsycl_argmax_rows`: riduzione argmax dedicata a 2 KB SLM (contro i 64 KB di `rsycl_topk_parts`) + Stage 2 `PickMerge` su GPU + singolo trasferimento D2H da `8 × rows` byte (`id` + `val`, A/B con `RUSTICO_SYCL_OLD_ARGMAX=1`), attivo su `forward_argmax`, `verify_argmax` e `mtp_draft`.
   - Verificato compilando con `icpx` su B60 reale (`cargo test --release -p rustico-sycl --test argmax --target-dir target/sycl`): `argmax_rows_matches_host_reference` ✅ (fino a `2 × 248.320`, pareggi fra chunk e righe tutte negative).
+- **S0.4 completata (`crates/rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `src/{kernels.rs,backend.rs}`, `tests/dn_lazy.rs`)**:
+  - Eliminati gli snapshot `ssm` da 2 MB/token in `rsycl_dn_delta` (−540 MB di VRAM e ~5,5× meno traffico SSM in verifica): sostituiti con log leggero `conv`+`ba` (~32 KB/token) e replay lazy in registri nel kernel successivo (con flush su `save_delta_net`/`copy_delta_net`).
+  - Verificato sulla B60 reale (`cargo test --release -p rustico-sycl --test dn_lazy --target-dir target/sycl`): `delta_net_lazy_replay_matches_sequential_bit_for_bit` ✅ (`to_bits()` identico su tutti gli output e stati salvati tra partial accept, full accept, verify consecutive e checkpoint).
 - **Test eseguiti**:
   - `cargo clippy --workspace --all-targets -- -D warnings`: ✅ 0 warning.
   - `cargo test --workspace --exclude rustico-cuda`: ✅ tutti verdi (inclusi i 3 nuovi test `mtp_advance_long_prompt_matches_token_by_token`, `spec_costs_conditional_accept_and_separate_sources`, `mtp_miss_does_not_skip_next_step`; `rustico-cuda` in debug rallentava sui test `flash_attention_matches`/`sparse_attention_matches` su CPU f32).

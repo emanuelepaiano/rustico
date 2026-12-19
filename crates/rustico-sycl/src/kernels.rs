@@ -144,7 +144,10 @@ unsafe extern "C" {
         hd: c_int,
         ch: c_int,
         qk: c_int,
-        snap: *mut f32,
+        prev_conv: *const f32,
+        prev_ba: *const f32,
+        prev_n: c_int,
+        write_ssm: c_int,
     ) -> c_int;
     fn rsycl_dn_gate(
         c: *mut RawCtx,
@@ -624,47 +627,66 @@ impl SyclDevice {
     #[allow(clippy::too_many_arguments)]
     pub fn dn_delta(
         &self,
-        conv: &DeviceBuf,
-        ba: &DeviceBuf,
+        conv: Option<&DeviceBuf>,
+        ba: Option<&DeviceBuf>,
         dt_bias: &DeviceBuf,
         a: &DeviceBuf,
         ssm: &DeviceBuf,
-        o: &DeviceBuf,
+        o: Option<&DeviceBuf>,
         n: usize,
         n_v: usize,
         n_k: usize,
         hd: usize,
         ch: usize,
         qk: usize,
-        snap: Option<&DeviceBuf>,
+        prev: Option<(&DeviceBuf, &DeviceBuf, usize)>,
+        write_ssm: bool,
     ) -> Result<()> {
         if hd % 32 != 0 || hd > 256 {
             return Err(SyclError::Shape(format!("DeltaNet head_dim {hd}")));
         }
-        need(conv, n * ch, "dn_delta conv")?;
-        need(ba, n * 2 * n_v, "dn_delta ba")?;
         need(ssm, n_v * hd * hd, "dn_delta ssm")?;
-        need(o, n * n_v * hd, "dn_delta o")?;
-        if let Some(sn) = snap {
-            need(sn, n * n_v * hd * hd, "dn_delta snapshots")?;
+        if n > 0 {
+            let (cv, bb, oo) = (
+                conv.ok_or_else(|| SyclError::Shape("dn_delta missing conv".into()))?,
+                ba.ok_or_else(|| SyclError::Shape("dn_delta missing ba".into()))?,
+                o.ok_or_else(|| SyclError::Shape("dn_delta missing o".into()))?,
+            );
+            need(cv, n * ch, "dn_delta conv")?;
+            need(bb, n * 2 * n_v, "dn_delta ba")?;
+            need(oo, n * n_v * hd, "dn_delta o")?;
+        }
+        let (pconv, pba, pn) = match prev {
+            Some((pc, pb, k)) if k > 0 => {
+                need(pc, k * ch, "dn_delta prev_conv")?;
+                need(pb, k * 2 * n_v, "dn_delta prev_ba")?;
+                (f(pc), f(pb), k)
+            }
+            _ => (std::ptr::null(), std::ptr::null(), 0),
+        };
+        if n == 0 && pn == 0 {
+            return Ok(());
         }
         // SAFETY: sizes checked above; `dt_bias` and `a` hold `n_v` values (set by the backend).
         chk("dn_delta", unsafe {
             rsycl_dn_delta(
                 self.c(),
-                f(conv),
-                f(ba),
+                conv.map_or(std::ptr::null(), f),
+                ba.map_or(std::ptr::null(), f),
                 f(dt_bias),
                 f(a),
                 fm(ssm),
-                fm(o),
+                o.map_or(std::ptr::null_mut(), fm),
                 ci(n),
                 ci(n_v),
                 ci(n_k),
                 ci(hd),
                 ci(ch),
                 ci(qk),
-                snap.map_or(std::ptr::null_mut(), fm),
+                pconv,
+                pba,
+                ci(pn),
+                c_int::from(write_ssm),
             )
         })
     }

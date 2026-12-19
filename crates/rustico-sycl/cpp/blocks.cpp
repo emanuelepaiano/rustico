@@ -17,7 +17,7 @@ int rsycl_hc(rsycl_ctx*, int, int, int, int, int, int, const float*, const float
 int rsycl_dn_conv(rsycl_ctx*, const float*, const float*, float*, float*, int, int, int, int, float*) STUB()
 int rsycl_dn_l2(rsycl_ctx*, float*, int, int, int, float, int) STUB()
 int rsycl_dn_delta(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, float*, int, int, int,
-                   int, int, int, float*) STUB()
+                   int, int, int, const float*, const float*, int, int) STUB()
 int rsycl_dn_gate(rsycl_ctx*, float*, const float*, int, int, int, int) STUB()
 int rsycl_qsa_split(rsycl_ctx*, const float*, const float*, float*, float*, int, int, float, int) STUB()
 int rsycl_qsa_pool(rsycl_ctx*, const float*, const float*, float*, int, int, int, float, int) STUB()
@@ -248,9 +248,10 @@ int rsycl_dn_l2(rsycl_ctx* c, float* x, int heads, int hd, int ch, float eps, in
 }
 
 int rsycl_dn_delta(rsycl_ctx* c, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
-                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, float* snap) {
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, const float* prev_conv,
+                   const float* prev_ba, int prev_n, int write_ssm) {
     const size_t groups = (size_t)n_v * hd / 4;
-    if (groups == 0) return 0;
+    if (groups == 0 || (n <= 0 && prev_n <= 0)) return 0;
     return run(c, [&](sycl::handler& h) {
         h.parallel_for(nd_range<1>(range<1>(groups * 128), range<1>(128)),
                        [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -265,11 +266,34 @@ int rsycl_dn_delta(rsycl_ctx* c, const float* conv, const float* ba, const float
             const size_t row = ((size_t)hh * hd + j) * (size_t)hd;
             float m[8];
             for (uint32_t r = 0; r < reps; r++) m[r] = ssm[row + lane + 32 * r];
+            const float dt_b = dt_bias[hh];
+            const float a_h = a[hh];
+            // Replay committed tokens from the previous verified pass in registers (no snapshot writes).
+            for (int t = 0; t < prev_n; t++) {
+                const size_t cb = (size_t)t * ch;
+                const float sp = prev_ba[(size_t)t * 2 * n_v + n_v + hh] + dt_b;
+                const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a_h;
+                const float beta = 1.f / (1.f + sycl::exp(-prev_ba[(size_t)t * 2 * n_v + hh]));
+                const float decay = sycl::exp(g);
+                float dot_k = 0.f;
+                for (uint32_t r = 0; r < reps; r++) {
+                    m[r] *= decay;
+                    dot_k += m[r] * prev_conv[cb + qk + (size_t)kh * hd + lane + 32 * r];
+                }
+                dot_k = sycl::reduce_over_group(sg, dot_k, sycl::plus<float>());
+                const float delta = (prev_conv[cb + 2 * (size_t)qk + (size_t)hh * hd + j] - dot_k) * beta;
+                for (uint32_t r = 0; r < reps; r++) {
+                    m[r] += prev_conv[cb + qk + (size_t)kh * hd + lane + 32 * r] * delta;
+                }
+            }
+            if (prev_n > 0 && !write_ssm) {
+                for (uint32_t r = 0; r < reps; r++) ssm[row + lane + 32 * r] = m[r];
+            }
             const float scale = 1.f / sycl::sqrt((float)hd);
             for (int t = 0; t < n; t++) {
                 const size_t cb = (size_t)t * ch;
-                const float sp = ba[(size_t)t * 2 * n_v + n_v + hh] + dt_bias[hh];
-                const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a[hh];
+                const float sp = ba[(size_t)t * 2 * n_v + n_v + hh] + dt_b;
+                const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a_h;
                 const float beta = 1.f / (1.f + sycl::exp(-ba[(size_t)t * 2 * n_v + hh]));
                 const float decay = sycl::exp(g);
                 float dot_k = 0.f;
@@ -286,10 +310,10 @@ int rsycl_dn_delta(rsycl_ctx* c, const float* conv, const float* ba, const float
                 }
                 dot_q = sycl::reduce_over_group(sg, dot_q, sycl::plus<float>());
                 if (lane == 0) o[((size_t)t * n_v + hh) * hd + j] = dot_q * scale;
-                if (snap)
-                    for (uint32_t r = 0; r < reps; r++) snap[(size_t)t * n_v * hd * hd + row + lane + 32 * r] = m[r];
             }
-            for (uint32_t r = 0; r < reps; r++) ssm[row + lane + 32 * r] = m[r];
+            if (write_ssm) {
+                for (uint32_t r = 0; r < reps; r++) ssm[row + lane + 32 * r] = m[r];
+            }
         });
     });
 }

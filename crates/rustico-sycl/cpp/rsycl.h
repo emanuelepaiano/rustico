@@ -96,8 +96,12 @@ int rsycl_hc(rsycl_ctx*, int mode, int n, int ne, int count, int low_rank, int d
 int rsycl_dn_conv(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k,
                   float* snap);
 int rsycl_dn_l2(rsycl_ctx*, float* x, int heads, int hd, int ch, float eps, int n);
+// Lazy-commit DeltaNet recurrence: replays `prev_n` logged tokens (`prev_conv`/`prev_ba`, no output)
+// onto `ssm`, then runs `n` tokens (`conv`/`ba`) writing outputs to `o`; writes final `ssm` iff
+// `write_ssm != 0` (when `write_ssm == 0 && prev_n > 0`, writes the state committed after `prev_n`).
 int rsycl_dn_delta(rsycl_ctx*, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
-                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, float* snap);
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, const float* prev_conv,
+                   const float* prev_ba, int prev_n, int write_ssm);
 int rsycl_dn_gate(rsycl_ctx*, float* y, const float* z, int n, int vd, int stride, int off);
 int rsycl_qsa_split(rsycl_ctx*, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n);
 int rsycl_qsa_pool(rsycl_ctx*, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks);

@@ -342,9 +342,9 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
 - [ ] **S0.3 — `mtp_draft` senza `mark/rewind` e senza sync per-passo**:
   - Tenere i `k` passi di bozza in coda su device (un solo D2H finale dei `k` token id) ed evitare di buttare e ricalcolare la KV MTP.
   - Aggiungere supporto opzionale per draft vocab head ridotta in `mtp_draft`.
-- [ ] **S0.4 — Eliminare gli snapshot da 2 MB/token in `dn_delta`**:
-  - Sostituire `snap` per-token in `blocks.cpp:287` con replay log leggero di `(q, k, v, a, b)` + commit lazy delle righe accettate allo
-    step successivo (target: −1,5 ms a 8 righe, bit-identico).
+- [x] **S0.4 — Eliminare gli snapshot da 2 MB/token in `dn_delta`** (verificato bit-identico su B60 2026-12-19):
+  - Sostituito `snap.ssm` (`9 × 2 MB/layer ≈ 540 MB` VRAM e ~480 MB scritti per verifica a 8 righe) con replay log leggero di `conv` + `ba` (~32 KB/token) e commit lazy in registri all'inizio del passo successivo (`rsycl_dn_delta` con `prev_n` + `write_ssm`, flush automatico su `save_delta_net` / `copy_delta_net`).
+  - Test `crates/rustico-sycl/tests/dn_lazy.rs` (`delta_net_lazy_replay_matches_sequential_bit_for_bit`, `to_bits()`) verde sulla B60 reale.
 - [ ] **S0.5 — Build Xe2 (`crates/rustico-sycl/build.rs`)**:
   - Passare a `-O3`, supporto target AOT Battlemage (`-device bmg`), predisporre seconda libreria condivisa `-doubleGRF` per i kernel
     ESIMD a 256 GRF.
