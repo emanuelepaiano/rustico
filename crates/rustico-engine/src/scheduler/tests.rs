@@ -1356,6 +1356,7 @@ fn sched_media() -> Scheduler<Fake> {
 
 fn image(start: usize, gh: usize, gw: usize) -> Media {
     Media {
+        hash: 0,
         start,
         gh,
         gw,
@@ -1457,4 +1458,45 @@ fn idle_chunk_is_used_only_while_nothing_generates() {
     );
     assert!(big.len() < small.len());
     assert_eq!(out_small, out_big);
+}
+
+/// The same image in the same place of the same text is served from the prefix cache (V3.2); another
+/// image, or one without a hash, is not.
+#[test]
+fn prefix_cache_keys_images_by_content() {
+    let img = |hash: u64| Media {
+        hash,
+        ..image(4, 2, 2)
+    };
+    let started = |s: &mut Scheduler<Fake>, prompt: &[u32], media: Vec<Media>| {
+        let c = s.client();
+        let mut r = req(prompt.to_vec(), 3);
+        r.media = media;
+        let h = c.submit(r).unwrap();
+        drain(s);
+        let ev = h.events.recv().unwrap();
+        let Event::Started { cached, .. } = ev else {
+            panic!("{ev:?}")
+        };
+        collect(&h).unwrap();
+        cached
+    };
+    let mut s = sched_media();
+    s.enable_prefix_cache(8, 1 << 20).unwrap();
+    let p: Vec<u32> = (0..40).collect();
+    assert_eq!(started(&mut s, &p, vec![img(7)]), 0);
+    let attached = s.model().attached.len();
+    // Same picture, same text: the blocks come from the cache, the image is registered first.
+    assert_eq!(started(&mut s, &p, vec![img(7)]), 32);
+    assert_eq!(s.model().attached.len(), attached + 1);
+    assert_eq!(s.stats().prefix_restores, 1);
+    // Same picture, the text after the first blocks changes: the shared blocks only.
+    let mut q = p.clone();
+    q[20] = 45;
+    assert_eq!(started(&mut s, &q, vec![img(7)]), 16);
+    // Another picture in the same place: the first block already differs.
+    assert_eq!(started(&mut s, &p, vec![img(8)]), 0);
+    // No hash: not cached, not served.
+    assert_eq!(started(&mut s, &p, vec![img(0)]), 0);
+    assert_eq!(started(&mut s, &p, vec![img(0)]), 0);
 }

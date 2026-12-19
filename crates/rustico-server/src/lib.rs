@@ -1314,6 +1314,7 @@ async fn chat_completions(
                 gh: e.gh,
                 gw: e.gw,
                 embeds: Arc::new(e.embeds),
+                hash: e.hash,
             })
             .collect();
     }

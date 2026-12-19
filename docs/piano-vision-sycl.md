@@ -42,20 +42,22 @@ del proiettore `qwen3vl_merger` esiste come riferimento CPU f32 (`rustico-vision
 ## V3 — Cache delle immagini
 - [x] V3.1 Hash del contenuto (dopo la decodifica, prima del resize) → cache LRU degli embedding (`nt × proj_dim` f32/f16),
       limite `--vision-cache-ram`.
-- [ ] V3.2 Prefix cache: chiave con l'hash dell'immagine al posto dei token `<|image_pad|>`, così un secondo turno
+- [x] V3.2 Prefix cache: chiave con l'hash dell'immagine al posto dei token `<|image_pad|>`, così un secondo turno
       con la stessa immagine riusa il KV (oggi le richieste con media non usano né alimentano le cache).
-- [~] V3.3 Test: stessa immagine in due turni → un solo encode, KV riusato, output identico (greedy).
+- [x] V3.3 Test: stessa immagine in due turni → un solo encode, KV riusato, output identico (greedy).
 
 - Fatto V3.1 (2026-12-19): cache LRU degli embedding per contenuto (lunghezza + due hash a 64 bit dei byte del file),
   `serve --vision-cache-ram` (default 256M, 0 = spenta), nei log `vision: image already encoded (N hits, M misses)`; test unitari
   (`cache_tests`) e prova dal vivo sulla B60 con un PNG 448×448 (196 token): 1,68 s la prima richiesta, 0,91 s la stessa immagine
   ripetuta (-0,77 s, l'encoder). La richiesta ripetuta paga ancora decodifica PNG, prefill e generazione.
-- **V3.2 non fatto**, e perché: il riuso del KV con immagini richiede lavoro nel motore, non nel server. `State::push_media` accetta solo
-  immagini dopo le righe già eseguite (`media.start >= pos`), quindi un prefisso ripristinato che contiene un'immagine non può registrarla;
-  le posizioni mRoPE del testo dopo l'immagine (`p + max(gh, gw)`) e i checkpoint ricorrenti (DeltaNet) vanno ricostruiti; e la chiave
-  della prefix cache oggi è solo la catena dei token (`<|image_pad|>` identici per immagini diverse della stessa dimensione), quindi servirebbe
-  mescolarci l'hash dell'immagine. Proposta: `Media.hash`, chiave = token + hash, e `State::restore_media` che reimposta lista e posizioni.
-  Finché non c'è, le richieste con immagini restano senza prefix cache (corretto, solo più lento ai turni successivi).
+- **V3.2 fatto** (2026-12-19): `Media.hash` (hash del contenuto del file, dato dall'encoder; 0 = ignoto, nessuna cache), il motore
+  costruisce il prompt "con chiavi" (`Scheduler::keyed_prompt`: ogni token d'immagine diventa un valore sopra il vocabolario derivato da
+  hash dell'immagine e indice) e lo usa per `lookup`, `chain_keys` e per i blocchi inseriti (`Active.key_tokens`); su un colpo la
+  lista delle immagini viene registrata con `attach_media` **prima** di importare KV e checkpoint, quando lo stato è ancora a riga 0, così
+  `push_media` non cambia e le posizioni mRoPE dopo l'immagine sono quelle giuste. Test del motore (`prefix_cache_keys_images_by_content`:
+  stessa immagine → 32 token dalla cache, testo diverso dopo → 16, altra immagine o senza hash → 0). Prova dal vivo sulla B60
+  (`--prefix-cache-ram 1G --prefix-block 64`, PNG 448×448): 1ª richiesta 232 token di prompt in 1009 ms (con la codifica), 2ª e 3ª
+  192 token dalla cache e 40 da calcolare in 197 e 209 ms, stessa risposta (greedy).
 
 ## V4 — URL e video
 - [ ] V4.1 `image_url` con `http(s)://` (client `reqwest` già dipendenza; timeout, limite di dimensione, solo con flag

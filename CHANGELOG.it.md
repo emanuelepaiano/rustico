@@ -9,6 +9,7 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 ## [Non rilasciato]
 
 - Vision su Intel: la torre delle immagini di `--mmproj` gira sul dispositivo SYCL (`serve --sycl N --mmproj …`), 225 token d'immagine in circa 0,5 s invece di ~12 s sulla CPU; `--vision-device auto|gpu|cpu`; i pesi lasciano il dispositivo dopo ogni immagine se restano meno di 4 GiB liberi (piano `docs/piano-vision-sycl.md`)
+- Cache del prefisso con immagini: i blocchi di un prompt con immagini sono indicizzati per contenuto dell'immagine, quindi il turno successivo di una conversazione sulla stessa foto li ripristina (`--prefix-cache-ram`)
 - `serve --vision-cache-ram` (default 256M): un'immagine rinviata non viene ricodificata (embedding in cache per contenuto)
 
 ## [0.3.0] — 2026-12-19

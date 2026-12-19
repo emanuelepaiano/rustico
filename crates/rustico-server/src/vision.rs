@@ -9,6 +9,8 @@ pub struct EncodedImage {
     pub gh: usize,
     pub gw: usize,
     pub embeds: Vec<f32>,
+    /// Hash of the file's content (0: unknown), for the prefix cache.
+    pub hash: u64,
 }
 
 /// Turns the bytes of a PNG or JPEG file into embeddings (blocking, may take seconds).

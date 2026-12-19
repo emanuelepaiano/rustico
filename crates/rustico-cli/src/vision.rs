@@ -18,6 +18,8 @@ pub struct EncodedImage {
     pub gh: usize,
     pub gw: usize,
     pub embeds: Vec<f32>,
+    /// Content hash of the file (never 0), see `ImageKey::id`.
+    pub hash: u64,
 }
 
 #[cfg(any(feature = "cuda", feature = "sycl"))]
@@ -108,6 +110,13 @@ impl ImageKey {
         0x9e37_79b9_7f4a_7c15u64.hash(&mut b);
         bytes.hash(&mut b);
         Self(bytes.len(), a.finish(), b.finish())
+    }
+}
+
+impl ImageKey {
+    /// A 64-bit identity for the prefix cache, never 0 (0 means "unknown").
+    fn id(&self) -> u64 {
+        (self.1 ^ self.2.rotate_left(29) ^ self.0 as u64) | 1
     }
 }
 
@@ -289,7 +298,8 @@ impl ImageTower {
         if let Some(hit) = hit {
             return Ok(hit);
         }
-        let enc = self.encode_uncached(bytes)?;
+        let mut enc = self.encode_uncached(bytes)?;
+        enc.hash = key.id();
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -325,7 +335,12 @@ impl ImageTower {
                     if low {
                         g.dev.release();
                     }
-                    return Ok(EncodedImage { gh, gw, embeds });
+                    return Ok(EncodedImage {
+                        gh,
+                        gw,
+                        embeds,
+                        hash: 0,
+                    });
                 }
                 Err(e) => {
                     eprintln!("vision: SYCL encoder failed ({e}); using the CPU for this image")
@@ -347,7 +362,14 @@ impl ImageTower {
                 },
             );
             match r {
-                Ok(embeds) => return Ok(EncodedImage { gh, gw, embeds }),
+                Ok(embeds) => {
+                    return Ok(EncodedImage {
+                        gh,
+                        gw,
+                        embeds,
+                        hash: 0,
+                    });
+                }
                 Err(e) => {
                     eprintln!("vision: GPU encoder failed ({e}); using the CPU for this image")
                 }
@@ -358,7 +380,12 @@ impl ImageTower {
             *cpu = Some(VisionEncoder::load(&self.file, &self.cfg)?);
         }
         let embeds = cpu.as_ref().expect("just loaded").encode(&pre)?;
-        Ok(EncodedImage { gh, gw, embeds })
+        Ok(EncodedImage {
+            gh,
+            gw,
+            embeds,
+            hash: 0,
+        })
     }
 }
 
@@ -369,6 +396,7 @@ impl rustico_server::vision::ImageEncoder for ImageTower {
             gh: e.gh,
             gw: e.gw,
             embeds: e.embeds,
+            hash: e.hash,
         })
     }
 }
@@ -495,6 +523,7 @@ mod cache_tests {
             gh: 1,
             gw: n,
             embeds: vec![0.0; n],
+            hash: 0,
         }
     }
 

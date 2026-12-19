@@ -104,6 +104,7 @@ pub fn run(a: &Args) -> Result<()> {
     let mut runner = ModelRunner::new(&model, BATCH)?;
     let mut st = runner.new_state()?;
     st.push_media(Media {
+        hash: 0,
         start,
         gh,
         gw,
