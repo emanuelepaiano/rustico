@@ -1,3 +1,5 @@
+// The CPU-only build compiles out the GPU paths and the code only they call.
+#![cfg_attr(not(any(feature = "cuda", feature = "sycl", feature = "vulkan")), allow(dead_code))]
 mod bench;
 mod bench_experts;
 mod chatopts;

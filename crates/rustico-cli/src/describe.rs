@@ -3,12 +3,19 @@
 //! of the prompt, with the Qwen3-VL mRoPE positions. Greedy decoding.
 
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "cuda")]
+use anyhow::Context;
+use anyhow::{Result, bail};
+#[cfg(feature = "cuda")]
 use rustico_engine::{ModelRunner, scheduler::Forward};
+#[cfg(feature = "cuda")]
 use rustico_model::qwen4exp::Media;
+#[cfg(feature = "cuda")]
 use rustico_tokenizer::{ChatTemplate, Tokenizer};
 
 use crate::gpu::GpuArgs;
@@ -38,6 +45,7 @@ pub struct Args {
 }
 
 /// Prompt tokens per forward pass.
+#[cfg(feature = "cuda")]
 const BATCH: usize = 32;
 
 #[cfg(not(feature = "cuda"))]

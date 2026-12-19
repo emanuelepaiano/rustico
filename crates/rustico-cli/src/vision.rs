@@ -6,8 +6,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use rustico_gguf::{GgmlType, GgufFile};
-use rustico_vision::{InputPrep, Preprocessor, VisionConfig, VisionEncoder};
+#[cfg(any(feature = "cuda", feature = "sycl"))]
+use rustico_gguf::GgmlType;
+use rustico_gguf::GgufFile;
+#[cfg(any(feature = "cuda", feature = "sycl"))]
+use rustico_vision::InputPrep;
+use rustico_vision::{Preprocessor, VisionConfig, VisionEncoder};
 
 pub struct EncodedImage {
     pub gh: usize,
@@ -164,18 +168,17 @@ impl ImageTower {
     }
 
     pub fn on_gpu(&self) -> bool {
+        #[allow(unused_mut)]
+        let mut on = false;
         #[cfg(feature = "sycl")]
-        if self.sycl.is_some() {
-            return true;
+        {
+            on |= self.sycl.is_some();
         }
         #[cfg(feature = "cuda")]
         {
-            self.gpu.is_some()
+            on |= self.gpu.is_some();
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            false
-        }
+        on
     }
 
     /// PNG/JPEG bytes → embeddings.

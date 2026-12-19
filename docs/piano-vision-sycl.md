@@ -15,14 +15,15 @@ del proiettore `qwen3vl_merger` esiste come riferimento CPU f32 (`rustico-vision
   da verificare con `rustico inspect`). Riferimento golden: `llama-mtmd-debug` (grigio 128, arcobaleno 160).
 
 ## V1 — Encoder SYCL (priorità 1)
-- [ ] V1.1 `rustico-sycl`: modulo `vision` con `SyclVit::new(device)` e `encode` con la stessa firma di `VitGpu`;
+- [x] V1.1 `rustico-sycl`: modulo `vision` con `SyclVit::new(device)` e `encode` con la stessa firma di `VitGpu`;
       pesi BF16 → f16/f32 sul dispositivo, tensore per tensore (mai tutto residente: ~900 MB).
-- [ ] V1.2 Kernel in `cpp/`: GEMM f16/f32 con bias (riusare il GEMM a tile del prefill), LayerNorm, GELU, somma residua,
+- [x] V1.2 Kernel in `cpp/`: GEMM f16/f32 con bias (riusare il GEMM a tile del prefill), LayerNorm, GELU, somma residua,
       RoPE 2D visione, attenzione piena a blocchi (n ≤ ~4k patch, head 64–128; senza maschera).
-- [ ] V1.3 Test: confronto con il riferimento CPU (tolleranza come CUDA: ≤ 1e-4 sul risultato) su grigio 128 e arcobaleno 160;
+- [~] V1.3 Test: fatto il confronto con il riferimento CPU (max 2e-5 su grigio 128, arcobaleno 320, scacchiera 480: `sycl_matches_cpu`); manca il
       golden contro `llama-mtmd-debug` (`#[ignore]`, feature `golden`).
-- [ ] V1.4 Collegare `rustico-cli/src/vision.rs` e il server (`--mmproj`) a SYCL (cfg `sycl`), `rustico describe --sycl N`.
-- [ ] V1.5 Misura (`docs/bench/`): tempo per 100 e 225 token d'immagine, CPU vs SYCL. Obiettivo: < 0,3 s per 225 token.
+- [x] V1.4 Collegare `rustico-cli/src/vision.rs` e il server (`--mmproj`) a SYCL (cfg `sycl`), `rustico describe --sycl N`.
+- [~] V1.5 Misura (`docs/bench/2026-12-19-vision-sycl.md`: 225 token in 0,95 s, 100 in 0,25 s; obiettivo non ancora raggiunto) (`docs/bench/`): tempo per 100 e 225 token d'immagine, CPU vs SYCL. Obiettivo: < 0,3 s per 225 token.
+- Nota V1.4: il server usa l'encoder SYCL con `serve --sycl N --mmproj`; `rustico describe` resta solo CUDA. I pesi restano residenti sul dispositivo (0,9 GB, `VitSycl::release`): è la scelta che V2 deve rivedere.
 - Rischio: attenzione piena su 4k patch × 16 head è O(n²): prima una versione semplice (tile per riga), poi ESIMD se serve.
 
 ## V2 — Piano di memoria

@@ -103,15 +103,77 @@ pub struct VitInput<'a> {
 /// Most tokens the attention kernel holds the scores of in local memory (64 KB on Xe2).
 pub const VIT_MAX_TOKENS: usize = 10_000;
 
+/// Time spent uploading weights (diagnostics: `RUSTICO_VIT_TIMING=1`).
+static UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The encoder on one device (shares the language model's queue only through the device index).
 pub struct VitSycl {
     dev: SyclDevice,
+    /// Weight buffers reused between tensors: freeing a buffer drains the queue, which would
+    /// serialize the uploads with the compute (the queue is in order, so reuse is safe).
+    pool: std::cell::RefCell<Vec<DeviceBuf>>,
+    /// The tensors as stored in the file, resident after the first image (~0.9 GB for Qwen4's
+    /// tower): the upload of the weights, not the compute, was most of the time of an image.
+    /// `release` frees them.
+    resident: std::cell::RefCell<std::collections::HashMap<String, DeviceBuf>>,
+}
+
+/// A pooled buffer, returned to the pool when dropped.
+struct Pooled<'a> {
+    owner: &'a VitSycl,
+    buf: Option<DeviceBuf>,
+}
+
+impl std::ops::Deref for Pooled<'_> {
+    type Target = DeviceBuf;
+    fn deref(&self) -> &DeviceBuf {
+        self.buf.as_ref().expect("live pooled buffer")
+    }
+}
+
+impl Drop for Pooled<'_> {
+    fn drop(&mut self) {
+        if let Some(b) = self.buf.take() {
+            self.owner.pool.borrow_mut().push(b);
+        }
+    }
 }
 
 impl VitSycl {
     pub fn new(index: usize) -> Result<Self> {
         Ok(Self {
             dev: SyclDevice::new(index)?,
+            pool: Default::default(),
+            resident: Default::default(),
+        })
+    }
+
+    /// Frees the pooled weight buffers (between images, to give the memory back).
+    pub fn release(&self) {
+        self.pool.borrow_mut().clear();
+        self.resident.borrow_mut().clear();
+    }
+
+    /// A buffer of at least `bytes`: the smallest pooled one that fits, else a new one.
+    fn pooled(&self, bytes: usize) -> Result<Pooled<'_>> {
+        let bytes = bytes.max(4);
+        let mut pool = self.pool.borrow_mut();
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.len() >= bytes)
+            .min_by_key(|(_, b)| b.len())
+            .map(|(i, _)| i);
+        let buf = match best {
+            Some(i) => pool.swap_remove(i),
+            None => {
+                drop(pool);
+                self.dev.alloc(bytes)?
+            }
+        };
+        Ok(Pooled {
+            owner: self,
+            buf: Some(buf),
         })
     }
 
@@ -120,13 +182,13 @@ impl VitSycl {
     }
 
     /// A tensor as f32 on the device; with `add` the values are summed into `into`.
-    fn tensor(
-        &self,
+    fn tensor<'a>(
+        &'a self,
         w: &dyn VitWeights,
         name: &str,
         len: usize,
-        into: Option<DeviceBuf>,
-    ) -> Result<DeviceBuf> {
+        into: Option<Pooled<'a>>,
+    ) -> Result<Pooled<'a>> {
         let (ty, bytes) = w
             .tensor(name)
             .ok_or_else(|| SyclError::Shape(format!("missing tensor {name}")))?;
@@ -141,18 +203,28 @@ impl VitSycl {
                 len * width
             )));
         }
-        let raw = self.dev.alloc(bytes.len().max(1))?;
-        raw.write(bytes)?;
+        let t0 = std::time::Instant::now();
+        if !self.resident.borrow().contains_key(name) {
+            let raw = self.dev.alloc(bytes.len().max(1))?;
+            raw.write_async(bytes)?;
+            self.resident.borrow_mut().insert(name.to_string(), raw);
+        }
+        UPLOAD_NS.fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let add = into.is_some();
         let dst = match into {
             Some(b) => b,
-            None => self.buf(len)?,
+            None => self.pooled(len * 4)?,
         };
         let code = match ty {
             VitDType::F32 => 0,
             VitDType::F16 => 1,
             VitDType::BF16 => 2,
         };
+        let resident = self.resident.borrow();
+        let raw = resident.get(name).expect("just stored");
         // SAFETY: `raw` holds `len` values of the type `code`, `dst` holds `len` f32.
         chk("vit_convert", unsafe {
             rsycl_vit_convert(
@@ -164,8 +236,6 @@ impl VitSycl {
                 add as c_int,
             )
         })?;
-        // `raw` must outlive the kernel: free drains the queue.
-        drop(raw);
         Ok(dst)
     }
 
@@ -190,6 +260,7 @@ impl VitSycl {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layer_norm(
         &self,
         out: &DeviceBuf,
@@ -350,6 +421,10 @@ impl VitSycl {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
         out.read(bytes)?;
+        if std::env::var_os("RUSTICO_VIT_TIMING").is_some() {
+            let up = UPLOAD_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("vision: weight uploads {:.0} ms", up as f64 / 1e6);
+        }
         Ok(host)
     }
 }

@@ -68,26 +68,43 @@ int rsycl_vit_convert(rsycl_ctx* c, const void* src, int ty, float* dst, size_t 
 }
 
 // y[t][r] = sum_k x[t][k] * w[r][k] + b[r]   (x: n x k, w: m x k, y: n x m), f32.
+// A work-group of 16 x 16 threads computes 64 x 64 outputs, 4 x 4 per thread, with 16 values of k per step.
 int rsycl_vit_linear(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, int k, int m) {
     if (n == 0 || m == 0) return 0;
+    const size_t gt = up(n, 64) / 4, gr = up(m, 64) / 4;
     return run(c, [&](sycl::handler& h) {
-        sycl::local_accessor<float, 2> xs(range<2>(T, T + 1), h);
-        sycl::local_accessor<float, 2> ws(range<2>(T, T + 1), h);
-        h.parallel_for(nd_range<2>(range<2>(up(n, T), up(m, T)), range<2>(T, T)), [=](nd_item<2> it) {
+        sycl::local_accessor<float, 2> xs(range<2>(64, T + 1), h);
+        sycl::local_accessor<float, 2> ws(range<2>(64, T + 1), h);
+        h.parallel_for(nd_range<2>(range<2>(gt, gr), range<2>(16, 16)), [=](nd_item<2> it) {
             const int lt = (int)it.get_local_id(0), lr = (int)it.get_local_id(1);
-            const int t = (int)it.get_global_id(0), r = (int)it.get_global_id(1);
-            // the tile's weight row read by this thread's column of the work-group
-            const int wr = (int)it.get_group(1) * T + lt;
-            float acc = 0.f;
+            const int lin = lt * 16 + lr;
+            const long bt = (long)it.get_group(0) * 64, br = (long)it.get_group(1) * 64;
+            float acc[4][4] = {};
             for (int k0 = 0; k0 < k; k0 += T) {
-                const int kk = k0 + lr;
-                xs[lt][lr] = (t < n && kk < k) ? x[(size_t)t * k + kk] : 0.f;
-                ws[lt][lr] = (wr < m && kk < k) ? w[(size_t)wr * k + kk] : 0.f;
+                for (int q = 0; q < 4; q++) {
+                    const int idx = lin + q * 256, row = idx / T, kk = idx % T;
+                    const long tt = bt + row, rr = br + row;
+                    xs[row][kk] = (tt < n && k0 + kk < k) ? x[(size_t)tt * k + k0 + kk] : 0.f;
+                    ws[row][kk] = (rr < m && k0 + kk < k) ? w[(size_t)rr * k + k0 + kk] : 0.f;
+                }
                 it.barrier(sycl::access::fence_space::local_space);
-                for (int i = 0; i < T; i++) acc += xs[lt][i] * ws[lr][i];
+                for (int kk = 0; kk < T; kk++) {
+                    float a[4], bb[4];
+                    for (int i = 0; i < 4; i++) a[i] = xs[lt * 4 + i][kk];
+                    for (int j = 0; j < 4; j++) bb[j] = ws[lr * 4 + j][kk];
+                    for (int i = 0; i < 4; i++)
+                        for (int j = 0; j < 4; j++) acc[i][j] += a[i] * bb[j];
+                }
                 it.barrier(sycl::access::fence_space::local_space);
             }
-            if (t < n && r < m) y[(size_t)t * m + r] = acc + (b ? b[r] : 0.f);
+            for (int i = 0; i < 4; i++) {
+                const long tt = bt + lt * 4 + i;
+                if (tt >= n) continue;
+                for (int j = 0; j < 4; j++) {
+                    const long rr = br + lr * 4 + j;
+                    if (rr < m) y[(size_t)tt * m + rr] = acc[i][j] + (b ? b[rr] : 0.f);
+                }
+            }
         });
     });
 }
