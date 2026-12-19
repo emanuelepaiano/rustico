@@ -228,6 +228,22 @@ impl Forward for Fake {
         }
         Ok(())
     }
+    fn verify_argmax(
+        &mut self,
+        st: &mut FakeState,
+        tokens: &[u32],
+        ids: &mut [u32],
+    ) -> Result<bool, FakeError> {
+        let mut lg = vec![0.0f32; tokens.len() * V];
+        self.verify(st, tokens, &mut lg)?;
+        for (o, row) in ids.iter_mut().zip(lg.chunks(V)) {
+            *o = row
+                .iter()
+                .enumerate()
+                .fold(0, |b, (i, &x)| if x > row[b] { i } else { b }) as u32;
+        }
+        Ok(true)
+    }
     fn prefix_cache_supported(&self) -> bool {
         true
     }

@@ -8,17 +8,17 @@
 
 namespace rd {
 
-enum Type { F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, N_TYPES };
+enum Type { F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, Q4_0, N_TYPES };
 
 // word offsets into the table buffer (rustico_quant::iq_buffer)
 constexpr uint32_t T_KSIGNS = 0, T_IQ2XXS = 32, T_IQ2XS = 544, T_IQ2S = 1568, T_IQ3XXS = 3616, T_IQ3S = 3872, T_IQ1S = 4384;
 
 // bytes and values per block (f32/f16/bf16: a "block" is two values)
 constexpr int block_bytes(int t) {
-    constexpr int b[N_TYPES] = {8, 4, 4, 34, 144, 176, 210, 136, 66, 74, 82, 98, 110, 50, 56};
+    constexpr int b[N_TYPES] = {8, 4, 4, 34, 144, 176, 210, 136, 66, 74, 82, 98, 110, 50, 56, 18};
     return b[t];
 }
-constexpr int block_vals(int t) { return (t <= BF16) ? 2 : (t == Q8_0 ? 32 : 256); }
+constexpr int block_vals(int t) { return (t <= BF16) ? 2 : ((t == Q8_0 || t == Q4_0) ? 32 : 256); }
 
 inline uint32_t u8(const uint8_t* b, int o) { return b[o]; }
 inline int i8(const uint8_t* b, int o) { return (int8_t)b[o]; }
@@ -66,6 +66,10 @@ template <> inline float val<F32>(const uint8_t* b, const uint32_t*, uint32_t k)
 template <> inline float val<F16>(const uint8_t* b, const uint32_t*, uint32_t k) { return f16(b, 2 * k); }
 template <> inline float val<BF16>(const uint8_t* b, const uint32_t*, uint32_t k) { return bitf(u16(b, 2 * k) << 16); }
 template <> inline float val<Q8_0>(const uint8_t* b, const uint32_t*, uint32_t k) { return f16(b, 0) * (float)i8(b, 2 + k); }
+template <> inline float val<Q4_0>(const uint8_t* b, const uint32_t*, uint32_t k) {
+    const uint32_t q = u8(b, 2 + (k & 15));
+    return f16(b, 0) * (float)((int)(k < 16 ? q & 15 : q >> 4) - 8);
+}
 template <> inline float val<Q4_K>(const uint8_t* b, const uint32_t*, uint32_t k) {
     const uint32_t c = k >> 6, w = k & 63, l = w & 31, hi = w >> 5;
     const uint32_t qb = u8(b, 16 + 32 * c + l);
@@ -439,7 +443,7 @@ inline void lane_sum_nt(int t, const uint8_t* row, const uint32_t* tab, const fl
 #define RD_CASE(T) case T: lane_sum_n<T, NT>(row, tab, x, xs, tn, nb, lane, nl, out); return;
     switch (t) {
         RD_CASE(F32) RD_CASE(F16) RD_CASE(BF16) RD_CASE(Q8_0) RD_CASE(Q4_K) RD_CASE(Q5_K) RD_CASE(Q6_K)
-        RD_CASE(IQ4_XS) RD_CASE(IQ2_XXS) RD_CASE(IQ2_XS) RD_CASE(IQ2_S) RD_CASE(IQ3_XXS) RD_CASE(IQ3_S) RD_CASE(IQ1_S)
+        RD_CASE(IQ4_XS) RD_CASE(IQ2_XXS) RD_CASE(IQ2_XS) RD_CASE(IQ2_S) RD_CASE(IQ3_XXS) RD_CASE(IQ3_S) RD_CASE(IQ1_S) RD_CASE(Q4_0)
         default: lane_sum_n<IQ1_M, NT>(row, tab, x, xs, tn, nb, lane, nl, out); return;
     }
 #undef RD_CASE
@@ -461,6 +465,7 @@ inline float lane_sum_t(int t, const uint8_t* row, const uint32_t* tab, const fl
         case IQ3_XXS: return lane_sum<IQ3_XXS>(row, tab, x, nb, lane, nl);
         case IQ3_S: return lane_sum<IQ3_S>(row, tab, x, nb, lane, nl);
         case IQ1_S: return lane_sum<IQ1_S>(row, tab, x, nb, lane, nl);
+        case Q4_0: return lane_sum<Q4_0>(row, tab, x, nb, lane, nl);
         default: return lane_sum<IQ1_M>(row, tab, x, nb, lane, nl);
     }
 }

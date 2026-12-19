@@ -126,6 +126,15 @@ impl Sampler {
         self.bias = bias;
     }
 
+    /// Whether [`Self::sample`] is the plain arg-max of the logits (greedy, no bias, penalties or
+    /// grammar), so the largest logit's index (ties to the lower one) is the whole answer.
+    pub fn is_plain_greedy(&self) -> bool {
+        self.params.temperature == 0.0
+            && self.bias.is_empty()
+            && !self.penalties_on()
+            && self.matcher.is_none()
+    }
+
     fn penalties_on(&self) -> bool {
         let p = &self.params;
         p.penalty_last_n > 0
@@ -448,6 +457,40 @@ mod tests {
     fn greedy_takes_first_maximum() {
         let mut s = Sampler::new(SamplerParams::greedy());
         assert_eq!(s.sample(&[0.0, 3.0, 1.0, 3.0]), 1);
+    }
+
+    /// `is_plain_greedy` is exactly when the answer is the first maximum of the logits.
+    #[test]
+    fn plain_greedy_is_the_arg_max() {
+        let mut s = Sampler::new(SamplerParams::greedy());
+        assert!(s.is_plain_greedy());
+        let mut x = 7u32;
+        for _ in 0..50 {
+            let l: Vec<f32> = (0..64)
+                .map(|_| {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (x >> 28) as f32 // few distinct values: many ties
+                })
+                .collect();
+            let first_max = l
+                .iter()
+                .enumerate()
+                .fold(0, |b, (i, &v)| if v > l[b] { i } else { b });
+            assert_eq!(s.sample(&l) as usize, first_max);
+        }
+        s.set_logit_bias(vec![(1, 1.0)]);
+        assert!(!s.is_plain_greedy());
+        let hot = Sampler::new(SamplerParams {
+            temperature: 0.8,
+            ..SamplerParams::greedy()
+        });
+        assert!(!hot.is_plain_greedy());
+        let pen = Sampler::new(SamplerParams {
+            penalty_last_n: 8,
+            repeat_penalty: 1.1,
+            ..SamplerParams::greedy()
+        });
+        assert!(!pen.is_plain_greedy());
     }
 
     #[test]

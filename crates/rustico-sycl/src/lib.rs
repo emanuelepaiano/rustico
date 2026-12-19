@@ -297,6 +297,7 @@ pub enum QuantType {
     Iq3S,
     Iq1S,
     Iq1M,
+    Q4_0,
 }
 
 impl QuantType {
@@ -317,6 +318,7 @@ impl QuantType {
             Self::Iq3S => (110, 256),
             Self::Iq1S => (50, 256),
             Self::Iq1M => (56, 256),
+            Self::Q4_0 => (18, 32),
         }
     }
 
@@ -358,6 +360,7 @@ impl QuantType {
             Self::Iq3S => ("matvec_iq3_s", "ids_iq3_s", "gemm_iq3_s", "gemm_ids_iq3_s"),
             Self::Iq1S => ("matvec_iq1_s", "ids_iq1_s", "gemm_iq1_s", "gemm_ids_iq1_s"),
             Self::Iq1M => ("matvec_iq1_m", "ids_iq1_m", "gemm_iq1_m", "gemm_ids_iq1_m"),
+            Self::Q4_0 => ("matvec_q4_0", "ids_q4_0", "gemm_q4_0", "gemm_ids_q4_0"),
         }
     }
 
