@@ -1,21 +1,62 @@
-# docker compose -f docker/compose.yaml up
+# docker compose -f docker/compose.yaml up                      # NVIDIA (CUDA)
+# docker compose -f docker/compose.yaml --profile intel up      # Intel Arc / Battlemage (SYCL)
 #
+# Comuni:
 #   MODEL_FILE   nome del primo .gguf dentro $MODELS_DIR (obbligatorio)
 #   RUSTICO_SPLIT  percorso NEL CONTAINER del secondo file se il suo nome non segue «-00002-of-00002»
 #                  (es. RUSTICO_SPLIT=/models/ngram/xxx.gguf); opzionale
-#   MODELS_DIR deve essere la cartella REALE dei file: dei link simbolici che puntano fuori da essa nel container sono rotti
-#   MODELS_DIR   cartella dei modelli sull'host (default ./models)
+#   MODELS_DIR   cartella REALE dei modelli sull'host (default ./models): i link simbolici che
+#                puntano fuori da essa nel container sono rotti
 #   RUSTICO_API_KEY  chiave richiesta dai client (default: nessuna)
+#   RUSTICO_MMPROJ   file mmproj per la visione, nel container (es. /models/mmproj.gguf)
+#   RUSTICO_CHAT_TEMPLATE / RUSTICO_CHAT_TEMPLATE_KWARGS / RUSTICO_REASONING / RUSTICO_REASONING_EFFORT
+#   CTX, PORT    contesto (default 8192) e porta sull'host (default 8080)
 #
+# CUDA (servizio "rustico"): richiede NVIDIA Container Toolkit.
+#   CUDA_ARCHS   architetture dei kernel (build), separate da virgole (default 86 = RTX 30xx)
+#   CUDA_VERSION versione dell'immagine nvidia/cuda (default 12.8.1)
+#   RUSTICO_NVRTC=1 compila i kernel a runtime (senza nvcc)
+#
+# Intel (servizio "rustico-intel", profilo "intel"): ReBAR e Above 4G Decoding attivi nel BIOS, driver xe/i915.
+#   SYCL_DEVICE  indice per `--sycl` (vedi `rustico hw`; default 0); dipende dal runtime caricato
+#   SYCL_TARGETS target AOT, es. intel_gpu_bmg_g21,spir64 (default vuoto = JIT, primo avvio più lento)
+#   ONEAPI_TAG   immagine intel/oneapi-basekit del builder
+#   RENDER_GID / VIDEO_GID  gid dei gruppi render/video dell'host (default 109 / 44: `getent group render video`)
+#   RUSTICO_SYCL_PROFILE=1 stampa il tempo per kernel (più lento); ONEAPI_DEVICE_SELECTOR filtra i dispositivi SYCL
+#
+# I due servizi usano la stessa porta: avviane uno alla volta. Il profilo "router" aggiunge un llama.cpp come upstream.
 # Dashboard e playground: http://localhost:8080/   API: http://localhost:8080/v1
-# Richiede NVIDIA Container Toolkit. Profilo "router": aggiunge un llama.cpp come upstream.
+
+x-rustico-env: &rustico-env
+  # Valore nullo = passata dall'host solo se impostata: un valore vuoto farebbe fallire clap.
+  RUSTICO_API_KEY:
+  RUSTICO_SPLIT:
+  RUSTICO_MMPROJ:
+  RUSTICO_CHAT_TEMPLATE:
+  RUSTICO_CHAT_TEMPLATE_KWARGS:
+  RUSTICO_REASONING:
+  RUSTICO_REASONING_EFFORT:
+
+x-rustico-common: &rustico-common
+  ports:
+    - "${PORT:-8080}:8080"
+  volumes:
+    - ${MODELS_DIR:-../models}:/models:ro
+    - rustico-cache:/cache
+    - ./router.compose.toml:/etc/rustico/router.toml:ro
+  ipc: host
+  ulimits:
+    memlock: -1
+  restart: unless-stopped
 
 services:
   rustico:
+    <<: *rustico-common
     build:
       context: ..
       dockerfile: docker/Dockerfile
       args:
+        CUDA_VERSION: ${CUDA_VERSION:-12.8.1}
         CUDA_ARCHS: ${CUDA_ARCHS:-86}
     image: rustico:latest
     command:
@@ -26,16 +67,11 @@ services:
       - --prefix-cache-ram=2G
       - --kv-disk-cache=/cache/kv
       - --router=/etc/rustico/router.toml
-    # Variabili passate dall'host solo se impostate: un valore vuoto farebbe fallire clap.
     environment:
-      - RUSTICO_API_KEY
-      - RUSTICO_SPLIT
-    ports:
-      - "${PORT:-8080}:8080"
-    volumes:
-      - ${MODELS_DIR:-../models}:/models:ro
-      - rustico-cache:/cache
-      - ./router.compose.toml:/etc/rustico/router.toml:ro
+      <<: *rustico-env
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      RUSTICO_NVRTC:
     deploy:
       resources:
         reservations:
@@ -43,10 +79,37 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-    ipc: host
-    ulimits:
-      memlock: -1
-    restart: unless-stopped
+
+  rustico-intel:
+    <<: *rustico-common
+    profiles: ["intel"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.intel
+      args:
+        ONEAPI_TAG: ${ONEAPI_TAG:-2025.2.0-0-devel-ubuntu24.04}
+        SYCL_TARGETS: ${SYCL_TARGETS:-}
+    image: rustico:intel
+    command:
+      - serve
+      - --model=/models/${MODEL_FILE:?imposta MODEL_FILE col nome del file .gguf}
+      - --sycl=${SYCL_DEVICE:-0}
+      - --host=0.0.0.0
+      - --ctx=${CTX:-8192}
+      - --prefix-cache-ram=2G
+      - --kv-disk-cache=/cache/kv
+      - --router=/etc/rustico/router.toml
+    environment:
+      <<: *rustico-env
+      RUSTICO_SYCL_PROFILE:
+      ONEAPI_DEVICE_SELECTOR:
+      SYCL_CACHE_PERSISTENT: "1"
+      SYCL_CACHE_DIR: /cache/sycl
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-109}"
 
   # Upstream di esempio per il router (modello piccolo di riserva, su CPU o sulla stessa GPU).
   llamacpp:

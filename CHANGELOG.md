@@ -9,6 +9,11 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 ## [Unreleased]
 
 ### Added
+- `rustico quantize --experts autoround`: AutoRound W4A16 (GPTQ int4 g128) checkpoint → GGUF with Q4_0 experts (exact conversion, repeated group scales), SYCL Q4_0 matvec; MTP block read from the checkpoint (`enorm`/`hnorm` carry the +1; acceptance 9% → 32%). Perplexity +1.56% against the Q4_K GGUF (`docs/bench/2026-12-19-autoround-q4_0.md`).
+- SYCL: fused hyper-connection combine+norm+q8_1 (bit identical, +0.5%), 8 lanes per row for the expert matvec forms (verify at 8 rows −12%), `RUSTICO_SYCL_NO_HC_FUSE=1` to compare.
+- Greedy decoding picks the arg-max on the device: plain decode (+15%, 64.8–66.7 → 75.4–75.6 tok/s on the B60), speculative verification (+28% with `--spec ngram`) and MTP drafts (+16%) no longer download logits; `RUSTICO_VERIFY_LOGITS=1` / `RUSTICO_MTP_LOGITS=1` restore the logits path. Same greedy text.
+- `tests/model_compare.rs` (two GGUFs on wikitext: perplexity, top-1, KL), `tools/xmx-probe/` (XMX/joint_matrix probe, slower than dp4a: documented negative result).
+- `docs/piano-xenithium.md` §7–8: state, negative results, measuring recipes and the operational plan (E0–E6) for the large ESIMD kernels.
 - `/v1/embeddings` (last-token hidden state of the chat model; measured: weak discrimination) and `/v1/rerank` (pointwise yes/no judging; ranked the right document first in the check). `Forward::forward_embed`, `Client::embed`, `Logits::Hidden`.
 - Structured output: `response_format` (`json_schema`, `json_object`), llama.cpp's `json_schema` and `grammar` (GBNF) on both completion endpoints; tokens that cannot continue the grammar are removed before sampling, so the output is valid by construction. A JSON-schema-to-GBNF converter for the usual keywords, errors as a 400. About 64 tok/s on the B60 with Q4_K once a state is known. Also: a test for the four reasoning efforts.
 - Dashboard: load/unload the model by hand (`GET /api/model`, `POST /api/model/load|unload`) and `--idle-unload SECONDS` to free RAM and device memory after that long without work; a request that arrives while it is unloaded loads it and waits. The playground follows a generation it did not start (`GET /api/requests/{id}/live`); the Refresh button is aligned with its dropdown.

@@ -22,6 +22,11 @@ const char* rsycl_device_backend(int i);
 // Shared q8_1 input: the caller promises that x (rows × cols floats) is not written until
 // rsycl_q8_release; the integer-dot matvecs that read it then quantize it once. Counters for tests.
 void rsycl_q8_keep(rsycl_ctx* c, const float* x, int rows, int cols);
+// Fused hyper-connection steps with the q8_1 copy of their output registered as the kept input (see rsycl.cpp).
+int rsycl_hc_combine_norm_q8(rsycl_ctx* c, int n, int ne, int count, float eps, float* res, const float* out,
+                             const float* inject, const float* w, float* xn);
+int rsycl_hc_low_q8(rsycl_ctx* c, int n, int count, int low_rank, const float* x, float* lo2, float* inj);
+int rsycl_mmvq_on(rsycl_ctx* c);
 void rsycl_q8_release(rsycl_ctx* c);
 void rsycl_q8_stats(rsycl_ctx* c, uint64_t* quantized, uint64_t* reused);
 // Graph probe (measurement only): the commands enqueued after begin are recorded into a SYCL graph
@@ -63,7 +68,7 @@ size_t rsycl_prof_collect(rsycl_ctx*, uint64_t* out, size_t max);
 
 // y[t * rows + r] = sum_c W[r][c] * x[t * cols + c] for `tokens` rows of x. `type` is the
 // rd::Type of cpp/dequant.h (0 f32, 1 f16, 2 bf16, 3 q8_0, 4 q4_k, 5 q5_k, 6 q6_k, 7 iq4_xs,
-// 8 iq2_xxs, 9 iq2_xs, 10 iq2_s, 11 iq3_xxs, 12 iq3_s, 13 iq1_s, 14 iq1_m), W in the GGUF layout,
+// 8 iq2_xxs, 9 iq2_xs, 10 iq2_s, 11 iq3_xxs, 12 iq3_s, 13 iq1_s, 14 iq1_m, 15 q4_0), W in the GGUF layout,
 // `tables` the device copy of rustico_quant::iq_buffer (8480 words; may be NULL for non-IQ types).
 // cols must be a multiple of the type's block values. Returns 0 on success.
 // One token on a matrix with few rows splits each row over several sub-groups (split-K) so that about

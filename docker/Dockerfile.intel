@@ -6,6 +6,7 @@
 #   docker run --rm --device /dev/dri --group-add video --group-add render \
 #       -v ~/Modelli:/models:ro -v rustico-cache:/cache -p 8080:8080 \
 #       rustico:intel serve --model /models/x.gguf --sycl 0 --host 0.0.0.0
+# oppure: docker compose -f docker/compose.yaml --profile intel up --build rustico-intel
 #
 # Sull'host servono ReBAR e Above 4G Decoding attivi nel BIOS (senza, il runtime Level Zero abortisce)
 # e un driver `xe`/`i915` recente; il compute-runtime sta dentro l'immagine, non sull'host.
@@ -20,8 +21,15 @@ ARG UBUNTU=ubuntu24.04
 # ---- chef: oneAPI + cargo + cmake (shaderc per i shader Vulkan) ----
 FROM intel/oneapi-basekit:${ONEAPI_TAG} AS chef
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+# Dipendenze di build: toolchain C/C++ e cmake/ninja/python3 (shaderc compila da sorgente per i shader Vulkan),
+# libstdc++-13-dev (icpx sceglie GCC 14: vedi docs/sycl-setup.md), header Vulkan / Level Zero / OpenCL,
+# intel-ocloc (compilatore offline per l'AOT, dal PPA di Intel: serve solo con SYCL_TARGETS).
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config \
-        cmake python3 libstdc++-13-dev \
+        git cmake ninja-build python3 libstdc++-13-dev software-properties-common \
+        libvulkan-dev libze-dev opencl-headers ocl-icd-opencl-dev \
+    && add-apt-repository -y ppa:kobuk-team/intel-graphics \
+    && apt-get update && apt-get install -y --no-install-recommends intel-ocloc \
+    && apt-get purge -y software-properties-common && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* \
     && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
     && cargo install cargo-chef --locked

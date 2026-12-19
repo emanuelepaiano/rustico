@@ -57,6 +57,16 @@ pub trait Forward {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error>;
+    /// Like [`Self::forward`] for one token, but returns only the index of the largest logit (ties
+    /// to the lower index), selected on the device: no logits download. `Ok(None)`: not supported
+    /// (nothing was run), use [`Self::forward`].
+    fn forward_argmax(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+    ) -> Result<Option<u32>, Self::Error> {
+        Ok(None)
+    }
     /// Size of the vectors [`Self::forward_embed`] writes (0: the model cannot embed).
     fn embed_dim(&self) -> usize {
         0
@@ -105,6 +115,18 @@ pub trait Forward {
         _logits: &mut [f32],
     ) -> Result<(), Self::Error> {
         unreachable!("spec_supported is false")
+    }
+
+    /// Like [`Self::verify`] but only the greedy choice of every position: `ids[j]` is the
+    /// index of the largest logit after `tokens[j]` (ties to the lower index). `Ok(false)`: not
+    /// supported (nothing was run), use [`Self::verify`].
+    fn verify_argmax(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _ids: &mut [u32],
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
     }
 
     /// Whether [`Self::mtp_draft`] works (the model has an MTP block and states made now have
@@ -1410,6 +1432,13 @@ impl<F: Forward> Scheduler<F> {
             [Work::Prefill { slot, end, .. }] => end == self.prompt_len(slot),
             _ => true,
         };
+        // One plain-greedy decode token: the device picks it, the logits stay there.
+        let mut picked: Option<u32> = None;
+        let argmax_ok = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+            && matches!(*batch, [Work::Decode { slot, .. }]
+            if self.slots[slot].active.as_ref().is_some_and(|a| {
+                a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0
+            }));
         let t_pass = Instant::now();
         let r = {
             let mut states: Vec<Option<&mut F::State>> =
@@ -1425,8 +1454,22 @@ impl<F: Forward> Scheduler<F> {
             match (&mut items[..], batch) {
                 // One sequence: logits only where they are used.
                 ([(st, t)], [_]) => {
-                    let out = want.then_some(&mut self.batch_logits[..v]);
-                    self.model.forward(st, t, out)
+                    let first = if argmax_ok {
+                        self.model.forward_argmax(st, t)
+                    } else {
+                        Ok(None)
+                    };
+                    match first {
+                        Ok(Some(id)) => {
+                            picked = Some(id);
+                            Ok(())
+                        }
+                        Ok(None) => {
+                            let out = want.then_some(&mut self.batch_logits[..v]);
+                            self.model.forward(st, t, out)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 (items, _) => self.model.forward_batch(items, &mut self.batch_logits),
             }
@@ -1456,8 +1499,12 @@ impl<F: Forward> Scheduler<F> {
             match *w {
                 Work::Decode { slot, last } => {
                     self.slots[slot].tokens.push(last);
-                    self.logits.copy_from_slice(out);
-                    self.sample(slot);
+                    if let Some(t) = picked {
+                        self.emit(slot, t);
+                    } else {
+                        self.logits.copy_from_slice(out);
+                        self.sample(slot);
+                    }
                     n += 1;
                 }
                 Work::Prefill { slot, next, end } => {
@@ -2171,11 +2218,26 @@ impl<F: Forward> Scheduler<F> {
         let mut lg = std::mem::take(&mut self.spec_logits);
         lg.resize(tokens.len() * v, 0.0);
         let st = slot.state.as_mut().expect("busy slot has a state");
+        // A plain greedy request needs only the index of each position's largest logit: the
+        // device selects it and the logits are not downloaded.
+        // (`RUSTICO_VERIFY_LOGITS=1` forces the logits path, for A/B runs)
+        let greedy = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+            && slot
+                .active
+                .as_ref()
+                .is_some_and(|a| a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0);
+        let mut picked: Option<Vec<u32>> = None;
         let t_verify = Instant::now();
-        let r = self
-            .model
-            .spec_begin(st)
-            .and_then(|()| self.model.verify(st, &tokens, &mut lg));
+        let r = self.model.spec_begin(st).and_then(|()| {
+            if greedy {
+                let mut ids = vec![0u32; tokens.len()];
+                if self.model.verify_argmax(st, &tokens, &mut ids)? {
+                    picked = Some(ids);
+                    return Ok(());
+                }
+            }
+            self.model.verify(st, &tokens, &mut lg)
+        });
         let took = t_verify.elapsed();
         self.stats.spec_verify_time += took;
         SpecCosts::ema(
@@ -2199,9 +2261,13 @@ impl<F: Forward> Scheduler<F> {
         let mut m = 0;
         for j in 0..=k {
             self.slots[i].tokens.push(tokens[j]);
-            self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
-            let a = self.slots[i].active.as_mut().expect("busy slot");
-            let t = a.sampler.sample(&self.logits);
+            let t = if let Some(ids) = &picked {
+                ids[j]
+            } else {
+                self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
+                let a = self.slots[i].active.as_mut().expect("busy slot");
+                a.sampler.sample(&self.logits)
+            };
             let finished = self.emit(i, t);
             m = j;
             if finished || j == k || t != tokens[j + 1] {

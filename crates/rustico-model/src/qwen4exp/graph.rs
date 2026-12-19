@@ -38,6 +38,10 @@ pub enum Logits {
     All,
     /// Not logits: the last token's final hidden state (`n_embd`), what the output matrix reads.
     Hidden,
+    /// The index of the largest logit of every token (`n` values, ids as f32: exact below 2^24),
+    /// selected on the device, ties to the lower id: what a greedy verification needs, without
+    /// downloading `n × n_vocab` logits.
+    Argmax,
 }
 
 enum Mixer<'m, B: Backend + 'm> {
@@ -952,11 +956,23 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
             .map_err(be)?;
         let mut tok = last;
+        // `RUSTICO_MTP_LOGITS=1`: the logits path (A/B)
+        let host_logits = std::env::var_os("RUSTICO_MTP_LOGITS").is_some();
         for _ in 0..k {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
             b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
+            if min_p <= 0.0 && !host_logits {
+                // only the greedy token is needed: selected on the device, no logits download
+                let mut best = [Vec::new()];
+                b.top_k_rows(logits, 1, d.n_vocab, 1, &mut best)
+                    .map_err(be)?;
+                tok = best[0].first().map_or(0, |&(id, _)| id);
+                out.push(tok);
+                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+                continue;
+            }
             b.download(logits, &mut w.host).map_err(be)?;
             let (best, top) =
                 w.host
@@ -1325,6 +1341,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             }
         }
         b.hc_init(hc, x, res, n).map_err(be)?;
+        let mut mixed = false;
         for (il, l) in self.layers.iter().enumerate() {
             if let Some((el, p, w)) = &self.engram
                 && *el == il
@@ -1337,8 +1354,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     b.copy_rows(sres, 0, res, o, m, hc.width()).map_err(be)?;
                 }
             }
-            b.hc_mix(hc, &l.attn_mix, res, x, Some(inject), n)
-                .map_err(be)?;
+            if !mixed {
+                b.hc_mix(hc, &l.attn_mix, res, x, Some(inject), n)
+                    .map_err(be)?;
+            }
+            mixed = false;
             for ((st, toks), &o) in seqs.iter_mut().zip(&offs) {
                 let m = toks.len();
                 b.copy_rows(x, o, sx, 0, m, d.n_embd).map_err(be)?;
@@ -1353,14 +1373,20 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 }
                 b.copy_rows(sy, 0, y, o, m, d.n_embd).map_err(be)?;
             }
-            b.hc_combine(hc, res, y, inject, n).map_err(be)?;
-            b.hc_mix(hc, &l.ffn_mix, res, x, Some(inject), n)
+            b.hc_combine_mix(hc, &l.ffn_mix, res, y, inject, x, n)
                 .map_err(be)?;
             if let Some(next) = self.layers.get(il + 1) {
                 b.moe_prefetch(&d.moe, &next.ffn, x, n).map_err(be)?;
             }
             b.moe_ffn(&d.moe, &l.ffn, x, y, n).map_err(be)?;
-            b.hc_combine(hc, res, y, inject, n).map_err(be)?;
+            match self.layers.get(il + 1) {
+                Some(next) if self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) => {
+                    b.hc_combine_mix(hc, &next.attn_mix, res, y, inject, x, n)
+                        .map_err(be)?;
+                    mixed = true;
+                }
+                _ => b.hc_combine(hc, res, y, inject, n).map_err(be)?,
+            }
         }
         for (st, toks) in seqs.iter_mut() {
             st.pos += toks.len();
@@ -1411,6 +1437,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             Logits::Last => d.n_vocab,
             Logits::All => n * d.n_vocab,
             Logits::Hidden => d.n_embd,
+            Logits::Argmax => n,
         };
         if out.len() != want {
             return Err(GraphError::Usage(format!(
@@ -1437,14 +1464,21 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             self.set_positions(st, a, n)?;
         }
         b.hc_init(hc, &ws.x, &mut ws.res, n).map_err(be)?;
+        // The attention mixer of a layer follows the last combine of the one before it: a backend
+        // may do both in one go (`hc_combine_mix`), unless the Engram block changes the residual
+        // between them.
+        let mut mixed = false;
         for (il, (l, ls)) in self.layers.iter().zip(&mut st.layers).enumerate() {
             if let (Some((el, p, w)), Some(es)) = (&self.engram, &mut st.engram)
                 && *el == il
             {
                 b.engram(p, w, tokens, es, &mut ws.res).map_err(be)?;
             }
-            b.hc_mix(hc, &l.attn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
-                .map_err(be)?;
+            if !mixed {
+                b.hc_mix(hc, &l.attn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
+                    .map_err(be)?;
+            }
+            mixed = false;
             if let Some(t) = &mut ws.taps
                 && let Some(j) = t.at[il]
             {
@@ -1460,16 +1494,38 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     .map_err(be)?,
                 _ => unreachable!("state built by new_state"),
             }
-            b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
-                .map_err(be)?;
-            b.hc_mix(hc, &l.ffn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
-                .map_err(be)?;
+            b.hc_combine_mix(
+                hc,
+                &l.ffn_mix,
+                &mut ws.res,
+                &ws.y,
+                &mut ws.inject,
+                &mut ws.x,
+                n,
+            )
+            .map_err(be)?;
             if let Some(next) = self.layers.get(il + 1) {
                 b.moe_prefetch(&d.moe, &next.ffn, &ws.x, n).map_err(be)?;
             }
             b.moe_ffn(&d.moe, &l.ffn, &ws.x, &mut ws.y, n).map_err(be)?;
-            b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
-                .map_err(be)?;
+            match self.layers.get(il + 1) {
+                Some(next) if self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) => {
+                    b.hc_combine_mix(
+                        hc,
+                        &next.attn_mix,
+                        &mut ws.res,
+                        &ws.y,
+                        &mut ws.inject,
+                        &mut ws.x,
+                        n,
+                    )
+                    .map_err(be)?;
+                    mixed = true;
+                }
+                _ => b
+                    .hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
+                    .map_err(be)?,
+            }
         }
         st.pos += n;
         if let Some(t) = &mut ws.taps {
@@ -1493,6 +1549,24 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 b.hc_mix(hc, &self.head_mix, &ws.last, &mut ws.x, None, 1)
                     .map_err(be)?;
                 b.download(&ws.x, out).map_err(be)?;
+            }
+            Logits::Argmax => {
+                b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)
+                    .map_err(be)?;
+                let v = d.n_vocab;
+                let mut best = vec![Vec::new(); LOGIT_ROWS];
+                for r0 in (0..n).step_by(LOGIT_ROWS) {
+                    let rows = LOGIT_ROWS.min(n - r0);
+                    b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                        .map_err(be)?;
+                    b.matmul(&self.output, &ws.y, &mut ws.logits, rows)
+                        .map_err(be)?;
+                    b.top_k_rows(&ws.logits, rows, v, 1, &mut best[..rows])
+                        .map_err(be)?;
+                    for (o, top) in out[r0..r0 + rows].iter_mut().zip(&best) {
+                        *o = top.first().map_or(0, |&(id, _)| id) as f32;
+                    }
+                }
             }
             Logits::All => {
                 b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)

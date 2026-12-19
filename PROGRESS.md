@@ -9,6 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
+| Aggiornamento 2026-12-19 | Piano Xenithium: X0–X3 chiuse, decode SYCL plain 72–75 tok/s sulla B60 (Q4_K), AutoRound Q4_0 72,5, MTP 32% di accettazione; prossimo: `docs/piano-xenithium.md` §8 (E0–E6, kernel ESIMD) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -32,6 +33,44 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-19 — release 0.2.0, docker Intel, piano Xenithium (solo analisi)
+- `main` ← `develop` (63 commit), branch `release/0.2.0` e tag `release-0.2.0` (versione del workspace 0.2.0), nessun push.
+- Docker: servizio `rustico-intel` (profilo `intel`) in `docker/compose.yaml`, variabili d'ambiente comuni, dipendenze di build in
+  `Dockerfile.intel` (non costruita), `docker/.env.{cuda,intel}.example`.
+- Analisi di `../Xenithium` (= B-Line, Qwen4 W4A16 AutoRound) e piano `docs/piano-xenithium.md` (X0–X8), branch
+  `feature/xenithium-w4a16`. Nessun codice, nessuna GPU usata; i 120 tok/s riferiti dall'utente non sono riprodotti (X0).
+- X0 fatto per Xenithium (`../Xenithium`, build con icpx 2026.3 e GCC 13; `libze-dev` installato): **157 tok/s con MTP self, 94,6 senza
+  drafter** sulla B60 (rustico 66,8); profilo per modulo e confronto in `docs/bench/2026-12-19-xenithium-b60.md`: il divario non sono gli
+  esperti ma lanci, HC, kernel piccoli e verifica a più righe; piano riordinato. I 120 tok/s dell'utente non riprodotti.
+- X0 chiusa: con `scripts/stream_bench.py` sulla B60 rustico (Q4_K, `--sycl 2`) 64,0 tok/s; Xenithium 96,2 senza drafter (1,50×) e 130,4 con MTP self (2,04×; codice 170,7). I ~120 dell'utente sono coerenti. Build SYCL di rustico in `target/sycl` (ignorata da git).
+- X3 (HC fuso), branch `feature/sycl-hc-launches`: `Backend::hc_combine_mix` + kernel SYCL `rsycl_hc_combine_norm_q8` / `rsycl_hc_low_q8`
+  (5 comandi al posto di 9 per mixer, 1.868 → ~1.550 comandi a token), greedy e `--spec ngram` identici byte per byte, test
+  `crates/rustico-sycl/tests/hc_fuse.rs` bit per bit, clippy workspace ok; **+0,5%** (71,16 → 71,53 tok/s; 4k: 67,75 → 68,20): i vuoti
+  fra i lanci sono ~0,8 ms su 14, il tempo è nei kernel (`docs/bench/2026-12-19-hc-fuse.md`). X5 (grafo) vale al più ~4%: rimandato.
+  Non eseguiti: golden SYCL e `multi_seq` (modello IQ3_XXS non su disco).
+- X2 (branch `feature/sycl-verify-rows`): lane per riga degli esperti (matvec con indice) a 8 per ogni tipo (Q4_K/IQ4_XS usavano 32,
+  tarati su matrici dense): esperti ordinati down 188 → 96 µs, up/gate 99 → 79 µs a k=8; verifica a 8 righe 42,7 → 37,6 ms
+  (3,01× → 2,76× un decode), decode 71,0–71,5 → 72,5–72,8 tok/s; `--spec ngram` identico al plain (`docs/bench/2026-12-19-expert-lanes.md`).
+- X2, matvec densa a più righe: lo sweep della forma dà al massimo −9% su un modulo che vale l'1,3% del passo: nessuna modifica.
+- X2, verifica greedy senza logit (`Logits::Argmax`, `Forward::verify_argmax`, `Sampler::is_plain_greedy`, `RUSTICO_VERIFY_LOGITS=1`
+  per l'A/B): con `--spec ngram` su testo ripetitivo 129,6 → 164,6–167,8 tok/s (+28%), output identico (`docs/bench/2026-12-19-verify-argmax.md`).
+- X2, argmax anche per le bozze MTP (`min_p = 0`, `RUSTICO_MTP_LOGITS=1` per l'A/B): `serve --spec mtp --spec-force` 57,4 → 66,6 tok/s
+  (+16%), output identico al plain. Rustico non ha alberi: ngram, MTP e DFlash2 passano tutti da `verify_draft`.
+- X2, XMX: `joint_matrix` int8 funziona sulla B60 (M ≤ 8, N 16, K 32), prototipo corretto ma più lento (Q5_K 12288×2048: 312–344 µs a 1
+  token, 185 a 8, contro 61 e 163 del kernel dp4a) e non può sostituirlo a 1 token senza rompere l'identità dei bit fra decode e verifica:
+  non proseguito (`docs/bench/2026-12-19-xmx-probe.md`, `tools/xmx-probe/`).
+- X2, `dn_delta`: caricamenti anticipati di un token, nessun guadagno (17/77 µs a 1/8 righe): il kernel è limitato dalla banda (stato 2 MB
+  letto+scritto + un'istantanea da 2 MB per token per il rollback). Annullato (`docs/bench/2026-12-19-dn-delta.md`).
+- X1 (formato dei pesi, resta GGUF; lettura diretta dei safetensors esclusa su richiesta, non sarebbe più veloce): `rustico quantize
+  --experts autoround --mtp checkpoint` converte il checkpoint AutoRound in GGUF (21,45 GB, ~2 min); DQ-X1: esperti Q4_0 con la scala del
+  gruppo da 128 ripetuta sui 4 blocchi da 32 (esatto, nessuna riquantizzazione, test `gptq_becomes_q4_0_exactly`); DQ-X2: tronco dai preset
+  (Q5_K). SYCL legge ora Q4_0 (float, tile, prodotti interi; `tests/matvec.rs` verde). Wikitext 8×512: perplexity 7,189 (Q4_K) → 7,301
+  (+1,56%), top-1 85,9%, KL 0,13 (modello abliterated, confronto non puro); decode ~6% sotto a profondità 0, ±3 di rumore
+  (`docs/bench/2026-12-19-autoround-q4_0.md`, `tests/model_compare.rs`). Non fatto: golden CPU, tipo int4 g128 da 66 byte, riordino DPAS.
+- Decode semplice con argmax sul dispositivo (`Forward::forward_argmax`): 64,8–66,7 → 75,4–75,6 tok/s (+15%), md5 chat greedy identico.
+- Ricetta MTP del convertitore: `nextn.enorm`/`hnorm` senza `+1` (trovato con `quantize --verify`); accettazione AutoRound 9% → 32%.
+- Piano aggiornato per la ripresa: `docs/piano-xenithium.md` §7. Prossimo: matvec HC, kernel grandi del decode, costo delle bozze MTP.
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.
@@ -2436,6 +2475,9 @@
   a blocchi lo scheduler propone sempre `max_draft` bozze (una passata le dà tutte) e non usa n-gram/MTP.
   Le passate di più sequenze non catturano feature: il contesto riparte al primo buco (bozze peggiori, mai
   sbagliate).
+- **D-052 (2026-12-19)** — Il checkpoint AutoRound W4A16 entra come **GGUF** con esperti **Q4_0 a scala replicata** (DQ-X1) e tronco dai
+  preset esistenti (DQ-X2). — Il GPTQ simmetrico int4 g128 è esattamente `(q−8)·scala`: nessuna riquantizzazione, nessun tipo nuovo, kernel
+  Q4_0 minimo. — Scartati: lettura diretta dei safetensors (APP.md; non più veloce, avvio più lento), tipo da 66 byte/128 (rimandato, serve un kernel).
 ## Problemi noti / domande aperte
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte

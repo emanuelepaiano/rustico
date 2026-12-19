@@ -10,6 +10,7 @@ fn cases() -> Vec<(&'static str, Q, G)> {
         ("f32", Q::F32, G::F32),
         ("bf16", Q::Bf16, G::BF16),
         ("q8_0", Q::Q8_0, G::Q8_0),
+        ("q4_0", Q::Q4_0, G::Q4_0),
         ("q4_k", Q::Q4K, G::Q4_K),
         ("q5_k", Q::Q5K, G::Q5_K),
         ("q6_k", Q::Q6K, G::Q6_K),
