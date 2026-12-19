@@ -53,6 +53,10 @@ pub struct Args {
     /// device for the model; ~12 s for a photo).
     #[arg(long, value_enum, default_value = "auto", requires = "mmproj")]
     vision_device: VisionDevice,
+    /// RAM for the embeddings of the images already seen (an image sent again, as in the next turn
+    /// of a conversation, is not encoded again); 0 turns it off.
+    #[arg(long, default_value = "256M", requires = "mmproj")]
+    vision_cache_ram: String,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -615,7 +619,12 @@ where
             Some(p) => {
                 let t = std::time::Instant::now();
                 let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
-                let enc = crate::vision::ImageTower::load(p, !on_cpu, a.sycl.filter(|_| !on_cpu))?;
+                let enc = crate::vision::ImageTower::load(
+                    p,
+                    !on_cpu,
+                    a.sycl.filter(|_| !on_cpu),
+                    rustico_moe::parse_size(&a.vision_cache_ram)? as usize,
+                )?;
                 eprintln!(
                     "vision: {} on the {}, loaded in {:.1} s",
                     p.display(),

@@ -40,11 +40,22 @@ del proiettore `qwen3vl_merger` esiste come riferimento CPU f32 (`rustico-vision
   trasmette i pesi a ogni immagine e non ha bisogno di residenza.
 
 ## V3 — Cache delle immagini
-- [ ] V3.1 Hash del contenuto (dopo la decodifica, prima del resize) → cache LRU degli embedding (`nt × proj_dim` f32/f16),
+- [x] V3.1 Hash del contenuto (dopo la decodifica, prima del resize) → cache LRU degli embedding (`nt × proj_dim` f32/f16),
       limite `--vision-cache-ram`.
 - [ ] V3.2 Prefix cache: chiave con l'hash dell'immagine al posto dei token `<|image_pad|>`, così un secondo turno
       con la stessa immagine riusa il KV (oggi le richieste con media non usano né alimentano le cache).
-- [ ] V3.3 Test: stessa immagine in due turni → un solo encode, KV riusato, output identico (greedy).
+- [~] V3.3 Test: stessa immagine in due turni → un solo encode, KV riusato, output identico (greedy).
+
+- Fatto V3.1 (2026-12-19): cache LRU degli embedding per contenuto (lunghezza + due hash a 64 bit dei byte del file),
+  `serve --vision-cache-ram` (default 256M, 0 = spenta), nei log `vision: image already encoded (N hits, M misses)`; test unitari
+  (`cache_tests`) e prova dal vivo sulla B60 con un PNG 448×448 (196 token): 1,68 s la prima richiesta, 0,91 s la stessa immagine
+  ripetuta (-0,77 s, l'encoder). La richiesta ripetuta paga ancora decodifica PNG, prefill e generazione.
+- **V3.2 non fatto**, e perché: il riuso del KV con immagini richiede lavoro nel motore, non nel server. `State::push_media` accetta solo
+  immagini dopo le righe già eseguite (`media.start >= pos`), quindi un prefisso ripristinato che contiene un'immagine non può registrarla;
+  le posizioni mRoPE del testo dopo l'immagine (`p + max(gh, gw)`) e i checkpoint ricorrenti (DeltaNet) vanno ricostruiti; e la chiave
+  della prefix cache oggi è solo la catena dei token (`<|image_pad|>` identici per immagini diverse della stessa dimensione), quindi servirebbe
+  mescolarci l'hash dell'immagine. Proposta: `Media.hash`, chiave = token + hash, e `State::restore_media` che reimposta lista e posizioni.
+  Finché non c'è, le richieste con immagini restano senza prefix cache (corretto, solo più lento ai turni successivi).
 
 ## V4 — URL e video
 - [ ] V4.1 `image_url` con `http(s)://` (client `reqwest` già dipendenza; timeout, limite di dimensione, solo con flag

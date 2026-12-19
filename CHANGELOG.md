@@ -9,6 +9,7 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 ## [Unreleased]
 
 - Vision on Intel: the image tower of `--mmproj` runs on the SYCL device (`serve --sycl N --mmproj …`), 225 image tokens in about 0.5 s instead of ~12 s on the CPU; `--vision-device auto|gpu|cpu`; the weights leave the device after each image when less than 4 GiB stay free (plan `docs/piano-vision-sycl.md`)
+- `serve --vision-cache-ram` (default 256M): an image sent again is not encoded again (embeddings cached by content)
 
 ## [0.3.0] — 2026-12-19
 
