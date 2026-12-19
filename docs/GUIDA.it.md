@@ -577,6 +577,10 @@ SYCL è il più veloce sulla Intel Arc Pro B60 (24 GB): tutto il modello sta sul
 `cargo build --release --features sycl -p rustico-cli`; `rustico hw` elenca i dispositivi (l'indice cambia tra
 Level Zero e OpenCL), poi `rustico serve --sycl <indice> …`.
 
+Misurato il 2026-12-19 con `scripts/stream_bench.py` (mediana per utente, greedy): file a esperti Q4_K 72–75 tok/s (64–67 prima di spostare
+l'argmax sul dispositivo), AutoRound a esperti Q4_0 72,5; `--spec mtp` accetta il 32% delle bozze e non batte ancora il decode semplice
+(`docs/bench/2026-12-19-verify-argmax.it.md`, `docs/bench/2026-12-19-autoround-q4_0.it.md`). I numeri IQ3_XXS qui sopra sono precedenti.
+
 Quale quantizzazione scegliere su questa scheda: i k-quant (Q4_K, Q5_K, Q6_K, Q8_0) si leggono a 330–400 GB/s, i tipi
 IQ (IQ1–IQ4_XS) a 160–210 GB/s, quindi un file a 4 bit con esperti Q4_K/Q5_K e tronco Q5_K/Q6_K dovrebbe
 battere uno con esperti IQ4_XS o tronco Q8_0 ([misure](bench/2026-12-18-b60-quant-types.it.md)). I tensori `Q3_K` e
