@@ -197,5 +197,89 @@ parte dall'MTP; (d) nessun benchmark di Xenithium va citato come risultato di ru
 
 ## 6. Prima voce da eseguire
 
-**X0** (serve la B60: la scheda è visibile come `Battlemage G21 [Arc Pro B60]`), poi **DQ-X1** (una riga in
-PROGRESS.md → Decisioni) e **X1**.
+(Superata: X0 e X1 sono chiuse. Il punto di ripresa è la **§7**.)
+
+## 7. Stato al 2026-12-19 e consegna (da qui riprendono gli altri agenti)
+
+### 7.1 Dove sta il lavoro
+- Catena di branch (nessuno unito a `develop`, nessun push): `feature/xenithium-w4a16` → `feature/sycl-hc-launches` →
+  **`feature/sycl-verify-rows`** (HEAD `ac4fbb7`). Il lavoro da proseguire va in un branch `feature/...` staccato da quest'ultimo
+  (AGENTS.md §9). Ultimi commit: `ac4fbb7` argmax nel decode semplice, `69f73be`+`6a33e64` AutoRound→GGUF e Q4_0 SYCL, `198c649`
+  argmax nelle bozze MTP, `be4f45f` argmax nella verifica, `5f663c2` lane degli esperti, `48886c5` fusione HC.
+- Build SYCL: `source /opt/intel/oneapi/setvars.sh; CARGO_TARGET_DIR=target/sycl cargo build --release -p rustico-cli
+  --no-default-features --features "zstd sycl"` (oneAPI 2026.3; icpx vuole `--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13`).
+  Dispositivi: `--sycl 2` = B60 via OpenCL (il più veloce nel decode), `--sycl 0` = Level Zero.
+- Modelli: `/home/lele/models/Qwen4-35B-A3B-B60-Q4_K/` (GGUF di riferimento, secondo split = link alla tabella n-gram),
+  `/home/lele/models/Qwen4-35B-A3B-AutoRound-Q4_0/` (AutoRound, MTP dal checkpoint: **accettazione 9%, da correggere**),
+  `/home/lele/models/ar-tmpl/` (AutoRound con MTP del template: accettazione 32%), checkpoint sorgente
+  `/home/lele/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound/`. Testo di prova: `~/.cache/rustico/data/wikitext-2-raw/wiki.test.raw`.
+
+### 7.2 Fatto in questa sessione (misurato, con nota in `docs/bench/`)
+| voce | effetto | nota |
+|---|---|---|
+| X3 HC fuso (`hc_combine_mix`) | +0,5% decode, bit identici | `2026-12-19-hc-fuse.md` |
+| X2 lane degli esperti a 8 (Q4_K) | verifica a 8 righe 42,7 → 37,6 ms; decode +2% | `2026-12-19-expert-lanes.md` |
+| argmax nella verifica greedy (`Logits::Argmax`, `Forward::verify_argmax`) | +28% con `--spec ngram` su testo ripetitivo | `2026-12-19-verify-argmax.md` |
+| argmax nelle bozze MTP (`min_p = 0`) | +16% con `--spec mtp --spec-force` | stessa nota |
+| argmax nel decode semplice (`Forward::forward_argmax`) | **+15%**: 64,8–66,7 → 75,4–75,6 tok/s | stessa nota |
+| X1: `rustico quantize --experts autoround`, Q4_0 SYCL | AutoRound GGUF 21,45 GB; perplexity +1,56% vs Q4_K | `2026-12-19-autoround-q4_0.md`, D-052 |
+Interruttori A/B: `RUSTICO_SYCL_NO_HC_FUSE=1`, `RUSTICO_VERIFY_LOGITS=1` (forza i logit in decode e verifica),
+`RUSTICO_MTP_LOGITS=1` (bozze MTP con i logit).
+
+### 7.3 Risultati negativi: non rifarli senza una idea nuova
+- Forma della matvec **densa** (lane/sub-group per riga, sweep 8/16/32 e 1/2/4 sub-group): al massimo −9% su un modulo da 1,3% del passo.
+- **XMX/DPAS** (`joint_matrix` int8, M ≤ 8, N 16, K 32): prototipo corretto ma 312–344 µs a 1 token contro 61 µs del kernel dp4a
+  (`tools/xmx-probe/`, `2026-12-19-xmx-probe.md`); in più cambia l'ordine delle somme e rompe l'identità decode/verifica.
+- **`dn_delta`**: limitato dalla banda (stato 2 MB + una istantanea per token); anticipare i caricamenti non serve (`2026-12-19-dn-delta.md`).
+- **Grafo del passo (X5)**: i vuoti fra i lanci sono ~0,8 ms su 14: vale al più ~4% (D-045 già negativo).
+- Lettura diretta dei safetensors: scartata (APP.md; non più veloce, avvio più lento). Si resta su GGUF.
+
+### 7.4 Numeri di riferimento (stesso client, `scripts/stream_bench.py --runs 2`, B60, per utente)
+Xenithium: **96,2** senza drafter, **130,4** con MTP self (2,28 token/passo, passo 14–15,7 ms). rustico oggi: Q4_K **75,5**;
+AutoRound (MTP del template) **72,5**, con MTP deciso dal server 71,3, forzato 66,6. Partenza della sessione: 64,0.
+Dispositivo: ~13,2 ms/token occupato (decode semplice a 75 tok/s = limite del dispositivo), contro 10,5 di Xenithium.
+
+### 7.5 Prossimi passi, in ordine (ognuno: una voce alla volta, bench salvato, identità dei bit)
+1. **Ricetta MTP del convertitore AutoRound** (`crates/rustico-cli/src/quantize.rs`, `--mtp checkpoint`): accettazione 9% contro 32%
+   con la testa del template. Controllare nomi/ordine (`nextn.eh_proj` = `CatCols(fc_embedding, fc_hidden)`, norme con/senza `+1`:
+   `nextn.enorm`/`hnorm` non contengono `_norm`), scala degli esperti MTP (`mtp-experts.safetensors`), confronto numerico con la testa
+   del template. Accettazione: ≥ 30% su `serve --spec mtp --spec-force` (vedi 7.6) e nota in `docs/bench/`.
+2. **Matvec HC** (160 chiamate/token da ~9 µs: Q5_K 260×8192 e 8192×256): un solo kernel per down+low-rank+up, o persistente.
+   Atteso −0,7 ms/token (~5%). Il percorso fuso c'è già (`hc_combine_mix`, `rsycl_hc_combine_norm_q8`, `rsycl_hc_low_q8`).
+3. **Kernel grandi del decode** verso 400 GB/s (ESIMD, caricamenti a blocco): Q5_K 12288×2048 (1,85 ms, 281 GB/s), esperti
+   (2,56 ms, 185–250 GB/s), `output` Q6_K già a 413 GB/s. Cambia i bit: rifare l'identità decode/verifica (`tests/matvec.rs`,
+   `sorted_expert_slots_match_matvec_ids_bit_for_bit`, md5 greedy plain = `--spec ngram`). Atteso −1,4 ms/token.
+4. `rms_norm` (132 chiamate, 0,52 ms), esperto condiviso (0,68), route (0,42): fusioni con i kernel vicini. Atteso −0,5 ms.
+5. **MTP**: accettazione e costo delle bozze (1,7–2,3 ms a bozza); bozze di più passi in un colpo, alberi. Oggi con 1,7 token/passo
+   il server spegne la speculazione da solo perché non conviene (senza `--spec-force`).
+6. **Tipo int4 g128 nativo** (66 byte/128, −8% di byte sugli esperti) con kernel suo, solo se i passi 3–4 non bastano.
+7. Qualità dell'AutoRound: golden CPU top-1/KL contro un riferimento (DQ-X4) e, se possibile, un BF16 dello stesso modello abliterato
+   (oggi il confronto con il Q4_K mescola quantizzazione e abliteration). Test: `tests/model_compare.rs` (`RUSTICO_MODEL_A/B`).
+8. Unire in `develop` (senza push) quando i test golden SYCL passano: servono il modello IQ3_XXS in `$RUSTICO_MODELS`, non presente
+   su questo disco (golden SYCL e `multi_seq` non eseguiti in questa sessione).
+
+### 7.6 Come misurare
+```bash
+# decode e verifica, senza server
+target/sycl/release/rustico bench --model $M --sycl 2 --pp 0 --tg 256 --depth 0,4096 --ctx 8192 \
+   --verify 1,2,3,4,8 --verify-reps 8 --verify-text <testo>      # profilo per kernel: RUSTICO_SYCL_PROFILE=1 RUSTICO_PROFILE_TG=1
+# come lo vede un client
+target/sycl/release/rustico serve --model $M --sycl 2 [--spec mtp --spec-force] --port 8013 &
+python3 scripts/stream_bench.py --url http://127.0.0.1:8013 --runs 2
+curl -s localhost:8013/api/stats   # stats.spec_verifies / spec_drafted / spec_accepted: accettazione = accepted/drafted
+# qualità
+RUSTICO_MODEL_A=... RUSTICO_MODEL_B=... RUSTICO_SYCL_DEVICE=2 cargo test --release -p rustico-sycl --features golden --test model_compare -- --ignored --nocapture
+```
+Il rumore fra prove è ±3 tok/s: alternare A/B più volte, mai una sola prova. L'identità: `run --temp 0` con e senza `--spec ngram`
+deve dare lo stesso md5; una chat greedy via server deve dare lo stesso md5 con e senza speculazione.
+
+### 7.7 Trappole incontrate
+- **Mai `git checkout <file>` per annullare un esperimento con altre modifiche non committate nello stesso file**: è già successo (perso
+  il kernel HC fuso, riscritto). Committare prima (anche `wip`) o togliere l'esperimento a mano.
+- Un `serve` acceso occupa ~22 GB dei 24 GB di VRAM: spegnerlo prima di ogni bench sul dispositivo. Usare `pkill -x rustico`
+  (`pkill -f` uccide la propria shell). La porta 8000 è di Portainer: usare 8013/8181.
+- Non usare la cartella `b-line` (fork); Xenithium si compila nella sua cartella originale. Nessun benchmark di Xenithium si cita come
+  risultato di rustico.
+- Il template del convertitore (`--template`) deve essere il GGUF Q4_K; il secondo split è un link simbolico alla tabella n-gram: lo
+  stesso link va messo accanto al GGUF nuovo (`-00002-of-00002.gguf`).
+- Il kernel Q4_0 usa la somma esatta dei q8 (non la forma f16 di ggml): il test di matvec lo richiede (errore < 1e-4).
