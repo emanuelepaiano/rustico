@@ -185,6 +185,49 @@ unsafe extern "C" {
         dn_codes_off: usize,
         dn_scales_off: usize,
     ) -> c_int;
+    fn rsycl_repack_lm_head_w4(
+        c: *mut RawCtx,
+        ty: c_int,
+        w_src: *const c_void,
+        codes_dst: *mut c_void,
+        scales_dst: *mut c_void,
+        rows: c_int,
+        cols: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_lm_head_w4_tilemax(
+        c: *mut RawCtx,
+        codes: *const c_void,
+        scales: *const c_void,
+        x: *const f32,
+        tile_max: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        tokens: c_int,
+    ) -> c_int;
+    fn rsycl_lm_head_top_tiles(
+        c: *mut RawCtx,
+        tile_max: *const f32,
+        top_tiles: *mut u32,
+        tiles: c_int,
+        top_t: c_int,
+        rows: c_int,
+    ) -> c_int;
+    fn rsycl_lm_head_rescore_argmax(
+        c: *mut RawCtx,
+        ty: c_int,
+        w_raw: *const c_void,
+        x: *const f32,
+        top_tiles: *const u32,
+        part_vals: *mut f32,
+        part_ids: *mut u32,
+        out_pairs: *mut u32,
+        rows: c_int,
+        cols: c_int,
+        top_t: c_int,
+        tokens: c_int,
+        tables: *const u32,
+    ) -> c_int;
     fn rsycl_moe_sort(
         c: *mut RawCtx,
         ids: *const u32,
@@ -1938,6 +1981,146 @@ impl SyclDevice {
                 ci(count),
                 ci(low_rank),
                 ci(tokens),
+            )
+        })
+    }
+
+    /// Repacks a large vocabulary head matrix into W4G128 VNNI `[128 k × 16 n]` tiles for S2.4 shortlist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_lm_head_w4(
+        &self,
+        ty: crate::QuantType,
+        w_src: &DeviceBuf,
+        codes_dst: &DeviceBuf,
+        scales_dst: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        let n_pad = rows.div_ceil(16) * 16;
+        let groups = cols / 128;
+        let need_codes = groups * (n_pad / 16) * 1024;
+        let need_scales = groups * n_pad * 2;
+        if codes_dst.bytes < need_codes || scales_dst.bytes < need_scales {
+            return Err(SyclError::Shape("repack_lm_head_w4 dst too small".into()));
+        }
+        let tp = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above.
+        chk("repack_lm_head_w4", unsafe {
+            rsycl_repack_lm_head_w4(
+                self.c(),
+                ty as c_int,
+                w_src.ptr,
+                codes_dst.ptr,
+                scales_dst.ptr,
+                ci(rows),
+                ci(cols),
+                tp,
+            )
+        })
+    }
+
+    /// S2.4 Stage 1: ESIMD W4G128 DPAS computing per-tile maxima (`tokens × ceil(rows/16)` floats).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_w4_tilemax(
+        &self,
+        codes: &DeviceBuf,
+        scales: &DeviceBuf,
+        x: &DeviceBuf,
+        tile_max: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let tiles = rows.div_ceil(16);
+        need(x, tokens * cols, "lm_head_w4_tilemax x")?;
+        need(tile_max, tokens * tiles, "lm_head_w4_tilemax tile_max")?;
+        // SAFETY: sizes checked above.
+        chk("lm_head_w4_tilemax", unsafe {
+            rsycl_lm_head_w4_tilemax(
+                self.c(),
+                codes.ptr,
+                scales.ptr,
+                f(x),
+                fm(tile_max),
+                ci(rows),
+                ci(cols),
+                ci(tokens),
+            )
+        })
+    }
+
+    /// S2.4 Stage 2: selects top-`top_t` candidate tiles per row from `tile_max`.
+    pub fn lm_head_top_tiles(
+        &self,
+        tile_max: &DeviceBuf,
+        top_tiles: &DeviceBuf,
+        tiles: usize,
+        top_t: usize,
+        rows: usize,
+    ) -> Result<()> {
+        need(tile_max, rows * tiles, "lm_head_top_tiles tile_max")?;
+        need(top_tiles, rows * top_t, "lm_head_top_tiles top_tiles")?;
+        // SAFETY: sizes checked above.
+        chk("lm_head_top_tiles", unsafe {
+            rsycl_lm_head_top_tiles(
+                self.c(),
+                f(tile_max),
+                um(top_tiles),
+                ci(tiles),
+                ci(top_t),
+                ci(rows),
+            )
+        })
+    }
+
+    /// S2.4 Stage 3: exact rescore on the `top_t` candidate tiles and GPU argmax into `(id, val_bits)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_rescore_argmax(
+        &self,
+        ty: crate::QuantType,
+        w_raw: &DeviceBuf,
+        x: &DeviceBuf,
+        top_tiles: &DeviceBuf,
+        part_vals: &DeviceBuf,
+        part_ids: &DeviceBuf,
+        out_pairs: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        top_t: usize,
+        tokens: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        need(x, tokens * cols, "lm_head_rescore_argmax x")?;
+        need(
+            top_tiles,
+            tokens * top_t,
+            "lm_head_rescore_argmax top_tiles",
+        )?;
+        need(
+            part_vals,
+            tokens * top_t,
+            "lm_head_rescore_argmax part_vals",
+        )?;
+        need(part_ids, tokens * top_t, "lm_head_rescore_argmax part_ids")?;
+        need(out_pairs, 2 * tokens, "lm_head_rescore_argmax out_pairs")?;
+        let tp = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above.
+        chk("lm_head_rescore_argmax", unsafe {
+            rsycl_lm_head_rescore_argmax(
+                self.c(),
+                ty as c_int,
+                w_raw.ptr,
+                f(x),
+                top_tiles.ptr as *const u32,
+                fm(part_vals),
+                um(part_ids),
+                um(out_pairs),
+                ci(rows),
+                ci(cols),
+                ci(top_t),
+                ci(tokens),
+                tp,
             )
         })
     }

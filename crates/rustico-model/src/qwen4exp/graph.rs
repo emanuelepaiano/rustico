@@ -906,8 +906,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
         let (hc, n) = (&d.hc, tokens.len());
         self.mtp_attn_step(m, attn, w, tokens)?;
-        b.hc_combine(hc, &mut w.r, &w.y, &w.inject, n).map_err(be)?;
-        b.hc_mix(hc, &m.ffn_mix, &w.r, &mut w.x, Some(&mut w.inject), n)
+        b.hc_combine_mix(hc, &m.ffn_mix, &mut w.r, &w.y, &mut w.inject, &mut w.x, n)
             .map_err(be)?;
         b.moe_ffn(&d.moe, &m.ffn, &w.x, &mut w.y, n).map_err(be)?;
         b.hc_combine(hc, &mut w.r, &w.y, &w.inject, n).map_err(be)?;
@@ -1011,11 +1010,10 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
-            b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
             if min_p <= 0.0 && !host_logits {
-                // only the greedy token is needed: selected on the device, no logits download
+                // only the greedy token is needed: 2-stage shortlist + exact rescore on device when supported
                 let mut best = [Vec::new()];
-                b.top_k_rows(logits, 1, d.n_vocab, 1, &mut best)
+                b.matmul_argmax(&self.output, &w.x, logits, 1, d.n_vocab, &mut best)
                     .map_err(be)?;
                 tok = best[0].first().map_or(0, |&(id, _)| id);
                 out.push(tok);
@@ -1024,6 +1022,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 }
                 continue;
             }
+            b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
             b.download(logits, &mut w.host).map_err(be)?;
             let (best, top) =
                 w.host
@@ -1188,6 +1187,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             return Err(GraphError::Usage("head_rows_top_k: sizes".into()));
         }
         b.upload(h, &mut ws.x).map_err(GraphError::Backend)?;
+        if k == 1 {
+            return b
+                .matmul_argmax(&self.output, &ws.x, &mut ws.logits, rows, d.n_vocab, out)
+                .map_err(GraphError::Backend);
+        }
         b.matmul(&self.output, &ws.x, &mut ws.logits, rows)
             .map_err(GraphError::Backend)?;
         b.top_k_rows(&ws.logits, rows, d.n_vocab, k, out)
@@ -1622,10 +1626,15 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                             .map_err(be)?;
                         &ws.y
                     };
-                    b.matmul(&self.output, src, &mut ws.logits, rows)
-                        .map_err(be)?;
-                    b.top_k_rows(&ws.logits, rows, v, 1, &mut best[..rows])
-                        .map_err(be)?;
+                    b.matmul_argmax(
+                        &self.output,
+                        src,
+                        &mut ws.logits,
+                        rows,
+                        v,
+                        &mut best[..rows],
+                    )
+                    .map_err(be)?;
                     for (o, top) in out[r0..r0 + rows].iter_mut().zip(&best) {
                         *o = top.first().map_or(0, |&(id, _)| id) as f32;
                     }

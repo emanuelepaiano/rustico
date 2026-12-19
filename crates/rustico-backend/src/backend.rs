@@ -216,6 +216,22 @@ pub trait Backend {
         Ok(())
     }
 
+    /// `y = W x` followed by per-row argmax (`top_k_rows(..., k = 1)`). Backends that keep a
+    /// two-stage shortlist (`W4` tile-max + exact rescore) override this to avoid materializing
+    /// full vocabulary logits on greedy steps.
+    fn matmul_argmax(
+        &self,
+        w: &Self::Matrix<'_>,
+        x: &Self::Buffer,
+        logits: &mut Self::Buffer,
+        rows: usize,
+        cols: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), Self::Error> {
+        self.matmul(w, x, logits, rows)?;
+        self.top_k_rows(logits, rows, cols, 1, out)
+    }
+
     /// RMS norm with scale `w` of each `w.len()`-wide row of `x` (`n` tokens × `rows` rows each).
     fn rms_norm(
         &self,

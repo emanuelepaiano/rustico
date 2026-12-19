@@ -203,6 +203,16 @@ int rsycl_moe_dpas_dn(rsycl_ctx*, const float* h_in, const float* sh_h_in, const
                       int I, int SI, int has_shared, int g32, size_t expert_stride, size_t dn_codes_off,
                       size_t dn_scales_off);
 
+// Two-stage lm_head (W4G128 shortlist + exact rescore argmax, cpp/lm_head.cpp, Fase 2 S2.4).
+int rsycl_repack_lm_head_w4(rsycl_ctx*, int type, const void* w_src, void* codes_dst, void* scales_dst, int rows,
+                            int cols, const uint32_t* tables);
+int rsycl_lm_head_w4_tilemax(rsycl_ctx*, const void* codes, const void* scales, const float* x, float* tile_max,
+                             int rows, int cols, int tokens);
+int rsycl_lm_head_top_tiles(rsycl_ctx*, const float* tile_max, uint32_t* top_tiles, int tiles, int top_t, int rows);
+int rsycl_lm_head_rescore_argmax(rsycl_ctx*, int type, const void* w_raw, const float* x, const uint32_t* top_tiles,
+                                 float* part_vals, uint32_t* part_ids, uint32_t* out_pairs, int rows, int cols,
+                                 int top_t, int tokens, const uint32_t* tables);
+
 #ifdef __cplusplus
 }
 #endif

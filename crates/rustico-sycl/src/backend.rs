@@ -68,7 +68,19 @@ pub enum SyclMatrix<'m> {
         cols: usize,
         stream_l2: bool,
     },
+    /// Two-stage vocabulary head (S2.4): keeps the exact GGUF buffer for full-logits `matmul` and
+    /// candidate rescoring plus a W4G128 VNNI shortlist for `matmul_argmax` (`cpp/lm_head.cpp`).
+    LmHead2Stage(Box<LmHead2Stage>),
     Host(Matrix<'m>),
+}
+
+pub struct LmHead2Stage {
+    raw: DeviceBuf,
+    ty: QuantType,
+    w4_codes: DeviceBuf,
+    w4_scales: DeviceBuf,
+    rows: usize,
+    cols: usize,
 }
 
 pub struct SyclAttention<'m> {
@@ -469,7 +481,7 @@ impl SyclBackend {
         let router = self.prepare_matrix(&v.router)?;
         if !matches!(
             router,
-            SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. }
+            SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. } | SyclMatrix::LmHead2Stage(_)
         ) {
             return Ok(None);
         }
@@ -694,6 +706,24 @@ impl SyclBackend {
             } => Ok(self
                 .dev
                 .dpas_i8(w, scale, x, y, *rows, *cols, n, *stream_l2)?),
+            SyclMatrix::LmHead2Stage(h) => {
+                if n >= GEMM_MIN_TOKENS && crate::kernels::gemm_ok(h.ty, h.cols) {
+                    Ok(self
+                        .dev
+                        .gemm(h.ty, &h.raw, x, y, h.rows, h.cols, n, Some(&self.tables))?)
+                } else {
+                    Ok(self.dev.matvec(
+                        h.ty,
+                        &h.raw,
+                        x,
+                        y,
+                        h.rows,
+                        h.cols,
+                        n,
+                        Some(&self.tables),
+                    )?)
+                }
+            }
             SyclMatrix::Host(m) => {
                 let xh = self.read_f32(x, n * m.cols)?;
                 let mut yh = vec![0.0; n * m.rows];
@@ -949,6 +979,52 @@ impl Backend for SyclBackend {
             && t.cols % ty.block().1 == 0
             && let Some(buf) = self.upload_weights(t.data())?
         {
+            // S2.4: two-stage lm_head (W4G128 shortlist + exact original-weight rescore) for large
+            // vocabulary heads (e.g. Q6_K 248320×2048). `RUSTICO_SYCL_NO_LM2STAGE=1` opts out.
+            let lm2_on =
+                !crate::is_stub() && std::env::var_os("RUSTICO_SYCL_NO_LM2STAGE").is_none();
+            let lm2_min_rows: usize = std::env::var("RUSTICO_SYCL_LM2STAGE_MIN_ROWS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(65_536);
+            let lm2_ty = matches!(
+                ty,
+                QuantType::Q6K
+                    | QuantType::Q8_0
+                    | QuantType::Q5K
+                    | QuantType::Q4K
+                    | QuantType::Q4_0
+                    | QuantType::F16
+                    | QuantType::Bf16
+                    | QuantType::F32
+            );
+            if lm2_on && lm2_ty && t.rows >= lm2_min_rows && t.cols % 128 == 0 {
+                let n_pad = t.rows.div_ceil(16) * 16;
+                let groups = t.cols / 128;
+                let codes_bytes = groups * (n_pad / 16) * 1024;
+                let scales_bytes = groups * n_pad * 2;
+                if let (Ok(w4_codes), Ok(w4_scales)) =
+                    (self.dev.alloc(codes_bytes), self.dev.alloc(scales_bytes))
+                {
+                    self.dev.repack_lm_head_w4(
+                        ty,
+                        &buf,
+                        &w4_codes,
+                        &w4_scales,
+                        t.rows,
+                        t.cols,
+                        Some(&self.tables),
+                    )?;
+                    return Ok(SyclMatrix::LmHead2Stage(Box::new(LmHead2Stage {
+                        raw: buf,
+                        ty,
+                        w4_codes,
+                        w4_scales,
+                        rows: t.rows,
+                        cols: t.cols,
+                    })));
+                }
+            }
             // Explicit load-time repacking (AGENTS.md §5) into VNNI int8 tiles for ESIMD DPAS.
             // `RUSTICO_SYCL_NO_DPAS=1` disables repacking for A/B comparison.
             let dpas_on = !crate::is_stub() && std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_none();
@@ -1058,7 +1134,12 @@ impl Backend for SyclBackend {
                     None => None,
                 };
                 let on_dev = |m: &SyclMatrix<'_>| {
-                    matches!(m, SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. })
+                    matches!(
+                        m,
+                        SyclMatrix::Device { .. }
+                            | SyclMatrix::DpasI8 { .. }
+                            | SyclMatrix::LmHead2Stage(_)
+                    )
                 };
                 let ok = on_dev(&router)
                     && d.n_expert <= 1024
@@ -1155,6 +1236,15 @@ impl Backend for SyclBackend {
                 }
                 self.matmul_raw(w, &x.buf, &y.buf, n)
             }
+            SyclMatrix::LmHead2Stage(h) => {
+                if x.len < n * h.cols || y.len < n * h.rows {
+                    return Err(other(format!(
+                        "matmul {n} × {} → {}: buffers of {} and {}",
+                        h.cols, h.rows, x.len, y.len
+                    )));
+                }
+                self.matmul_raw(w, &x.buf, &y.buf, n)
+            }
             SyclMatrix::Host(m) => {
                 let xh = self.host(x, n * m.cols)?;
                 let mut yh = vec![0.0; n * m.rows];
@@ -1223,6 +1313,70 @@ impl Backend for SyclBackend {
             rustico_backend::host::merge_top_k(o, k);
         }
         Ok(())
+    }
+
+    fn matmul_argmax(
+        &self,
+        w: &SyclMatrix<'_>,
+        x: &SyclBuf,
+        logits: &mut SyclBuf,
+        rows: usize,
+        cols: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if let SyclMatrix::LmHead2Stage(h) = w
+            && h.rows == cols
+            && x.len >= rows * h.cols
+        {
+            const TOP_T: usize = 24; // 24 tiles * 16 = 384 exact candidate tokens per row
+            let tiles = h.rows.div_ceil(16);
+            let top_t = TOP_T.min(tiles);
+            let tile_max = self.scratch(123, rows * tiles)?;
+            let top_tiles = self.scratch(124, rows * top_t)?;
+            let part_vals = self.scratch(120, rows * top_t)?;
+            let part_ids = self.scratch(121, rows * top_t)?;
+            let pairs = self.scratch(122, rows * 2)?;
+            self.dev.lm_head_w4_tilemax(
+                &h.w4_codes,
+                &h.w4_scales,
+                &x.buf,
+                &tile_max,
+                h.rows,
+                h.cols,
+                rows,
+            )?;
+            self.dev
+                .lm_head_top_tiles(&tile_max, &top_tiles, tiles, top_t, rows)?;
+            self.dev.lm_head_rescore_argmax(
+                h.ty,
+                &h.raw,
+                &x.buf,
+                &top_tiles,
+                &part_vals,
+                &part_ids,
+                &pairs,
+                h.rows,
+                h.cols,
+                top_t,
+                rows,
+                Some(&self.tables),
+            )?;
+            let mut raw = vec![0u8; 8 * rows];
+            pairs.read(&mut raw)?;
+            for (r, o) in out.iter_mut().enumerate().take(rows) {
+                let id = u32::from_le_bytes(raw[8 * r..8 * r + 4].try_into().expect("4 bytes"));
+                let val =
+                    f32::from_le_bytes(raw[8 * r + 4..8 * r + 8].try_into().expect("4 bytes"));
+                o.clear();
+                o.push((id, val));
+            }
+            return Ok(());
+        }
+        self.matmul(w, x, logits, rows)?;
+        self.top_k_rows(logits, rows, cols, 1, out)
     }
 
     fn rms_norm(
@@ -1911,6 +2065,7 @@ impl Backend for SyclBackend {
         };
         let (ne, nu) = match &g.router {
             SyclMatrix::Device { cols, .. } | SyclMatrix::DpasI8 { cols, .. } => (*cols, d.n_used),
+            SyclMatrix::LmHead2Stage(h) => (h.cols, d.n_used),
             SyclMatrix::Host(_) => unreachable!("checked in prepare_moe"),
         };
         let ne_x = d.n_expert;
@@ -1996,6 +2151,7 @@ impl Backend for SyclBackend {
         if let Some(s) = &g.shared {
             let sffn = match &s.up {
                 SyclMatrix::Device { rows, .. } | SyclMatrix::DpasI8 { rows, .. } => *rows,
+                SyclMatrix::LmHead2Stage(h) => h.rows,
                 SyclMatrix::Host(m) => m.rows,
             };
             let (sg, su, shh) = (b(9, n * sffn)?, b(10, n * sffn)?, b(11, n * sffn)?);
