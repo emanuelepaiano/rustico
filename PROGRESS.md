@@ -48,7 +48,11 @@
   `crates/rustico-sycl/tests/hc_fuse.rs` bit per bit, clippy workspace ok; **+0,5%** (71,16 → 71,53 tok/s; 4k: 67,75 → 68,20): i vuoti
   fra i lanci sono ~0,8 ms su 14, il tempo è nei kernel (`docs/bench/2026-12-19-hc-fuse.md`). X5 (grafo) vale al più ~4%: rimandato.
   Non eseguiti: golden SYCL e `multi_seq` (modello IQ3_XXS non su disco).
-- Prossimo: ridurre il tempo dei kernel (matvec, esperti, GDN) e X2 (verifica a più righe), oppure X1 (formato dei pesi).
+- X2 (branch `feature/sycl-verify-rows`): lane per riga degli esperti (matvec con indice) a 8 per ogni tipo (Q4_K/IQ4_XS usavano 32,
+  tarati su matrici dense): esperti ordinati down 188 → 96 µs, up/gate 99 → 79 µs a k=8; verifica a 8 righe 42,7 → 37,6 ms
+  (3,01× → 2,76× un decode), decode 71,0–71,5 → 72,5–72,8 tok/s; `--spec ngram` identico al plain (`docs/bench/2026-12-19-expert-lanes.md`).
+- Prossimo: matvec densa a più righe (Q5_K 12288×2048 a 8 righe 106 GB/s), argmax sul dispositivo per il greedy (download 2,8 ms a 8
+  righe), `dn_delta`; oppure X1 (formato dei pesi).
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.

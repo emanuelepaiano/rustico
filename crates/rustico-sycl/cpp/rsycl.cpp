@@ -755,7 +755,9 @@ MV_PRET(IQ1_M, 56, 8, 1, Iq1mPart, iq1_m_pre, iq1_m_dotp)
 
 // The fewest lanes per row of a type. 8 in general (Q6_K 248320×2048: 8 lanes 1009 µs, 16 1092);
 // 32 for IQ4_XS (12288×2048: 8 lanes 92.5 µs, 16 83.6, 32 79.5; 8192×2048 64.7 → 56.9) and Q4_K
-// (12288×2048 52.3 → 46.8, 8192×2048 36.5 → 33.4). Q5_K: no clear difference (±2 µs), 8.
+// (12288×2048 52.3 → 46.8, 8192×2048 36.5 → 33.4). Q5_K: no clear difference (±2 µs), 8. Not for
+// the experts (expert-indexed forms use 8 for every type): Q4_K 2048×512 sorted 188 → 96 µs, 512×2048 99 → 79,
+// verify pass of 8 tokens 42.7 → 37.2 ms, decode 71.0 → 72.3 tok/s.
 constexpr int lane_floor(int t) { return (t == rd::IQ4_XS || t == rd::Q4_K) ? 32 : 8; }
 
 }  // namespace mv
@@ -1072,7 +1074,7 @@ static int mmvq_dispatch(rsycl_ctx* c, int type, const void* w, const float* x, 
     case rd::T: {                                                                                           \
         using M = mv::Mv<rd::T>;                                                                            \
         if (cols % M::qk != 0) return -1;                                                                   \
-        mmvq_shape(cols / M::qk * M::parts, ids ? rows * 8 : rows, mv::lane_floor(rd::T), lpr, nw);          \
+        mmvq_shape(cols / M::qk * M::parts, ids ? rows * 8 : rows, ids ? 8 : mv::lane_floor(rd::T), lpr, nw); \
         if (offs)                                                                                           \
             return mmvq_any<rd::T, MV_SORTED>(c, wb, x, y, rows, cols, tokens, tables, ids, xdiv, lpr, nw,  \
                                               offs, act, n_expert, chunks);                                 \
