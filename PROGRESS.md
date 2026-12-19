@@ -9,6 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
+| Aggiornamento 2026-12-19 | Piano Xenithium: X0–X3 chiuse, decode SYCL plain 72–75 tok/s sulla B60 (Q4_K), AutoRound Q4_0 72,5, MTP 32% di accettazione; prossimo: `docs/piano-xenithium.md` §8 (E0–E6, kernel ESIMD) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
