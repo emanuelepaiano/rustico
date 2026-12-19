@@ -84,6 +84,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/blocks.cpp");
     println!("cargo:rerun-if-changed=cpp/gemm.cpp");
     println!("cargo:rerun-if-changed=cpp/vision.cpp");
+    println!("cargo:rerun-if-changed=cpp/dpas.cpp");
     println!("cargo:rerun-if-changed=cpp/ctx.h");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
     println!("cargo:rerun-if-changed=cpp/dequant.h");
@@ -98,7 +99,7 @@ fn main() {
         // Host stub: a plain static library of the same C interface.
         println!("cargo:warning=rustico-sycl: no oneAPI (icpx) found, building the host stub");
         let mut objs = Vec::new();
-        for src in ["rsycl", "blocks", "gemm", "vision"] {
+        for src in ["rsycl", "blocks", "gemm", "vision", "dpas"] {
             let obj = out.join(format!("{src}.o"));
             let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
                 .args(["-O3", "-fPIC", "-std=c++20", "-DRSYCL_STUB", "-c"])
@@ -219,6 +220,7 @@ fn main() {
             "cpp/blocks.cpp",
             "cpp/gemm.cpp",
             "cpp/vision.cpp",
+            "cpp/dpas.cpp",
         ],
         false,
         &extra_libs,

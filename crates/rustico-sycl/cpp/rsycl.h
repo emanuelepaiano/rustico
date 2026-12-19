@@ -169,6 +169,16 @@ int rsycl_vit_add(rsycl_ctx*, float* y, const float* x, size_t n);
 int rsycl_vit_rope(rsycl_ctx*, float* qkv, const float* rope, int n, int heads, int hd);
 int rsycl_vit_attention(rsycl_ctx*, const float* qkv, float* out, int n, int heads, int hd, float scale);
 
+// Load-time repacking + ESIMD XMX/DPAS bf16 kernels (cpp/dpas.cpp, Fase 1).
+// Repacks a GGUF matrix (`rows x cols`) into per-row symmetric int8 VNNI [128 k x 16 n] tiles
+// (`n_pad = ceil(rows/16)*16`, `w_dst`: n_pad*cols bytes, `scale_dst`: n_pad floats).
+int rsycl_repack_i8(rsycl_ctx*, int type, const void* w_src, int8_t* w_dst, float* scale_dst, int rows, int cols,
+                    const uint32_t* tables);
+// ESIMD xmx::dpas<8, M> bf16 matmul on repacked int8 weights (`tokens` rows of f32 `x` -> `y`).
+// Bit-identical per row across tokens = 1..8 (fixed K-split per shape).
+int rsycl_dpas_i8(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows, int cols,
+                  int tokens, int stream_l2);
+
 #ifdef __cplusplus
 }
 #endif

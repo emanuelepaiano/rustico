@@ -51,14 +51,22 @@ pub struct SyclVector {
     gpu: DeviceBuf,
 }
 
-/// A weight matrix on the device in its GGUF layout, or on the host when no kernel handles its
-/// type or it did not fit.
+/// A weight matrix on the device in its GGUF layout, repacked int8 VNNI for ESIMD DPAS, or on the
+/// host when no kernel handles its type or it did not fit.
 pub enum SyclMatrix<'m> {
     Device {
         buf: DeviceBuf,
         ty: QuantType,
         rows: usize,
         cols: usize,
+    },
+    /// Load-time repacked per-row symmetric int8 in `[128 k × 16 n]` VNNI tiles (`cpp/dpas.cpp`).
+    DpasI8 {
+        w: DeviceBuf,
+        scale: DeviceBuf,
+        rows: usize,
+        cols: usize,
+        stream_l2: bool,
     },
     Host(Matrix<'m>),
 }
@@ -436,6 +444,15 @@ impl SyclBackend {
                         .matvec(*ty, buf, x, y, *rows, *cols, n, Some(&self.tables))?)
                 }
             }
+            SyclMatrix::DpasI8 {
+                w,
+                scale,
+                rows,
+                cols,
+                stream_l2,
+            } => Ok(self
+                .dev
+                .dpas_i8(w, scale, x, y, *rows, *cols, n, *stream_l2)?),
             SyclMatrix::Host(m) => {
                 let xh = self.read_f32(x, n * m.cols)?;
                 let mut yh = vec![0.0; n * m.rows];
@@ -691,6 +708,31 @@ impl Backend for SyclBackend {
             && t.cols % ty.block().1 == 0
             && let Some(buf) = self.upload_weights(t.data())?
         {
+            // Explicit load-time repacking (AGENTS.md §5) into VNNI int8 tiles for ESIMD DPAS.
+            // `RUSTICO_SYCL_NO_DPAS=1` disables repacking for A/B comparison.
+            let dpas_on = !crate::is_stub() && std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_none();
+            let dpas_ty = matches!(
+                ty,
+                QuantType::Q5K | QuantType::Q8_0 | QuantType::Q4K | QuantType::Q4_0
+            ) || (ty == QuantType::Q6K
+                && std::env::var_os("RUSTICO_SYCL_NO_DPAS_Q6K").is_none());
+            if dpas_on && dpas_ty && t.cols % 16 == 0 && t.rows >= 64 {
+                let n_pad = t.rows.div_ceil(16) * 16;
+                if let (Ok(w), Ok(scale)) =
+                    (self.dev.alloc(n_pad * t.cols), self.dev.alloc(4 * n_pad))
+                {
+                    self.dev
+                        .repack_i8(ty, &buf, &w, &scale, t.rows, t.cols, Some(&self.tables))?;
+                    // `buf` drops here (synchronized by `rsycl_free`), leaving only the repacked copy.
+                    return Ok(SyclMatrix::DpasI8 {
+                        w,
+                        scale,
+                        rows: t.rows,
+                        cols: t.cols,
+                        stream_l2: n_pad * t.cols >= 4 * 1024 * 1024,
+                    });
+                }
+            }
             return Ok(SyclMatrix::Device {
                 buf,
                 ty,
@@ -766,7 +808,9 @@ impl Backend for SyclBackend {
                     }),
                     None => None,
                 };
-                let on_dev = |m: &SyclMatrix<'_>| matches!(m, SyclMatrix::Device { .. });
+                let on_dev = |m: &SyclMatrix<'_>| {
+                    matches!(m, SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. })
+                };
                 let ok = on_dev(&router)
                     && d.n_expert <= 1024
                     && shared.as_ref().is_none_or(|s| {
@@ -853,7 +897,7 @@ impl Backend for SyclBackend {
 
     fn matmul(&self, w: &SyclMatrix<'_>, x: &SyclBuf, y: &mut SyclBuf, n: usize) -> Result<()> {
         match w {
-            SyclMatrix::Device { rows, cols, .. } => {
+            SyclMatrix::Device { rows, cols, .. } | SyclMatrix::DpasI8 { rows, cols, .. } => {
                 if x.len < n * cols || y.len < n * rows {
                     return Err(other(format!(
                         "matmul {n} × {cols} → {rows}: buffers of {} and {}",
@@ -1365,10 +1409,11 @@ impl Backend for SyclBackend {
                 self.cpu.moe_ffn(d, &w.host, &i[0], &mut o[0], n)
             });
         };
-        let (SyclMatrix::Device { cols: ne, .. }, nu) = (&g.router, d.n_used) else {
-            unreachable!("checked in prepare_moe")
+        let (ne, nu) = match &g.router {
+            SyclMatrix::Device { cols, .. } | SyclMatrix::DpasI8 { cols, .. } => (*cols, d.n_used),
+            SyclMatrix::Host(_) => unreachable!("checked in prepare_moe"),
         };
-        let (ne, ne_x) = (*ne, d.n_expert);
+        let ne_x = d.n_expert;
         if x.len < n * ne || y.len < n * ne {
             return Err(other("moe_ffn buffers too small"));
         }
@@ -1450,7 +1495,7 @@ impl Backend for SyclBackend {
         let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
         if let Some(s) = &g.shared {
             let sffn = match &s.up {
-                SyclMatrix::Device { rows, .. } => *rows,
+                SyclMatrix::Device { rows, .. } | SyclMatrix::DpasI8 { rows, .. } => *rows,
                 SyclMatrix::Host(m) => m.rows,
             };
             let (sg, su, shh) = (b(9, n * sffn)?, b(10, n * sffn)?, b(11, n * sffn)?);

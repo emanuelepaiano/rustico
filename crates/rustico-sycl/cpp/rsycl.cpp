@@ -80,7 +80,8 @@ void rsycl_ctx_free(rsycl_ctx* c) {
 void* rsycl_alloc(rsycl_ctx* c, size_t n) {
     try {
         if (c->recording) c->rec_allocs++;
-        return sycl::malloc_device(n ? n : 1, c->q);
+        // 4 KiB alignment guarantees aligned 256B/512B ESIMD block_load / prefetch with cache hints.
+        return sycl::aligned_alloc_device(4096, n ? n : 1, c->q);
     } catch (...) {
         return nullptr;
     }

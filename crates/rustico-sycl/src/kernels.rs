@@ -59,6 +59,27 @@ unsafe extern "C" {
         n_expert: c_int,
         tables: *const u32,
     ) -> c_int;
+    fn rsycl_repack_i8(
+        c: *mut RawCtx,
+        ty: c_int,
+        w_src: *const c_void,
+        w_dst: *mut i8,
+        scale_dst: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_dpas_i8(
+        c: *mut RawCtx,
+        w_vnni: *const i8,
+        scale: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        tokens: c_int,
+        stream_l2: c_int,
+    ) -> c_int;
     fn rsycl_moe_sort(
         c: *mut RawCtx,
         ids: *const u32,
@@ -1399,6 +1420,90 @@ impl SyclDevice {
                 ci(xdiv),
                 ci(n_expert),
                 tab,
+            )
+        })
+    }
+
+    /// Repacks a GGUF matrix (`rows × cols`) on the device into per-row symmetric int8 VNNI
+    /// `[128 k × 16 n]` tiles (`n_pad = rows.div_ceil(16) * 16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_i8(
+        &self,
+        ty: crate::QuantType,
+        w_src: &DeviceBuf,
+        w_dst: &DeviceBuf,
+        scale_dst: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        let (bytes, vals) = ty.block();
+        if rows == 0 || cols == 0 || cols % 16 != 0 || cols % vals != 0 {
+            return Err(SyclError::Shape(format!("repack_i8 {ty:?} {rows}×{cols}")));
+        }
+        if ty.needs_tables() && tables.is_none() {
+            return Err(SyclError::Shape(format!("{ty:?} needs IQ tables")));
+        }
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_src.bytes < rows * cols / vals * bytes
+            || w_dst.bytes < n_pad * cols
+            || scale_dst.bytes < 4 * n_pad
+        {
+            return Err(SyclError::Shape("repack_i8 buffer too small".into()));
+        }
+        let tab = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above.
+        chk("repack_i8", unsafe {
+            rsycl_repack_i8(
+                self.c(),
+                ty as c_int,
+                w_src.ptr,
+                w_dst.ptr as *mut i8,
+                fm(scale_dst),
+                ci(rows),
+                ci(cols),
+                tab,
+            )
+        })
+    }
+
+    /// ESIMD `xmx::dpas<8, M>` bf16 matmul on repacked int8 VNNI weights (`tokens` rows of f32 `x`
+    /// -> `y`). Bit-identical per row across `tokens = 1..=8`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dpas_i8(
+        &self,
+        w_vnni: &DeviceBuf,
+        scale: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+        stream_l2: bool,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 || tokens == 0 || cols % 16 != 0 {
+            return Err(SyclError::Shape(format!("dpas_i8 {rows}×{cols}×{tokens}")));
+        }
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_vnni.bytes < n_pad * cols || scale.bytes < 4 * n_pad {
+            return Err(SyclError::Shape("dpas_i8 weight buffer too small".into()));
+        }
+        need(x, tokens * cols, "dpas_i8 x")?;
+        need(y, tokens * rows, "dpas_i8 y")?;
+        let name = crate::prof::shaped("dpas_i8", rows, cols);
+        crate::prof::weights(name, n_pad * cols + 4 * n_pad);
+        // SAFETY: sizes checked above.
+        chk(name, unsafe {
+            rsycl_dpas_i8(
+                self.c(),
+                w_vnni.ptr as *const i8,
+                f(scale),
+                f(x),
+                fm(y),
+                ci(rows),
+                ci(cols),
+                ci(tokens),
+                c_int::from(stream_l2),
             )
         })
     }
