@@ -107,6 +107,18 @@ pub trait Forward {
         unreachable!("spec_supported is false")
     }
 
+    /// Like [`Self::verify`] but only the greedy choice of every position: `ids[j]` is the
+    /// index of the largest logit after `tokens[j]` (ties to the lower index). `Ok(false)`: not
+    /// supported (nothing was run), use [`Self::verify`].
+    fn verify_argmax(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _ids: &mut [u32],
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Whether [`Self::mtp_draft`] works (the model has an MTP block and states made now have
     /// its cache).
     fn mtp_supported(&self) -> bool {
@@ -2171,11 +2183,26 @@ impl<F: Forward> Scheduler<F> {
         let mut lg = std::mem::take(&mut self.spec_logits);
         lg.resize(tokens.len() * v, 0.0);
         let st = slot.state.as_mut().expect("busy slot has a state");
+        // A plain greedy request needs only the index of each position's largest logit: the
+        // device selects it and the logits are not downloaded.
+        // (`RUSTICO_VERIFY_LOGITS=1` forces the logits path, for A/B runs)
+        let greedy = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+            && slot
+                .active
+                .as_ref()
+                .is_some_and(|a| a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0);
+        let mut picked: Option<Vec<u32>> = None;
         let t_verify = Instant::now();
-        let r = self
-            .model
-            .spec_begin(st)
-            .and_then(|()| self.model.verify(st, &tokens, &mut lg));
+        let r = self.model.spec_begin(st).and_then(|()| {
+            if greedy {
+                let mut ids = vec![0u32; tokens.len()];
+                if self.model.verify_argmax(st, &tokens, &mut ids)? {
+                    picked = Some(ids);
+                    return Ok(());
+                }
+            }
+            self.model.verify(st, &tokens, &mut lg)
+        });
         let took = t_verify.elapsed();
         self.stats.spec_verify_time += took;
         SpecCosts::ema(
@@ -2199,9 +2226,13 @@ impl<F: Forward> Scheduler<F> {
         let mut m = 0;
         for j in 0..=k {
             self.slots[i].tokens.push(tokens[j]);
-            self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
-            let a = self.slots[i].active.as_mut().expect("busy slot");
-            let t = a.sampler.sample(&self.logits);
+            let t = if let Some(ids) = &picked {
+                ids[j]
+            } else {
+                self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
+                let a = self.slots[i].active.as_mut().expect("busy slot");
+                a.sampler.sample(&self.logits)
+            };
             let finished = self.emit(i, t);
             m = j;
             if finished || j == k || t != tokens[j + 1] {

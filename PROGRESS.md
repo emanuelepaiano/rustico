@@ -51,8 +51,10 @@
 - X2 (branch `feature/sycl-verify-rows`): lane per riga degli esperti (matvec con indice) a 8 per ogni tipo (Q4_K/IQ4_XS usavano 32,
   tarati su matrici dense): esperti ordinati down 188 → 96 µs, up/gate 99 → 79 µs a k=8; verifica a 8 righe 42,7 → 37,6 ms
   (3,01× → 2,76× un decode), decode 71,0–71,5 → 72,5–72,8 tok/s; `--spec ngram` identico al plain (`docs/bench/2026-12-19-expert-lanes.md`).
-- Prossimo: matvec densa a più righe (Q5_K 12288×2048 a 8 righe 106 GB/s), argmax sul dispositivo per il greedy (download 2,8 ms a 8
-  righe), `dn_delta`; oppure X1 (formato dei pesi).
+- X2, matvec densa a più righe: lo sweep della forma dà al massimo −9% su un modulo che vale l'1,3% del passo: nessuna modifica.
+- X2, verifica greedy senza logit (`Logits::Argmax`, `Forward::verify_argmax`, `Sampler::is_plain_greedy`, `RUSTICO_VERIFY_LOGITS=1`
+  per l'A/B): con `--spec ngram` su testo ripetitivo 129,6 → 164,6–167,8 tok/s (+28%), output identico (`docs/bench/2026-12-19-verify-argmax.md`).
+- Prossimo: kernel DPAS/XMX per le matvec a 4–16 righe, `dn_delta`, argmax anche per gli alberi/MTP; oppure X1 (formato dei pesi).
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.

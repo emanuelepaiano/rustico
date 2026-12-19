@@ -38,6 +38,10 @@ pub enum Logits {
     All,
     /// Not logits: the last token's final hidden state (`n_embd`), what the output matrix reads.
     Hidden,
+    /// The index of the largest logit of every token (`n` values, ids as f32: exact below 2^24),
+    /// selected on the device, ties to the lower id: what a greedy verification needs, without
+    /// downloading `n × n_vocab` logits.
+    Argmax,
 }
 
 enum Mixer<'m, B: Backend + 'm> {
@@ -1421,6 +1425,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             Logits::Last => d.n_vocab,
             Logits::All => n * d.n_vocab,
             Logits::Hidden => d.n_embd,
+            Logits::Argmax => n,
         };
         if out.len() != want {
             return Err(GraphError::Usage(format!(
@@ -1532,6 +1537,24 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 b.hc_mix(hc, &self.head_mix, &ws.last, &mut ws.x, None, 1)
                     .map_err(be)?;
                 b.download(&ws.x, out).map_err(be)?;
+            }
+            Logits::Argmax => {
+                b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)
+                    .map_err(be)?;
+                let v = d.n_vocab;
+                let mut best = vec![Vec::new(); LOGIT_ROWS];
+                for r0 in (0..n).step_by(LOGIT_ROWS) {
+                    let rows = LOGIT_ROWS.min(n - r0);
+                    b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                        .map_err(be)?;
+                    b.matmul(&self.output, &ws.y, &mut ws.logits, rows)
+                        .map_err(be)?;
+                    b.top_k_rows(&ws.logits, rows, v, 1, &mut best[..rows])
+                        .map_err(be)?;
+                    for (o, top) in out[r0..r0 + rows].iter_mut().zip(&best) {
+                        *o = top.first().map_or(0, |&(id, _)| id) as f32;
+                    }
+                }
             }
             Logits::All => {
                 b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)

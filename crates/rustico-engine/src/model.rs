@@ -266,6 +266,28 @@ where
         self.observe(st)
     }
 
+    fn verify_argmax(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        ids: &mut [u32],
+    ) -> Result<bool, Self::Error> {
+        let mut best = vec![0.0f32; tokens.len()];
+        let captured = self.model.spec_capture(st, tokens.len(), true)?;
+        let r = self
+            .model
+            .forward(st, &mut self.ws, tokens, Logits::Argmax, &mut best);
+        if captured {
+            self.model.spec_capture(st, tokens.len(), false)?;
+        }
+        r?;
+        for (o, &b) in ids.iter_mut().zip(&best) {
+            *o = b as u32;
+        }
+        self.observe(st)?;
+        Ok(true)
+    }
+
     fn spec_restore(
         &mut self,
         st: &mut State<B>,
