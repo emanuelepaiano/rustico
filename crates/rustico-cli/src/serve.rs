@@ -21,6 +21,14 @@ use crate::gpu::GpuArgs;
 use crate::hardware::{self, Hardware};
 use crate::profile::{self, Profile};
 
+/// Where the image tower runs (`--vision-device`).
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
+enum VisionDevice {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
 #[derive(clap::Args)]
 pub struct Args {
     /// First (or only) .gguf file of the model.
@@ -40,6 +48,11 @@ pub struct Args {
     /// `RUSTICO_MMPROJ`). The vision tower runs on the GPU (streaming its weights; falls back to the CPU, ~12 s per image and 2 GB of RAM, with `--cpu` or when VRAM is short).
     #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
     mmproj: Option<PathBuf>,
+    /// Where the image tower runs: `auto` (the GPU of the model, else the CPU; on SYCL the weights
+    /// stay on the device only while 4 GiB stay free), `gpu` or `cpu` (keeps the memory of the
+    /// device for the model; ~12 s for a photo).
+    #[arg(long, value_enum, default_value = "auto", requires = "mmproj")]
+    vision_device: VisionDevice,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -601,7 +614,8 @@ where
         let state = match &a.mmproj {
             Some(p) => {
                 let t = std::time::Instant::now();
-                let enc = crate::vision::ImageTower::load(p, !a.cpu, a.sycl)?;
+                let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
+                let enc = crate::vision::ImageTower::load(p, !on_cpu, a.sycl.filter(|_| !on_cpu))?;
                 eprintln!(
                     "vision: {} on the {}, loaded in {:.1} s",
                     p.display(),

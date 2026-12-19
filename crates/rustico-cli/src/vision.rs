@@ -76,8 +76,14 @@ pub struct ImageTower {
     gpu: Option<Mutex<Gpu>>,
     #[cfg(feature = "sycl")]
     sycl: Option<Mutex<SyclGpu>>,
+    #[cfg(feature = "sycl")]
+    sycl_index: usize,
     cpu: Mutex<Option<VisionEncoder>>,
 }
+
+/// Free device memory below which the SYCL tower gives its weights back after each image.
+#[cfg(feature = "sycl")]
+const MIN_FREE_KEEP: u64 = 4 << 30;
 
 /// Most device memory the tower may take (activations of a large photo plus weight tiles).
 #[cfg(feature = "cuda")]
@@ -104,6 +110,8 @@ impl ImageTower {
         #[cfg(not(feature = "cuda"))]
         let _ = use_gpu;
         #[cfg(feature = "sycl")]
+        let sycl_index = sycl;
+        #[cfg(feature = "sycl")]
         let sycl = match sycl {
             Some(idx) => match Self::open_sycl(&file, &cfg, idx) {
                 Ok(g) => Some(Mutex::new(g)),
@@ -123,6 +131,8 @@ impl ImageTower {
             gpu,
             #[cfg(feature = "sycl")]
             sycl,
+            #[cfg(feature = "sycl")]
+            sycl_index: sycl_index.unwrap_or(0),
             cpu: Mutex::new(None),
         })
     }
@@ -202,7 +212,16 @@ impl ImageTower {
                 },
             );
             match r {
-                Ok(embeds) => return Ok(EncodedImage { gh, gw, embeds }),
+                Ok(embeds) => {
+                    // The weights (0.9 GB) stay on the device between images only while there is
+                    // room: the language model's cache and the KV come first (plan V2).
+                    let low = rustico_sycl::device_memory(self.sycl_index)
+                        .is_some_and(|(_, free)| free > 0 && free < MIN_FREE_KEEP);
+                    if low {
+                        g.dev.release();
+                    }
+                    return Ok(EncodedImage { gh, gw, embeds });
+                }
                 Err(e) => {
                     eprintln!("vision: SYCL encoder failed ({e}); using the CPU for this image")
                 }

@@ -27,10 +27,17 @@ del proiettore `qwen3vl_merger` esiste come riferimento CPU f32 (`rustico-vision
 - Rischio: attenzione piena su 4k patch × 16 head è O(n²): prima una versione semplice (tile per riga), poi ESIMD se serve.
 
 ## V2 — Piano di memoria
-- [ ] V2.1 Il planner conta l'encoder (pesi f16 ~0,9 GB + attivazioni `n × 4·e`) come memoria **transitoria**, non
+- [x] V2.1 Il planner conta l'encoder (pesi f16 ~0,9 GB + attivazioni `n × 4·e`) come memoria **transitoria**, non
       sottratta alla cache esperti: caricare all'arrivo di una richiesta con immagine e liberare dopo.
-- [ ] V2.2 Su GPU da 6 GB (CUDA) default: encoder sulla CPU se manca margine; flag `--vision-device cpu|gpu|auto`.
-- [ ] V2.3 Test: `rustico inspect --mmproj` mostra la riga di memoria; richiesta con immagine non sposta la cache esperti.
+- [x] V2.2 Su GPU da 6 GB (CUDA) default: encoder sulla CPU se manca margine; flag `--vision-device cpu|gpu|auto`.
+- [~] V2.3 Test: `rustico inspect --mmproj` mostra la riga di memoria; richiesta con immagine non sposta la cache esperti.
+
+- Fatto (2026-12-19): `serve --vision-device auto|gpu|cpu`; su SYCL l'encoder tiene i pesi (0,9 GB) sul dispositivo finché restano ≥ 4 GiB
+  liberi, altrimenti li rilascia dopo ogni immagine (`VitSycl::release`; la prossima immagine paga ~0,4 s di caricamento); l'encoder
+  si scalda all'avvio (compilazione dei kernel ~20 s al primo uso assoluto, poi nella cache del driver). Prova dal vivo sulla B60:
+  `serve --sycl 2 --mmproj …` descrive un'immagine, 273 ms di prefill per 80 token con 64 di immagine, 0,9 s dalla richiesta alla risposta.
+  Non ancora: la riga di memoria in `rustico inspect --mmproj` (V2.3) e la soglia di 4 GiB come opzione; su CUDA l'encoder
+  trasmette i pesi a ogni immagine e non ha bisogno di residenza.
 
 ## V3 — Cache delle immagini
 - [ ] V3.1 Hash del contenuto (dopo la decodifica, prima del resize) → cache LRU degli embedding (`nt × proj_dim` f32/f16),
