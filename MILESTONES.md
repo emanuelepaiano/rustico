@@ -325,7 +325,7 @@ Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embed
 - [x] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento — fatto: `rustico-cuda/src/vision.rs` + `kernels/vision.cu`, differenza dalla CPU ≤ 1.3e-5, 0.9 s per 225 token (docs/bench/2026-12-11-vision-encoder-gpu.md)
 - [x] Lato LLM: `Media` nello stato (embedding al posto dei token, posizioni mRoPE t/h/w dalla griglia, il testo dopo l'immagine riparte da `p + max(gh, gw)`), `Backend::set_rope_positions` (CUDA; il riferimento CPU rifiuta); `rustico describe` per provarlo end to end. Non fatti: checkpoint su disco e prefix cache con immagini, MTP dopo un'immagine, immagini multiple per prompt nel CLI
 - [x] Server: `--mmproj`, parti `image_url` (solo URL `data:`) nelle chat, espansione di `<|image_pad|>`, `Request.media`; le richieste con immagini non usano né alimentano le cache (nessun riuso tra turni: da fare con l'hash dell'immagine nelle chiavi)
-- [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti (caricarlo a richiesta o girare sulla CPU)
+- [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti — **piano V1–V4 (encoder SYCL, memoria, cache immagini, URL e video): `docs/piano-vision-sycl.md`, branch `feature/sycl-vision`** (caricarlo a richiesta o girare sulla CPU)
 
 **Uscita:** una foto nella richiesta chat produce una descrizione corretta e il numero di token d'immagine coincide con llama.cpp.
 

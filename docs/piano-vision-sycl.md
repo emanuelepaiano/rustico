@@ -1,0 +1,51 @@
+# Piano: vision su SYCL (encoder Intel, memoria, cache, URL e video)
+
+Scritto il 2026-12-19. Branch `feature/sycl-vision` (da `develop`). Estende M15 (`MILESTONES.md`): oggi l'encoder
+del proiettore `qwen3vl_merger` esiste come riferimento CPU f32 (`rustico-vision`, 510 righe) e come versione CUDA
+(`rustico-cuda/src/vision.rs`, 396 righe, `kernels/vision.cu`). Sulla B60 gira quindi solo quello CPU (~1,2 s per 100 patch).
+
+## Stato di partenza verificato
+- Il lato LLM per le immagini è già in SYCL: `set_rope_positions` è implementato in `rustico-sycl/src/backend.rs:797`
+  (posizioni mRoPE t/h/w). Nessun lavoro nel grafo del modello.
+- Interfaccia da imitare: `VitWeights` (`tensor(name) -> (dtype, bytes)`), `VitSpec`, `VitInput {n, patches, pos, rope}`,
+  `encode(spec, weights, input) -> Vec<f32>` (`nt × proj_dim`); usata da `rustico-cli/src/vision.rs` (cfg `cuda`).
+- Schema dell'encoder (27 blocchi): patch-embed come SGEMM (due kernel temporali sommati) + posizione; per blocco
+  LN → QKV(+bias) → RoPE 2D → attenzione piena → proiezione → LN → FFN GELU; `post_ln` → merge 4 patch → `mm.0` GELU `mm.2`.
+- `mmproj` di prova: `/mnt/data/ai/models/llm/strata/Strata-data/models/qwen4-35b-a3b/mmproj-BF16.gguf` (903 MB, BF16;
+  da verificare con `rustico inspect`). Riferimento golden: `llama-mtmd-debug` (grigio 128, arcobaleno 160).
+
+## V1 — Encoder SYCL (priorità 1)
+- [ ] V1.1 `rustico-sycl`: modulo `vision` con `SyclVit::new(device)` e `encode` con la stessa firma di `VitGpu`;
+      pesi BF16 → f16/f32 sul dispositivo, tensore per tensore (mai tutto residente: ~900 MB).
+- [ ] V1.2 Kernel in `cpp/`: GEMM f16/f32 con bias (riusare il GEMM a tile del prefill), LayerNorm, GELU, somma residua,
+      RoPE 2D visione, attenzione piena a blocchi (n ≤ ~4k patch, head 64–128; senza maschera).
+- [ ] V1.3 Test: confronto con il riferimento CPU (tolleranza come CUDA: ≤ 1e-4 sul risultato) su grigio 128 e arcobaleno 160;
+      golden contro `llama-mtmd-debug` (`#[ignore]`, feature `golden`).
+- [ ] V1.4 Collegare `rustico-cli/src/vision.rs` e il server (`--mmproj`) a SYCL (cfg `sycl`), `rustico describe --sycl N`.
+- [ ] V1.5 Misura (`docs/bench/`): tempo per 100 e 225 token d'immagine, CPU vs SYCL. Obiettivo: < 0,3 s per 225 token.
+- Rischio: attenzione piena su 4k patch × 16 head è O(n²): prima una versione semplice (tile per riga), poi ESIMD se serve.
+
+## V2 — Piano di memoria
+- [ ] V2.1 Il planner conta l'encoder (pesi f16 ~0,9 GB + attivazioni `n × 4·e`) come memoria **transitoria**, non
+      sottratta alla cache esperti: caricare all'arrivo di una richiesta con immagine e liberare dopo.
+- [ ] V2.2 Su GPU da 6 GB (CUDA) default: encoder sulla CPU se manca margine; flag `--vision-device cpu|gpu|auto`.
+- [ ] V2.3 Test: `rustico inspect --mmproj` mostra la riga di memoria; richiesta con immagine non sposta la cache esperti.
+
+## V3 — Cache delle immagini
+- [ ] V3.1 Hash del contenuto (dopo la decodifica, prima del resize) → cache LRU degli embedding (`nt × proj_dim` f32/f16),
+      limite `--vision-cache-ram`.
+- [ ] V3.2 Prefix cache: chiave con l'hash dell'immagine al posto dei token `<|image_pad|>`, così un secondo turno
+      con la stessa immagine riusa il KV (oggi le richieste con media non usano né alimentano le cache).
+- [ ] V3.3 Test: stessa immagine in due turni → un solo encode, KV riusato, output identico (greedy).
+
+## V4 — URL e video
+- [ ] V4.1 `image_url` con `http(s)://` (client `reqwest` già dipendenza; timeout, limite di dimensione, solo con flag
+      `--allow-remote-media` e senza reti private per default: SSRF).
+- [ ] V4.2 Video: sequenza di fotogrammi come immagini con posizioni temporali mRoPE (campionamento `--video-fps`);
+      prima solo elenco di frame (`image_url` multipli), decodifica del contenitore in un secondo momento.
+- [ ] V4.3 Documentare in GUIDA/README (it/en) e sul sito (`website`).
+
+## Ordine e uscita
+V1 → V2 → V3 → V4. **Uscita:** `rustico serve --sycl 2 --mmproj …` risponde a una foto con descrizione corretta sulla B60,
+l'encoder impiega < 0,3 s per 225 token, e il numero di token coincide con llama.cpp.
+Misurare sempre su B60 con il comando di `docs/sycl-setup.md`; ricordare il lavoro ESIMD (E0–E6) come alternativa per l'attenzione.
