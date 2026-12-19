@@ -39,7 +39,10 @@
   `Dockerfile.intel` (non costruita), `docker/.env.{cuda,intel}.example`.
 - Analisi di `../Xenithium` (= B-Line, Qwen4 W4A16 AutoRound) e piano `docs/piano-xenithium.md` (X0–X8), branch
   `feature/xenithium-w4a16`. Nessun codice, nessuna GPU usata; i 120 tok/s riferiti dall'utente non sono riprodotti (X0).
-- Prossimo: X0 (build e misura di Xenithium sulla B60), poi DQ-X1 (formato del checkpoint) e X1.
+- X0 fatto per Xenithium (`../Xenithium`, build con icpx 2026.3 e GCC 13; `libze-dev` installato): **157 tok/s con MTP self, 94,6 senza
+  drafter** sulla B60 (rustico 66,8); profilo per modulo e confronto in `docs/bench/2026-12-19-xenithium-b60.md`: il divario non sono gli
+  esperti ma lanci, HC, kernel piccoli e verifica a più righe; piano riordinato. I 120 tok/s dell'utente non riprodotti.
+- Prossimo: rustico sugli stessi prompt (fine di X0), poi DQ-X1 (formato del checkpoint) e X1.
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.
