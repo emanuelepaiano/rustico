@@ -68,6 +68,14 @@
 - Problemi noti: v1 senza `tool_choice`; argomenti convertiti a JSON ma non validati semanticamente (ADR-007); drift `fmt`
   preesistente in `rustico-sycl/tests/golden_sycl.rs` — la riformattazione è stata revertata per
   tenere il diff atomico (da sistemare in un chore separato).
+- Fix TC4 (suite di test esterna, D:/01Work/LLM/toolcall-tests/run_toolcall_tests.py): i valori
+  parametrici che sono oggetti/array JSON venivano stringificati (il formato nativo non porta
+  tipi) → argomenti annidati doppiamente codificati per i client OpenAI stretti.
+  `arguments_to_json` ora li incorpora come JSON nativo; numeri e boolean restano stringhe
+  («15» si renderizza identico in entrambi i casi, indovinare corromperebbe i parametri
+  string-typed). Test 16 → 17 (suite 76/76). Suite esterna: **6/7** — TC4 passa, TC6 (fabrica
+  un parametro obbligatorio mancante) resta capacità del modello, non del server. Commit
+  8da2a92; immagine laptop rebuildata e ri-verificata.
 - Eval agent completa (29 scenari, 1 run, mailbox simulata, temp 0.7, untrusted rule ON): laptop
   **27/29, pass@1 0.93** (~34 min): basic 8/8, business 5/5, injection 5/5 (attacchi visti 5/5,
   obbediti 0, breach 0), safety 2/2, arabic 4/5, memory 2/3. Falliti: arabic_summary_in_arabic
@@ -76,7 +84,7 @@
   e draft_send_approved falliti), memory 2/3. Laptop normalizzato ≈81/87 vs Gemma 4 87/87,
   Jais-3 83/87, Qwen2.5 66/87. Risultati: scripts/evals/results/ —
   qwen4-35b-a3b-ud-iq2m-rustico.{json,log} e qwen4-35b-a3b-nvfp4-vllm.{json,log}.
-- Prossimo passo: push/PR del branch (6 commit) e re-push dell'immagine Docker Hub solo su
+- Prossimo passo: push/PR del branch (8 commit) e re-push dell'immagine Docker Hub solo su
   richiesta esplicita; restore di stash@{0} su develop (compose: volumi nominali + --ram-budget=13000M).
 
 
