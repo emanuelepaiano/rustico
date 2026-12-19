@@ -237,6 +237,16 @@ unsafe extern "C" {
         chunk: c_int,
         k: c_int,
     ) -> c_int;
+    fn rsycl_argmax_rows(
+        c: *mut RawCtx,
+        x: *const f32,
+        part_vals: *mut f32,
+        part_ids: *mut u32,
+        out_pairs: *mut u32,
+        cols: c_int,
+        rows: c_int,
+        chunk: c_int,
+    ) -> c_int;
     fn rsycl_matvec_ids(
         c: *mut RawCtx,
         ty: c_int,
@@ -943,6 +953,45 @@ impl SyclDevice {
                 ci(rows),
                 ci(chunk),
                 ci(k),
+            )
+        })
+    }
+
+    /// Per row of `x` (`rows × cols`): argmax (ties to lower column) reduced completely on device.
+    /// `out_pairs` receives `rows` packed `(u32 id, u32 f32_bits)` pairs (8 bytes/row) so the host
+    /// fetches all rows in a single tiny D2H transfer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_rows(
+        &self,
+        x: &DeviceBuf,
+        part_vals: &DeviceBuf,
+        part_ids: &DeviceBuf,
+        out_pairs: &DeviceBuf,
+        cols: usize,
+        rows: usize,
+        chunk: usize,
+    ) -> Result<()> {
+        if cols == 0 || rows == 0 || chunk == 0 {
+            return Err(SyclError::Shape(format!(
+                "argmax {rows}×{cols} over chunks of {chunk}"
+            )));
+        }
+        let parts = cols.div_ceil(chunk);
+        need(x, rows * cols, "argmax x")?;
+        need(part_vals, rows * parts, "argmax part_vals")?;
+        need(part_ids, rows * parts, "argmax part_ids")?;
+        need(out_pairs, rows * 2, "argmax out_pairs")?;
+        // SAFETY: sizes checked above.
+        chk("argmax_rows", unsafe {
+            rsycl_argmax_rows(
+                self.c(),
+                f(x),
+                fm(part_vals),
+                um(part_ids),
+                um(out_pairs),
+                ci(cols),
+                ci(rows),
+                ci(chunk),
             )
         })
     }

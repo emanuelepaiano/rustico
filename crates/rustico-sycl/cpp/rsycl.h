@@ -114,6 +114,11 @@ int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, 
 // into `vals` / `ids` at `(row × chunks + p) × k`, best first, ties to the lower column; unused
 // slots get id UINT32_MAX. One work-group per (row, chunk).
 int rsycl_topk_parts(rsycl_ctx*, const float* x, float* vals, uint32_t* ids, int cols, int rows, int chunk, int k);
+// Per row of `x` (`rows × cols`): argmax (ties to lower column) reduced completely on device.
+// `part_vals` / `part_ids` hold `rows × ceil(cols / chunk)` partials; `out_pairs` receives `rows`
+// packed `(uint32_t id, uint32_t float_bits)` pairs (8 bytes/row) for a single tiny D2H read.
+int rsycl_argmax_rows(rsycl_ctx*, const float* x, float* part_vals, uint32_t* part_ids, uint32_t* out_pairs,
+                      int cols, int rows, int chunk);
 // Expert-indexed matvec: slot s uses expert ids[s] of `rows x cols` matrices stacked in w, and x row s / xdiv.
 int rsycl_matvec_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
                      int cols, int slots, int xdiv, const uint32_t* tables);

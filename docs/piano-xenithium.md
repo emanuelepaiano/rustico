@@ -336,9 +336,9 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
   - Alimentare la KV cache di MTP su tutto il prompt a chunk in `mtp_advance` (`graph.rs`, rimosso taglio agli ultimi 16 token, `MTP_BATCH = 64`, azzeramento esplicito `h_prev` in `new_state`, saltata metà FFN/MoE morta in `mtp_advance` via `mtp_attn_step`).
   - Ridurre il default adattivo di MTP (`mtp_max_draft = 3` in `SpecConfig`, rimosso `spec_skip = 2` su miss MTP, fix stimatore condizionale `m / min(m + 1, k)` in `SpecCosts` con EMA separate per `Ngram` e `Mtp` e fallback pulito da `ngram` a `mtp`).
   - Verificato: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --exclude rustico-cuda`, nuovi test `mtp_advance_long_prompt_matches_token_by_token`, `spec_costs_conditional_accept_and_separate_sources`, `mtp_miss_does_not_skip_next_step`. Da eseguire su B60: A/B `serve --spec mtp` (con e senza `--spec-force`) con `stream_bench.py`.
-- [ ] **S0.2 — `PickMerge` / argmax a singolo D2H (4 byte)** in `rustico-sycl`:
-  - Sostituire le 2 copie D2H (`vals` + `ids`) + merge host di `top_k_rows` (`backend.rs:852`) con riduzione finale su GPU + singola lettura
-    di `n × 4` byte (`i32` id); riutilizzare anche per `Logits::Argmax` e `mtp_draft`.
+- [x] **S0.2 — `PickMerge` / argmax a singolo D2H (8 byte/riga)** in `rustico-sycl` (verificato su B60 2026-12-19):
+  - Aggiunto kernel dedicato `rsycl_argmax_rows` (`blocks.cpp`: 2 KB SLM invece di 64 KB, 1 solo lancio se `cols ≤ chunk`, Stage 2 `PickMerge` su GPU per `cols > chunk`), impacchettando `(u32 id, f32 val)` in `8 × rows` byte letti in un singolo trasferimento D2H in `SyclBackend::top_k_rows(..., k = 1)` (A/B via `RUSTICO_SYCL_OLD_ARGMAX=1`).
+  - Test `crates/rustico-sycl/tests/argmax.rs` (`argmax_rows_matches_host_reference`, fino a `2 × 248.320` con pareggi a cavallo dei chunk e righe negative) compilato con `icpx` e verde sulla B60 reale.
 - [ ] **S0.3 — `mtp_draft` senza `mark/rewind` e senza sync per-passo**:
   - Tenere i `k` passi di bozza in coda su device (un solo D2H finale dei `k` token id) ed evitare di buttare e ricalcolare la KV MTP.
   - Aggiungere supporto opzionale per draft vocab head ridotta in `mtp_draft`.

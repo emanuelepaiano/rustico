@@ -27,6 +27,7 @@ int rsycl_qsa_attend(rsycl_ctx*, const float*, const float*, const float*, const
                      const float*, float*, float*, int, int, int, int, int, int) STUB()
 int rsycl_moe_route(rsycl_ctx*, const float*, uint32_t*, float*, int, int, int) STUB()
 int rsycl_topk_parts(rsycl_ctx*, const float*, float*, uint32_t*, int, int, int, int) STUB()
+int rsycl_argmax_rows(rsycl_ctx*, const float*, float*, uint32_t*, uint32_t*, int, int, int) STUB()
 int rsycl_matvec_ids(rsycl_ctx*, int, const void*, const float*, float*, const uint32_t*, int, int, int, int,
                      const uint32_t*) STUB()
 int rsycl_moe_combine(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, int, int, int,
@@ -38,6 +39,7 @@ int rsycl_eg_conv(rsycl_ctx*, const float*, const float*, const float*, float*, 
 
 #else  // ---- SYCL ----------------------------------------------------------------------------------
 
+#include <limits>
 #include "ctx.h"
 
 using sycl::nd_item;
@@ -818,6 +820,98 @@ int rsycl_topk_parts(rsycl_ctx* c, const float* x, float* vals, uint32_t* ids, i
             if (lane < (uint32_t)k) {
                 vals[g * k + lane] = lv[lane];
                 ids[g * k + lane] = li[lane];
+            }
+        });
+    });
+}
+
+// `a` before `b` for argmax: valid index before sentinel, larger value first, then lower column.
+inline bool argmax_before(float av, uint32_t ai, float bv, uint32_t bi) {
+    if (ai == 0xffffffffu) return false;
+    if (bi == 0xffffffffu) return true;
+    return av > bv || (av == bv && ai < bi);
+}
+
+int rsycl_argmax_rows(rsycl_ctx* c, const float* x, float* part_vals, uint32_t* part_ids, uint32_t* out_pairs,
+                      int cols, int rows, int chunk) {
+    if (cols <= 0 || rows <= 0 || chunk <= 0) return 2;
+    const int groups = (cols + chunk - 1) / chunk;
+    const size_t total = (size_t)rows * (size_t)groups;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    // Stage 1: per-(row, chunk) argmax using only 2 KB SLM (vs 64 KB in topk_parts).
+    // When a row fits in one chunk (`groups == 1`), write directly to `out_pairs` in one launch.
+    const int rc = run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lv(range<1>(WG), h);
+        sycl::local_accessor<uint32_t, 1> li(range<1>(WG), h);
+        h.parallel_for(nd_range<1>(range<1>(total * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const size_t g = it.get_group(0);
+            const uint32_t lane = (uint32_t)it.get_local_id(0);
+            const size_t r = g / (size_t)groups;
+            const int c0 = (int)(g % (size_t)groups) * chunk;
+            const int c1 = sycl::min(c0 + chunk, cols);
+            const float* row = x + r * (size_t)cols;
+            float bv = neg_inf;
+            uint32_t bi = 0xffffffffu;
+            for (int i = c0 + (int)lane; i < c1; i += (int)WG) {
+                const float v = row[i];
+                if (bi == 0xffffffffu || v > bv) {
+                    bv = v;
+                    bi = (uint32_t)i;
+                }
+            }
+            lv[lane] = bv;
+            li[lane] = bi;
+            sycl::group_barrier(it.get_group());
+            for (uint32_t s = WG / 2; s > 0; s >>= 1) {
+                if (lane < s && argmax_before(lv[lane + s], li[lane + s], lv[lane], li[lane])) {
+                    lv[lane] = lv[lane + s];
+                    li[lane] = li[lane + s];
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            if (lane == 0) {
+                if (groups == 1) {
+                    out_pairs[2 * r] = li[0];
+                    out_pairs[2 * r + 1] = sycl::bit_cast<uint32_t>(lv[0]);
+                } else {
+                    part_vals[g] = lv[0];
+                    part_ids[g] = li[0];
+                }
+            }
+        });
+    });
+    if (rc != 0 || groups == 1) return rc;
+    // Stage 2 (PickMerge): 1 work-group per row merges all chunk partials on device.
+    return run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lv(range<1>(WG), h);
+        sycl::local_accessor<uint32_t, 1> li(range<1>(WG), h);
+        h.parallel_for(nd_range<1>(range<1>((size_t)rows * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const size_t r = it.get_group(0);
+            const uint32_t lane = (uint32_t)it.get_local_id(0);
+            const size_t base = r * (size_t)groups;
+            float bv = neg_inf;
+            uint32_t bi = 0xffffffffu;
+            for (int p = (int)lane; p < groups; p += (int)WG) {
+                const float v = part_vals[base + p];
+                const uint32_t id = part_ids[base + p];
+                if (argmax_before(v, id, bv, bi)) {
+                    bv = v;
+                    bi = id;
+                }
+            }
+            lv[lane] = bv;
+            li[lane] = bi;
+            sycl::group_barrier(it.get_group());
+            for (uint32_t s = WG / 2; s > 0; s >>= 1) {
+                if (lane < s && argmax_before(lv[lane + s], li[lane + s], lv[lane], li[lane])) {
+                    lv[lane] = lv[lane + s];
+                    li[lane] = li[lane + s];
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            if (lane == 0) {
+                out_pairs[2 * r] = li[0];
+                out_pairs[2 * r + 1] = sycl::bit_cast<uint32_t>(lv[0]);
             }
         });
     });

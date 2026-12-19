@@ -39,6 +39,9 @@
 - **S0.1 implementata (`crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-engine/src/scheduler.rs`)**:
   - `mtp_advance`: eliminato il troncamento agli ultimi `MTP_BATCH` token durante il prefill (ora alimenta l'intero prompt a chunk di `MTP_BATCH = 64`), azzeramento esplicito di `h_prev` in `new_state()`, e separazione `mtp_attn_step` / `mtp_block` così `mtp_advance` salta la metà FFN/MoE il cui output `w.r` era morto (0 differenze sui bit della KV cache MTP, −60%+ lavoro per `mtp_advance`).
   - `SpecConfig` / `SpecCosts` / `Scheduler`: aggiunto `mtp_max_draft: 3`, corretto lo stimatore di accettazione condizionale da `m / k` a `m / min(m + 1, k)` con EMA separate per `Ngram` e `Mtp`, fallback pulito da `ngram` a `mtp` quando l'n-gram non conviene, e rimosso `spec_skip = 2` sui miss MTP.
+- **S0.2 completata (`crates/rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `src/{kernels.rs,backend.rs}`, `tests/argmax.rs`)**:
+  - Implementato `rsycl_argmax_rows`: riduzione argmax dedicata a 2 KB SLM (contro i 64 KB di `rsycl_topk_parts`) + Stage 2 `PickMerge` su GPU + singolo trasferimento D2H da `8 × rows` byte (`id` + `val`, A/B con `RUSTICO_SYCL_OLD_ARGMAX=1`), attivo su `forward_argmax`, `verify_argmax` e `mtp_draft`.
+  - Verificato compilando con `icpx` su B60 reale (`cargo test --release -p rustico-sycl --test argmax --target-dir target/sycl`): `argmax_rows_matches_host_reference` ✅ (fino a `2 × 248.320`, pareggi fra chunk e righe tutte negative).
 - **Test eseguiti**:
   - `cargo clippy --workspace --all-targets -- -D warnings`: ✅ 0 warning.
   - `cargo test --workspace --exclude rustico-cuda`: ✅ tutti verdi (inclusi i 3 nuovi test `mtp_advance_long_prompt_matches_token_by_token`, `spec_costs_conditional_accept_and_separate_sources`, `mtp_miss_does_not_skip_next_step`; `rustico-cuda` in debug rallentava sui test `flash_attention_matches`/`sparse_attention_matches` su CPU f32).

@@ -836,15 +836,37 @@ impl Backend for SyclBackend {
         if rows == 0 {
             return Ok(());
         }
-        if k == 0 || k > 32 || x.len < rows * cols {
+        if k == 0 || k > 32 || cols == 0 || x.len < rows * cols {
             let v = self.host(x, rows * cols)?;
             for (o, row) in out.iter_mut().zip(v.chunks(cols.max(1))).take(rows) {
                 *o = rustico_backend::host::top_k(row, k);
             }
             return Ok(());
         }
-        // each chunk of a row keeps its own best k: rows × chunks × k pairs come back
         let parts = cols.div_ceil(TOPK_CHUNK);
+        // Greedy argmax (`k == 1`): reduce completely on device (2 KB SLM vs 64 KB) and return all
+        // rows in a single tiny D2H transfer (8 bytes/row instead of 2 D2H copies + host merge).
+        // `RUSTICO_SYCL_OLD_ARGMAX=1` keeps the two-copy `topk_parts` path for A/B checks.
+        if k == 1 && std::env::var_os("RUSTICO_SYCL_OLD_ARGMAX").is_none() {
+            let (vals, ids, pairs) = (
+                self.scratch(120, rows * parts)?,
+                self.scratch(121, rows * parts)?,
+                self.scratch(122, rows * 2)?,
+            );
+            self.dev
+                .argmax_rows(&x.buf, &vals, &ids, &pairs, cols, rows, TOPK_CHUNK)?;
+            let mut raw = vec![0u8; 8 * rows];
+            pairs.read(&mut raw)?;
+            for (r, o) in out.iter_mut().enumerate().take(rows) {
+                let id = u32::from_le_bytes(raw[8 * r..8 * r + 4].try_into().expect("4 bytes"));
+                let val =
+                    f32::from_le_bytes(raw[8 * r + 4..8 * r + 8].try_into().expect("4 bytes"));
+                o.clear();
+                o.push((id, val));
+            }
+            return Ok(());
+        }
+        // each chunk of a row keeps its own best k: rows × chunks × k pairs come back
         let n = rows * parts * k;
         let (vals, ids) = (self.scratch(120, n)?, self.scratch(121, n)?);
         self.dev
