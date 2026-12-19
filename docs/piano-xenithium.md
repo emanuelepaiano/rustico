@@ -244,11 +244,16 @@ Dispositivo: ~13,2 ms/token occupato (decode semplice a 75 tok/s = limite del di
    contengono `_norm`); `quantize --verify --mtp checkpoint --only nextn` ora dà exact 3, close 3. Accettazione `serve --spec mtp
    --spec-force` su AutoRound: **9% → 32%** (1,12 → 1,76 token/passo), uguale alla testa del template. Il GGUF AutoRound in
    `/home/lele/models/Qwen4-35B-A3B-AutoRound-Q4_0/` è già riconvertito. Resta il divario con Xenithium (2,28 token/passo): è il punto 5.
-2. **Matvec HC** (160 chiamate/token da ~9 µs: Q5_K 260×8192 e 8192×256): un solo kernel per down+low-rank+up, o persistente.
-   Atteso −0,7 ms/token (~5%). Il percorso fuso c'è già (`hc_combine_mix`, `rsycl_hc_combine_norm_q8`, `rsycl_hc_low_q8`).
+2. ~~**Matvec HC**~~ — **valutata e scartata 2026-12-19**: un kernel elementwise minimo costa ~1,6 µs sul dispositivo (`hc_low_q8`, `hc`
+   modo 3) e le due matvec HC (1,4 MB di pesi, ~3 µs a 450 GB/s) 7–9 µs: il margine è 2–3 µs × 160 chiamate ≈ 0,4 ms/token (3%), e fondere
+   down+low-rank+up in un lancio vuole una sincronizzazione fra work-group (o un kernel persistente). Da riprendere solo dopo il punto 3.
 3. **Kernel grandi del decode** verso 400 GB/s (ESIMD, caricamenti a blocco): Q5_K 12288×2048 (1,85 ms, 281 GB/s), esperti
    (2,56 ms, 185–250 GB/s), `output` Q6_K già a 413 GB/s. Cambia i bit: rifare l'identità decode/verifica (`tests/matvec.rs`,
    `sorted_expert_slots_match_matvec_ids_bit_for_bit`, md5 greedy plain = `--spec ngram`). Atteso −1,4 ms/token.
+   *Provato e annullato:* srotolare per 4 il ciclo dei pezzi di riga di `mmvq` (decodifica di 4 pezzi prima del primo prodotto, per
+   avere più caricamenti in volo): **14 tok/s invece di 70** (spill dei registri con `acc[8]` e le strutture `pre`), e il testo greedy cambiava.
+   Qualunque anticipo dei caricamenti va fatto con pochi registri (es. prefetch di una sola riga di q8, o un kernel ESIMD con blocchi
+   da 32 B per lane) e va misurato con `RUSTICO_SYCL_PROFILE=1` kernel per kernel, non a livello di decode.
 4. `rms_norm` (132 chiamate, 0,52 ms), esperto condiviso (0,68), route (0,42): fusioni con i kernel vicini. Atteso −0,5 ms.
 5. **MTP**: accettazione e costo delle bozze (1,7–2,3 ms a bozza); bozze di più passi in un colpo, alberi. Oggi con 1,7 token/passo
    il server spegne la speculazione da solo perché non conviene (senza `--spec-force`).
