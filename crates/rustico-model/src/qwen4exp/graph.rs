@@ -92,6 +92,8 @@ pub struct MtpState<B: Backend> {
     zero: AttentionMark,
     /// `count × n_embd`: the residual `h` that goes with the next token.
     h_prev: B::Buffer,
+    /// Rows committed in `attn` so `mtp_draft` can rewind via `truncate_attention` (0 D2H/H2D).
+    attn_len: usize,
     /// True once at least one token has run so `h_prev` holds a real residual (no garbage
     /// `(x_0, zeros)` entry is written to MTP's attention cache at position 0).
     has_prev: bool,
@@ -456,6 +458,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     attn,
                     zero,
                     h_prev,
+                    attn_len: 0,
                     has_prev: false,
                 })
             }
@@ -841,6 +844,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         b.rewind_attention(&m.dims, &mut ms.attn, &ms.zero)
             .map_err(GraphError::Backend)?;
         let zeros = vec![0.0; self.dims.hc.width()];
+        ms.attn_len = 0;
         ms.has_prev = false;
         b.upload(&zeros, &mut ms.h_prev)
             .map_err(GraphError::Backend)
@@ -952,6 +956,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     .map_err(be)?;
             }
             self.mtp_attn_step(m, &mut ms.attn, w, &tokens[start..start + k])?;
+            ms.attn_len += k;
             start += k;
         }
         b.copy_rows(&ws.res, n - 1, &mut ms.h_prev, 0, 1, wd)
@@ -977,6 +982,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
             return Ok(());
         };
+        if k == 0 || !ms.has_prev {
+            return Ok(());
+        }
         let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
         let wd = d.hc.width();
         if ws.mtp.is_none() {
@@ -984,13 +992,22 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
         let Workspace { logits, mtp, .. } = ws;
         let w = mtp.as_mut().expect("made above");
-        let mark = b.mark_attention(&m.dims, &ms.attn).map_err(be)?;
+        // Prefer O(1) `truncate_attention` (0 D2H/H2D on SYCL); fall back to `mark/rewind` on
+        // backends that do not implement `truncate_attention`.
+        let mark = if b
+            .truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+            .map_err(be)?
+        {
+            None
+        } else {
+            Some(b.mark_attention(&m.dims, &ms.attn).map_err(be)?)
+        };
         b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
             .map_err(be)?;
         let mut tok = last;
         // `RUSTICO_MTP_LOGITS=1`: the logits path (A/B)
         let host_logits = std::env::var_os("RUSTICO_MTP_LOGITS").is_some();
-        for _ in 0..k {
+        for step in 0..k {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
@@ -1002,7 +1019,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     .map_err(be)?;
                 tok = best[0].first().map_or(0, |&(id, _)| id);
                 out.push(tok);
-                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+                if step + 1 < k {
+                    b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+                }
                 continue;
             }
             b.download(logits, &mut w.host).map_err(be)?;
@@ -1023,10 +1042,17 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 }
             }
             out.push(tok);
-            b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+            if step + 1 < k {
+                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+            }
         }
-        b.rewind_attention(&m.dims, &mut ms.attn, &mark)
-            .map_err(be)?;
+        match mark {
+            Some(mk) => b.rewind_attention(&m.dims, &mut ms.attn, &mk).map_err(be)?,
+            None => {
+                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+                    .map_err(be)?;
+            }
+        }
         Ok(())
     }
 
@@ -1589,9 +1615,14 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 let mut best = vec![Vec::new(); LOGIT_ROWS];
                 for r0 in (0..n).step_by(LOGIT_ROWS) {
                     let rows = LOGIT_ROWS.min(n - r0);
-                    b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
-                        .map_err(be)?;
-                    b.matmul(&self.output, &ws.y, &mut ws.logits, rows)
+                    let src = if r0 == 0 {
+                        &ws.x
+                    } else {
+                        b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                            .map_err(be)?;
+                        &ws.y
+                    };
+                    b.matmul(&self.output, src, &mut ws.logits, rows)
                         .map_err(be)?;
                     b.top_k_rows(&ws.logits, rows, v, 1, &mut best[..rows])
                         .map_err(be)?;
@@ -1606,9 +1637,14 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 let v = d.n_vocab;
                 for r0 in (0..n).step_by(LOGIT_ROWS) {
                     let rows = LOGIT_ROWS.min(n - r0);
-                    b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
-                        .map_err(be)?;
-                    b.matmul(&self.output, &ws.y, &mut ws.logits, rows)
+                    let src = if r0 == 0 {
+                        &ws.x
+                    } else {
+                        b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                            .map_err(be)?;
+                        &ws.y
+                    };
+                    b.matmul(&self.output, src, &mut ws.logits, rows)
                         .map_err(be)?;
                     b.download(&ws.logits, &mut out[r0 * v..(r0 + rows) * v])
                         .map_err(be)?;

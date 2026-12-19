@@ -339,9 +339,10 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
 - [x] **S0.2 — `PickMerge` / argmax a singolo D2H (8 byte/riga)** in `rustico-sycl` (verificato su B60 2026-12-19):
   - Aggiunto kernel dedicato `rsycl_argmax_rows` (`blocks.cpp`: 2 KB SLM invece di 64 KB, 1 solo lancio se `cols ≤ chunk`, Stage 2 `PickMerge` su GPU per `cols > chunk`), impacchettando `(u32 id, f32 val)` in `8 × rows` byte letti in un singolo trasferimento D2H in `SyclBackend::top_k_rows(..., k = 1)` (A/B via `RUSTICO_SYCL_OLD_ARGMAX=1`).
   - Test `crates/rustico-sycl/tests/argmax.rs` (`argmax_rows_matches_host_reference`, fino a `2 × 248.320` con pareggi a cavallo dei chunk e righe negative) compilato con `icpx` e verde sulla B60 reale.
-- [ ] **S0.3 — `mtp_draft` senza `mark/rewind` e senza sync per-passo**:
-  - Tenere i `k` passi di bozza in coda su device (un solo D2H finale dei `k` token id) ed evitare di buttare e ricalcolare la KV MTP.
-  - Aggiungere supporto opzionale per draft vocab head ridotta in `mtp_draft`.
+- [x] **S0.3 — `mtp_draft` senza `mark/rewind` bloccanti e senza copie ridondanti** (completato 2026-12-19):
+  - `MtpState` traccia `attn_len` e usa `truncate_attention` (O(1), 0 D2H/H2D e 0 drain coda su SYCL; fallback automatico a `mark/rewind` sugli altri backend).
+  - Rimosse le copie ridondanti sull'ultimo step di `mtp_draft` (`w.r → w.hin`) e sul primo chunk di `Logits::Argmax`/`Logits::All` (`ws.x → ws.y`).
+  - Nota: la catena multi-step completamente device-side (zero sync fra passi) e la draft vocab head si integreranno con S2.4 (`lm_head` a due stadi + embedding su device).
 - [x] **S0.4 — Eliminare gli snapshot da 2 MB/token in `dn_delta`** (verificato bit-identico su B60 2026-12-19):
   - Sostituito `snap.ssm` (`9 × 2 MB/layer ≈ 540 MB` VRAM e ~480 MB scritti per verifica a 8 righe) con replay log leggero di `conv` + `ba` (~32 KB/token) e commit lazy in registri all'inizio del passo successivo (`rsycl_dn_delta` con `prev_n` + `write_ssm`, flush automatico su `save_delta_net` / `copy_delta_net`).
   - Test `crates/rustico-sycl/tests/dn_lazy.rs` (`delta_net_lazy_replay_matches_sequential_bit_for_bit`, `to_bits()`) verde sulla B60 reale.
