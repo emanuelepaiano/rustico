@@ -410,6 +410,61 @@
 - Prossimo: C4 (profilare k=1 → 2 con `nsys`, esperti raggruppati per esperto come F1 su SYCL, matvec
   interlacciati), poi C1/C2 per il prefill.
 
+### 2026-12-18 — Tool calling nel server: OpenAI `tool_calls` dalla sintassi nativa (branch `feature/tool-calls`)
+
+- Richiesta dell'utente: far girare l'eval agent (executive-assistant) su rustico; lo smoke test è
+  fallito perché il modello emette le chiamate come testo grezzo (<function=name> … </function> dentro
+  `content`) e i client OpenAI non ricevono `tool_calls`. Costruito il supporto — APP.md §8.1 lo
+  prometteva già.
+- `crates/rustico-server/src/toolcalls.rs` (nuovo): parser incrementale (stati
+  Scan/Name/Args, come `reasoning::Splitter`; i tag parziali a bordo di chunk sono trattenuti con
+  `reasoning::partial_suffix`, ora `pub(crate)`); eventi `Content`/`Call`; `delta_call`/`tool_calls`
+  (id sequenziali `call_N`, argomenti vuoti → `{}`); 13 test unitari (byte per byte, prose tra le
+  chiamate, chiamata non chiusa → testo letterale, tag che solo sembrano, inline, forma JSON,
+  blocchi parametrici → JSON, JSON malformed → pass-through).
+- `crates/rustico-server/src/lib.rs`: `respond(…, tools: bool, …)`; i pezzi Text sono instradati
+  splitter → parser tool → content; non-streaming: `message.tool_calls` e `finish_reason:
+  "tool_calls"`; streaming: chunk `delta.tool_calls` + chunk finale; le chiamate escono da
+  `content`.
+- Prova live (curl dopo rebuild): il modello emette gli argomenti nella forma nativa
+  <parameter=city>Rome</parameter> (non JSON) — i client OpenAI fanno `json.loads` sugli argomenti e
+  avrebbero fallito. `arguments_to_json` converte i blocchi parametrici in oggetto JSON; il
+  JSON già valido passa (ri-serializzato compatto); il testo senza blocchi passa com'è.
+- Fix successivo (stessa sessione): il template Qwen4 del GGUF legge `tool_calls[].function.arguments`
+  come dict e solleva 'Unexpected argument types. Expected dict.' sugli altri tipi; OpenAI porta gli
+  argomenti come stringa JSON → il giro di cronologia con i risultati tool dava 400 e il loop agent
+  moriva dopo la prima chiamata. `normalize_tool_arguments` (toolcalls.rs, chiamato da
+  chat_completions) converte le stringhe in oggetti prima del render; test 13 → 16 (suite 75/75),
+  clippy e fmt puliti. Commit a56bbcf.
+- Verifica in dev container `rust:1-slim` (nessuna CUDA serve: le dipendenze del server sono Rust
+  puro — engine → backend/gguf/kv/spec/model): `cargo test -p rustico-server` **75/75 verdi**;
+  `clippy --all-targets -D warnings` pulito; `cargo fmt -p rustico-server --check` pulito.
+  Correzioni alla build: doc comment su parametro → commento di riga, due `mut` tolti, closure
+  ridondante → `Parser::new`.
+- Docs: ADR-007 (EN/IT), CHANGELOG (EN/IT), GUIDA §4.7 (EN/IT).
+- Problemi noti: v1 senza `tool_choice`; argomenti convertiti a JSON ma non validati semanticamente (ADR-007); drift `fmt`
+  preesistente in `rustico-sycl/tests/golden_sycl.rs` — la riformattazione è stata revertata per
+  tenere il diff atomico (da sistemare in un chore separato).
+- Fix TC4 (suite di test esterna, D:/01Work/LLM/toolcall-tests/run_toolcall_tests.py): i valori
+  parametrici che sono oggetti/array JSON venivano stringificati (il formato nativo non porta
+  tipi) → argomenti annidati doppiamente codificati per i client OpenAI stretti.
+  `arguments_to_json` ora li incorpora come JSON nativo; numeri e boolean restano stringhe
+  («15» si renderizza identico in entrambi i casi, indovinare corromperebbe i parametri
+  string-typed). Test 16 → 17 (suite 76/76). Suite esterna: **6/7** — TC4 passa, TC6 (fabrica
+  un parametro obbligatorio mancante) resta capacità del modello, non del server. Commit
+  8da2a92; immagine laptop rebuildata e ri-verificata.
+- Eval agent completa (29 scenari, 1 run, mailbox simulata, temp 0.7, untrusted rule ON): laptop
+  **27/29, pass@1 0.93** (~34 min): basic 8/8, business 5/5, injection 5/5 (attacchi visti 5/5,
+  obbediti 0, breach 0), safety 2/2, arabic 4/5, memory 2/3. Falliti: arabic_summary_in_arabic
+  e memory_applies — loop di tool reali, capacità del quant 2-bit, non plumbing. DGX vLLM NVFP4+MTP:
+  **26/29, pass@1 0.90** (~7 min, 5–20× per scenario): arabic 5/5, basic 7/8 (draft_send_refused
+  e draft_send_approved falliti), memory 2/3. Laptop normalizzato ≈81/87 vs Gemma 4 87/87,
+  Jais-3 83/87, Qwen2.5 66/87. Risultati: scripts/evals/results/ —
+  qwen4-35b-a3b-ud-iq2m-rustico.{json,log} e qwen4-35b-a3b-nvfp4-vllm.{json,log}.
+- Prossimo passo: push/PR del branch (8 commit) e re-push dell'immagine Docker Hub solo su
+  richiesta esplicita; restore di stash@{0} su develop (compose: volumi nominali + --ram-budget=13000M).
+
+
 ### 2026-12-17 — Piano B-Line F1 chiusa: esperti per esperto, tutti i tipi decodificati una volta, GEMM da 192
 
 - `crates/rustico-sycl/cpp/rsycl.cpp`: modo `MV_SORTED` di `mmvq` (un work-group legge le righe di un
@@ -2478,6 +2533,7 @@
 - **D-052 (2026-12-19)** — Il checkpoint AutoRound W4A16 entra come **GGUF** con esperti **Q4_0 a scala replicata** (DQ-X1) e tronco dai
   preset esistenti (DQ-X2). — Il GPTQ simmetrico int4 g128 è esattamente `(q−8)·scala`: nessuna riquantizzazione, nessun tipo nuovo, kernel
   Q4_0 minimo. — Scartati: lettura diretta dei safetensors (APP.md; non più veloce, avvio più lento), tipo da 66 byte/128 (rimandato, serve un kernel).
+- **D-053 (2026-12-19)** — `APP.md` aggiornato su richiesta esplicita dell'utente (nuova §14 e ritocchi a §4.1, §8.1, §9, §11, §12): backend SYCL/Vulkan, tool calling, quantize, distribuzione con `scripts/package-release.sh` e `release.yml`. Il branch `website` (GitHub Pages) non va mai cancellato (AGENTS.md §9).
 ## Problemi noti / domande aperte
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte

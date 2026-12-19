@@ -64,6 +64,39 @@ Check:
 ./target/release/rustico hw          # RAM, PCIe, VRAM bandwidth of your machine
 ```
 
+## 2a. Installing from a release (no build)
+
+Every release (page *Releases* of the repository, current: **0.3.0**) has packages for Linux x86_64 in three
+variants, plus `SHA256SUMS`:
+
+| Variant | Package | For |
+|---|---|---|
+| `cpu` | `rustico_0.3.0_amd64.deb`, `rustico-0.3.0-linux-x86_64-cpu.tar.gz` / `.zip` | any machine, slow (reference) |
+| `cuda` | `rustico-cuda_0.3.0_amd64.deb`, `…-cuda.tar.gz` / `.zip` | NVIDIA GPUs (kernels for sm_75, 80, 86, 89 and PTX for newer ones) |
+| `sycl` | `rustico-sycl_0.3.0_amd64.deb`, `…-sycl.tar.gz` / `.zip` | Intel Arc / Xe2 (oneAPI libraries included) |
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./rustico-cuda_0.3.0_amd64.deb     # installs /usr/bin/rustico; the three .deb conflict: install one
+rustico --version                                    # rustico 0.3.0
+# or without installing:
+tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico hw
+```
+
+The packages do not contain the NVIDIA driver or the Intel compute runtime (Level Zero / OpenCL): install them
+from your distribution (see [sycl-setup.md](sycl-setup.md) for Intel). The `cpu` and `cuda` packages are built on
+Ubuntu 22.04 (`libc6 >= 2.35`); the `sycl` one on Ubuntu 24.04 (`libc6 >= 2.39`).
+
+**Building the packages yourself** (from a release branch or tag, in a clean worktree):
+
+```bash
+scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip --out dist
+```
+
+`cuda` needs `nvcc` (`CUDA_ARCHS` changes the architectures, default `75,80,86,89`), `sycl` needs oneAPI
+(`SYCL_SETVARS`), `deb` needs `dpkg-deb` and `fakeroot`. On GitHub the workflow `.github/workflows/release.yml`
+does the same when a tag `release-X.Y.Z` is pushed, and prepares a draft release to review and publish.
+
 ## 2b. Installing and trying on another machine
 
 ### Repository scripts
@@ -355,6 +388,32 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 
 - **Embeddings:** the text plus an end-of-text token goes through the model and the vector is the final hidden state of that last token (llama.cpp's `--pooling last`), 2048 numbers. **Measured on the RTX 3060 with Q4_K: the vectors barely tell texts apart** (cosine 0.763 between "cat on the mat" and "kitten on a rug", 0.762 between the cat and "quarterly revenue"), because a generative model is not trained for this. The endpoint is there for compatibility; for search use a dedicated embedding model behind the router (`/v1/embeddings` is forwarded when a router is configured).
 - **Rerank:** each document is judged in a chat turn with thinking off ("does the document answer the query? yes / no") and the score is P(yes) / (P(yes) + P(no)) of the first token. On the same model it ranked the right document first (0.57 against 0.02 and 0.001). One request per document, up to 128; the common head is served by the prefix cache.
+
+### 4.9 Tool calls
+
+Send `tools` in a `/v1/chat/completions` request and the template renders them into the prompt; the model answers with its native call syntax (Qwen4: a <function=name> block, the arguments, </function>) and the server parses it into the OpenAI shape. Calls leave `content` — the prose around them stays — `finish_reason` becomes `tool_calls`, and streaming sends `delta.tool_calls` chunks (`index`, an `id` like `call_0`, `function.name`, `function.arguments` as the model wrote them).
+
+```json
+{"messages": [{"role": "user", "content": "Weather in Rome?"}],
+ "tools": [{"type": "function",
+            "function": {"name": "get_weather",
+                         "parameters": {"type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]}}}],
+ "max_tokens": 200}
+```
+
+The answer comes back as:
+
+```json
+{"role": "assistant", "content": "Sure!",
+ "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
+```
+
+Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
+
+Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are converted from the native <parameter=name>value</parameter> blocks to a JSON object string; malformed argument text passes through, so tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
 
 ## 4b. Usage profiles (`--profile`)
 

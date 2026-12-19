@@ -187,7 +187,8 @@ impl Splitter {
 }
 
 /// Length of the longest suffix of `s` that is a proper prefix of `tag`.
-fn partial_suffix(s: &str, tag: &str) -> usize {
+/// `pub(crate)`: shared with `toolcalls` (same hold-back logic at chunk boundaries).
+pub(crate) fn partial_suffix(s: &str, tag: &str) -> usize {
     (1..tag.len())
         .rev()
         .find(|&n| {

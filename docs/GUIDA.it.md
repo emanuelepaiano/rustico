@@ -64,6 +64,39 @@ Verifica:
 ./target/release/rustico hw          # banda RAM, PCIe, VRAM della tua macchina
 ```
 
+## 2a. Installare da una release (senza compilare)
+
+Ogni release (pagina *Releases* del repository, attuale: **0.3.0**) ha pacchetti per Linux x86_64 in tre
+varianti, più `SHA256SUMS`:
+
+| Variante | Pacchetto | Per |
+|---|---|---|
+| `cpu` | `rustico_0.3.0_amd64.deb`, `rustico-0.3.0-linux-x86_64-cpu.tar.gz` / `.zip` | qualunque macchina, lento (riferimento) |
+| `cuda` | `rustico-cuda_0.3.0_amd64.deb`, `…-cuda.tar.gz` / `.zip` | GPU NVIDIA (kernel per sm_75, 80, 86, 89 e PTX per le successive) |
+| `sycl` | `rustico-sycl_0.3.0_amd64.deb`, `…-sycl.tar.gz` / `.zip` | Intel Arc / Xe2 (librerie oneAPI incluse) |
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+sudo apt install ./rustico-cuda_0.3.0_amd64.deb     # installa /usr/bin/rustico; i tre .deb sono in conflitto: uno solo
+rustico --version                                    # rustico 0.3.0
+# oppure senza installare:
+tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico hw
+```
+
+I pacchetti non contengono il driver NVIDIA né il runtime di calcolo Intel (Level Zero / OpenCL): si installano
+dalla distribuzione (per Intel vedi [sycl-setup.it.md](sycl-setup.it.md)). I pacchetti `cpu` e `cuda` sono costruiti su
+Ubuntu 22.04 (`libc6 >= 2.35`); quello `sycl` su Ubuntu 24.04 (`libc6 >= 2.39`).
+
+**Fare i pacchetti da soli** (da un branch o tag di release, in un worktree pulito):
+
+```bash
+scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip --out dist
+```
+
+`cuda` richiede `nvcc` (`CUDA_ARCHS` cambia le architetture, default `75,80,86,89`), `sycl` richiede oneAPI
+(`SYCL_SETVARS`), `deb` richiede `dpkg-deb` e `fakeroot`. Su GitHub il workflow `.github/workflows/release.yml`
+fa lo stesso quando si spinge un tag `release-X.Y.Z` e prepara una release in bozza da controllare e pubblicare.
+
 ## 2b. Installare e provare su un'altra macchina
 
 ### Script del repository
@@ -355,6 +388,32 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 
 - **Embeddings:** il testo più un token di fine testo passa dal modello e il vettore è lo stato nascosto finale dell'ultimo token (il `--pooling last` di llama.cpp), 2048 numeri. **Misurato sulla RTX 3060 con Q4_K: i vettori distinguono a malapena i testi** (coseno 0,763 tra "il gatto sul tappeto" e "un gattino su una stuoia", 0,762 tra il gatto e "il fatturato trimestrale"), perché un modello generativo non è addestrato per questo. L'endpoint c'è per compatibilità; per la ricerca usa un modello di embedding dedicato dietro il router (`/v1/embeddings` viene inoltrato se c'è un router).
 - **Rerank:** ogni documento viene giudicato in un turno di chat senza thinking ("il documento risponde alla query? sì / no") e il punteggio è P(sì) / (P(sì) + P(no)) del primo token. Sullo stesso modello ha messo per primo il documento giusto (0,57 contro 0,02 e 0,001). Una richiesta per documento, fino a 128; la parte comune la serve la prefix cache.
+
+### 4.9 Tool calling
+
+Manda `tools` in una richiesta `/v1/chat/completions`: il template le renderizza nel prompt, il modello risponde con la sua sintassi nativa (Qwen4: un blocco <function=name>, gli argomenti, </function>) e il server la convierte in forma OpenAI. Le chiamate escono da `content` — la prosa intorno resta — `finish_reason` diventa `tool_calls` e lo streaming invia chunk `delta.tool_calls` (`index`, un `id` tipo `call_0`, `function.name`, `function.arguments` come li ha scritti il modello).
+
+```json
+{"messages": [{"role": "user", "content": "Weather in Rome?"}],
+ "tools": [{"type": "function",
+            "function": {"name": "get_weather",
+                         "parameters": {"type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]}}}],
+ "max_tokens": 200}
+```
+
+La risposta torna così:
+
+```json
+{"role": "assistant", "content": "Sure!",
+ "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
+```
+
+Continua la conversazione con un messaggio `role: "tool"` che porta il risultato, come vuole la convenzione OpenAI.
+
+Limiti (v1, ADR-007): `tool_choice` è ignorato — il parsing è attivo quando `tools` è presente; `arguments` sono convertiti dai blocchi nativi <parameter=nome>valore</parameter> a stringhe JSON; un testo malformed passa comunque — tollera quello che ha scritto il modello; una chiamata non chiusa a fine stream resta testo letterale in `content`. `/v1/completions` non fa mai parsing dei tool.
 
 ## 4b. Profili d'uso (`--profile`)
 

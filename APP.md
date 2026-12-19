@@ -175,14 +175,18 @@ rustico/
 │  ├─ rustico-moe/            router top-k, expert placement, cache LRU/LFU in VRAM, prefetch
 │  ├─ rustico-model/          blocchi + grafo per architettura, caricamento pesi
 │  ├─ rustico-spec/           n-gram cache, MTP, verifica e rollback
+│  ├─ rustico-sycl/           backend Intel Xe2 (SYCL/oneAPI, C++ in `cpp/`): modello intero sul dispositivo (M13)
+│  ├─ rustico-vulkan/         backend Vulkan (shader con shaderc), usato su Intel prima di SYCL (M12)
 │  ├─ rustico-vision/         mmproj, preprocessing immagini, encoder CPU di riferimento (M15)
 │  ├─ rustico-engine/         scheduler, sampler, sessioni, metriche
 │  ├─ rustico-server/         HTTP API, router, dashboard
-│  └─ rustico-cli/            binario `rustico` (serve, run, bench, inspect, perplexity)
+│  └─ rustico-cli/            binario `rustico` (serve, run, bench, inspect, perplexity, quantize, tune, hw, …)
 ├─ web/                       sorgenti dashboard (HTML/JS/CSS leggeri, niente build Node obbligatoria)
 ├─ kernels/                   sorgenti .cu condivisi (inclusi da rustico-cuda/build.rs)
 ├─ tests/golden/              riferimenti generati con llama.cpp
-├─ docker/                    Dockerfile, compose
+├─ docker/                    Dockerfile (CUDA), Dockerfile.intel (SYCL), compose, override del volume modelli
+├─ scripts/                   build.sh, package-release.sh (deb/tar.gz/zip), bench e controlli
+├─ .github/workflows/         ci.yml (CPU) e release.yml (pacchetti e GitHub Release)
 └─ docs/                      ADR, note di design, benchmark
 ```
 
@@ -341,6 +345,10 @@ iniettata al layer 2. È consultata solo per lookup → non serve in VRAM.
 ### 8.1 API
 - OpenAI-compatibile: `/v1/chat/completions` (stream SSE, tools/function-calling via template),
   `/v1/completions`, `/v1/models`.
+- Tool calling: con `tools` nella richiesta il server legge la sintassi nativa di Qwen4
+  (`<function=…>`) e risponde con `tool_calls` OpenAI, anche in streaming (ADR-007).
+- Output strutturato: `response_format` (`json_schema`, `json_object`), `json_schema` e `grammar` GBNF.
+- `/v1/embeddings` e `/v1/rerank`; ragionamento (`reasoning_content`, `--reasoning*`).
 - llama.cpp-compatibile (sottoinsieme): `/completion`, `/tokenize`, `/detokenize`, `/health`,
   `/props`, `/slots`.
 - Sampling: temperature, top-k, top-p, min-p, repeat/presence/frequency penalty, seed,
@@ -384,6 +392,10 @@ rustico run    --model … -p "prompt"            # one-shot da terminale
 rustico bench  --model … --pp 512,4096 --tg 128  # stile llama-bench, output JSON/markdown
 rustico inspect --model … [--ctx N]             # metadata, tensori, piano memoria
 rustico perplexity --model … --file wiki.test.raw
+rustico hw                                      # dispositivi (CUDA, SYCL, Vulkan) e banda RAM
+rustico quantize --src DIR --template GGUF --out FILE   # safetensors/AutoRound → GGUF
+rustico tune / profiles                          # profili d'uso e taratura automatica
+rustico serve --sycl N | --vulkan N              # GPU Intel (Arc / Xe2)
 ```
 - Config anche da file `rustico.toml`; i flag CLI hanno precedenza; variabili `RUSTICO_*`.
 - Logging con `tracing` (JSON opzionale).
@@ -464,6 +476,7 @@ esperti diversi (256 esperti, poca sovrapposizione), quindi la parte CPU cresce 
 | Serializzazione | `serde`, `serde_json`, `toml` | |
 | Metriche/log | `tracing`, `metrics` + exporter Prometheus | |
 | Mmap | `memmap2` | |
+| Intel Xe2 | SYCL (oneAPI 2025.2+, `icpx`), kernel C++ in `rustico-sycl/cpp`; Vulkan con `shaderc` come ripiego | `--features sycl`; `docs/sycl-setup.md` |
 | Asset web | `rust-embed` | |
 | Compressione cache | `zstd` | |
 
@@ -480,6 +493,9 @@ Metal fuori scope Linux.
 - `CUDA_ARCHS` come build-arg (default `86;89;90`; fat binary opzionale).
 - Volume `/models` (read-only) e `/cache` (KV/n-gram su disco).
 - `HEALTHCHECK` su `/health`; utente non root.
+- `docker/Dockerfile.intel`: builder oneAPI e runtime con Level Zero/OpenCL (profilo compose `intel`).
+- Su Docker Desktop per Windows i modelli vanno su un volume con nome (`docker/compose.models-volume.yaml`):
+  il bind mount via 9P blocca l'`mmap`.
 - `docker/compose.yaml` d'esempio con `deploy.resources.reservations.devices` per la GPU e un
   upstream llama.cpp opzionale per testare il router.
 
@@ -498,3 +514,20 @@ Metal fuori scope Linux.
 | 40 tok/s non raggiunti su DDR4 | Medio | Leve §5.5, MTP di default; hit rate cache esperti da misurare (incertezza principale); stima 37–44 senza speculative |
 | Throttling termico del laptop | **Alto** (misurato fino a −55% sul decode) | Profilo Performance; bench con `scripts/bench-llamacpp.sh` (pause, alternanza A/B); thread limitati ai core che saturano la banda |
 | Scope creep (router, dashboard) | Medio | Arrivano dopo motore corretto e veloce |
+
+---
+
+## 14. Backend Intel e distribuzione (aggiornato 2026-12-19)
+
+- **SYCL (M13)**: il modello intero gira sulla Arc Pro B60 (24 GB). Misurato con un client in streaming:
+  72–75 tok/s in decode con un file a esperti Q4_K (64–67 prima di spostare l'argmax sul dispositivo,
+  `docs/bench/2026-12-19-verify-argmax.md`); 72,5 con il checkpoint AutoRound W4A16 convertito in
+  GGUF con esperti Q4_0 (`rustico quantize --experts autoround`, D-052). In decode il greedy puro, la
+  verifica speculativa e le bozze MTP scelgono l'argmax sul dispositivo senza scaricare i logit.
+- **Stato del confronto** con altri motori e piano dei passi successivi (kernel ESIMD, verifica più economica,
+  MTP): `docs/piano-xenithium.md`. L'MTP oggi non batte il decode semplice sulla B60 (accettazione 32%).
+- **Distribuzione**: `scripts/package-release.sh REF --variant cpu,cuda,sycl --format deb,tar,zip` costruisce
+  i pacchetti da un branch o tag di release; il workflow `.github/workflows/release.yml` li produce su tag
+  `release-X.Y.Z` e prepara una GitHub Release in bozza. Le librerie oneAPI vengono incluse nei pacchetti sycl.
+- **Branch**: `develop` (lavoro), `main` (rilasci), `release/X.Y.Z`, `website` (GitHub Pages, non va mai
+  cancellato: vedi AGENTS.md §9).
