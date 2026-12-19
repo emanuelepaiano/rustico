@@ -1,6 +1,7 @@
 // Logs: history + live stream, level and text/regex filters, autoscroll that lets go when you
-// scroll up, pause, wrap, copy, download, clear.
-import { $, el, sse, store, copy, esc } from './util.js';
+// scroll up, pause, wrap, copy, download, clear. A strip above shows what each slot is doing now:
+// prefill with its progress, or decode with the speed.
+import { $, el, sse, store, copy, esc, api, fmt, onStats } from './util.js';
 
 const MAX = 5000; // lines kept in the view
 
@@ -19,7 +20,9 @@ export function mount(root) {
   level.value = st.level; regex.checked = st.regex; wrap.checked = st.wrap;
   const box = el('div', { class: 'logbox', tabindex: '0', role: 'log', 'aria-live': 'off' });
   const jump = el('button', { class: 'jump p hide', text: 'Jump to latest ↓' });
+  const phase = el('div', { class: 'phase', role: 'status', 'aria-live': 'off' });
   root.append(
+    phase,
     el('div', { class: 'tools' }, level, filter,
       el('label', {}, regex, ' regex'), el('label', {}, wrap, ' wrap'), pause, clear, cp, dl, count),
     box, jump);
@@ -78,8 +81,40 @@ export function mount(root) {
     a.click(); URL.revokeObjectURL(a.href);
   };
 
+  // What the model is doing: /slots says prefill or decode, how many prompt tokens are evaluated
+  // (n_past grows by one batch per step during the prefill) and how many tokens are generated. Rates
+  // are the average since the phase was first seen.
+  let waiting = 0;
+  const seen = new Map();
+  const off = onStats(s => { waiting = s.load ? s.load.queued : 0; });
+  async function poll() {
+    if (document.hidden) return;
+    try {
+      const slots = await api('/slots'), now = performance.now(), parts = [];
+      for (const s of slots) {
+        if (!s.is_processing) { seen.delete(s.id); continue; }
+        const pre = s.state === 'prefill', n = pre ? s.n_past : s.generated || 0;
+        const key = s.id_task + ':' + s.state;
+        let p = seen.get(s.id);
+        if (!p || p.key !== key) { p = { key, n0: n, t0: now }; seen.set(s.id, p); }
+        const dt = (now - p.t0) / 1000, rate = dt >= 1 && n > p.n0 ? (n - p.n0) / dt : null;
+        const done = pre ? (s.prompt_tokens ? Math.min(100, 100 * s.n_past / s.prompt_tokens) : 0) : Math.min(100, 100 * s.n_past / s.n_ctx);
+        const text = pre
+          ? `slot ${s.id} · prefill ${fmt(done, 0)}% · ${fmt(s.n_past, 0)} / ${fmt(s.prompt_tokens, 0)} tokens${rate ? ` · ${fmt(rate, 0)} tok/s` : ''}`
+          : `slot ${s.id} · decode · ${fmt(s.generated, 0)} tokens${rate ? ` · ${fmt(rate)} tok/s` : ''} · context ${fmt(done, 0)}%`;
+        parts.push(el('div', { class: 'ph' }, el('i', { class: 'dot ' + (pre ? 'pre' : 'dec') }), text,
+          el('div', { class: 'bar', title: pre ? 'prompt evaluated' : 'slot context used' }, el('i', { style: `width:${done.toFixed(1)}%` }))));
+      }
+      if (!parts.length) parts.push(el('div', { class: 'ph mut' }, el('i', { class: 'dot' }), 'idle'));
+      if (waiting) parts.push(el('div', { class: 'ph' }, `${waiting} queued`));
+      phase.replaceChildren(...parts);
+    } catch { phase.replaceChildren(); }
+  }
+  poll();
+  const timer = setInterval(poll, 500);
+
   const stop = sse(() => '/api/logs/stream?since=' + last + (last ? '' : '&tail=1000'), j => {
     if (paused) queued.push(...j.lines); else add(j.lines);
   });
-  return stop;
+  return () => { stop(); clearInterval(timer); off(); };
 }

@@ -45,3 +45,42 @@ fn qwen4_template_matches_llama_cpp() {
     assert_eq!(cases.lines().count(), expected.lines().count());
     assert_eq!(fails, 0);
 }
+
+/// The four reasoning efforts of the template (`xhigh`, `high`, `low`, `off`) reach the system
+/// message, `off` closes the thinking block in the prompt, and the settings that contradict each
+/// other are refused (the same messages as the template's `raise_exception`).
+#[test]
+fn reasoning_efforts_are_rendered_and_conflicts_refused() {
+    let src = std::fs::read_to_string(dir().join("qwen4.jinja")).unwrap();
+    let t = ChatTemplate::new(&src, "", "<|im_end|>").unwrap();
+    let render = |extra: serde_json::Value| {
+        let mut v = serde_json::json!({"messages": [{"role": "user", "content": "Hi"}], "add_generation_prompt": true});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        t.render(&v)
+    };
+    for e in ["xhigh", "high", "low"] {
+        let p = render(serde_json::json!({"reasoning_effort": e})).unwrap();
+        assert!(
+            p.contains(&format!("Reasoning effort is set to {e}.")),
+            "{e}: {p}"
+        );
+        assert!(p.ends_with("<think>"), "{e}: {p}");
+    }
+    let off = render(serde_json::json!({"reasoning_effort": "off"})).unwrap();
+    assert!(off.contains("Reasoning effort is set to off."));
+    assert!(off.ends_with("<think></think>"), "{off}");
+    let none = render(serde_json::json!({})).unwrap();
+    assert!(
+        none.contains("Reasoning effort is set to high."),
+        "default is high"
+    );
+    assert!(render(serde_json::json!({"reasoning_effort": "extreme"})).is_err());
+    assert!(
+        render(serde_json::json!({"enable_thinking": true, "reasoning_effort": "off"})).is_err()
+    );
+    assert!(
+        render(serde_json::json!({"enable_thinking": false, "reasoning_effort": "low"})).is_err()
+    );
+}

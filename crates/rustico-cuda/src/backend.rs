@@ -39,6 +39,15 @@ use crate::{CudaError, Result};
 /// The CUDA backend: device, stream, kernels, VRAM pool and cuBLAS.
 pub struct CudaBackend {
     device: Device,
+    /// Expert-cache slots lent to big passes so far (`prepare_rows`).
+    lent_slots: std::sync::atomic::AtomicU64,
+    /// (rows, pool `in_use` at its start) of the last big pass, and the pool bytes per row the
+    /// last one took beyond that (initially `LEND_BYTES_PER_ROW`).
+    pass_mark: Mutex<(usize, usize)>,
+    /// Largest scratch a pass has taken, by rows (`reserve_bucket`): the pool room a pass of that
+    /// size needs; bucket 0 (decode) is also what expert-cache admissions leave free.
+    small_reserve: [std::sync::atomic::AtomicUsize; 4],
+    row_bytes: std::sync::atomic::AtomicUsize,
     stream: Stream,
     k: Kernels,
     pool: MemPool,
@@ -173,6 +182,25 @@ enum KvRows {
 }
 
 /// Page-locked ring of the small uploads (4 segments).
+/// Passes of more rows than this lend VRAM from the expert cache when the pool lacks room
+/// (`CudaBackend::prepare_rows`): the scratch of a pass is ~0.24 MB per row (measured at 512–4096
+/// rows, `docs/bench/2026-12-18-c1b-lend.md`), plus a margin.
+const LEND_MIN_ROWS: usize = 600;
+const LEND_BYTES_PER_ROW: usize = 240 << 10;
+const LEND_MARGIN: usize = 256 << 20;
+/// Size class of a small pass for its scratch reserve: ≤ 16, ≤ 64, ≤ 256, more rows.
+fn reserve_bucket(rows: usize) -> usize {
+    match rows {
+        0..=16 => 0,
+        17..=64 => 1,
+        65..=256 => 2,
+        _ => 3,
+    }
+}
+
+/// Slack kept on top of the scratch of the small passes.
+const LEND_SMALL_MARGIN: usize = 64 << 20;
+
 const UPLOAD_RING_BYTES: usize = 4 << 20;
 
 /// Rows of address space a paged K/V cache reserves at first (more on demand, by copy).
@@ -233,6 +261,37 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The layer index in a tensor name `blk.N.…`.
+/// Largest prefill batch in which the CPU helps with the uncached experts: from there on the
+/// uploads are shared among enough tokens and the host copy of the batch costs more than it saves
+/// (RTX 3060 6 GB: pp256 +30%, pp512 +6%, pp768 +1%, pp1024 −3%, pp2048 −20%;
+/// `docs/bench/2026-12-18-c2-prefill-cpu-share.md`).
+const PREFILL_CPU_SHARE_MAX_TOKENS: usize = 768;
+
+/// Prefill with CPU help: which of the uncached experts of a layer the CPU computes while the
+/// GPU gets the others uploaded. `missing` is sorted by number of users, ascending; the first
+/// `k` returned are the CPU's. The CPU costs `t_pair` seconds per (expert, token) pair, an upload
+/// `t_up` seconds per expert; `k` minimises the later of the two sides (0 when the CPU does not
+/// shorten it).
+fn prefill_cpu_split(
+    missing: &mut [usize],
+    users: impl Fn(usize) -> usize,
+    t_pair: f64,
+    t_up: f64,
+) -> usize {
+    missing.sort_by_key(|&e| (users(e), e));
+    let m = missing.len();
+    let (mut best, mut best_t) = (0, t_up * m as f64);
+    let mut pairs = 0usize;
+    for (k, &e) in missing.iter().enumerate() {
+        pairs += users(e);
+        let t = (t_pair * pairs as f64).max(t_up * (m - k - 1) as f64);
+        if t < best_t * (1.0 - 1e-9) {
+            (best, best_t) = (k + 1, t);
+        }
+    }
+    best
+}
+
 fn layer_of(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
@@ -327,6 +386,10 @@ impl CudaBackend {
         };
         Ok(Self {
             device: device.clone(),
+            lent_slots: std::sync::atomic::AtomicU64::new(0),
+            pass_mark: Mutex::new((0, 0)),
+            small_reserve: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            row_bytes: std::sync::atomic::AtomicUsize::new(LEND_BYTES_PER_ROW),
             stream,
             k,
             pool,
@@ -458,6 +521,12 @@ impl CudaBackend {
             let Routed::Host(h) = &w.routed else { continue };
             let hot = c.policy.hottest(h.layer, c.policy.slots(h.layer));
             for e in hot {
+                // Leave the pool the room the passes' scratch needs (else the first big pass
+                // would have to lend the slots just filled).
+                let p = self.pool.stats();
+                if p.budget.saturating_sub(p.in_use) < LEND_MARGIN + (128 << 20) {
+                    break;
+                }
                 if let Some(a) = c.policy.admit(h.layer, e, f32::NEG_INFINITY) {
                     c.start_upload(
                         &self.device,
@@ -1335,11 +1404,117 @@ impl Backend for CudaBackend {
     type AttentionState = AttentionState;
     type EngramState = EngramState;
 
+    fn prepare_rows(&self, rows: usize) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        // What the previous pass took beyond what stayed in use (its scratch), per pass size.
+        let st = self.pool.stats();
+        let peak = self.pool.take_window_peak();
+        let prev = std::mem::replace(
+            &mut self.pass_mark.lock().unwrap_or_else(|e| e.into_inner()).0,
+            rows,
+        );
+        let scratch = peak.saturating_sub(st.in_use);
+        if prev > LEND_MIN_ROWS {
+            let per_row = scratch.div_ceil(prev);
+            self.row_bytes.store(per_row + per_row / 16, Relaxed);
+        } else if prev > 0 {
+            self.small_reserve[reserve_bucket(prev)].fetch_max(scratch, Relaxed);
+        }
+        let need = if rows > LEND_MIN_ROWS {
+            rows * self.row_bytes.load(Relaxed) + LEND_MARGIN
+        } else {
+            let seen = self.small_reserve[reserve_bucket(rows)].load(Relaxed);
+            // Unseen sizes: the per-row estimate of the big passes.
+            let est = if rows > 16 {
+                rows * self.row_bytes.load(Relaxed)
+            } else {
+                0
+            };
+            seen.max(est) + LEND_SMALL_MARGIN
+        };
+        if rows <= LEND_MIN_ROWS {
+            // Small pass: no probing (it runs every token). The pool's own room must hold its
+            // scratch; admissions stop 64 MiB above that, so this rarely has to lend.
+            let room = |p: crate::pool::PoolStats| p.budget.saturating_sub(p.in_use);
+            if room(st) < need {
+                self.device.synchronize()?;
+                let mut c = lock(cache);
+                let layers: Vec<usize> = (0..c.slots.len())
+                    .filter(|&l| !c.slots[l].is_empty())
+                    .collect();
+                'small: loop {
+                    let mut freed = 0usize;
+                    for &l in &layers {
+                        for s in c.policy.evict_coldest(l, 1) {
+                            c.slots[l][s as usize] = None;
+                            freed += 1;
+                        }
+                        if room(self.pool.stats()) >= need {
+                            self.lent_slots.fetch_add(freed as u64, Relaxed);
+                            break 'small;
+                        }
+                    }
+                    self.lent_slots.fetch_add(freed as u64, Relaxed);
+                    if freed == 0 {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Does `need` more bytes fit, next to the expert cache? Ask the allocator itself (pool
+        // budget and driver, including memory the driver keeps for stream-ordered frees).
+        let fits = || -> bool {
+            let ok = self.pool.alloc(need, &self.stream).is_ok();
+            self.pool.trim();
+            ok
+        };
+        if !fits() {
+            // Lend the pass the coldest slots (they come back through admissions), a few at a
+            // time. Nothing queued may still read them.
+            self.device.synchronize()?;
+            let mut c = lock(cache);
+            let layers: Vec<usize> = (0..c.slots.len())
+                .filter(|&l| !c.slots[l].is_empty())
+                .collect();
+            let mut lent = 0usize;
+            // Four coldest slots of every layer between two checks.
+            loop {
+                let mut freed = 0usize;
+                for &l in &layers {
+                    for s in c.policy.evict_coldest(l, 4) {
+                        c.slots[l][s as usize] = None;
+                        freed += 1;
+                    }
+                }
+                lent += freed;
+                if freed == 0 {
+                    break;
+                }
+                self.pool.trim();
+                if fits() {
+                    break;
+                }
+            }
+            drop(c);
+            self.lent_slots
+                .fetch_add(lent as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn report(&self) -> rustico_backend::DeviceReport {
         let mib = |b: usize| b as f64;
         let p = self.pool.stats();
         let mut g = vec![
             ("vram_pool_budget_bytes".to_string(), mib(p.budget)),
+            (
+                "expert_cache_slots_lent".to_string(),
+                self.lent_slots.load(std::sync::atomic::Ordering::Relaxed) as f64,
+            ),
             ("vram_pool_in_use_bytes".to_string(), mib(p.in_use)),
             ("vram_pool_peak_bytes".to_string(), mib(p.peak_in_use)),
             ("vram_pool_cached_bytes".to_string(), mib(p.cached)),
@@ -2589,7 +2764,7 @@ impl Backend for CudaBackend {
         let t0 = std::time::Instant::now();
         logits.download(&mut lg, s)?;
         self.tick(0, t0);
-        let xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
+        let mut xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
             let mut v = vec![0.0f32; n * width];
             x.download(&mut v, s)?;
             Some(v)
@@ -2614,10 +2789,23 @@ impl Backend for CudaBackend {
         }
 
         // Where each used expert runs.
+        // Admissions leave the pool the room the small passes' scratch needs (else a later pass
+        // finds the budget spent by the cache).
+        let admit_room = {
+            let p = self.pool.stats();
+            let reserve = self.small_reserve[0].load(std::sync::atomic::Ordering::Relaxed)
+                + LEND_SMALL_MARGIN
+                + (2 << 20);
+            p.budget.saturating_sub(p.in_use) >= reserve + (64 << 20)
+        };
         let mut cache = self.cache.as_ref().map(lock);
         let mut streamed: Vec<usize> = Vec::new();
         let mut on_cpu: Vec<usize> = Vec::new();
         let mut admit: Vec<(usize, u32)> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
+        // Decode: missing experts copied to the GPU in this step (C3), and their matrices.
+        let mut up_ids: Vec<usize> = Vec::new();
+        let mut up_mats: Vec<[QMatrix; 3]> = Vec::new();
         let mut gpu: Vec<(usize, Option<u32>)> = Vec::new(); // (expert, cache slot)
         match &w.routed {
             Routed::Vram { .. } => {
@@ -2634,8 +2822,9 @@ impl Backend for CudaBackend {
                 for e in (0..ne).filter(|&e| !users[e].is_empty()) {
                     match c.ready(h.layer, e as u32) {
                         Some(slot) => gpu.push((e, Some(slot))),
-                        // Prefill: streamed to the GPU in groups for this layer.
-                        None if xh.is_none() => streamed.push(e),
+                        // Prefill: streamed to the GPU in groups for this layer (some, below,
+                        // may go to the CPU).
+                        None if xh.is_none() => missing.push(e),
                         None => {
                             on_cpu.push(e);
                             if admit.len() < self.opts.max_uploads_per_layer
@@ -2644,7 +2833,13 @@ impl Backend for CudaBackend {
                                 if let Some(a) =
                                     c.policy.admit(h.layer, e as u32, self.opts.admit_margin)
                                 {
-                                    admit.push((e, a.slot));
+                                    if a.evicted.is_none() && !admit_room {
+                                        // A new slot would eat the room the passes' scratch
+                                        // needs (a replacement costs nothing extra).
+                                        c.policy.release(h.layer, a.slot);
+                                    } else {
+                                        admit.push((e, a.slot));
+                                    }
                                 }
                             }
                         }
@@ -2652,6 +2847,43 @@ impl Backend for CudaBackend {
                 }
             }
         }
+
+        if let (Routed::Host(h), Some(c), true) = (&w.routed, cache.as_mut(), xh.is_some()) {
+            // Decode: part of the missing experts goes over PCIe instead of to the CPU. The ones
+            // being admitted to the cache already have their own upload.
+            let k = (on_cpu.len() as f32 * self.opts.decode_pcie_share).round() as usize;
+            let cand: Vec<usize> = on_cpu
+                .iter()
+                .copied()
+                .filter(|&e| !admit.iter().any(|&(a, _)| a == e))
+                .collect();
+            let k = k.min(cand.len());
+            if k > 0 {
+                up_ids.extend_from_slice(&cand[cand.len() - k..]);
+                on_cpu.retain(|e| !up_ids.contains(e));
+                up_mats = c.stream_group(&self.device, &self.pool, s, h, &up_ids, 0)?;
+            }
+        }
+        if let (Routed::Host(h), Some((t_pair, t_byte))) = (&w.routed, self.opts.prefill_cpu_share)
+        {
+            if self.cpu.is_some() && missing.len() > 1 && n <= PREFILL_CPU_SHARE_MAX_TOKENS {
+                let n_cpu = prefill_cpu_split(
+                    &mut missing,
+                    |e| users[e].len(),
+                    t_pair,
+                    t_byte * h.view().expert_bytes() as f64,
+                );
+                if n_cpu > 0 {
+                    // The CPU needs the tokens on the host.
+                    let mut v = vec![0.0f32; n * width];
+                    x.download(&mut v, s)?;
+                    xh = Some(v);
+                    on_cpu.extend_from_slice(&missing[..n_cpu]);
+                    missing.drain(..n_cpu);
+                }
+            }
+        }
+        streamed.extend_from_slice(&missing);
 
         // Pair order: GPU experts (cached or VRAM), uploaded experts, then the CPU ones.
         let mut ids = Vec::with_capacity(n * nu);
@@ -2687,6 +2919,17 @@ impl Backend for CudaBackend {
                 _ => unreachable!("cached experts have a slot"),
             };
             segments.push((ge, start, cnt));
+        }
+        for (&e, m) in up_ids.iter().zip(&up_mats) {
+            let (start, cnt) = push_users(e, &mut ids);
+            segments.push((
+                GpuExpert {
+                    mats: [&m[0], &m[1], &m[2]],
+                    r0: [0, 0, 0],
+                },
+                start,
+                cnt,
+            ));
         }
         let n_cached = ids.len();
         let mut stream_segs = Vec::with_capacity(streamed.len());
@@ -3146,5 +3389,27 @@ impl Backend for CudaBackend {
         // checked at prepare) and conv1d width × kernel f32.
         unsafe { b.launch(self.k.grid_1d(width)) }?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::prefill_cpu_split;
+
+    #[test]
+    fn the_cpu_takes_the_experts_few_tokens_use() {
+        let users = [40usize, 1, 2, 30, 1, 3];
+        let mut m: Vec<usize> = (0..users.len()).collect();
+        // CPU 60 µs a pair, upload 170 µs an expert: the CPU takes 1, 1, 2 (4 pairs, 240 µs)
+        // while 3 uploads take 510 µs; adding the 3-user expert (420 µs) still lowers the later side.
+        let k = prefill_cpu_split(&mut m, |e| users[e], 60e-6, 170e-6);
+        assert_eq!(k, 4);
+        assert!(m[..k].iter().all(|&e| users[e] <= 3));
+        // No gain when every expert has many users.
+        let mut m: Vec<usize> = (0..users.len()).collect();
+        assert_eq!(prefill_cpu_split(&mut m, |_| 100, 60e-6, 170e-6), 0);
+        // One expert: nothing to balance.
+        let mut m = vec![3usize];
+        assert_eq!(prefill_cpu_split(&mut m, |_| 1, 60e-6, 170e-6), 1);
     }
 }

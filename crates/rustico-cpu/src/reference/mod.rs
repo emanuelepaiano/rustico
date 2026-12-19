@@ -7,6 +7,7 @@
 //! recurrence), so the differences stay at rounding level.
 
 pub mod deltanet;
+pub mod dflash;
 pub mod engram;
 pub mod ggml_round;
 pub mod hc;

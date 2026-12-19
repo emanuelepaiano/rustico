@@ -126,3 +126,169 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
         }
     }
 }
+
+/// GGUF writer for files too big to buffer: the header (metadata and the tensor index) is
+/// written first, then the tensors' bytes one after the other, in the order declared.
+pub struct StreamWriter<W: std::io::Write> {
+    out: W,
+    align: u64,
+    pos: u64,
+    data_start: u64,
+    /// (name, bytes) of the tensors still to write, in order.
+    pending: std::collections::VecDeque<(String, u64)>,
+    /// Offset (relative to the data section) at which the next tensor starts.
+    next_offset: u64,
+}
+
+impl<W: std::io::Write> StreamWriter<W> {
+    /// `tensors`: name, dims (ggml order) and type of every tensor, in the order they will be written.
+    pub fn new(
+        mut out: W,
+        kv: &[(String, Value)],
+        tensors: &[(String, Vec<u64>, GgmlType)],
+    ) -> Result<Self> {
+        let align = kv
+            .iter()
+            .find(|(k, _)| k == "general.alignment")
+            .and_then(|(_, v)| v.as_u64())
+            .unwrap_or(DEFAULT_ALIGNMENT);
+        let mut head = Vec::new();
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&3u32.to_le_bytes());
+        head.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        head.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+        for (k, v) in kv {
+            put_str(&mut head, k);
+            head.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+            put_value(&mut head, v);
+        }
+        let mut offset = 0u64;
+        let mut pending = std::collections::VecDeque::new();
+        for (name, dims, ty) in tensors {
+            let bytes = dims
+                .first()
+                .and_then(|&d0| ty.row_bytes(d0))
+                .map(|row| row * dims[1..].iter().product::<u64>())
+                .ok_or_else(|| GgufError::BadTensor {
+                    name: name.clone(),
+                    msg: format!("dims {dims:?} do not fit {ty}"),
+                })?;
+            put_str(&mut head, name);
+            head.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                head.extend_from_slice(&d.to_le_bytes());
+            }
+            head.extend_from_slice(&ty.id().to_le_bytes());
+            head.extend_from_slice(&offset.to_le_bytes());
+            pending.push_back((name.clone(), bytes));
+            offset = (offset + bytes).next_multiple_of(align);
+        }
+        let data_start = (head.len() as u64).next_multiple_of(align);
+        head.resize(data_start as usize, 0);
+        let io = |source| GgufError::Io {
+            path: "<output>".into(),
+            source,
+        };
+        out.write_all(&head).map_err(io)?;
+        Ok(Self {
+            out,
+            align,
+            pos: data_start,
+            data_start,
+            pending,
+            next_offset: 0,
+        })
+    }
+
+    /// Writes the next tensor; `data` must have exactly the size declared for it.
+    pub fn write_tensor(&mut self, data: &[u8]) -> Result<()> {
+        let io = |source| GgufError::Io {
+            path: "<output>".into(),
+            source,
+        };
+        let (name, bytes) = self
+            .pending
+            .pop_front()
+            .ok_or_else(|| GgufError::BadTensor {
+                name: String::new(),
+                msg: "more tensors written than declared".into(),
+            })?;
+        if data.len() as u64 != bytes {
+            return Err(GgufError::BadTensor {
+                name,
+                msg: format!("{} bytes written, {bytes} declared", data.len()),
+            });
+        }
+        let want = self.data_start + self.next_offset;
+        if want > self.pos {
+            self.out
+                .write_all(&vec![0u8; (want - self.pos) as usize])
+                .map_err(io)?;
+            self.pos = want;
+        }
+        self.out.write_all(data).map_err(io)?;
+        self.pos += bytes;
+        self.next_offset = (self.next_offset + bytes).next_multiple_of(self.align);
+        Ok(())
+    }
+
+    /// Flushes and checks that every declared tensor was written.
+    pub fn finish(mut self) -> Result<W> {
+        if let Some((name, _)) = self.pending.front() {
+            return Err(GgufError::BadTensor {
+                name: name.clone(),
+                msg: "declared but never written".into(),
+            });
+        }
+        self.out.flush().map_err(|source| GgufError::Io {
+            path: "<output>".into(),
+            source,
+        })?;
+        Ok(self.out)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use crate::GgufHeader;
+
+    #[test]
+    fn streamed_file_equals_the_buffered_one() {
+        let a: Vec<u8> = (0..8).collect(); // 2 f32
+        let b: Vec<u8> = (0..16).collect(); // 4 f32
+        let kv = vec![(
+            "general.architecture".to_string(),
+            Value::String("x".into()),
+        )];
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", Value::String("x".into()));
+        w.add_tensor("a", &[2], GgmlType::F32, a.clone()).unwrap();
+        w.add_tensor("b", &[4], GgmlType::F32, b.clone()).unwrap();
+        let want = w.to_bytes();
+        let mut s = StreamWriter::new(
+            Vec::new(),
+            &kv,
+            &[
+                ("a".into(), vec![2], GgmlType::F32),
+                ("b".into(), vec![4], GgmlType::F32),
+            ],
+        )
+        .unwrap();
+        s.write_tensor(&a).unwrap();
+        s.write_tensor(&b).unwrap();
+        let got = s.finish().unwrap();
+        assert_eq!(got, want);
+        let h = GgufHeader::parse(&got, got.len() as u64).unwrap();
+        assert_eq!(h.tensors().len(), 2);
+    }
+
+    #[test]
+    fn wrong_sizes_and_missing_tensors_are_refused() {
+        let t = [("a".to_string(), vec![2u64], GgmlType::F32)];
+        let mut s = StreamWriter::new(Vec::new(), &[], &t).unwrap();
+        assert!(s.write_tensor(&[0u8; 4]).is_err());
+        let s = StreamWriter::new(Vec::new(), &[], &t).unwrap();
+        assert!(s.finish().is_err());
+    }
+}

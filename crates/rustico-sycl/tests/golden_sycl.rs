@@ -178,7 +178,10 @@ fn check(sparse: bool) {
     // top-1 (integer_matvec_keeps_the_perplexity), so 48 rows give ~45 ± 1.6; measured 45 (dense)
     // and 42 (sparse). The bar was 90%, met then by the float rows; it is 85% for 48 integer rows.
     assert!(worst < 0.5, "q8_1 matvec: {worst:.1e}");
-    assert!(same * 100 >= prompt.len() * 85, "q8_1 matvec: same top-1 in {same}");
+    assert!(
+        same * 100 >= prompt.len() * 85,
+        "q8_1 matvec: same top-1 in {same}"
+    );
     rustico_cpu::reference::set_threads(1);
 }
 

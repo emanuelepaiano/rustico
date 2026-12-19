@@ -273,8 +273,14 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
       - [ ] → F4: logit della verifica senza copia da 1 MB per token (il sampler applica le penalità su ogni riga)
     - [~] F2 Drafter DFlash2 (convertitore a GGUF, feature tap, catena poi albero)
       - [x] Convertitore safetensors → GGUF (`rustico convert-dflash`, arch `dflash2`, BF16 o Q8_0; test su drafter sintetico)
-      - [ ] Conversione dei pesi veri di RadixArk (da scaricare) e lettura con `inspect`
-      - [ ] Feature tap, passata del drafter (CPU poi SYCL), catena, alberi
+      - [x] Conversione dei pesi veri di RadixArk e lettura con `inspect`
+      - [x] Loader `dflash2` in `rustico-model` (config dai metadati)
+      - [x] Feature tap (input del mixer del layer L + 1, tap 1 di B-Line), costo nullo senza drafter
+      - [x] Passata del drafter, riferimento CPU f32, test contro f64 indipendente
+      - [x] Catena di 7 bozze nello scheduler (`--spec dflash2 --drafter`), greedy identico (4 prompt), 2,84 token per passo su CPU (`docs/bench/2026-12-17-f2-dflash2-cpu.md`)
+      - [ ] Passata del drafter sul dispositivo (SYCL) e misura tok/s sulla B60 (≥ 150 tok/s)
+      - [ ] Feature tap nelle passate di più sequenze (`forward_group`)
+      - [ ] Alberi (7 nodi)
     - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
     - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
     - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)
@@ -340,18 +346,21 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 - [~] **M16d — Richieste:** fatti: tabella delle richieste **in corso** (stato, token, TTFT) con **Annulla** (`POST /api/requests/{id}/cancel`, anche dalla Dashboard), storico filtrabile/ordinabile con export CSV, cattura opzionale (`--capture-requests N`, **spenta di default**, solo in memoria, 256 KiB per testo) con vista di dettaglio (parametri, prompt come lo vede il modello, risposta, copia). **Non fatti:** "riapri nel playground", collegamento alle righe di log
 - [x] **M16e — Config, slot, hardware:** Config (`GET /api/config`, motore, gauge, `/props`); **stato degli slot esposto dallo scheduler** (`Telemetry::slots`: occupato/prefill/decode, `n_past`, richiesta, priorità, checkpoint) → `GET /slots` (forma llama.cpp + campi extra) e pagina **Slot** con barra di contesto e salva/ripristina/cancella; **throttling**: `hw.rs` campiona ogni 2 s frequenze e temperature CPU (`/sys`) e GPU NVIDIA (`nvidia-smi`: clock, potenza, motivi di throttle) e **Intel Arc/Battlemage** (driver `xe`: hwmon per temperature pkg/VRAM e ventola, energia della scheda → potenza, `freq0` per clock e motivi di throttle, `gtidle` → utilizzo); la scheda elenca tutte le GPU e marca quella su cui gira il motore (`backend` nello snapshot) → `GET /api/hardware` e scheda Hardware nella Dashboard con avviso (CPU: frequenza media < 60% del limite oltre 88 °C; GPU: motivi di `clocks_throttle_reasons`). **Aggiornamento regolabile** (Dashboard): periodo 0,5/1/2/5/10/30 s o in pausa, «Refresh now», ora dell'ultimo aggiornamento; vale per tutta la UI (`/api/stats/stream?interval=` in ms, 200–60000, ricordato in `localStorage`). Non fatti: `rustico hw`/piano di memoria nella pagina Config; sensori AMD; gauge di memoria dispositivo per SYCL (la scheda Memoria dice «no memory report from this backend»)
 - [~] **M16f — Rifinitura e prove:** fatti: scorciatoie (`g d|p|l|r|c`, `/` filtro, Esc), test Rust (anello, SSE/filtri, stderr→buffer, registro e cancellazione, file serviti, autenticazione, cattura end to end), prova a mano nel browser sul modello reale (GSQ-RCO-IQ3_XXS, CUDA): invio con Invio, streaming, blocco Thinking, Stop, Log, annullamento e cattura. **Non fatti:** tooltip/intervallo di tempo/pausa sui grafici, soglie evidenziate, `aria-live` curato, prova su telefono, schermate salvate in `docs/`
+- [x] **M16g — Playground che non perde lo streaming, fase negli slot (2026-12-18):** limite di output di default 8192 (le chat salvate con il vecchio 1024 passano a 8192); la risposta in corso vive a livello di modulo (`live` in `playground.js`): cambiando pagina si stacca solo la vista, la generazione continua e al ritorno la vista si riaggancia (Stop incluso, anche se la risposta finisce mentre si è altrove); la pagina Logs ha una barra sopra i log con, per ogni slot da `/slots`, **prefill con percentuale** (`n_past / prompt_tokens`, che il server aggiorna a ogni batch) e velocità, oppure decode con token, velocità e contesto usato, più le richieste in coda. Provato a mano sul modello reale (B60, `serve --ui-dir web`). Resta: barra di avanzamento del prefill anche nel playground
+
+- [x] **M16h — Modello scaricabile, playground che segue (2026-12-19):** `GET /api/model`, `POST /api/model/load|unload`, tasto Unload/Load nella Dashboard, `serve --idle-unload SECONDI` (RAM e VRAM liberate, `posix_fadvise` sui file del modello), la richiesta a modello scaricato lo ricarica e attende; `Scheduler::attach` e `Client::detached` per ricollegare il client a ogni caricamento; `GET /api/requests/{id}/live` (SSE) e playground che segue una generazione avviata altrove; tasto Refresh allineato. Provato a mano sulla B60 (Q4_K): scarico a 8 s di inattività, ricarico in ~21 s. Non provato su CUDA/Vulkan
 
 **Uscita:** da `rustico serve` si vedono i log in diretta e filtrabili dalla dashboard, si conversa nel playground premendo Invio (con stop, rigenera, modifica, storico e markdown), si vedono e si annullano le richieste in corso, tutto servito dal binario senza Node e senza richieste a siti esterni; `cargo test --workspace` e clippy verdi.
 
 ---
 
 ## Backlog (non pianificato)
-- [ ] Grammar / JSON schema constrained decoding
-- [ ] Embeddings / reranking endpoint
+- [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
+- [x] Embeddings / reranking endpoint — `/v1/embeddings` (stato nascosto dell'ultimo token, `Logits::Hidden`) e `/v1/rerank` (sì/no per documento); provato sulla RTX 3060 Q4_K: rerank corretto, embeddings poco discriminanti (coseno 0,763 vs 0,762) — per la ricerca serve un modello dedicato dietro il router (2026-12-19)
 - [ ] Multi-GPU (pipeline per layer, esperti distribuiti)
 - [ ] Supporto altre architetture MoE (DeepSeek, GLM, gpt-oss, Mixtral)
-- [ ] Quantizzazione on-the-fly degli esperti (es. ricompressione per la cache VRAM)
+- [ ] Quantizzazione on-the-fly degli esperti (es. ricompressione per la cache VRAM) — misurato, non implementato: raddoppiare gli slot (13→27/layer) moltiplica il decode ×3,2 sulla 3060 (`docs/bench/2026-12-19-expert-cache-size-3060.md`); prima serve la perplexity Q4_K vs formato basso sullo stesso testo
 - [ ] Placement "channel-aware": misurare la banda di ogni hugepage da 2 MB e mettere gli esperti più usati nelle pagine in zona dual channel (utile solo con DIMM asimmetriche)
 - [ ] LoRA a runtime
 - [~] Multimodale: vedi M15
-- [ ] Livelli di reasoning effort (xhigh/high/low/off) via chat template
+- [x] Livelli di reasoning effort (xhigh/high/low/off) via chat template — già in `--reasoning-effort` e nel campo `reasoning_effort` delle richieste (alias OpenAI none/minimal/medium); chiuso il 2026-12-19 con il test `reasoning_efforts_are_rendered_and_conflicts_refused` (i quattro livelli, `off` chiude `<think>`, impostazioni in conflitto rifiutate)

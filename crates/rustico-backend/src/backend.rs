@@ -103,6 +103,13 @@ pub trait Backend {
         usize::MAX
     }
 
+    /// Called before a forward pass of `rows` rows: the backend may free memory it can spare
+    /// (e.g. expert-cache slots) so that the pass fits, or fail now, before any state changes
+    /// (default: nothing to do).
+    fn prepare_rows(&self, _rows: usize) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Memory and cache gauges (default: nothing).
     fn report(&self) -> DeviceReport {
         DeviceReport::default()
@@ -189,6 +196,25 @@ pub trait Backend {
         y: &mut Self::Buffer,
         n: usize,
     ) -> Result<(), Self::Error>;
+
+    /// The `k` best values of each of the first `rows` rows of `x` (`rows × cols`) into `out[r]`
+    /// as `(column, value)`, best first, ties to the lower column ([`crate::host::top_k`]).
+    /// Default: download `x` and select on the host.
+    fn top_k_rows(
+        &self,
+        x: &Self::Buffer,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), Self::Error> {
+        let mut v = vec![0.0; rows * cols];
+        self.download(x, &mut v)?;
+        for (o, row) in out.iter_mut().zip(v.chunks(cols.max(1))).take(rows) {
+            *o = crate::host::top_k(row, k);
+        }
+        Ok(())
+    }
 
     /// RMS norm with scale `w` of each `w.len()`-wide row of `x` (`n` tokens × `rows` rows each).
     fn rms_norm(

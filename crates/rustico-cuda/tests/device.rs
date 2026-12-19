@@ -45,6 +45,7 @@ fn transfers_round_trip() {
     b.upload_pinned(&pin, &s).unwrap();
     let mut out = d.alloc_pinned::<f32>(data.len()).unwrap();
     b.download_pinned(&mut out, &s).unwrap();
+    s.synchronize().unwrap(); // the read does not wait for the copy by itself
     assert_eq!(out.as_slice().unwrap(), &data[..]);
 
     // Device to device, zeroing, and size checks.

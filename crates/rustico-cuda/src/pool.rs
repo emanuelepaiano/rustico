@@ -49,6 +49,8 @@ pub struct PoolStats {
     pub reserved: usize,
     pub in_use: usize,
     pub peak_in_use: usize,
+    /// Highest `in_use` since the last [`MemPool::take_window_peak`].
+    pub window_peak: usize,
     pub cached: usize,
     /// Allocations served from the cache / from the driver.
     pub hits: u64,
@@ -105,6 +107,15 @@ impl MemPool {
         self.lock().stats
     }
 
+    /// The highest `in_use` since the previous call (or the start); the window restarts at the
+    /// current `in_use`.
+    pub fn take_window_peak(&self) -> usize {
+        let mut st = self.lock();
+        let p = st.stats.window_peak.max(st.stats.in_use);
+        st.stats.window_peak = st.stats.in_use;
+        p
+    }
+
     /// Returns every cached block to the driver.
     pub fn trim(&self) {
         let mut st = self.lock();
@@ -156,6 +167,7 @@ impl MemPool {
         };
         st.stats.in_use += size;
         st.stats.peak_in_use = st.stats.peak_in_use.max(st.stats.in_use);
+        st.stats.window_peak = st.stats.window_peak.max(st.stats.in_use);
         Ok(DeviceBuf {
             block: Some(block),
             bytes,
@@ -183,6 +195,7 @@ impl MemPool {
         st.stats.reserved += bytes;
         st.stats.in_use += bytes;
         st.stats.peak_in_use = st.stats.peak_in_use.max(st.stats.in_use);
+        st.stats.window_peak = st.stats.window_peak.max(st.stats.in_use);
         Ok(())
     }
 
@@ -301,7 +314,9 @@ impl DeviceBuf {
         stream.synchronize()
     }
 
-    /// Asynchronous copy of the start of the buffer into all of `dst`; reading `dst` waits for it.
+    /// Asynchronous copy of the start of the buffer into all of `dst`. Synchronize `stream`
+    /// before reading `dst`: `PinnedBuf::as_slice` alone was measured to return stale data when
+    /// the copy was queued behind a kernel (2026-12-18).
     pub fn download_pinned<T: Scalar>(
         &self,
         dst: &mut PinnedBuf<T>,

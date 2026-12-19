@@ -11,8 +11,10 @@
 
 mod advice;
 pub mod api;
+mod embed;
 mod hw;
 mod inflight;
+pub mod lifecycle;
 pub mod logs;
 mod monitor;
 pub mod reasoning;
@@ -64,11 +66,19 @@ pub struct ServerConfig {
 /// What the handlers share.
 pub struct AppState {
     pub client: Client,
+    /// Loading and unloading the model (see [`lifecycle`]); fixed when nothing manages it.
+    pub model: Arc<lifecycle::ModelControl>,
     pub tokenizer: Tokenizer,
     pub chat: Option<ChatTemplate>,
     pub cfg: ServerConfig,
     /// End-of-generation tokens: they end a request and are not shown.
     eog: Vec<u32>,
+    /// Bytes of every token (built at the first constrained request) and the grammars compiled
+    /// so far, by text.
+    token_table: std::sync::OnceLock<Arc<rustico_engine::grammar::TokenTable>>,
+    constraints: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<rustico_engine::grammar::Constraint>>,
+    >,
     created: u64,
     next_id: AtomicU64,
     /// Routes requests to other engines too (see [`router`]).
@@ -89,6 +99,31 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The compiled constraint for a GBNF text (kept for the next requests that use it).
+    fn constraint(&self, gbnf: &str) -> Result<Arc<rustico_engine::grammar::Constraint>, ApiError> {
+        use rustico_engine::grammar::{Constraint, Grammar, TokenTable};
+        let mut c = self.constraints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = c.get(gbnf) {
+            return Ok(x.clone());
+        }
+        let table = self
+            .token_table
+            .get_or_init(|| {
+                let bytes: Vec<Vec<u8>> = (0..self.tokenizer.n_vocab() as u32)
+                    .map(|t| self.tokenizer.token_bytes(t, false))
+                    .collect();
+                Arc::new(TokenTable::new(&bytes, self.eog.clone()))
+            })
+            .clone();
+        let g = Grammar::parse(gbnf).map_err(|e| ApiError::bad(e.to_string()))?;
+        let x = Constraint::new(g, table);
+        if c.len() >= 32 {
+            c.clear();
+        }
+        c.insert(gbnf.to_string(), x.clone());
+        Ok(x)
+    }
+
     pub fn new(
         client: Client,
         tokenizer: Tokenizer,
@@ -100,10 +135,13 @@ impl AppState {
             .collect();
         Self {
             client,
+            model: Arc::new(lifecycle::ModelControl::fixed()),
             tokenizer,
             chat,
             cfg,
             eog,
+            token_table: std::sync::OnceLock::new(),
+            constraints: std::sync::Mutex::new(std::collections::HashMap::new()),
             created: unix_now(),
             next_id: AtomicU64::new(0),
             router: None,
@@ -126,6 +164,12 @@ impl AppState {
     /// Serves the dashboard from `dir` (for working on it without rebuilding).
     pub fn with_device(mut self, name: &str) -> Self {
         self.device = name.to_string();
+        self
+    }
+
+    /// Lets the dashboard and the API load and unload the model (`rustico serve` does).
+    pub fn with_model_control(mut self, c: Arc<lifecycle::ModelControl>) -> Self {
+        self.model = c;
         self
     }
 
@@ -224,15 +268,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/requests", get(inflight::list))
         .route("/api/requests/{id}", get(inflight::detail))
         .route("/api/requests/{id}/cancel", post(inflight::cancel))
+        .route("/api/requests/{id}/live", get(inflight::follow))
         .route("/api/config", get(config))
+        .route("/api/model", get(model_status))
+        .route("/api/model/load", post(model_load))
+        .route("/api/model/unload", post(model_unload))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     let api = if state.router.is_some() {
         api.route("/v1/completions", post(routed_completions))
             .route("/v1/chat/completions", post(routed_chat))
+            .route("/rerank", post(routed_other))
             .route("/v1/{*rest}", post(routed_other))
     } else {
         api.route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/embeddings", post(embed::embeddings))
+            .route("/v1/rerank", post(embed::rerank))
+            .route("/rerank", post(embed::rerank))
     }
     .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
@@ -279,9 +331,48 @@ pub fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
             } => Ok(()),
         }
     });
+    state.model.quit();
     state.client.shutdown();
     rt.shutdown_timeout(Duration::from_secs(1));
     r
+}
+
+/// How long a request waits for the model to be (re)loaded.
+const MODEL_LOAD_WAIT: Duration = Duration::from_secs(300);
+
+/// `GET /api/model`: loaded, loading, unloading or unloaded, and since when.
+async fn model_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(st.model.status())
+}
+
+/// `POST /api/model/load`: loads the model if it is unloaded (answers at once; poll the state).
+async fn model_load(State(st): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    if !st.model.can_unload() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "this server's model is not managed".into(),
+        ));
+    }
+    st.model.request_load();
+    Ok(Json(st.model.status()))
+}
+
+/// `POST /api/model/unload`: stops what is running, drops the model and frees its memory (RAM and
+/// the device's). The next request, or `POST /api/model/load`, loads it again.
+async fn model_unload(State(st): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    if !st.model.can_unload() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "this server's model is not managed".into(),
+        ));
+    }
+    let cancelled = st.requests.cancel_all();
+    if st.model.begin_unload() {
+        st.client.shutdown();
+    }
+    let mut s = st.model.status();
+    s["cancelled"] = json!(cancelled);
+    Ok(Json(s))
 }
 
 /// How long a Ctrl-C waits for the responses in flight before closing them.
@@ -600,7 +691,7 @@ impl Think {
 }
 
 /// Submits the request and starts the reader that turns its events into [`Piece`]s.
-fn start(
+async fn start(
     st: &Arc<AppState>,
     prompt: Vec<u32>,
     media: Vec<rustico_engine::scheduler::Media>,
@@ -623,7 +714,12 @@ fn start(
         )));
     }
     let n_prompt = prompt.len();
+    let constraint = match &p.grammar {
+        Some(g) => Some(st.constraint(g)?),
+        None => None,
+    };
     let req = Request {
+        constraint,
         stop_tokens: st.eog.clone(),
         logit_bias: p.logit_bias.clone(),
         priority: p.priority,
@@ -631,6 +727,12 @@ fn start(
         media,
         ..Request::new(prompt, p.max_tokens.unwrap_or(usize::MAX), p.sampler)
     };
+    // A request that arrives while the model is unloaded loads it and waits.
+    let ctl = st.model.clone();
+    tokio::task::spawn_blocking(move || ctl.ensure_loaded(MODEL_LOAD_WAIT))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e))?;
     let h = st.client.submit(req.clone()).map_err(|e| match e {
         SubmitError::QueueFull(_) => ApiError(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
         SubmitError::Stopped => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
@@ -994,6 +1096,8 @@ impl Kind {
 enum LocalKind {
     Completion,
     Chat,
+    Embeddings,
+    Rerank,
     None,
 }
 
@@ -1015,6 +1119,14 @@ async fn routed(
                 },
                 LocalKind::Chat => match serde_json::from_slice(&b) {
                     Ok(req) => chat_completions(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::Embeddings => match serde_json::from_slice(&b) {
+                    Ok(req) => embed::embeddings(State(st), JsonBody(req)).await,
+                    Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
+                },
+                LocalKind::Rerank => match serde_json::from_slice(&b) {
+                    Ok(req) => embed::rerank(State(st), JsonBody(req)).await,
                     Err(e) => Err(ApiError::bad(format!("bad JSON body: {e}"))),
                 },
                 LocalKind::None => {
@@ -1065,7 +1177,12 @@ async fn routed_other(State(st): State<Arc<AppState>>, req: HttpRequest) -> Resp
     let Ok(body) = axum::body::to_bytes(body, 32 << 20).await else {
         return ApiError::bad("body too large").into_response();
     };
-    routed(st, LocalKind::None, path, parts.headers, body).await
+    let kind = match path.as_str() {
+        "/v1/embeddings" => LocalKind::Embeddings,
+        "/v1/rerank" | "/rerank" => LocalKind::Rerank,
+        _ => LocalKind::None,
+    };
+    routed(st, kind, path, parts.headers, body).await
 }
 
 async fn completions(
@@ -1136,8 +1253,19 @@ async fn chat_completions(
     if budget == Some(0) {
         vars["enable_thinking"] = false.into();
     }
-    if let Some(e) = r.reasoning_effort {
-        vars["reasoning_effort"] = reasoning::effort_alias(&e).into();
+    if let Some(e) = &r.reasoning_effort {
+        vars["reasoning_effort"] = reasoning::effort_alias(e).into();
+    }
+    // Constrained output starts at the first token: with the thinking block open the grammar
+    // would apply to the thoughts. Unless the request says how to think, it does not.
+    if p.grammar.is_some()
+        && r.enable_thinking.is_none()
+        && r.reasoning_effort.is_none()
+        && !r.chat_template_kwargs.as_ref().is_some_and(|k| {
+            k.contains_key("enable_thinking") || k.contains_key("reasoning_effort")
+        })
+    {
+        vars["enable_thinking"] = false.into();
     }
     if let Some(b) = r.enable_thinking {
         vars["enable_thinking"] = b.into();
@@ -1188,7 +1316,7 @@ async fn respond(
     think: Think,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, media, &think, &p, kind.name())?;
+    let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
     let mut splitter =
         (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
     let id = kind.id(&st);

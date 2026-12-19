@@ -210,7 +210,17 @@ What each option does here:
 | `--expert-stats FILE` | saves at the end of a run which experts are "hot" and preloads them at the next start |
 
 When `listening on http://127.0.0.1:8080` appears, open **<http://127.0.0.1:8080/>**: dashboard
-(charts, map of the cached experts, memory, requests) and playground (chat with token probabilities).
+(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; if a generation is already running, started by another page or client, it shows it live with a Stop button).
+
+The pages (side bar; from the keyboard `g` then `d`, `p`, `s`, `l`, `r`, `c`):
+
+- **Playground**: conversations kept in the browser, Enter to send, Stop, thinking blocks, presets. The output
+  limit starts at 8192 tokens (Settings). A reply in progress is not lost when you change page: it keeps
+  streaming and you find it again, with the text so far, when you come back.
+- **Logs**: the server's log, live, with filters. A strip above it says what each slot is doing: while the prompt
+  is evaluated `prefill 37% · 7,589 / 20,480 tokens · 410 tok/s`, then `decode · 312 tokens · 62 tok/s · context 18%`
+  (`idle` when nothing runs, plus the number of queued requests).
+- **Slots**, **Requests** (running ones with a cancel button), **Config**.
 
 To use it from other machines: `--host 0.0.0.0` **and** `--api-key <key>` (or `RUSTICO_API_KEY`).
 Do not expose the server without a key.
@@ -314,6 +324,37 @@ From the harness (client) the same controls go in the body of `/v1/chat/completi
 ```
 
 The response carries `message.reasoning_content` (and, when streaming, `delta.reasoning_content`) separate from `content`. When you send the history back, the `reasoning_content` field of the model's messages is read by the template. The budget counts the generated thinking tokens; thinking forced to close counts as completion in `usage`.
+
+### 4.7 Structured output (JSON schema and grammars)
+
+The output can be forced to follow a grammar: at every token the tokens that cannot continue it are removed before sampling, so the text is valid by construction (and the request ends by itself once the grammar is complete). Three ways to ask, on `/v1/chat/completions` and `/v1/completions`:
+
+| Field | Meaning |
+|-------|---------|
+| `response_format: {"type":"json_schema","json_schema":{"schema":{…}}}` | OpenAI's form: output that follows the schema |
+| `response_format: {"type":"json_object"}` | any JSON object |
+| `json_schema: {…}` | llama.cpp's extension: the schema itself |
+| `grammar: "root ::= …"` | llama.cpp's extension: GBNF text, start rule `root` |
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages":[{"role":"user","content":"Describe Rome."}], "temperature":0,
+  "response_format":{"type":"json_schema","json_schema":{"name":"city","schema":{
+    "type":"object","properties":{"city":{"type":"string"},"landmarks":{"type":"array","items":{"type":"string"},"maxItems":4}},
+    "required":["city","landmarks"]}}}}'
+```
+
+- **Schemas:** `type` (also a list), `properties` and `required` (written in the order the schema lists them; no extra properties), `items` with `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf`, `allOf` with one member, `$ref` into `#/$defs` / `#/definitions` (recursion included), string `minLength` / `maxLength`. `pattern`, `format` and numeric bounds are not enforced; an unsupported keyword that changes validity (a `type` we do not know, `allOf` with several members, an external `$ref`) is a 400 with the reason, like a broken grammar.
+- **GBNF:** llama.cpp's syntax (rules, literals, `[a-z]` classes, groups, `* + ? {m,n}`, `.`, comments), working on bytes: classes hold ASCII characters, a negated class takes any non-ASCII byte, a non-ASCII literal is its UTF-8 bytes.
+- **Thinking:** a constrained output starts at the first token, so when you do not say how to think (`enable_thinking`, `reasoning_effort`) the server turns thinking off for these requests; otherwise the grammar would apply to the thoughts.
+- **Cost:** the first time a grammar visits a state, the allowed tokens are computed from the whole vocabulary (about 10 s for the generic `json_object` over 300 tokens, 2 s for a small schema on the B60); states and masks are kept, so later tokens and requests with the same grammar run at the normal speed (64 tok/s on the B60 with Q4_K).
+
+### 4.8 Embeddings and reranking
+
+`POST /v1/embeddings` (OpenAI's form: `input` as a string, a list of strings, token ids or a list of those; `encoding_format` `float` / `base64`; `dimensions` cuts the vector; `normalize`, default true) and `POST /v1/rerank` (also `/rerank`; Cohere / Jina form: `query`, `documents`, `top_n`, `return_documents`, optional `instruction`). Both use the chat model itself, so there is nothing to download.
+
+- **Embeddings:** the text plus an end-of-text token goes through the model and the vector is the final hidden state of that last token (llama.cpp's `--pooling last`), 2048 numbers. **Measured on the RTX 3060 with Q4_K: the vectors barely tell texts apart** (cosine 0.763 between "cat on the mat" and "kitten on a rug", 0.762 between the cat and "quarterly revenue"), because a generative model is not trained for this. The endpoint is there for compatibility; for search use a dedicated embedding model behind the router (`/v1/embeddings` is forwarded when a router is configured).
+- **Rerank:** each document is judged in a chat turn with thinking off ("does the document answer the query? yes / no") and the score is P(yes) / (P(yes) + P(no)) of the first token. On the same model it ranked the right document first (0.57 against 0.02 and 0.001). One request per document, up to 128; the common head is served by the prefix cache.
 
 ## 4b. Usage profiles (`--profile`)
 
@@ -494,7 +535,9 @@ Status: the image builds (verified); starting with a GPU still has to be confirm
 | `--parallel N` | more simultaneous users | each sequence has ctx/N and a DeltaNet state (~65 MB) |
 | `--engram-cache` | RAM for the Engram rows read from disk (default 256M) | raise it if you have RAM and a slow disk |
 | `--batch`, `--prefill-gpu-min-tokens` | prefill: chunk size and the threshold above which experts go to the GPU | calibrated defaults; touch only with a bench in hand |
+| `--idle-unload SECONDS` | drops the model after that long without work; the next request reloads it (§7.7) | frees RAM and VRAM for other jobs; a reload costs 8–22 s |
 | `--spec ngram\|mtp` | greedy output only and only to experiment | **does not speed things up on this hardware** (D-040): leave it off |
+| `--spec dflash2 --drafter FILE` | greedy output only, code generation | on the Intel B60 about ×1.9 on code with `--spec-force`, but ×0.6–0.7 on chat and prose, and 3–5 tok/s lost even when it does not draft: leave it off for general use |
 
 ### 7.3 Starting profiles (estimates, to be verified)
 
@@ -523,11 +566,53 @@ fans at maximum. For normal use feel free to leave it on automatic, but know tha
 cpupower frequency-set -g performance      # or the desktop environment's "Performance" profile
 ```
 
-### 7.5 Other GPUs in the future
+### 7.5 Other GPUs
 
-The code is ready for other backends (no CUDA types outside `rustico-cuda`), but there is no working one
-yet. Plan: Vulkan (M12), SYCL for Intel Arc/Xe2 (M13), ROCm after
-([ADR-004](adr/ADR-004-second-backend.md), [ADR-005](adr/ADR-005-intel-stack.md)).
+Besides CUDA there are two backends for other hardware (no CUDA types outside `rustico-cuda`): **Vulkan** (M12) and
+**SYCL** for Intel Arc/Xe2 (M13); ROCm is not done yet ([ADR-004](adr/ADR-004-second-backend.md),
+[ADR-005](adr/ADR-005-intel-stack.md)).
+
+SYCL is the faster one on the Intel Arc Pro B60 (24 GB): the whole model sits on the card, about 66 tok/s decode and
+510 tok/s prefill with the IQ3_XXS model. Build with `source /opt/intel/oneapi/setvars.sh` and
+`cargo build --release --features sycl -p rustico-cli`; `rustico hw` lists the devices (the index differs between
+Level Zero and OpenCL), then `rustico serve --sycl <index> …`.
+
+Which quantization to choose on this card: the k-quants (Q4_K, Q5_K, Q6_K, Q8_0) are read at 330–400 GB/s, the IQ
+types (IQ1–IQ4_XS) at 160–210 GB/s, so a 4-bit file made of Q4_K/Q5_K experts and a Q5_K/Q6_K trunk should beat
+one with IQ4_XS experts or a Q8_0 trunk ([measurements](bench/2026-12-18-b60-quant-types.md)). `Q3_K` and `Q2_K`
+tensors are not supported yet, so the files that contain them do not load.
+
+### 7.6 Making your own quantization (`rustico quantize`)
+
+For the Intel B60 the fastest file is the one with Q4_K experts (see 7.5). None of the published files has them, so
+rustico can make it from the BF16 checkpoint (the safetensors of `Qwen/Qwen4-35B-A3B`, about 114 GB):
+
+```bash
+rustico quantize --src ~/models/Qwen4-35B-A3B-safetensors \
+    --template $MODELS/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --preset b60 --out ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf
+```
+
+- `--template` is the first file of any existing quantization of the same model: it provides names, shapes, order and
+  metadata (tokenizer included). The checkpoint's tensors are renamed, fused (`attn_qkv_gate`, `ssm_beta_alpha`,
+  `hc_*_down_inject`), split per expert, `+1` is added to the norms and the value heads are regrouped, exactly as the
+  template has them. The second file of the model (the n-gram table) is not touched: link or copy it next to the new
+  one with the name `…-00002-of-00002.gguf`.
+- `--preset b60`: experts Q4_K, the rest of the matrices Q5_K, `output` Q6_K; norms, router and state stay in
+  F32/BF16. `--preset keep` keeps the template's type where the quantizer can write it (Q8_0, Q4_K, Q5_K, Q6_K).
+  Overrides, first match wins: `--type ffn_down_exps=q5_k --type blk.0.=q6_k`.
+- `--verify` writes nothing: it rebuilds every tensor and compares it with the template (identical to the bit where the
+  template is BF16/F32, within the template's quantization error elsewhere). Use it before trusting a new recipe.
+- The MTP head (`blk.40`) is copied from the template (`--mtp checkpoint` rebuilds it, unverified): the template's
+  weights differ from the checkpoint's.
+- No importance matrix is used (none exists for this model). The Q8_0, Q4_K, Q5_K and Q6_K blocks are byte-identical
+  to what ggml's `quantize` writes without an imatrix. Time: about 22 minutes on 12 threads; peak memory a few GB.
+- Result on the Arc Pro B60: 21.4 GB, 20.2 GB of device memory, **70.9 tok/s** decode (65.6 with IQ3_XXS) and 463 tok/s
+  prefill (511). Quality against IQ3_XXS has not been measured yet.
+
+### 7.7 Unloading the model (`--idle-unload`)
+
+The server can drop the model while it keeps running: the dashboard has a **Unload model / Load model** button, `POST /api/model/unload` and `POST /api/model/load` do the same, and `--idle-unload SECONDS` unloads it after that long without work (`300` = 5 minutes, `0.3` = 300 ms; off by default). Unloading stops the running requests, frees the device memory and the RAM (the page cache of the model files too). The next request loads it again and waits for it; a load takes about 8–22 s on the B60 with the Q4_K model, and the prefix cache and the slots start empty.
 
 ## 8. Common problems
 

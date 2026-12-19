@@ -207,6 +207,8 @@ fn quant_type(t: G) -> Option<QuantType> {
 const GEMM_MIN_TOKENS: usize = 192;
 /// From this many tokens the expert matvec groups the slots by expert (each expert read once).
 const SORTED_MIN_TOKENS: usize = 3;
+/// Columns of a row per work-group of the device top-k (each returns its own best `k`).
+const TOPK_CHUNK: usize = 16384;
 /// Positions the per-token state snapshots of a verification pass are sized for (at least).
 const SNAP_POSITIONS: usize = 9;
 
@@ -820,6 +822,45 @@ impl Backend for SyclBackend {
                 self.put(&yh, y)
             }
         }
+    }
+
+    fn top_k_rows(
+        &self,
+        x: &SyclBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if k == 0 || k > 32 || x.len < rows * cols {
+            let v = self.host(x, rows * cols)?;
+            for (o, row) in out.iter_mut().zip(v.chunks(cols.max(1))).take(rows) {
+                *o = rustico_backend::host::top_k(row, k);
+            }
+            return Ok(());
+        }
+        // each chunk of a row keeps its own best k: rows × chunks × k pairs come back
+        let parts = cols.div_ceil(TOPK_CHUNK);
+        let n = rows * parts * k;
+        let (vals, ids) = (self.scratch(120, n)?, self.scratch(121, n)?);
+        self.dev
+            .topk_parts(&x.buf, &vals, &ids, cols, rows, TOPK_CHUNK, k)?;
+        let v = self.read_f32(&vals, n)?;
+        let mut ib = vec![0u8; 4 * n];
+        ids.read(&mut ib)?;
+        for (r, o) in out.iter_mut().enumerate().take(rows) {
+            let span = r * parts * k..(r + 1) * parts * k;
+            o.clear();
+            o.extend(span.map(|j| {
+                let id = u32::from_le_bytes(ib[4 * j..4 * j + 4].try_into().expect("4 bytes"));
+                (id, v[j])
+            }));
+            rustico_backend::host::merge_top_k(o, k);
+        }
+        Ok(())
     }
 
     fn rms_norm(

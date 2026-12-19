@@ -1,5 +1,6 @@
 //! Scheduler, sampler, sessions and metrics.
 
+pub mod grammar;
 pub mod model;
 pub mod perplexity;
 pub mod sampler;

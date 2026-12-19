@@ -87,3 +87,65 @@ fn errors() {
     assert!(is_supported(GgmlType::IQ1_M));
     assert!(!is_supported(GgmlType::Q3_K));
 }
+
+/// Compares the quantizers with ggml's own output (`ggml_quantize_chunk`, no imatrix) for the
+/// data in the folder `RUSTICO_QUANT_REF`: `input.f32` (64 rows × 1024) and `ref_<ggml type id>.bin`.
+/// The folder is made by a short script that calls `libggml-base.so` (see docs/bench).
+#[test]
+#[ignore = "needs RUSTICO_QUANT_REF"]
+fn quantizers_match_ggml() {
+    let dir = std::env::var("RUSTICO_QUANT_REF").expect("RUSTICO_QUANT_REF");
+    let raw = std::fs::read(format!("{dir}/input.f32")).unwrap();
+    let x: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    for (ty, id) in [
+        (GgmlType::Q8_0, 8),
+        (GgmlType::Q4_K, 12),
+        (GgmlType::Q5_K, 13),
+        (GgmlType::Q6_K, 14),
+    ] {
+        let want = std::fs::read(format!("{dir}/ref_{id}.bin")).unwrap();
+        let got = encode::quantize(ty, &x).unwrap();
+        assert_eq!(got.len(), want.len(), "{ty}: size");
+        let bs = ty
+            .row_bytes(if ty == GgmlType::Q8_0 { 32 } else { 256 })
+            .unwrap() as usize;
+        let bad: Vec<usize> = got
+            .chunks(bs)
+            .zip(want.chunks(bs))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{ty}: {} of {} blocks differ from ggml (first: {:?})",
+            bad.len(),
+            got.len() / bs,
+            &bad[..bad.len().min(8)]
+        );
+    }
+}
+
+#[test]
+fn quantize_then_dequantize_is_close() {
+    let x: Vec<f32> = (0..2048)
+        .map(|i| ((i as f32 * 0.37).sin() + (i as f32 * 0.011).cos()) * 0.05)
+        .collect();
+    for (ty, tol) in [
+        (GgmlType::Q8_0, 0.008),
+        (GgmlType::Q6_K, 0.02),
+        (GgmlType::Q5_K, 0.04),
+        (GgmlType::Q4_K, 0.09),
+    ] {
+        let q = encode::quantize(ty, &x).unwrap();
+        let mut y = vec![0f32; x.len()];
+        dequantize(ty, &q, &mut y).unwrap();
+        let rms =
+            (x.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / x.len() as f32).sqrt();
+        let ref_rms = (x.iter().map(|a| a * a).sum::<f32>() / x.len() as f32).sqrt();
+        assert!(rms / ref_rms < tol, "{ty}: relative rmse {}", rms / ref_rms);
+    }
+}

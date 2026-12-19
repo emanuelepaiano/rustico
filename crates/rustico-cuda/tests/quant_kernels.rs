@@ -320,9 +320,26 @@ fn bench_quant_products() {
     let cases = [
         cases.as_slice(),
         &[("q6_K", 248320, 8), ("iq3_s", 512, 8), ("iq2_s", 512, 8)],
+        // Small decode products of the profile (`docs/bench/2026-12-18-dense-kernels.md`):
+        // hc_*_up 256→8192 and hc_*_down_inject 8192→260 (Q8_0), the router 2048→256 (F32),
+        // ssm_beta_alpha 2048→64, indexer.k_proj 2048→128, attn_k/v 2048→512 (BF16).
+        &[
+            ("q8_0", 8192, 8),
+            ("q8_0", 260, 256),
+            ("q8_0", 2048, 16),
+            ("f32", 256, 64),
+            ("bf16", 64, 64),
+            ("bf16", 128, 64),
+            ("bf16", 512, 64),
+        ],
     ]
     .concat();
+    let only = std::env::var("RUSTICO_BENCH_ONLY_SMALL").is_ok();
     for (name, rows, upr) in cases {
+        // The small products above, and the 2048-column expert products (gate/up).
+        if only && !(rows <= 512 && upr == 64 || name == "q8_0" && upr != 64 || rows == 512) {
+            continue;
+        }
         let (ty, bytes, _) = matrix_from_fixture(name, rows, upr);
         let cols = bytes.len() / rows / ty.type_size() as usize * ty.block_size() as usize;
         let qm = QMatrix::upload(&g.pool, &g.s, ty, cols, rows, &bytes).unwrap();
@@ -442,6 +459,100 @@ fn mmq_matches_q8_1() {
                 1e-5,
             );
         }
+    }
+    g.pool.trim();
+}
+
+/// The one-token integer-dot product (one row per warp when the row needs at most 32 threads)
+/// gives, bit for bit, the row the multi-token kernels give for the same token: decode and the
+/// verification of drafted tokens round alike. Short rows (Q8_0 256, the K and IQ types at 512)
+/// and long ones.
+#[test]
+fn mmvq_one_token_matches_batch_bit_for_bit() {
+    let Some(g) = gpu() else { return };
+    let mut blas = Blas::new(&g.pool, &g.s).unwrap();
+    for (name, upr) in [
+        ("q8_0", 8),
+        ("q8_0", 16),
+        ("q4_K", 2),
+        ("q6_K", 2),
+        ("q6_K", 8),
+        ("iq2_s", 2),
+        ("iq3_s", 2),
+        ("iq3_s", 4),
+        ("iq1_m", 2),
+        ("iq4_xs", 2),
+    ] {
+        let rows = 37;
+        let (ty, bytes, w) = matrix_from_fixture(name, rows, upr);
+        let cols = w.len() / rows;
+        let qm = QMatrix::upload(&g.pool, &g.s, ty, cols, rows, &bytes).unwrap();
+        for n in [2usize, 3, 8] {
+            let x = data(n * cols, 31 + n as u32);
+            let mut yb = g.pool.alloc(n * rows * 4, &g.s).unwrap();
+            quant::matmul(&g.k, &mut blas, &mut yb, &qm, &g.up(&x), n, &g.s).unwrap();
+            let batch = g.down(&yb, n * rows);
+            for t in 0..n {
+                let mut y1 = g.pool.alloc(rows * 4, &g.s).unwrap();
+                let xt = g.up(&x[t * cols..(t + 1) * cols]);
+                quant::matmul(&g.k, &mut blas, &mut y1, &qm, &xt, 1, &g.s).unwrap();
+                let one = g.down(&y1, rows);
+                for r in 0..rows {
+                    assert_eq!(
+                        one[r].to_bits(),
+                        batch[t * rows + r].to_bits(),
+                        "{name} {cols} cols, {n} tokens, token {t} row {r}"
+                    );
+                }
+            }
+        }
+        eprintln!("mmvq {name} {cols} cols: one token = batch row, bit for bit");
+    }
+    g.pool.trim();
+}
+
+/// The f32 matvec of the 1-value types (16-byte loads) against a host emulation of its exact
+/// arithmetic: lane l sums the 32-value chunks l, l + 32, … of the row, each a chain of fused
+/// multiply-adds from 0 added to the lane's total, then the warp's xor-butterfly sum.
+#[test]
+fn f32_matvec_matches_its_arithmetic_bit_for_bit() {
+    let Some(g) = gpu() else { return };
+    let mut blas = Blas::new(&g.pool, &g.s).unwrap();
+    blas.exact = true;
+    for name in ["f32", "bf16", "f16"] {
+        let rows = 37;
+        let (ty, bytes, w) = matrix_from_fixture(name, rows, 64);
+        let cols = w.len() / rows;
+        let qm = QMatrix::upload(&g.pool, &g.s, ty, cols, rows, &bytes).unwrap();
+        let x = data(cols, 77);
+        let mut yb = g.pool.alloc(rows * 4, &g.s).unwrap();
+        quant::matmul(&g.k, &mut blas, &mut yb, &qm, &g.up(&x), 1, &g.s).unwrap();
+        let got = g.down(&yb, rows);
+        for r in 0..rows {
+            let wr = &w[r * cols..(r + 1) * cols];
+            let mut lane = [0f32; 32];
+            for (l, acc) in lane.iter_mut().enumerate() {
+                let mut sb = l;
+                while sb < cols / 32 {
+                    let mut s = 0f32;
+                    for j in 0..32 {
+                        s = wr[sb * 32 + j].mul_add(x[sb * 32 + j], s);
+                    }
+                    *acc += s;
+                    sb += 32;
+                }
+            }
+            let mut o = 16;
+            while o > 0 {
+                let prev = lane;
+                for l in 0..32 {
+                    lane[l] = prev[l] + prev[l ^ o];
+                }
+                o >>= 1;
+            }
+            assert_eq!(got[r].to_bits(), lane[0].to_bits(), "{name} row {r}");
+        }
+        eprintln!("matvec {name} {cols} cols: bit-exact");
     }
     g.pool.trim();
 }

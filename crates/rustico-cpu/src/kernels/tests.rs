@@ -372,4 +372,9 @@ fn host_bytes_and_calibration() {
     let (pick, times) = calibrate_threads(&[l], 2, &[1, 2], 10.0);
     assert_eq!(pick, 1, "tolerance 1000%: the fewest threads");
     assert_eq!(times.len(), 2);
+    // A pool of 4 · n_used experts, capped at the 4 the layer has: still a finite median.
+    assert!(
+        times.iter().all(|t| t.1.is_finite() && t.1 > 0.0),
+        "{times:?}"
+    );
 }

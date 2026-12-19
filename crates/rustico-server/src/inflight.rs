@@ -52,6 +52,9 @@ pub struct Live {
     params: Option<Value>,
     prompt: Option<String>,
     answer: Mutex<String>,
+    /// The text so far, always kept while the request runs (for `GET /api/requests/{id}/live`,
+    /// so a page opened late can follow it); dropped with the request.
+    tail: Mutex<String>,
 }
 
 impl Live {
@@ -79,6 +82,12 @@ impl Live {
 
     /// Appends answer text (kept only when capturing).
     pub fn push_text(&self, t: &str) {
+        {
+            let mut a = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+            if a.len() < MAX_TEXT {
+                a.push_str(t);
+            }
+        }
         if self.params.is_some() {
             let mut a = self.answer.lock().unwrap_or_else(|e| e.into_inner());
             if a.len() < MAX_TEXT {
@@ -146,6 +155,15 @@ impl Registry {
         self.capture > 0
     }
 
+    /// Asks every running request to stop; returns how many there were.
+    pub fn cancel_all(&self) -> usize {
+        let l = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        for r in l.values() {
+            r.cancel();
+        }
+        l.len()
+    }
+
     /// Registers a submitted request.
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
@@ -173,6 +191,7 @@ impl Registry {
             params,
             prompt: prompt.map(|p| clip(&p)),
             answer: Mutex::new(String::new()),
+            tail: Mutex::new(String::new()),
         });
         self.running
             .lock()
@@ -208,6 +227,14 @@ impl Registry {
         while d.len() > self.capture {
             d.pop_front();
         }
+    }
+
+    fn get(&self, id: u64) -> Option<Arc<Live>> {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
     }
 
     fn running_json(&self) -> Vec<Value> {
@@ -259,6 +286,61 @@ pub(crate) async fn detail(
                 "no such captured request (start the server with --capture-requests N)".into(),
             )
         })
+}
+
+/// `GET /api/requests/{id}/live`: server-sent events following a running request: `{"text"}`
+/// deltas (the text so far first), then `{"done":true}`. For a page opened while it runs.
+pub(crate) async fn follow(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Result<
+    axum::response::sse::Sse<
+        impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    ApiError,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let live = st
+        .requests
+        .get(id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such running request".into()))?;
+    let (tx, rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
+    tokio::spawn(async move {
+        let mut sent = 0usize;
+        loop {
+            let (delta, total) = {
+                let t = live.tail.lock().unwrap_or_else(|e| e.into_inner());
+                let mut from = sent.min(t.len());
+                while !t.is_char_boundary(from) {
+                    from -= 1;
+                }
+                (t[from..].to_string(), t.len())
+            };
+            sent = total;
+            let g = live.generated.load(Ordering::Relaxed);
+            if (!delta.is_empty()
+                && tx
+                    .send(Ok(
+                        Event::default().data(json!({"text": delta, "generated": g}).to_string())
+                    ))
+                    .is_err())
+                || tx.is_closed()
+            {
+                return;
+            }
+            // `Arc` held only by us and the registry's map: once the map let go, it is over.
+            if Arc::strong_count(&live) <= 1 {
+                let _ = tx.send(Ok(Event::default().data(json!({"done": true}).to_string())));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+    Ok(
+        Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+            .keep_alive(KeepAlive::default()),
+    )
 }
 
 /// `POST /api/requests/{id}/cancel`.

@@ -210,7 +210,17 @@ Cosa fa ogni opzione qui:
 | `--expert-stats FILE` | salva a fine run quali esperti sono "caldi" e li precarica al prossimo avvio |
 
 Quando compare `listening on http://127.0.0.1:8080` apri **<http://127.0.0.1:8080/>**: dashboard
-(grafici, mappa degli esperti in cache, memoria, richieste) e playground (chat con probabilità dei token).
+(grafici, mappa degli esperti in cache, memoria, richieste; un tasto scarica e carica il modello, §7.7) e playground (chat con probabilità dei token; se è già in corso una generazione, avviata da un'altra pagina o client, la mostra in diretta con un tasto Stop).
+
+Le pagine (barra laterale; da tastiera `g` e poi `d`, `p`, `s`, `l`, `r`, `c`):
+
+- **Playground**: conversazioni conservate nel browser, Invio per inviare, Stop, blocchi di pensiero, preset. Il limite
+  di output parte da 8192 token (Settings). Una risposta in corso non si perde cambiando pagina: continua in streaming
+  e al ritorno la ritrovi, con il testo ricevuto fino a quel momento.
+- **Logs**: il log del server in diretta, con filtri. Una barra sopra dice cosa sta facendo ogni slot: mentre si valuta
+  il prompt `prefill 37% · 7.589 / 20.480 token · 410 tok/s`, poi `decode · 312 token · 62 tok/s · context 18%`
+  (`idle` se non gira nulla, più il numero di richieste in coda).
+- **Slots**, **Requests** (quelle in corso con il tasto annulla), **Config**.
 
 Per usarlo da altre macchine: `--host 0.0.0.0` **e** `--api-key <chiave>` (o `RUSTICO_API_KEY`).
 Non esporre il server senza chiave.
@@ -314,6 +324,37 @@ Dall'harness (client) gli stessi controlli stanno nel corpo di `/v1/chat/complet
 ```
 
 La risposta porta `message.reasoning_content` (e, in streaming, `delta.reasoning_content`) separato da `content`. Rimandando la cronologia, il campo `reasoning_content` dei messaggi del modello è letto dal template. Il budget conta i token di pensiero generati; il pensiero forzato a chiudere conta come completamento nell'`usage`.
+
+### 4.7 Output strutturato (JSON schema e grammatiche)
+
+L'output si può obbligare a seguire una grammatica: a ogni token i token che non possono continuarla vengono tolti prima del campionamento, quindi il testo è valido per costruzione (e la richiesta finisce da sola quando la grammatica è completa). Tre modi di chiederlo, su `/v1/chat/completions` e `/v1/completions`:
+
+| Campo | Significato |
+|-------|-------------|
+| `response_format: {"type":"json_schema","json_schema":{"schema":{…}}}` | forma OpenAI: output che segue lo schema |
+| `response_format: {"type":"json_object"}` | un qualunque oggetto JSON |
+| `json_schema: {…}` | estensione llama.cpp: lo schema stesso |
+| `grammar: "root ::= …"` | estensione llama.cpp: testo GBNF, regola iniziale `root` |
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages":[{"role":"user","content":"Descrivi Roma."}], "temperature":0,
+  "response_format":{"type":"json_schema","json_schema":{"name":"city","schema":{
+    "type":"object","properties":{"city":{"type":"string"},"landmarks":{"type":"array","items":{"type":"string"},"maxItems":4}},
+    "required":["city","landmarks"]}}}}'
+```
+
+- **Schemi:** `type` (anche una lista), `properties` e `required` (scritte nell'ordine in cui lo schema le elenca; niente proprietà in più), `items` con `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf`, `allOf` con un solo membro, `$ref` verso `#/$defs` / `#/definitions` (anche ricorsivi), `minLength` / `maxLength` per le stringhe. `pattern`, `format` e i limiti numerici non vengono imposti; una parola chiave non supportata che cambia la validità (un `type` sconosciuto, `allOf` con più membri, un `$ref` esterno) dà un 400 con il motivo, come una grammatica sbagliata.
+- **GBNF:** la sintassi di llama.cpp (regole, letterali, classi `[a-z]`, gruppi, `* + ? {m,n}`, `.`, commenti), che lavora sui byte: le classi contengono caratteri ASCII, una classe negata accetta qualunque byte non ASCII, un letterale non ASCII sono i suoi byte UTF-8.
+- **Thinking:** un output vincolato parte dal primo token, quindi se non dici come pensare (`enable_thinking`, `reasoning_effort`) il server spegne il thinking per queste richieste; altrimenti la grammatica varrebbe per i pensieri.
+- **Costo:** la prima volta che una grammatica passa per uno stato, i token ammessi si calcolano su tutto il vocabolario (circa 10 s per il generico `json_object` su 300 token, 2 s per uno schema piccolo sulla B60); stati e maschere restano in memoria, quindi i token successivi e le richieste con la stessa grammatica vanno a velocità normale (64 tok/s sulla B60 con Q4_K).
+
+### 4.8 Embeddings e reranking
+
+`POST /v1/embeddings` (forma OpenAI: `input` come stringa, lista di stringhe, id di token o lista di queste; `encoding_format` `float` / `base64`; `dimensions` accorcia il vettore; `normalize`, di default vero) e `POST /v1/rerank` (anche `/rerank`; forma Cohere / Jina: `query`, `documents`, `top_n`, `return_documents`, `instruction` opzionale). Usano entrambi il modello di chat stesso, quindi non c'è nulla da scaricare.
+
+- **Embeddings:** il testo più un token di fine testo passa dal modello e il vettore è lo stato nascosto finale dell'ultimo token (il `--pooling last` di llama.cpp), 2048 numeri. **Misurato sulla RTX 3060 con Q4_K: i vettori distinguono a malapena i testi** (coseno 0,763 tra "il gatto sul tappeto" e "un gattino su una stuoia", 0,762 tra il gatto e "il fatturato trimestrale"), perché un modello generativo non è addestrato per questo. L'endpoint c'è per compatibilità; per la ricerca usa un modello di embedding dedicato dietro il router (`/v1/embeddings` viene inoltrato se c'è un router).
+- **Rerank:** ogni documento viene giudicato in un turno di chat senza thinking ("il documento risponde alla query? sì / no") e il punteggio è P(sì) / (P(sì) + P(no)) del primo token. Sullo stesso modello ha messo per primo il documento giusto (0,57 contro 0,02 e 0,001). Una richiesta per documento, fino a 128; la parte comune la serve la prefix cache.
 
 ## 4b. Profili d'uso (`--profile`)
 
@@ -494,7 +535,9 @@ Lo stato: l'immagine si costruisce (verificato); l'avvio con GPU va ancora confe
 | `--parallel N` | più utenti contemporanei | ogni sequenza ha ctx/N e uno stato DeltaNet (~65 MB) |
 | `--engram-cache` | RAM per le righe Engram lette dal disco (default 256M) | alzala se hai RAM e disco lento |
 | `--batch`, `--prefill-gpu-min-tokens` | prefill: dimensione dei chunk e soglia da cui gli esperti vanno in GPU | default calibrati; tocca solo con un bench in mano |
+| `--idle-unload SECONDI` | scarica il modello dopo quel tempo senza lavoro; la richiesta successiva lo ricarica (§7.7) | libera RAM e VRAM per altri lavori; un ricarico costa 8–22 s |
 | `--spec ngram\|mtp` | solo output greedy e solo per provare | **su questo hardware non accelera** (D-040): lascia spento |
+| `--spec dflash2 --drafter FILE` | solo output greedy, generazione di codice | sulla Intel B60 circa ×1,9 sul codice con `--spec-force`, ma ×0,6–0,7 su chat e prosa, e 3–5 tok/s persi anche quando non propone: lascia spento per l'uso generale |
 
 ### 7.3 Profili di partenza (stime, da verificare)
 
@@ -523,11 +566,54 @@ ventole al massimo. Per l'uso normale lascia pure l'automatico, ma sappi che i n
 cpupower frequency-set -g performance      # o il profilo "Performance" dell'ambiente desktop
 ```
 
-### 7.5 Altre GPU in futuro
+### 7.5 Altre GPU
 
-Il codice è pronto per altri backend (nessun tipo CUDA fuori da `rustico-cuda`), ma non ce n'è ancora
-uno funzionante. Piano: Vulkan (M12), SYCL per Intel Arc/Xe2 (M13), ROCm dopo
-([ADR-004](adr/ADR-004-second-backend.it.md), [ADR-005](adr/ADR-005-intel-stack.it.md)).
+Oltre a CUDA ci sono due backend per altro hardware (nessun tipo CUDA fuori da `rustico-cuda`): **Vulkan** (M12) e
+**SYCL** per Intel Arc/Xe2 (M13); ROCm non è ancora fatto ([ADR-004](adr/ADR-004-second-backend.it.md),
+[ADR-005](adr/ADR-005-intel-stack.it.md)).
+
+SYCL è il più veloce sulla Intel Arc Pro B60 (24 GB): tutto il modello sta sulla scheda, circa 66 tok/s in decode e
+510 tok/s in prefill con il modello IQ3_XXS. Build con `source /opt/intel/oneapi/setvars.sh` e
+`cargo build --release --features sycl -p rustico-cli`; `rustico hw` elenca i dispositivi (l'indice cambia tra
+Level Zero e OpenCL), poi `rustico serve --sycl <indice> …`.
+
+Quale quantizzazione scegliere su questa scheda: i k-quant (Q4_K, Q5_K, Q6_K, Q8_0) si leggono a 330–400 GB/s, i tipi
+IQ (IQ1–IQ4_XS) a 160–210 GB/s, quindi un file a 4 bit con esperti Q4_K/Q5_K e tronco Q5_K/Q6_K dovrebbe
+battere uno con esperti IQ4_XS o tronco Q8_0 ([misure](bench/2026-12-18-b60-quant-types.it.md)). I tensori `Q3_K` e
+`Q2_K` non sono ancora supportati, quindi i file che li contengono non si caricano.
+
+### 7.6 Farsi una quantizzazione (`rustico quantize`)
+
+Per la Intel B60 il file più veloce è quello con esperti Q4_K (vedi 7.5). Nessuno dei file pubblicati li ha, quindi
+rustico lo costruisce dal checkpoint BF16 (i safetensors di `Qwen/Qwen4-35B-A3B`, circa 114 GB):
+
+```bash
+rustico quantize --src ~/models/Qwen4-35B-A3B-safetensors \
+    --template $MODELS/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --preset b60 --out ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf
+```
+
+- `--template` è il primo file di una quantizzazione esistente dello stesso modello: dà nomi, forme, ordine e metadati
+  (tokenizer compreso). I tensori del checkpoint vengono rinominati, fusi (`attn_qkv_gate`, `ssm_beta_alpha`,
+  `hc_*_down_inject`), divisi per esperto, alle norme si somma `1` e le teste di valore vengono riraggruppate, esattamente
+  come nel template. Il secondo file del modello (la tabella n-gram) non si tocca: collegalo o copialo accanto al nuovo
+  con il nome `…-00002-of-00002.gguf`.
+- `--preset b60`: esperti Q4_K, le altre matrici Q5_K, `output` Q6_K; norme, router e parametri di stato restano
+  F32/BF16. `--preset keep` mantiene il tipo del template dove il quantizzatore sa scriverlo (Q8_0, Q4_K, Q5_K, Q6_K).
+  Eccezioni, vale la prima che corrisponde: `--type ffn_down_exps=q5_k --type blk.0.=q6_k`.
+- `--verify` non scrive nulla: ricostruisce ogni tensore e lo confronta con il template (identico al bit dove il template
+  è BF16/F32, entro l'errore di quantizzazione altrove). Da usare prima di fidarsi di una ricetta nuova.
+- La testa MTP (`blk.40`) è copiata dal template (`--mtp checkpoint` la ricostruisce, non verificata): i pesi del
+  template differiscono da quelli del checkpoint.
+- Non si usa nessuna matrice di importanza (per questo modello non esiste). I blocchi Q8_0, Q4_K, Q5_K e Q6_K sono
+  identici byte per byte a quelli scritti da `quantize` di ggml senza imatrix. Tempo: circa 22 minuti con 12 thread;
+  memoria di picco di pochi GB.
+- Risultato sulla Arc Pro B60: 21,4 GB, 20,2 GB di memoria sul dispositivo, **70,9 tok/s** in decode (65,6 con IQ3_XXS) e
+  463 tok/s in prefill (511). La qualità rispetto a IQ3_XXS non è ancora misurata.
+
+### 7.7 Scaricare il modello (`--idle-unload`)
+
+Il server può abbandonare il modello restando acceso: la dashboard ha il tasto **Unload model / Load model**, `POST /api/model/unload` e `POST /api/model/load` fanno lo stesso, e `--idle-unload SECONDI` lo scarica dopo quel tempo senza lavoro (`300` = 5 minuti, `0.3` = 300 ms; spento di default). Scaricare ferma le richieste in corso, libera la memoria del dispositivo e la RAM (anche la cache di pagine dei file del modello). La richiesta successiva lo ricarica e aspetta; il caricamento richiede circa 8–22 s sulla B60 con il modello Q4_K, e cache dei prefissi e slot ripartono vuoti.
 
 ## 8. Problemi comuni
 

@@ -715,6 +715,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "memmap2",
  "rustico-backend",
  "rustico-cpu",
@@ -744,6 +745,7 @@ dependencies = [
  "rustico-gguf",
  "rustico-model",
  "rustico-quant",
+ "rustico-spec",
  "rustico-tokenizer",
  "thiserror",
 ]
@@ -770,6 +772,7 @@ dependencies = [
  "rustico-kv",
  "rustico-model",
  "rustico-spec",
+ "serde_json",
  "thiserror",
 ]
 
@@ -840,6 +843,9 @@ dependencies = [
 [[package]]
 name = "rustico-spec"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "rustico-sycl"

@@ -1,6 +1,6 @@
 // Playground: conversations (IndexedDB), Enter to send, stop, markdown, reasoning blocks,
 // edit / regenerate / continue / delete, presets, token counts and per-message statistics.
-import { $, el, fmt, api, headers, store, copy, toast, onStats } from './util.js';
+import { $, el, fmt, api, headers, store, copy, toast, onStats, sse } from './util.js';
 import { renderStreaming, render } from './md.js';
 
 // ---- storage: conversations in IndexedDB ----
@@ -15,14 +15,67 @@ const db = (() => {
   return { all: () => tx('readonly', s => s.getAll()), put: c => tx('readwrite', s => s.put(c)), del: id => tx('readwrite', s => s.delete(id)) };
 })();
 
-const DEFAULTS = { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0, max_tokens: 1024, seed: -1, repeat_penalty: 1, presence_penalty: 0, frequency_penalty: 0, top_logprobs: 0, priority: 0, stop: '' };
+const DEFAULTS = { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0, max_tokens: 8192, seed: -1, repeat_penalty: 1, presence_penalty: 0, frequency_penalty: 0, top_logprobs: 0, priority: 0, stop: '' };
 const PARAMS = [['temperature', 'temperature', .1], ['top_p', 'top_p', .05], ['top_k', 'top_k', 1], ['min_p', 'min_p', .01], ['max_tokens', 'max tokens', 1], ['seed', 'seed (-1 random)', 1], ['repeat_penalty', 'repeat penalty', .05], ['presence_penalty', 'presence penalty', .1], ['frequency_penalty', 'frequency penalty', .1], ['top_logprobs', 'top probabilities (hover a token)', 1], ['priority', 'priority', 1]];
+
+// The conversations and the running generation live here, not in mount(): leaving the page only
+// detaches the view. The stream goes on in the background and the page picks it up on return.
+const state = { convs: null, conv: null };
+let live = null; // { conv, m, ctl, t0, tf, tr, n, base, ui }: the generation in progress
+
+function saveConv(c) {
+  c.updated = Date.now();
+  if (!c.messages.length) return;
+  if (c.title === 'New chat') { const f = c.messages.find(m => m.role === 'user'); if (f) c.title = f.content.slice(0, 40) || 'Chat'; }
+  db.put(c);
+  if (state.convs && !state.convs.includes(c)) state.convs.push(c);
+}
+
+// Reads the reply stream into live.m and tells the attached view (if any) after each event.
+async function pump(run, url, b) {
+  const { conv, m, ctl } = run;
+  let pend = '';
+  try {
+    const r = await fetch(url, { method: 'POST', headers: headers({ 'Content-Type': 'application/json' }), body: JSON.stringify(b), signal: ctl.signal });
+    m.via = r.headers.get('x-rustico-upstream') || undefined;
+    if (!r.ok) { let msg = await r.text(); try { msg = JSON.parse(msg).error.message; } catch { /* plain */ } throw new Error(msg); }
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+    for (;;) {
+      const { value, done } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true }); let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const ev = buf.slice(0, i).trim(); buf = buf.slice(i + 2);
+        if (!ev.startsWith('data:') || ev.includes('[DONE]')) continue;
+        const j = JSON.parse(ev.slice(5));
+        if (j.error) throw new Error(j.error.message);
+        if (j.timings) m.timings = j.timings;
+        const ch = j.choices && j.choices[0]; if (!ch) continue;
+        if (ch.finish_reason) m.finish = ch.finish_reason;
+        const d = ch.delta || {};
+        if (d.reasoning_content) { m.reasoning += d.reasoning_content; if (run.tr == null) run.tr = performance.now(); }
+        const piece = conv.mode === 'chat' ? d.content : ch.text;
+        if (piece) { if (run.tf == null) run.tf = performance.now(); m.content += piece; run.n++; }
+        const lp = ch.logprobs && ch.logprobs.content;
+        if (lp && lp.length) pend = lp[0].top_logprobs.map(t => JSON.stringify(t.token) + ' ' + fmt(100 * Math.exp(t.logprob), 1) + '%').join('\n');
+        run.ui && run.ui.tick();
+      }
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') m.stopped = true;
+    else { m.error = e.message; toast(e.message); m.content += (m.content ? '\n\n' : '') + '⚠ ' + e.message; }
+  }
+  if (!m.reasoning) delete m.reasoning;
+  live = null;
+  saveConv(conv);
+  run.ui && run.ui.end();
+}
 
 const newConv = () => ({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), title: 'New chat', updated: Date.now(), system: '', mode: 'chat', model: '', params: { ...DEFAULTS }, messages: [] });
 
 export function mount(root) {
   root.classList.add('page-full');
-  let convs = [], conv = null, run = null, nctx = 0;
+  let convs = state.convs || [], conv = null, nctx = 0;
+  const setConvs = c => { convs = state.convs = c; };
   const enterSends = () => store.get('enterSends', true);
 
   // ---- layout ----
@@ -80,15 +133,15 @@ export function mount(root) {
     list.replaceChildren(...[...convs].sort((a, b) => b.updated - a.updated).map(c => el('div', { class: 'it' + (c === conv ? ' on' : ''), onclick: () => select(c) },
       el('span', { text: c.title, title: c.title }),
       el('button', { text: '✎', title: 'Rename', onclick: e => { e.stopPropagation(); const t = prompt('Title', c.title); if (t) { c.title = t; db.put(c); drawList(); } } }),
-      el('button', { text: '✕', title: 'Delete', onclick: async e => { e.stopPropagation(); if (!confirm('Delete this conversation?')) return; await db.del(c.id); convs = convs.filter(x => x !== c); if (c === conv) select(convs[0] || newConv(), true); else drawList(); } }))));
+      el('button', { text: '✕', title: 'Delete', onclick: async e => { e.stopPropagation(); if (!confirm('Delete this conversation?')) return; await db.del(c.id); setConvs(convs.filter(x => x !== c)); if (c === conv) select(convs[0] || newConv(), true); else drawList(); } }))));
   }
-  function save() { if (!conv) return; conv.updated = Date.now(); if (!conv.messages.length) return; if (conv.title === 'New chat') { const f = conv.messages.find(m => m.role === 'user'); if (f) conv.title = f.content.slice(0, 40) || 'Chat'; } db.put(conv); if (!convs.includes(conv)) convs.push(conv); drawList(); }
+  function save() { if (!conv) return; saveConv(conv); drawList(); }
   async function exportAll() { const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(await db.all())], { type: 'application/json' })), download: 'rustico-chats.json' }); a.click(); URL.revokeObjectURL(a.href); }
-  async function importAll() { try { const v = JSON.parse(await fileIn.files[0].text()); for (const c of v) { await db.put(c); } convs = await db.all(); drawList(); toast(`Imported ${v.length}`); } catch { toast('Not a valid export'); } }
+  async function importAll() { try { const v = JSON.parse(await fileIn.files[0].text()); for (const c of v) { await db.put(c); } setConvs(await db.all()); drawList(); toast(`Imported ${v.length}`); } catch { toast('Not a valid export'); } }
 
-  function select(c, fresh) {
-    if (run) stop();
-    conv = c; if (fresh && !convs.includes(c) && !c.messages.length) { /* not stored until it has messages */ }
+  function select(c, fresh, reattach) {
+    if (live && !reattach) stop();
+    conv = state.conv = c; if (fresh && !convs.includes(c) && !c.messages.length) { /* not stored until it has messages */ }
     mode.value = c.mode; sys.value = c.system; model.value = c.model; syncSettings(); hint(); redraw(); drawList(); input.focus();
   }
   function syncSettings() { for (const [k] of PARAMS) pin[k].value = conv.params[k] ?? DEFAULTS[k]; pin.stop.value = conv.params.stop ?? ''; sys.value = conv.system; }
@@ -151,7 +204,7 @@ export function mount(root) {
       b.push(el('button', { text: 'Regenerate', onclick: () => regenerate(i) }));
       if (conv.mode === 'comp') b.push(el('button', { text: 'Continue', onclick: () => generate({ cont: i }) }));
     } else if (m.role === 'user') b.push(el('button', { text: 'Resend', onclick: () => resend(i) }));
-    b.push(el('button', { text: 'Delete from here', onclick: () => { if (run) return; conv.messages.length = i; save(); redraw(); } }));
+    b.push(el('button', { text: 'Delete from here', onclick: () => { if (live) return; conv.messages.length = i; save(); redraw(); } }));
     return el('div', { class: 'acts' }, b);
   }
   function redraw() {
@@ -161,15 +214,15 @@ export function mount(root) {
   }
   const scroll = force => { if (force || msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 80) msgsEl.scrollTop = msgsEl.scrollHeight; };
   function edit(i) {
-    if (run) return;
+    if (live) return;
     const m = conv.messages[i], box = msgsEl.children[i];
     const ta = el('textarea', { rows: '4' }); ta.value = m.content;
     const go = el('button', { class: 'p', text: m.role === 'user' ? 'Save & resend' : 'Save', onclick: () => { m.content = ta.value; if (m.role === 'user') { conv.messages.length = i + 1; save(); redraw(); generate({}); } else { m.reasoning = m.reasoning; save(); redraw(); } } });
     box.replaceChildren(ta, el('div', { class: 'tools', style: 'margin-top:6px' }, go, el('button', { text: 'Cancel', onclick: redraw })));
     ta.focus();
   }
-  function regenerate(i) { if (run) return; conv.messages.length = i; save(); redraw(); generate({}); }
-  function resend(i) { if (run) return; conv.messages.length = i + 1; save(); redraw(); generate({}); }
+  function regenerate(i) { if (live) return; conv.messages.length = i; save(); redraw(); generate({}); }
+  function resend(i) { if (live) return; conv.messages.length = i + 1; save(); redraw(); generate({}); }
 
   // ---- sending ----
   function body(upTo, cont) {
@@ -191,56 +244,45 @@ export function mount(root) {
   }
 
   async function generate({ cont }) {
-    if (run) return;
+    if (live) return;
     let m, upTo;
     if (cont != null) { m = conv.messages[cont]; upTo = cont; } else { m = { role: 'assistant', content: '', reasoning: '' }; conv.messages.push(m); upTo = conv.messages.length - 1; }
     redraw();
-    const box = msgsEl.children[conv.messages.indexOf(m)];
-    box.querySelector('.acts')?.remove();
-    const ctl = new AbortController(); run = ctl; busy(true);
     const [url, b] = body(upTo, cont != null ? m : null);
-    let t0 = performance.now(), tf = null, tr = null, n = 0, pend = '', raf = 0;
-    const paint = () => { raf = 0; fill(box, m, true); scroll(); };
-    const sched = () => { raf ||= requestAnimationFrame(paint); };
-    try {
-      const r = await fetch(url, { method: 'POST', headers: headers({ 'Content-Type': 'application/json' }), body: JSON.stringify(b), signal: ctl.signal });
-      m.via = r.headers.get('x-rustico-upstream') || undefined;
-      if (!r.ok) { let msg = await r.text(); try { msg = JSON.parse(msg).error.message; } catch { /* plain */ } throw new Error(msg); }
-      const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
-      for (;;) {
-        const { value, done } = await rd.read(); if (done) break;
-        buf += dec.decode(value, { stream: true }); let i;
-        while ((i = buf.indexOf('\n\n')) >= 0) {
-          const ev = buf.slice(0, i).trim(); buf = buf.slice(i + 2);
-          if (!ev.startsWith('data:') || ev.includes('[DONE]')) continue;
-          const j = JSON.parse(ev.slice(5));
-          if (j.error) throw new Error(j.error.message);
-          if (j.timings) m.timings = j.timings;
-          const ch = j.choices && j.choices[0]; if (!ch) continue;
-          if (ch.finish_reason) m.finish = ch.finish_reason;
-          const d = ch.delta || {};
-          if (d.reasoning_content) { m.reasoning += d.reasoning_content; if (tr == null) tr = performance.now(); sched(); }
-          const piece = conv.mode === 'chat' ? d.content : ch.text;
-          if (piece) { if (tf == null) tf = performance.now(); m.content += piece; n++; sched(); }
-          const lp = ch.logprobs && ch.logprobs.content;
-          if (lp && lp.length) pend = lp[0].top_logprobs.map(t => JSON.stringify(t.token) + ' ' + fmt(100 * Math.exp(t.logprob), 1) + '%').join('\n');
-          if (tf) ctxShow(ctxBase + n);
-          info.textContent = tf ? `${fmt(n / Math.max((performance.now() - tf) / 1000, .001))} chunks/s · first chunk ${fmt(tf - t0, 0)} ms · ${n} chunks` : tr ? `thinking… first token ${fmt(tr - t0, 0)} ms` : 'waiting (queue, prefill)…';
-        }
-      }
-    } catch (e) {
-      if (e.name === 'AbortError') m.stopped = true;
-      else { m.error = e.message; toast(e.message); m.content += (m.content ? '\n\n' : '') + '⚠ ' + e.message; }
-    }
-    if (raf) cancelAnimationFrame(raf);
-    run = null; busy(false); info.textContent = '';
-    if (!m.reasoning) delete m.reasoning;
-    save(); fill(box, m, false); scroll(); count(); input.focus();
+    const run = { conv, m, ctl: new AbortController(), t0: performance.now(), tf: null, tr: null, n: 0, base: ctxBase, ui: null };
+    live = run;
+    attach(run);
+    await pump(run, url, b);
   }
-  function stop() { run && run.abort(); }
+  // Connects the view to the generation in progress (at its start, or when the page is opened again).
+  function attach(run) {
+    const box = () => msgsEl.children[run.conv.messages.indexOf(run.m)];
+    let raf = 0;
+    const paint = () => { raf = 0; const x = box(); if (x) { fill(x, run.m, true); scroll(); } };
+    run.ui = {
+      tick() {
+        raf ||= requestAnimationFrame(paint);
+        if (run.tf) ctxShow(run.base + run.n);
+        info.textContent = run.tf ? `${fmt(run.n / Math.max((performance.now() - run.tf) / 1000, .001))} chunks/s · first chunk ${fmt(run.tf - run.t0, 0)} ms · ${run.n} chunks`
+          : run.tr ? `thinking… first token ${fmt(run.tr - run.t0, 0)} ms` : 'waiting (queue, prefill)…';
+      },
+      end() {
+        if (raf) cancelAnimationFrame(raf);
+        run.ui = null; busy(false); info.textContent = '';
+        const x = box(); if (x) fill(x, run.m, false);
+        scroll(); count(); drawList(); input.focus();
+      },
+      detach() { if (raf) cancelAnimationFrame(raf); run.ui = null; },
+    };
+    const x = box();
+    if (x) { x.querySelector('.acts')?.remove(); x.querySelector('.stats')?.remove(); }
+    busy(true);
+    run.ui.tick();
+  }
+  function stop() { live && live.ctl.abort(); }
   function busy(on) { sendBtn.textContent = on ? 'Stop' : 'Send'; sendBtn.classList.toggle('p', !on); sendBtn.classList.toggle('d', on); }
   function send() {
-    if (run) { stop(); return; }
+    if (live) { stop(); return; }
     const t = input.value.trim(); if (!t) return;
     readSettings();
     input.value = ''; grow();
@@ -257,7 +299,7 @@ export function mount(root) {
   let tk = 0;
   input.addEventListener('input', () => { grow(); clearTimeout(tk); tk = setTimeout(count, 300); });
   addEventListener('keydown', escStop);
-  function escStop(e) { if (e.key === 'Escape' && run) stop(); }
+  function escStop(e) { if (e.key === 'Escape' && live) stop(); }
 
   // ---- token counts ----
   let ctxBase = 0;
@@ -275,14 +317,14 @@ export function mount(root) {
     return r.tokens.length;
   }
   async function count() {
-    if (run) return;
+    if (live) return;
     try {
       const last = conv.messages[conv.messages.length - 1];
       const t = last && last.role === 'assistant' && last.timings;
       const base = t ? t.prompt_n + t.cache_n + t.predicted_n
         : await tok(conv.messages.map(m => m.content).join('\n') + (conv.system ? '\n' + conv.system : ''));
       const draft = await tok(input.value);
-      if (run) return;
+      if (live) return;
       ctxBase = base + draft;
       ctxShow(ctxBase);
     } catch { /* offline */ }
@@ -297,12 +339,42 @@ export function mount(root) {
     } catch { /* needs a key */ }
   }
   const mt = setInterval(loadModels, 15000);
-  const off = onStats(s => { const first = !nctx; nctx = s.n_ctx; if (first) count(); });
+  // A generation this page did not start (another tab, a client, a page reload): follow it.
+  let foreign = null; // { id, box, stop }
+  async function followRunning() {
+    if (foreign || live) return;
+    let j; try { j = await api('/api/requests'); } catch { return; }
+    const r = (j.running || []).find(x => x.stream && x.state !== 'cancelling');
+    if (!r || foreign || live) return;
+    const body = el('div', { class: 'body raw' });
+    const head = el('div', { class: 'stats' });
+    const stopBtn = el('button', { class: 'd', text: 'Stop', onclick: () => api(`/api/requests/${r.id}/cancel`, { method: 'POST' }).catch(e => toast(e.message)) });
+    const box = el('div', { class: 'msg assistant', 'data-foreign': r.id }, head, body, stopBtn);
+    const scrollDown = () => { msgsEl.scrollTop = msgsEl.scrollHeight; };
+    let text = '';
+    const label = (g) => { head.textContent = `Request #${r.id} (${r.kind}) is running — started elsewhere · ${r.prompt_tokens} prompt tokens · ${g ?? r.generated} generated`; };
+    label();
+    msgsEl.append(box); scrollDown();
+    const close = sse(`/api/requests/${r.id}/live`, d => {
+      if (d.text) { text += d.text; body.textContent = text; label(d.generated); scrollDown(); }
+      if (d.done) end();
+    });
+    function end() { close(); stopBtn.remove(); head.textContent = `Request #${r.id} finished (started elsewhere; not saved in a chat).`; foreign = null; }
+    foreign = { id: r.id, box, stop: () => { close(); box.remove(); foreign = null; } };
+  }
+  const off = onStats(s => {
+    const first = !nctx; nctx = s.n_ctx; if (first) count();
+    if (!foreign && !live && s.load && s.load.decoding + s.load.prefilling > 0) followRunning();
+  });
 
   (async () => {
-    try { convs = await db.all(); } catch { convs = []; }
+    if (!state.convs) { try { setConvs(await db.all()); } catch { setConvs([]); } }
+    // chats saved while the default output limit was 1024 get the new default
+    for (const c of convs) if (c.params && c.params.max_tokens === 1024) { c.params.max_tokens = DEFAULTS.max_tokens; db.put(c); }
     drawPresets(); drawList(); await loadModels();
-    select(convs.sort((a, b) => b.updated - a.updated)[0] || newConv());
+    select(live ? live.conv : state.conv || convs.sort((a, b) => b.updated - a.updated)[0] || newConv(), false, true);
+    if (live) attach(live); else followRunning();
   })();
-  return () => { clearInterval(mt); off(); removeEventListener('keydown', escStop); if (run) stop(); };
+  // Leaving the page: the generation goes on, only the view lets go of it.
+  return () => { clearInterval(mt); off(); foreign && foreign.stop(); removeEventListener('keydown', escStop); if (live && live.ui) live.ui.detach(); };
 }

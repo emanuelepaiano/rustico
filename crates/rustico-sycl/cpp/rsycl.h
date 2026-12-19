@@ -105,6 +105,10 @@ int rsycl_qsa_attend(rsycl_ctx*, const float* q, const float* kc, const float* v
                      const uint32_t* count, const float* gate, float* o, float* part, int n_head, int n_kv, int hd,
                      int stride, int nsplit, int n);
 int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n);
+// Per row of `x` (`rows × cols`) and chunk `p` of `chunk` columns: the `k` (≤ 32) best of the chunk
+// into `vals` / `ids` at `(row × chunks + p) × k`, best first, ties to the lower column; unused
+// slots get id UINT32_MAX. One work-group per (row, chunk).
+int rsycl_topk_parts(rsycl_ctx*, const float* x, float* vals, uint32_t* ids, int cols, int rows, int chunk, int k);
 // Expert-indexed matvec: slot s uses expert ids[s] of `rows x cols` matrices stacked in w, and x row s / xdiv.
 int rsycl_matvec_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
                      int cols, int slots, int xdiv, const uint32_t* tables);

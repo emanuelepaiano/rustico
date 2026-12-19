@@ -36,6 +36,8 @@ pub enum Logits {
     Last,
     /// Every token's (`n × n_vocab`).
     All,
+    /// Not logits: the last token's final hidden state (`n_embd`), what the output matrix reads.
+    Hidden,
 }
 
 enum Mixer<'m, B: Backend + 'm> {
@@ -118,6 +120,8 @@ pub struct State<B: Backend> {
     mtp: Option<MtpState<B>>,
     /// Images of the sequence, by row (see [`Media`]).
     media: Vec<Media>,
+    /// A block drafter's memory of this sequence (opaque here; made by the drafter).
+    pub drafter: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl<B: Backend> State<B> {
@@ -319,6 +323,19 @@ pub struct Workspace<B: Backend> {
     /// One sequence's rows of x / y / res for [`Model::forward_multi`], made at its first use.
     seq: Option<[B::Buffer; 3]>,
     mtp: Option<MtpWs<B>>,
+    /// Feature taps for a block drafter ([`Model::enable_taps`]); `None`: no cost at all.
+    taps: Option<Taps<B>>,
+}
+
+/// The block inputs of some layers, captured by [`Model::forward`] for a drafter.
+struct Taps<B: Backend> {
+    /// Per main layer: the feature it captures at its attention input, if any.
+    at: Vec<Option<usize>>,
+    /// Per feature: the rows of the last forward pass (`max_batch × n_embd`).
+    bufs: Vec<B::Buffer>,
+    /// Rows the last forward pass wrote (0: none since the taps were enabled, or a pass of
+    /// several sequences, which does not capture).
+    rows: usize,
 }
 
 impl<B: Backend> Workspace<B> {
@@ -439,6 +456,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             spec: None,
             mtp,
             media: Vec::new(),
+            drafter: None,
         })
     }
 
@@ -908,13 +926,15 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
 
     /// Up to `k` draft tokens after `last`, the token that `st` has not run yet: the block is
     /// applied step by step, each step on its own previous residual and greedy token. The
-    /// block's cache is left as it was.
+    /// block's cache is left as it was. With `min_p > 0` the chain stops before the first token
+    /// the head gives less than that probability (that token is not kept).
     pub fn mtp_draft(
         &self,
         st: &mut State<B>,
         ws: &mut Workspace<B>,
         last: u32,
         k: usize,
+        min_p: f32,
         out: &mut Vec<u32>,
     ) -> Result<(), GraphError<B::Error>> {
         out.clear();
@@ -938,15 +958,22 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 .map_err(be)?;
             b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
             b.download(logits, &mut w.host).map_err(be)?;
-            tok = w
-                .host
-                .iter()
-                .enumerate()
-                .fold(
-                    (0, f32::NEG_INFINITY),
-                    |a, (i, &v)| if v > a.1 { (i, v) } else { a },
-                )
-                .0 as u32;
+            let (best, top) =
+                w.host
+                    .iter()
+                    .enumerate()
+                    .fold(
+                        (0, f32::NEG_INFINITY),
+                        |a, (i, &v)| if v > a.1 { (i, v) } else { a },
+                    );
+            tok = best as u32;
+            if min_p > 0.0 {
+                // softmax probability of the top token: 1 / Σ exp(logit − top)
+                let z: f32 = w.host.iter().map(|&v| (v - top).exp()).sum();
+                if 1.0 / z < min_p {
+                    break;
+                }
+            }
             out.push(tok);
             b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
         }
@@ -973,7 +1000,124 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             logits: alloc(max_batch.min(LOGIT_ROWS) * d.n_vocab)?,
             seq: None,
             mtp: None,
+            taps: None,
         })
+    }
+
+    /// Captures, from now on, the features of the target layers `layers` (0-based, in feature
+    /// order) at every [`Self::forward`] into `ws`: the feature of layer `L` is the input of
+    /// layer `L + 1`'s token mixer, the hyper-connection mix of the 4 streams after layer `L`
+    /// (B-Line's `--drafter-feat-tap 1`). Read them with [`Self::read_taps`].
+    pub fn enable_taps(
+        &self,
+        ws: &mut Workspace<B>,
+        layers: &[usize],
+    ) -> Result<(), GraphError<B::Error>> {
+        let n_layer = self.layers.len();
+        let mut at = vec![None; n_layer];
+        for (j, &l) in layers.iter().enumerate() {
+            if l + 1 >= n_layer || at[l + 1].is_some() {
+                return Err(GraphError::Usage(format!(
+                    "feature layer {l}: needs a layer after it (of {n_layer}), once"
+                )));
+            }
+            at[l + 1] = Some(j);
+        }
+        let len = ws.max_batch * self.dims.n_embd;
+        let bufs = layers
+            .iter()
+            .map(|_| self.backend.alloc(len).map_err(GraphError::Backend))
+            .collect::<Result<_, _>>()?;
+        ws.taps = Some(Taps { at, bufs, rows: 0 });
+        Ok(())
+    }
+
+    /// The features of the last [`Self::forward`]'s rows, `[rows][features × n_embd]`, into
+    /// `out` (cleared first); returns the rows (0 when there are none).
+    pub fn read_taps(
+        &self,
+        ws: &Workspace<B>,
+        out: &mut Vec<f32>,
+    ) -> Result<usize, GraphError<B::Error>> {
+        out.clear();
+        let Some(t) = &ws.taps else { return Ok(0) };
+        let (e, f, n) = (self.dims.n_embd, t.bufs.len(), t.rows);
+        out.resize(n * f * e, 0.0);
+        let mut tmp = vec![0.0; n * e];
+        for (j, b) in t.bufs.iter().enumerate() {
+            self.backend
+                .download(b, &mut tmp)
+                .map_err(GraphError::Backend)?;
+            for r in 0..n {
+                out[(r * f + j) * e..(r * f + j + 1) * e].copy_from_slice(&tmp[r * e..(r + 1) * e]);
+            }
+        }
+        Ok(n)
+    }
+
+    /// The token embeddings of `tokens` (`tokens.len() × n_embd`, at most `max_batch`).
+    pub fn embed_rows(
+        &self,
+        ws: &mut Workspace<B>,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, e) = (&self.backend, self.dims.n_embd);
+        if tokens.len() > ws.max_batch || out.len() != tokens.len() * e {
+            return Err(GraphError::Usage("embed_rows: sizes".into()));
+        }
+        b.embed(&self.tok_embd, tokens, &mut ws.x)
+            .map_err(GraphError::Backend)?;
+        b.download(&ws.x, out).map_err(GraphError::Backend)
+    }
+
+    /// The output head (`output`) on `rows` hidden rows `h` (`rows × n_embd`, at most
+    /// `max_batch` and [`LOGIT_ROWS`]): logits into `out` (`rows × n_vocab`).
+    pub fn head_rows(
+        &self,
+        ws: &mut Workspace<B>,
+        h: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d) = (&self.backend, &self.dims);
+        let rows = h.len() / d.n_embd;
+        if rows == 0
+            || rows > ws.max_batch.min(LOGIT_ROWS)
+            || h.len() != rows * d.n_embd
+            || out.len() != rows * d.n_vocab
+        {
+            return Err(GraphError::Usage("head_rows: sizes".into()));
+        }
+        b.upload(h, &mut ws.x).map_err(GraphError::Backend)?;
+        b.matmul(&self.output, &ws.x, &mut ws.logits, rows)
+            .map_err(GraphError::Backend)?;
+        b.download(&ws.logits, out).map_err(GraphError::Backend)
+    }
+
+    /// The `k` best logits of hidden rows `h` (`rows × n_embd`, rows ≤ the workspace's batch and
+    /// [`LOGIT_ROWS`]) into `out[r]`, best first, ties to the lower token
+    /// ([`Backend::top_k_rows`]: the logits stay on the device where the backend can select there).
+    pub fn head_rows_top_k(
+        &self,
+        ws: &mut Workspace<B>,
+        h: &[f32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d) = (&self.backend, &self.dims);
+        let rows = h.len() / d.n_embd;
+        if rows == 0
+            || rows > ws.max_batch.min(LOGIT_ROWS)
+            || h.len() != rows * d.n_embd
+            || out.len() < rows
+        {
+            return Err(GraphError::Usage("head_rows_top_k: sizes".into()));
+        }
+        b.upload(h, &mut ws.x).map_err(GraphError::Backend)?;
+        b.matmul(&self.output, &ws.x, &mut ws.logits, rows)
+            .map_err(GraphError::Backend)?;
+        b.top_k_rows(&ws.logits, rows, d.n_vocab, k, out)
+            .map_err(GraphError::Backend)
     }
 
     /// Overwrites the embeddings of the image tokens among rows `a .. a + n` of `st`, which sit at
@@ -1127,6 +1271,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             )));
         }
         let tokens: Vec<u32> = seqs.iter().flat_map(|s| s.1.iter().copied()).collect();
+        if let Some(t) = &mut ws.taps {
+            t.rows = 0;
+        }
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= d.n_vocab) {
             return Err(GraphError::Usage(format!(
                 "token {t} ≥ n_vocab {}",
@@ -1134,6 +1281,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             )));
         }
         let be = GraphError::Backend;
+        b.prepare_rows(n).map_err(be)?;
         let hc = &d.hc;
         if ws.seq.is_none() {
             let alloc = |len| b.alloc(len).map_err(be);
@@ -1257,10 +1405,12 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 ws.max_batch
             )));
         }
+        b.prepare_rows(n).map_err(GraphError::Backend)?;
         let want = match logits {
             Logits::None => 0,
             Logits::Last => d.n_vocab,
             Logits::All => n * d.n_vocab,
+            Logits::Hidden => d.n_embd,
         };
         if out.len() != want {
             return Err(GraphError::Usage(format!(
@@ -1295,6 +1445,12 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             }
             b.hc_mix(hc, &l.attn_mix, &ws.res, &mut ws.x, Some(&mut ws.inject), n)
                 .map_err(be)?;
+            if let Some(t) = &mut ws.taps
+                && let Some(j) = t.at[il]
+            {
+                b.copy_rows(&ws.x, 0, &mut t.bufs[j], 0, n, d.n_embd)
+                    .map_err(be)?;
+            }
             match (&l.mixer, ls) {
                 (Mixer::Recurrent(w), LayerState::Recurrent(s)) => b
                     .delta_net(&d.delta, w, &ws.x, s, &mut ws.y, n)
@@ -1316,6 +1472,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 .map_err(be)?;
         }
         st.pos += n;
+        if let Some(t) = &mut ws.taps {
+            t.rows = n;
+        }
 
         match logits {
             Logits::None => {}
@@ -1327,6 +1486,13 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 b.matmul(&self.output, &ws.x, &mut ws.logits, 1)
                     .map_err(be)?;
                 b.download(&ws.logits, out).map_err(be)?;
+            }
+            Logits::Hidden => {
+                b.copy_rows(&ws.res, n - 1, &mut ws.last, 0, 1, hc.width())
+                    .map_err(be)?;
+                b.hc_mix(hc, &self.head_mix, &ws.last, &mut ws.x, None, 1)
+                    .map_err(be)?;
+                b.download(&ws.x, out).map_err(be)?;
             }
             Logits::All => {
                 b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)
