@@ -5,7 +5,7 @@
 #
 # A mano (Actions → release → Run workflow): compila e carica gli artefatti senza creare la release.
 # Le build non hanno GPU: nvcc (cuda) e icpx (sycl) compilano senza scheda. Le immagini dei container sono
-# parametri in `env`: se un tag non esiste più, cambiarlo qui.
+# letterali nei job (il contesto `env` non è ammesso in `container`): se un tag non esiste più, cambiarlo qui.
 name: release
 on:
   push:
@@ -20,8 +20,6 @@ permissions:
   contents: write
 
 env:
-  CUDA_IMAGE: nvidia/cuda:12.8.1-devel-ubuntu22.04
-  ONEAPI_IMAGE: intel/oneapi-basekit:2025.2.0-0-devel-ubuntu24.04
   CUDA_ARCHS: "75,80,86,89"
 
 jobs:
@@ -39,7 +37,7 @@ jobs:
 
   cuda:
     runs-on: ubuntu-latest
-    container: ${{ env.CUDA_IMAGE }}
+    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
     steps:
       - name: Tools
         run: |
@@ -56,7 +54,7 @@ jobs:
 
   sycl:
     runs-on: ubuntu-latest
-    container: ${{ env.ONEAPI_IMAGE }}
+    container: intel/oneapi-basekit:2025.2.0-0-devel-ubuntu24.04
     env:
       DEB_LIBC_MIN: "2.39" # immagine su Ubuntu 24.04
     steps:

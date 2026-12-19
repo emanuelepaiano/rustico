@@ -6,6 +6,10 @@ on:
     branches: [main]
   pull_request:
 
+# shaderc-sys (crate rustico-vulkan) compila con cmake: i cmake recenti rifiutano i progetti vecchi senza questa soglia.
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
 jobs:
   cpu-only:
     runs-on: ubuntu-latest
