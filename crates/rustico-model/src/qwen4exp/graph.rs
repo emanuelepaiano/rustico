@@ -81,8 +81,9 @@ struct Mtp<'m, B: Backend + 'm> {
     head_mix: B::HcMix<'m>,
 }
 
-/// Most tokens the MTP block takes in one pass; a longer forward feeds it only its last ones.
-pub const MTP_BATCH: usize = 16;
+/// Most tokens the MTP block processes per chunk; longer passes are fed in consecutive chunks so
+/// MTP's attention cache sees the full prompt history.
+pub const MTP_BATCH: usize = 64;
 
 /// Per-sequence state of the MTP block: its own attention cache and the main model's residual
 /// at the last position it has seen.
@@ -445,11 +446,10 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 let zero = b
                     .mark_attention(&m.dims, &attn)
                     .map_err(GraphError::Backend)?;
-                Some(MtpState {
-                    attn,
-                    zero,
-                    h_prev: b.alloc(d.hc.width()).map_err(GraphError::Backend)?,
-                })
+                let mut h_prev = b.alloc(d.hc.width()).map_err(GraphError::Backend)?;
+                let zeros = vec![0.0; d.hc.width()];
+                b.upload(&zeros, &mut h_prev).map_err(GraphError::Backend)?;
+                Some(MtpState { attn, zero, h_prev })
             }
             None => None,
         };
@@ -855,9 +855,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
-    /// The block on `tokens` with the residuals `w.hin` (one per token: the main model's `h` of
-    /// the position before): leaves its residual in `w.r`.
-    fn mtp_block(
+    /// Attention half of the MTP block on `tokens` with residuals `w.hin`: updates `attn`'s KV
+    /// cache and leaves `w.r`, `w.y` and `w.inject` ready for [`Self::mtp_ffn_step`].
+    fn mtp_attn_step(
         &self,
         m: &Mtp<'m, B>,
         attn: &mut B::AttentionState,
@@ -878,6 +878,21 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             .map_err(be)?;
         b.sparse_attention(&m.dims, &m.attn, &w.x, attn, &mut w.y, n)
             .map_err(be)?;
+        Ok(())
+    }
+
+    /// The full MTP block on `tokens` with the residuals `w.hin` (one per token: the main model's
+    /// `h` of the position before): updates `attn` and leaves the output residual in `w.r`.
+    fn mtp_block(
+        &self,
+        m: &Mtp<'m, B>,
+        attn: &mut B::AttentionState,
+        w: &mut MtpWs<B>,
+        tokens: &[u32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
+        let (hc, n) = (&d.hc, tokens.len());
+        self.mtp_attn_step(m, attn, w, tokens)?;
         b.hc_combine(hc, &mut w.r, &w.y, &w.inject, n).map_err(be)?;
         b.hc_mix(hc, &m.ffn_mix, &w.r, &mut w.x, Some(&mut w.inject), n)
             .map_err(be)?;
@@ -887,9 +902,10 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
     }
 
     /// Feeds the MTP block the tokens of the forward pass that has just run on `st` (their
-    /// residuals are still in `ws`), so that its cache follows the sequence. Call after every
-    /// [`Self::forward`] on a state with MTP, and after a verification pass that is kept whole.
-    /// Only the last [`MTP_BATCH`] tokens of a long pass are fed.
+    /// residuals are still in `ws`), so that its attention cache follows the entire sequence.
+    /// Call after every [`Self::forward`] on a state with MTP, and after a verification pass that
+    /// is kept whole. Long passes are processed in chunks of [`MTP_BATCH`], running only the
+    /// attention half (the FFN output `w.r` is unused when advancing the cache).
     pub fn mtp_advance(
         &self,
         st: &mut State<B>,
@@ -904,25 +920,29 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         if n == 0 {
             return Ok(());
         }
-        let k = n.min(MTP_BATCH).min(ws.max_batch);
-        let off = n - k;
         if ws.mtp.is_none() {
             ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
         }
         let w = ws.mtp.as_mut().expect("made above");
-        // Row j goes with the residual of the position before it.
-        if off == 0 {
-            b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
-                .map_err(be)?;
-            if k > 1 {
-                b.copy_rows(&ws.res, 0, &mut w.hin, 1, k - 1, wd)
+        let chunk = MTP_BATCH.min(ws.max_batch);
+        // Row j goes with the residual of the position before it (`ms.h_prev` for j == 0).
+        let mut start = 0;
+        while start < n {
+            let k = (n - start).min(chunk);
+            if start == 0 {
+                b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
+                    .map_err(be)?;
+                if k > 1 {
+                    b.copy_rows(&ws.res, 0, &mut w.hin, 1, k - 1, wd)
+                        .map_err(be)?;
+                }
+            } else {
+                b.copy_rows(&ws.res, start - 1, &mut w.hin, 0, k, wd)
                     .map_err(be)?;
             }
-        } else {
-            b.copy_rows(&ws.res, off - 1, &mut w.hin, 0, k, wd)
-                .map_err(be)?;
+            self.mtp_attn_step(m, &mut ms.attn, w, &tokens[start..start + k])?;
+            start += k;
         }
-        self.mtp_block(m, &mut ms.attn, w, &tokens[off..])?;
         b.copy_rows(&ws.res, n - 1, &mut ms.h_prev, 0, 1, wd)
             .map_err(be)?;
         Ok(())

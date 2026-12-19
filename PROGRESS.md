@@ -9,7 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
-| Aggiornamento 2026-12-19 | Piano Xenithium: X0–X3 chiuse, decode SYCL plain 72–75 tok/s sulla B60 (Q4_K), AutoRound Q4_0 72,5, MTP 32% di accettazione; prossimo: `docs/piano-xenithium.md` §8 (E0–E6, kernel ESIMD) |
+| Aggiornamento 2026-12-19 | Piano SYCL/Xenithium rivisto (`docs/piano-xenithium.md` §8 v2, S0.1–S3.2) sul branch `feature/sycl-xenithium-perf`; `PROMPT.md` aggiornato; S0.1 implementata e verificata con unit test + clippy (manca misura B60) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -33,6 +33,17 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-19 (notte) — Revisione piano SYCL/Xenithium (v2) e avvio S0.1 (M13, branch `feature/sycl-xenithium-perf`)
+- **Analisi e piano rivisto (`docs/piano-xenithium.md` §8 v2, `MILESTONES.md`, `PROMPT.md`)**: confronto diretto codice `rustico` (`rustico-sycl`, `qwen4exp/graph.rs`, `scheduler.rs`) vs `../Xenithium`. Rivista la strategia E1–E2 (GGUF raw + `q8_1`/`dp4a` non scala in verifica) in un piano a 4 fasi **S0.1–S3.2**: quick wins MTP/argmax/`dn_delta`/build Xe2 → attivazioni `bf16` + repacking esplicito al caricamento (`AGENTS.md` §5) + ESIMD `xmx::dpas<8, M>` (bit-identico per riga fra M=1..8) + MoE fuso in 4 lanci → fusioni `gdn_core`/`qsa_prep`/KV `int8`/`hc_fused`/`lm_head` 2-stage + grafi Level Zero → prefill XMX. Aggiornato `PROMPT.md` in forma generica per le sessioni future.
+- **S0.1 implementata (`crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-engine/src/scheduler.rs`)**:
+  - `mtp_advance`: eliminato il troncamento agli ultimi `MTP_BATCH` token durante il prefill (ora alimenta l'intero prompt a chunk di `MTP_BATCH = 64`), azzeramento esplicito di `h_prev` in `new_state()`, e separazione `mtp_attn_step` / `mtp_block` così `mtp_advance` salta la metà FFN/MoE il cui output `w.r` era morto (0 differenze sui bit della KV cache MTP, −60%+ lavoro per `mtp_advance`).
+  - `SpecConfig` / `SpecCosts` / `Scheduler`: aggiunto `mtp_max_draft: 3`, corretto lo stimatore di accettazione condizionale da `m / k` a `m / min(m + 1, k)` con EMA separate per `Ngram` e `Mtp`, fallback pulito da `ngram` a `mtp` quando l'n-gram non conviene, e rimosso `spec_skip = 2` sui miss MTP.
+- **Test eseguiti**:
+  - `cargo clippy --workspace --all-targets -- -D warnings`: ✅ 0 warning.
+  - `cargo test --workspace --exclude rustico-cuda`: ✅ tutti verdi (inclusi i 3 nuovi test `mtp_advance_long_prompt_matches_token_by_token`, `spec_costs_conditional_accept_and_separate_sources`, `mtp_miss_does_not_skip_next_step`; `rustico-cuda` in debug rallentava sui test `flash_attention_matches`/`sparse_attention_matches` su CPU f32).
+  - **Non eseguiti in questa sessione**: build SYCL con `icpx` (non presente nella sandbox) e benchmark live su B60 (`stream_bench.py` con `--spec mtp` per misurare il guadagno di S0.1).
+- **Prossimo passo**: misurare S0.1 sulla B60 (confronto accettazione e tok/s `--spec mtp` con e senza `--spec-force` in `docs/bench/`), poi passare a **S0.2** (`PickMerge` / argmax a singolo D2H da 4 byte in `rustico-sycl`).
 
 ### 2026-12-19 (sera) — vision su SYCL (M15, piano `docs/piano-vision-sycl.md`, branch `feature/sycl-vision`)
 - **V1** encoder SYCL della torre `qwen3vl_merger` (`rustico-sycl/cpp/vision.cpp`, `src/vision.rs`; collegato in `rustico-cli/src/vision.rs`): GEMM f32 a tile 64×64, attenzione flash, pesi BF16 residenti sul dispositivo. Corrisponde alla CPU a 2e-5; 225 token in 0,48 s (CPU ~12 s, CUDA 0,9 s). GEMM f16 con `joint_matrix` provato (`RUSTICO_VIT_XMX=1`): non più veloce e meno preciso, spento (`docs/bench/2026-12-19-vision-sycl.md`).

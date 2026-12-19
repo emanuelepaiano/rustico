@@ -380,6 +380,9 @@ pub struct SpecConfig {
     pub force: bool,
     /// Also draft with the model's MTP block when the n-gram caches have nothing.
     pub mtp: bool,
+    /// Most tokens drafted by the MTP block in one step (capped by `max_draft`; default 3).
+    /// Keeping MTP chains short avoids paying linear draft + verify cost on low-acceptance tails.
+    pub mtp_max_draft: usize,
     /// MTP: a drafted token is kept only if the head gives it at least this probability; the
     /// chain stops before the first one below (0: no threshold). A row of the verification pass
     /// costs about a decode here, so rows unlikely to be accepted are not worth running.
@@ -398,6 +401,7 @@ impl Default for SpecConfig {
             ngram_n: 4,
             force: false,
             mtp: false,
+            mtp_max_draft: 3,
             mtp_min_p: 0.0,
             block: false,
         }
@@ -427,10 +431,21 @@ pub struct SpecCosts {
     pub draft_ms: Option<f64>,
     /// A rollback (restore and re-run of the kept tokens).
     pub rollback_ms: Option<f64>,
-    /// Share of the drafted tokens that were accepted.
+    /// Conditional per-token acceptance probability (EMA of `m / min(m + 1, k)`).
     pub accept: f64,
+    /// Separate conditional acceptance EMAs per draft source so n-gram and MTP do not pollute
+    /// each other when combined.
+    accept_ngram: Option<f64>,
+    accept_mtp: Option<f64>,
     /// Opportunities skipped since the last probe.
     skipped: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftSource {
+    Ngram,
+    Mtp,
+    Block,
 }
 
 impl SpecCosts {
@@ -438,16 +453,45 @@ impl SpecCosts {
         *slot = Some(slot.map_or(x, |o| 0.8 * o + 0.2 * x));
     }
 
+    /// Records the result of a verification pass (`m` accepted out of `k` drafted) for `src`.
+    /// Uses the geometric conditional estimator `m / min(m + 1, k)` rather than `m / k`: once
+    /// position `m` fails, later drafted positions are not independent trials, so dividing by `k`
+    /// systematically underestimates per-token `p` whenever `k > 1`.
+    fn record_accept(&mut self, src: DraftSource, m: usize, k: usize) {
+        let trials = (m + 1).min(k).max(1);
+        let p = m as f64 / trials as f64;
+        self.accept = 0.8 * self.accept + 0.2 * p;
+        match src {
+            DraftSource::Ngram => Self::ema(&mut self.accept_ngram, p),
+            DraftSource::Mtp => Self::ema(&mut self.accept_mtp, p),
+            DraftSource::Block => {}
+        }
+    }
+
     /// The draft length (≤ `k`) with the best expected speed-up over plain decoding, if any
     /// beats it by 5%. Unknown costs: a probe every so often to learn them.
+    #[cfg(test)]
     fn best_draft(&mut self, k: usize, draft_ms: f64) -> Option<usize> {
+        self.best_draft_with(k, draft_ms, self.accept)
+    }
+
+    fn best_draft_for(&mut self, src: DraftSource, k: usize, draft_ms: f64) -> Option<usize> {
+        let p = match src {
+            DraftSource::Ngram => self.accept_ngram.unwrap_or(self.accept),
+            DraftSource::Mtp => self.accept_mtp.unwrap_or(self.accept),
+            DraftSource::Block => self.accept,
+        };
+        self.best_draft_with(k, draft_ms, p)
+    }
+
+    fn best_draft_with(&mut self, k: usize, draft_ms: f64, accept: f64) -> Option<usize> {
         let (Some(t1), Some(cv)) = (self.decode_ms, self.verify_ms_per_token) else {
             // Nothing measured yet: decode normally until `t1` is known, then try a short draft.
             return self.decode_ms.map(|_| k.min(2));
         };
         let roll = self.rollback_ms.unwrap_or(cv);
         let extra = self.verify_extra_ms;
-        let p = self.accept.clamp(0.0, 0.99);
+        let p = accept.clamp(0.0, 0.99);
         let (mut best, mut best_gain) = (None, 1.05);
         for kk in 1..=k {
             let tokens: f64 = (0..=kk).map(|j| p.powi(j as i32)).sum();
@@ -2152,14 +2196,15 @@ impl<F: Forward> Scheduler<F> {
             return false;
         }
         let mut draft = Vec::new();
-        if block {
+        let src = if block {
             let kk = if cfg.force {
                 k
             } else {
-                match self
-                    .spec_costs
-                    .best_draft(k, self.spec_costs.draft_ms.unwrap_or(5.0))
-                {
+                match self.spec_costs.best_draft_for(
+                    DraftSource::Block,
+                    k,
+                    self.spec_costs.draft_ms.unwrap_or(5.0),
+                ) {
                     Some(kk) => kk.min(k),
                     None => return false,
                 }
@@ -2178,26 +2223,36 @@ impl<F: Forward> Scheduler<F> {
                 );
             }
             draft.truncate(kk);
+            Some(DraftSource::Block)
         } else {
-            self.ngram_or_mtp_draft(i, last, k, &mut draft);
+            let src = self.ngram_or_mtp_draft(i, last, k, cap, &mut draft);
             if self.slots[i].active.is_none() {
                 return true;
             }
-        }
+            src
+        };
+        let Some(src) = src else {
+            return false;
+        };
         if draft.is_empty() {
             return false;
         }
-        self.verify_draft(i, last, draft)
+        self.verify_draft(i, last, draft, src)
     }
 
     /// The n-gram caches' draft for slot `i`, or the MTP block's when they have none (the slot
     /// fails on an MTP error).
-    fn ngram_or_mtp_draft(&mut self, i: usize, last: u32, k: usize, draft: &mut Vec<u32>) {
-        let Some(cfg) = self.spec else { return };
+    fn ngram_or_mtp_draft(
+        &mut self,
+        i: usize,
+        last: u32,
+        k: usize,
+        cap: usize,
+        draft: &mut Vec<u32>,
+    ) -> Option<DraftSource> {
+        let cfg = self.spec?;
         let slot = &mut self.slots[i];
-        let Some(a) = slot.active.as_mut() else {
-            return;
-        };
+        let a = slot.active.as_mut()?;
         let mut ctx = Vec::with_capacity(slot.tokens.len() + 1);
         ctx.extend_from_slice(&slot.tokens);
         ctx.push(last);
@@ -2218,44 +2273,54 @@ impl<F: Forward> Scheduler<F> {
             let kk = if cfg.force {
                 draft.len()
             } else {
-                match self.spec_costs.best_draft(draft.len(), 0.0) {
+                match self
+                    .spec_costs
+                    .best_draft_for(DraftSource::Ngram, draft.len(), 0.0)
+                {
                     Some(kk) => kk.min(draft.len()),
                     None => {
                         draft.clear();
-                        return;
+                        0
                     }
                 }
             };
-            draft.truncate(kk);
-        } else if cfg.mtp && self.model.mtp_supported() {
+            if kk > 0 {
+                draft.truncate(kk);
+                return Some(DraftSource::Ngram);
+            }
+        }
+        if cfg.mtp && self.model.mtp_supported() {
+            let mtp_cap = cfg.mtp_max_draft.max(1).min(cfg.max_draft).min(cap);
             let kk = if cfg.force {
-                k
+                k.min(mtp_cap)
             } else {
-                match self
-                    .spec_costs
-                    .best_draft(k, self.spec_costs.draft_ms.unwrap_or(5.0))
-                {
-                    Some(kk) => kk.min(k),
-                    None => return,
-                }
+                self.spec_costs
+                    .best_draft_for(
+                        DraftSource::Mtp,
+                        mtp_cap,
+                        self.spec_costs.draft_ms.unwrap_or(2.0),
+                    )?
+                    .min(mtp_cap)
             };
             let st = slot.state.as_mut().expect("busy slot has a state");
             let t_draft = Instant::now();
             if let Err(e) = self.model.mtp_draft(st, last, kk, cfg.mtp_min_p, draft) {
                 self.fail(i, format!("mtp draft: {e}"));
-                return;
+                return None;
             }
             if !draft.is_empty() {
                 SpecCosts::ema(
                     &mut self.spec_costs.draft_ms,
                     t_draft.elapsed().as_secs_f64() * 1e3 / draft.len() as f64,
                 );
+                return Some(DraftSource::Mtp);
             }
         }
+        None
     }
 
     /// Runs `[last, draft…]` for slot `i` in one pass and keeps what the model agrees with.
-    fn verify_draft(&mut self, i: usize, last: u32, draft: Vec<u32>) -> bool {
+    fn verify_draft(&mut self, i: usize, last: u32, draft: Vec<u32>, src: DraftSource) -> bool {
         let Some(cfg) = self.spec else { return false };
         let slot = &mut self.slots[i];
         let k = draft.len();
@@ -2325,7 +2390,7 @@ impl<F: Forward> Scheduler<F> {
         self.stats.spec_drafted += k as u64;
         self.stats.spec_accepted += m as u64;
         self.stats.spec_kept[m.min(SPEC_KEPT_BUCKETS - 1)] += 1;
-        self.spec_costs.accept = 0.8 * self.spec_costs.accept + 0.2 * (m as f64 / k as f64);
+        self.spec_costs.record_accept(src, m, k);
         let slot = &mut self.slots[i];
         if m < k {
             self.stats.spec_rollbacks += 1;
@@ -2365,10 +2430,15 @@ impl<F: Forward> Scheduler<F> {
         }
         if let Some(a) = self.slots[i].active.as_mut() {
             if m == k {
-                a.spec_k = (a.spec_k + 2).min(cfg.max_draft);
+                let step = if src == DraftSource::Mtp { 1 } else { 2 };
+                a.spec_k = (a.spec_k + step).min(cfg.max_draft);
             } else if m == 0 {
                 a.spec_k = (a.spec_k / 2).max(1);
-                a.spec_skip = 2;
+                // Skipping 2 steps after a miss helps n-gram-only speculation avoid thrashing on
+                // non-repetitive text, but penalizes neural MTP (independent per-step acceptance).
+                if src == DraftSource::Ngram && !cfg.mtp {
+                    a.spec_skip = 2;
+                }
             }
         }
         true

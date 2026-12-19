@@ -332,11 +332,10 @@ Il confronto diretto fra il codice di `rustico` (`crates/rustico-sycl`, `crates/
 Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–150 tok/s**, **prefill ≥ 3.500–4.500 tok/s**.
 
 #### Fase 0 — Quick wins ad alto ROI (prima di scrivere ESIMD)
-- [ ] **S0.1 — Fix `MTP_BATCH` e profondità/scheduler MTP**:
-  - Alimentare la KV cache di MTP su tutto il prompt a chunk in `mtp_advance` (`graph.rs`, togliere il taglio agli ultimi 16 token).
-  - Ridurre il default adattivo di MTP (`max_draft` ≤ 3 per `SpecMode::Mtp`, rimuovere `spec_skip = 2` punitivo quando `m == 0`) e
-    combinare dinamicamente n-gram lookup + MTP nello scheduler.
-  - Verificare `tests` di equivalenza greedy + misura accettazione e tok/s con `stream_bench.py`.
+- [~] **S0.1 — Fix `MTP_BATCH` e profondità/scheduler MTP** (codice + unit test verdi 2026-12-19; resta misura B60 con `stream_bench.py`):
+  - Alimentare la KV cache di MTP su tutto il prompt a chunk in `mtp_advance` (`graph.rs`, rimosso taglio agli ultimi 16 token, `MTP_BATCH = 64`, azzeramento esplicito `h_prev` in `new_state`, saltata metà FFN/MoE morta in `mtp_advance` via `mtp_attn_step`).
+  - Ridurre il default adattivo di MTP (`mtp_max_draft = 3` in `SpecConfig`, rimosso `spec_skip = 2` su miss MTP, fix stimatore condizionale `m / min(m + 1, k)` in `SpecCosts` con EMA separate per `Ngram` e `Mtp` e fallback pulito da `ngram` a `mtp`).
+  - Verificato: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --exclude rustico-cuda`, nuovi test `mtp_advance_long_prompt_matches_token_by_token`, `spec_costs_conditional_accept_and_separate_sources`, `mtp_miss_does_not_skip_next_step`. Da eseguire su B60: A/B `serve --spec mtp` (con e senza `--spec-force`) con `stream_bench.py`.
 - [ ] **S0.2 — `PickMerge` / argmax a singolo D2H (4 byte)** in `rustico-sycl`:
   - Sostituire le 2 copie D2H (`vals` + `ids`) + merge host di `top_k_rows` (`backend.rs:852`) con riduzione finale su GPU + singola lettura
     di `n × 4` byte (`i32` id); riutilizzare anche per `Logits::Argmax` e `mtp_draft`.
