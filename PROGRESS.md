@@ -54,7 +54,12 @@
 - X2, matvec densa a più righe: lo sweep della forma dà al massimo −9% su un modulo che vale l'1,3% del passo: nessuna modifica.
 - X2, verifica greedy senza logit (`Logits::Argmax`, `Forward::verify_argmax`, `Sampler::is_plain_greedy`, `RUSTICO_VERIFY_LOGITS=1`
   per l'A/B): con `--spec ngram` su testo ripetitivo 129,6 → 164,6–167,8 tok/s (+28%), output identico (`docs/bench/2026-12-19-verify-argmax.md`).
-- Prossimo: kernel DPAS/XMX per le matvec a 4–16 righe, `dn_delta`, argmax anche per gli alberi/MTP; oppure X1 (formato dei pesi).
+- X2, argmax anche per le bozze MTP (`min_p = 0`, `RUSTICO_MTP_LOGITS=1` per l'A/B): `serve --spec mtp --spec-force` 57,4 → 66,6 tok/s
+  (+16%), output identico al plain. Rustico non ha alberi: ngram, MTP e DFlash2 passano tutti da `verify_draft`.
+- X2, XMX: `joint_matrix` int8 funziona sulla B60 (M ≤ 8, N 16, K 32), prototipo corretto ma più lento (Q5_K 12288×2048: 312–344 µs a 1
+  token, 185 a 8, contro 61 e 163 del kernel dp4a) e non può sostituirlo a 1 token senza rompere l'identità dei bit fra decode e verifica:
+  non proseguito (`docs/bench/2026-12-19-xmx-probe.md`, `tools/xmx-probe/`).
+- Prossimo: `dn_delta` (2 ms a 8 righe), il download di `output`/lm_head, esperti a più righe; oppure X1 (formato dei pesi).
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.

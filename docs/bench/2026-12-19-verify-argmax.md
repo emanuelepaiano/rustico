@@ -27,3 +27,10 @@ model does not support it, the logits path as before. `RUSTICO_VERIFY_LOGITS=1` 
 The output is identical (md5 `9a5f09ee…`) in all four runs; on the mixed prompt of the earlier runs (few accepted drafts) md5
 `cdbb77b3…` as before. Tests: `plain_greedy_is_the_arg_max` (ties to the first maximum, and when it does not apply), the
 scheduler tests with a fake model that implements `verify_argmax`; `clippy -D warnings` on the workspace.
+
+## MTP drafts (`mtp_draft`, `min_p = 0`)
+Each draft step used to download the full logits (1 MB) and scan them on the host; now the device picks the token
+(`RUSTICO_MTP_LOGITS=1` restores the old path). `serve --spec mtp --spec-force`, `scripts/stream_bench.py --runs 2`
+(median of 8 replies, per user): **57.4 → 66.6 tok/s (+16%)** with the logits path (`RUSTICO_MTP_LOGITS=1 RUSTICO_VERIFY_LOGITS=1`)
+against the argmax path; a greedy chat reply of 160 tokens has the same md5 (`899f0b17…`) with MTP and without speculation.
+Plain decode in the same client is 64 tok/s, so MTP on this model/GGUF is still only ~4% above it.

@@ -956,11 +956,23 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
             .map_err(be)?;
         let mut tok = last;
+        // `RUSTICO_MTP_LOGITS=1`: the logits path (A/B)
+        let host_logits = std::env::var_os("RUSTICO_MTP_LOGITS").is_some();
         for _ in 0..k {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
             b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
+            if min_p <= 0.0 && !host_logits {
+                // only the greedy token is needed: selected on the device, no logits download
+                let mut best = [Vec::new()];
+                b.top_k_rows(logits, 1, d.n_vocab, 1, &mut best)
+                    .map_err(be)?;
+                tok = best[0].first().map_or(0, |&(id, _)| id);
+                out.push(tok);
+                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+                continue;
+            }
             b.download(logits, &mut w.host).map_err(be)?;
             let (best, top) =
                 w.host

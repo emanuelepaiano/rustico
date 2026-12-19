@@ -27,3 +27,10 @@ non lo supporta, il percorso con i logit di prima. `RUSTICO_VERIFY_LOGITS=1` for
 L'output è identico (md5 `9a5f09ee…`) nelle quattro prove; sul prompt misto delle prove precedenti (poche bozze accettate) md5
 `cdbb77b3…` come prima. Test: `plain_greedy_is_the_arg_max` (pari merito al primo massimo, e quando non si applica), i test dello
 scheduler con un modello finto che implementa `verify_argmax`; `clippy -D warnings` sul workspace.
+
+## Bozze MTP (`mtp_draft`, `min_p = 0`)
+Ogni passo di bozza scaricava i logit interi (1 MB) e li scorreva sull'host; ora sceglie il token il dispositivo
+(`RUSTICO_MTP_LOGITS=1` ripristina il vecchio percorso). `serve --spec mtp --spec-force`, `scripts/stream_bench.py --runs 2`
+(mediana di 8 risposte, per utente): **57,4 → 66,6 tok/s (+16%)** fra percorso con i logit (`RUSTICO_MTP_LOGITS=1 RUSTICO_VERIFY_LOGITS=1`)
+e percorso argmax; una risposta chat greedy di 160 token ha lo stesso md5 (`899f0b17…`) con MTP e senza speculazione.
+Il decode semplice nello stesso client è 64 tok/s, quindi MTP su questo modello/GGUF è ancora solo ~4% sopra.
