@@ -345,9 +345,9 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
 - [x] **S0.4 — Eliminare gli snapshot da 2 MB/token in `dn_delta`** (verificato bit-identico su B60 2026-12-19):
   - Sostituito `snap.ssm` (`9 × 2 MB/layer ≈ 540 MB` VRAM e ~480 MB scritti per verifica a 8 righe) con replay log leggero di `conv` + `ba` (~32 KB/token) e commit lazy in registri all'inizio del passo successivo (`rsycl_dn_delta` con `prev_n` + `write_ssm`, flush automatico su `save_delta_net` / `copy_delta_net`).
   - Test `crates/rustico-sycl/tests/dn_lazy.rs` (`delta_net_lazy_replay_matches_sequential_bit_for_bit`, `to_bits()`) verde sulla B60 reale.
-- [ ] **S0.5 — Build Xe2 (`crates/rustico-sycl/build.rs`)**:
-  - Passare a `-O3`, supporto target AOT Battlemage (`-device bmg`), predisporre seconda libreria condivisa `-doubleGRF` per i kernel
-    ESIMD a 256 GRF.
+- [x] **S0.5 — Build Xe2 (`crates/rustico-sycl/build.rs`)** (verificato su B60 2026-12-19):
+  - Passato a `-O3 -std=c++20`, aggiunto `RUSTICO_SYCL_AOT=bmg` (`-fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg"`, `-fsycl-max-parallel-link-jobs=8`), e predisposta la doppia libreria condivisa `librsycl_xl.so` (`-doubleGRF`) per i kernel ESIMD a 256 GRF della Fase 1.
+  - Verificato: 13/13 test `rustico-sycl` verdi su B60 reale con `RUSTICO_SYCL_AOT=bmg` (`hc_fuse` 15,91 → 0,22 s, `matvec` 5,45 → 0,40 s).
 
 #### Fase 1 — Repacking al caricamento + ESIMD `xmx::dpas<8, M>` bf16 (cuore delle prestazioni)
 - [ ] **S1.1 — Attivazioni `bf16` nel percorso caldo di `rustico-sycl`**:
