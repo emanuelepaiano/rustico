@@ -346,8 +346,18 @@ mod sycl_tests {
                 .zip(&want)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
-            eprintln!("max |sycl - cpu| = {max}");
-            assert!(max < 2e-3, "{kind}: {max}");
+            let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            eprintln!(
+                "max |sycl - cpu| = {max} (largest value {top}, relative {})",
+                max / top
+            );
+            // f32 products match to 2e-3 absolute; the f16 matrix engine (`RUSTICO_VIT_XMX=1`) to 1e-2 of the range.
+            let tol = if std::env::var_os("RUSTICO_VIT_XMX").is_some() {
+                1e-2 * top
+            } else {
+                2e-3
+            };
+            assert!(max < tol, "{kind}: {max}");
         }
     }
 }

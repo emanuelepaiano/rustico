@@ -18,3 +18,12 @@ attenzione in forma flash (softmax online, 32 query per tile: da 625 a 168 ms) 0
 Ora: lineare 291 ms (≈2,5 TFLOP/s in f32), attenzione 168 ms (`RUSTICO_VIT_TIMING=1`).
 Obiettivo del piano (< 0,3 s per 225 token) non raggiunto: resta il GEMM f32; il passo successivo è un GEMM f16 con il matrix engine
 (joint_matrix), da validare sulla precisione (oggi 2e-5 contro la CPU). Meglio della versione CUDA (0,9 s per 225 token).
+
+## f16 sul matrix engine (`RUSTICO_VIT_XMX=1`): non più veloce, spento di default
+`joint_matrix` fp16 → fp32 (16×16×16, la B60 lo offre) per i GEMM dei blocchi e del proiettore, con attivazioni e pesi convertiti in
+f16 sul dispositivo. Funziona, ma: la precisione è un errore relativo da 4e-4 a 7e-3 sul valore massimo contro la CPU (f32: 2e-5) e il
+tempo non migliora (225 token: parte lineare 280–314 ms contro 291 ms in f32, con una tile 16×16 per sub-group e con 32×32 per
+sub-group). Il costo non è l'MMA ma alimentarla: la tile dei pesi si impacchetta dalla memoria globale con un load a 32 bit per lane
+a passo `k`, in più la copia f32→f16 delle attivazioni e BF16→f16 di ogni peso a ogni uso. Perché convenga: pesi residenti in f16 già
+nel layout impacchettato (VNNI), attivazioni convertite una volta per blocco, tile A e B in memoria locale con load coalesciati.
+Da riaprire con quel disegno.

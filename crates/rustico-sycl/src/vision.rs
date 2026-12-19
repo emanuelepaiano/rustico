@@ -40,6 +40,23 @@ unsafe extern "C" {
         e: c_int,
         eps: f32,
     ) -> c_int;
+    fn rsycl_vit_to_half(
+        c: *mut RawCtx,
+        src: *const c_void,
+        ty: c_int,
+        dst: *mut c_void,
+        n: usize,
+    ) -> c_int;
+    fn rsycl_vit_linear_xmx(
+        c: *mut RawCtx,
+        x: *const c_void,
+        w: *const c_void,
+        b: *const f32,
+        y: *mut f32,
+        n: c_int,
+        k: c_int,
+        m: c_int,
+    ) -> c_int;
     fn rsycl_vit_gelu(c: *mut RawCtx, x: *mut f32, n: usize) -> c_int;
     fn rsycl_vit_add(c: *mut RawCtx, y: *mut f32, x: *const f32, n: usize) -> c_int;
     fn rsycl_vit_rope(
@@ -121,6 +138,9 @@ pub struct VitSycl {
     /// tower): the upload of the weights, not the compute, was most of the time of an image.
     /// `release` frees them.
     resident: std::cell::RefCell<std::collections::HashMap<String, DeviceBuf>>,
+    /// Matrix products in f16 on the matrix engine (f32 accumulation), `RUSTICO_VIT_XMX=1`: off by default,
+    /// it is not faster than the f32 kernel yet (docs/bench/2026-12-19-vision-sycl.md) and costs accuracy.
+    xmx: bool,
 }
 
 /// A pooled buffer, returned to the pool when dropped.
@@ -150,6 +170,7 @@ impl VitSycl {
             dev: SyclDevice::new(index)?,
             pool: Default::default(),
             resident: Default::default(),
+            xmx: std::env::var_os("RUSTICO_VIT_XMX").is_some(),
         })
     }
 
@@ -259,6 +280,82 @@ impl VitSycl {
             )
         })?;
         Ok(dst)
+    }
+
+    /// A weight matrix for [`Self::linear`]: f16 when the matrix engine is used, else f32.
+    fn weight<'a>(&'a self, w: &dyn VitWeights, name: &str, len: usize) -> Result<Pooled<'a>> {
+        if !self.xmx {
+            return self.tensor(w, name, len, None);
+        }
+        let (ty, bytes) = w
+            .tensor(name)
+            .ok_or_else(|| SyclError::Shape(format!("missing tensor {name}")))?;
+        let width = if ty == VitDType::F32 { 4 } else { 2 };
+        if bytes.len() != len * width {
+            return Err(SyclError::Shape(format!(
+                "tensor {name}: {} bytes",
+                bytes.len()
+            )));
+        }
+        if !self.resident.borrow().contains_key(name) {
+            let raw = self.dev.alloc(bytes.len().max(1))?;
+            raw.write_async(bytes)?;
+            self.resident.borrow_mut().insert(name.to_string(), raw);
+        }
+        let dst = self.pooled(len * 2)?;
+        let code = match ty {
+            VitDType::F32 => 0,
+            VitDType::F16 => 1,
+            VitDType::BF16 => 2,
+        };
+        let resident = self.resident.borrow();
+        let raw = resident.get(name).expect("just stored");
+        // SAFETY: `raw` holds `len` values of the type `code`, `dst` has room for `len` f16.
+        chk("vit_to_half", unsafe {
+            rsycl_vit_to_half(self.dev.c(), raw.ptr as *const c_void, code, dst.ptr, len)
+        })?;
+        Ok(dst)
+    }
+
+    /// `y = x · wᵀ + b` with `w` from [`Self::weight`].
+    #[allow(clippy::too_many_arguments)]
+    fn linear_w(
+        &self,
+        y: &DeviceBuf,
+        x: &DeviceBuf,
+        w: &DeviceBuf,
+        b: &DeviceBuf,
+        n: usize,
+        k: usize,
+        m: usize,
+    ) -> Result<()> {
+        if !self.xmx || k % 16 != 0 || m % 16 != 0 {
+            return self.linear(y, x, w, b, n, k, m);
+        }
+        need(x, n * k, "vit linear x")?;
+        need(b, m, "vit linear b")?;
+        need(y, n * m, "vit linear y")?;
+        // activations to f16, rows padded to a multiple of 32 (the tile loads read whole tiles)
+        let xh = self.pooled(n.div_ceil(32) * 32 * k * 2)?;
+        self.timed(0, || {
+            // SAFETY: `x` holds `n·k` f32 and `xh` has room for the padded f16 copy.
+            chk("vit_to_half", unsafe {
+                rsycl_vit_to_half(self.dev.c(), x.ptr, 0, xh.ptr, n * k)
+            })?;
+            // SAFETY: `w` is `m × k` f16, `xh` padded to whole tiles, `y` is `n × m`.
+            chk("vit_linear_xmx", unsafe {
+                rsycl_vit_linear_xmx(
+                    self.dev.c(),
+                    xh.ptr,
+                    w.ptr,
+                    f(b),
+                    fm(y),
+                    ci(n),
+                    ci(k),
+                    ci(m),
+                )
+            })
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -376,10 +473,14 @@ impl VitSycl {
         for li in 0..spec.n_layer {
             let nm = |t: &str| format!("v.blk.{li}.{t}");
             let t = |name: &str, len: usize| self.tensor(w, &nm(name), len, None);
+            let wt = |name: &str, len: usize| self.weight(w, &nm(name), len);
             let (ln_w, ln_b) = (t("ln1.weight", e)?, t("ln1.bias", e)?);
             self.layer_norm(&cur, &x, &ln_w, &ln_b, n, e, spec.eps)?;
-            let (qw, qb) = (t("attn_qkv.weight", 3 * e * e)?, t("attn_qkv.bias", 3 * e)?);
-            self.linear(&qkv, &cur, &qw, &qb, n, e, 3 * e)?;
+            let (qw, qb) = (
+                wt("attn_qkv.weight", 3 * e * e)?,
+                t("attn_qkv.bias", 3 * e)?,
+            );
+            self.linear_w(&qkv, &cur, &qw, &qb, n, e, 3 * e)?;
             drop((qw, qb));
             // SAFETY: `qkv` is `n × 3e` and `rope` `n × half × 2`, checked above.
             chk("vit_rope", unsafe {
@@ -406,19 +507,19 @@ impl VitSycl {
                     )
                 })
             })?;
-            let (ow, ob) = (t("attn_out.weight", e * e)?, t("attn_out.bias", e)?);
-            self.linear(&proj, &ctx, &ow, &ob, n, e, e)?;
+            let (ow, ob) = (wt("attn_out.weight", e * e)?, t("attn_out.bias", e)?);
+            self.linear_w(&proj, &ctx, &ow, &ob, n, e, e)?;
             drop((ow, ob));
             self.add(&x, &proj, n * e)?;
             let (ln_w, ln_b) = (t("ln2.weight", e)?, t("ln2.bias", e)?);
             self.layer_norm(&cur, &x, &ln_w, &ln_b, n, e, spec.eps)?;
             let ff = spec.n_ff;
-            let (uw, ub) = (t("ffn_up.weight", e * ff)?, t("ffn_up.bias", ff)?);
-            self.linear(&h, &cur, &uw, &ub, n, e, ff)?;
+            let (uw, ub) = (wt("ffn_up.weight", e * ff)?, t("ffn_up.bias", ff)?);
+            self.linear_w(&h, &cur, &uw, &ub, n, e, ff)?;
             drop((uw, ub));
             self.gelu(&h, n * ff)?;
-            let (dw, db) = (t("ffn_down.weight", e * ff)?, t("ffn_down.bias", e)?);
-            self.linear(&proj, &h, &dw, &db, n, ff, e)?;
+            let (dw, db) = (wt("ffn_down.weight", e * ff)?, t("ffn_down.bias", e)?);
+            self.linear_w(&proj, &h, &dw, &db, n, ff, e)?;
             drop((dw, db));
             self.add(&x, &proj, n * e)?;
         }
@@ -430,18 +531,18 @@ impl VitSycl {
         // Merge: consecutive tokens are one row of m·e values.
         let (me, nt) = (m * e, n / m);
         let (w0, b0) = (
-            self.tensor(w, "mm.0.weight", me * me, None)?,
+            self.weight(w, "mm.0.weight", me * me)?,
             self.tensor(w, "mm.0.bias", me, None)?,
         );
         let hm = self.buf(nt * me)?;
-        self.linear(&hm, &cur, &w0, &b0, nt, me, me)?;
+        self.linear_w(&hm, &cur, &w0, &b0, nt, me, me)?;
         self.gelu(&hm, nt * me)?;
         let (w2, b2) = (
-            self.tensor(w, "mm.2.weight", me * spec.proj_dim, None)?,
+            self.weight(w, "mm.2.weight", me * spec.proj_dim)?,
             self.tensor(w, "mm.2.bias", spec.proj_dim, None)?,
         );
         let out = self.buf(nt * spec.proj_dim)?;
-        self.linear(&out, &hm, &w2, &b2, nt, me, spec.proj_dim)?;
+        self.linear_w(&out, &hm, &w2, &b2, nt, me, spec.proj_dim)?;
         let mut host = vec![0f32; nt * spec.proj_dim];
         // SAFETY: `host` is `nt × proj_dim` f32; viewing it as bytes of the same length.
         let bytes =

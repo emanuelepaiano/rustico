@@ -7,6 +7,8 @@
 
 int rsycl_vit_convert(rsycl_ctx*, const void*, int, float*, size_t, int) { return 3; }
 int rsycl_vit_linear(rsycl_ctx*, const float*, const float*, const float*, float*, int, int, int) { return 3; }
+int rsycl_vit_to_half(rsycl_ctx*, const void*, int, void*, size_t) { return 3; }
+int rsycl_vit_linear_xmx(rsycl_ctx*, const void*, const void*, const float*, float*, int, int, int) { return 3; }
 int rsycl_vit_layernorm(rsycl_ctx*, const float*, const float*, const float*, float*, int, int, float) { return 3; }
 int rsycl_vit_gelu(rsycl_ctx*, float*, size_t) { return 3; }
 int rsycl_vit_add(rsycl_ctx*, float*, const float*, size_t) { return 3; }
@@ -16,6 +18,9 @@ int rsycl_vit_attention(rsycl_ctx*, const float*, float*, int, int, int, float) 
 #else
 
 #include "ctx.h"
+
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+namespace mx = sycl::ext::oneapi::experimental::matrix;
 
 using sycl::nd_item;
 using sycl::nd_range;
@@ -103,6 +108,88 @@ int rsycl_vit_linear(rsycl_ctx* c, const float* x, const float* w, const float* 
                 for (int j = 0; j < 4; j++) {
                     const long rr = br + lr * 4 + j;
                     if (rr < m) y[(size_t)tt * m + rr] = acc[i][j] + (b ? b[rr] : 0.f);
+                }
+            }
+        });
+    });
+}
+
+// dst (f16) = half(src); ty: 0 = f32, 1 = f16, 2 = bf16 (as in rsycl_vit_convert).
+int rsycl_vit_to_half(rsycl_ctx* c, const void* src, int ty, void* dst, size_t n) {
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    sycl::half* d = static_cast<sycl::half*>(dst);
+    return items(c, n, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= n) return;
+        float v;
+        if (ty == 0) {
+            v = reinterpret_cast<const float*>(s)[i];
+        } else if (ty == 1) {
+            v = static_cast<float>(reinterpret_cast<const sycl::half*>(s)[i]);
+        } else {
+            v = sycl::bit_cast<float>((uint32_t)reinterpret_cast<const uint16_t*>(s)[i] << 16);
+        }
+        d[i] = sycl::half(v);
+    });
+}
+
+// y[t][r] = sum_k x[t][k] * w[r][k] + b[r] on the matrix engine: x (n_pad x k) and w (m x k) are f16, the
+// products are summed in f32. One sub-group of 16 lanes computes a 32 x 32 tile of y as 2 x 2 tiles of 16 x 16
+// (each loaded fragment feeds two MMAs, 16 values of k per step); k and m must be multiples of 16 and x must
+// have its rows padded to a multiple of 32.
+int rsycl_vit_linear_xmx(rsycl_ctx* c, const void* xv, const void* wv, const float* b, float* y, int n, int k, int m) {
+    if (n == 0 || m == 0) return 0;
+    if (k % 16 || m % 16) return 2;
+    const sycl::half* x = static_cast<const sycl::half*>(xv);
+    const sycl::half* w = static_cast<const sycl::half*>(wv);
+    const size_t gt = ((size_t)n + 31) / 32, gr = ((size_t)m + 31) / 32;
+    return run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half, 1> bt(512, h);
+        sycl::local_accessor<float, 1> ct(256, h);
+        h.parallel_for(nd_range<2>(range<2>(gt, gr * 16), range<2>(1, 16)),
+                       [=](nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int lane = (int)it.get_local_id(1);
+            const int t0 = (int)it.get_group(0) * 32, r0 = (int)it.get_group(1) * 32;
+            const bool two_rows = r0 + 16 < m;
+            mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::a, 16, 16, mx::layout::row_major> ma[2];
+            mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::b, 16, 16, mx::layout::ext_intel_packed> mb[2];
+            mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 16, 16> mc[2][2];
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++) mx::joint_matrix_fill(sg, mc[i][j], 0.f);
+            for (int k0 = 0; k0 < k; k0 += 16) {
+                // packed B tiles: row kp holds, for each of the 16 weight rows, the pair (k0 + 2kp, k0 + 2kp + 1)
+                for (int e = lane; e < 256; e += 16) {
+                    const int j = e / 128, kp = (e % 128) / 16, nn = e % 16;
+                    const int rr = r0 + j * 16 + nn;
+                    uint32_t v = 0;
+                    if (rr < m) v = *reinterpret_cast<const uint32_t*>(w + (size_t)rr * k + k0 + 2 * kp);
+                    *reinterpret_cast<uint32_t*>(&bt[j * 256 + (kp * 16 + nn) * 2]) = v;
+                }
+                sycl::group_barrier(sg);
+                for (int i = 0; i < 2; i++)
+                    mx::joint_matrix_load(
+                        sg, ma[i],
+                        sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                            x + (size_t)(t0 + i * 16) * k + k0),
+                        k);
+                for (int j = 0; j < 2; j++)
+                    mx::joint_matrix_load(sg, mb[j], bt.get_multi_ptr<sycl::access::decorated::no>() + j * 256, 32);
+                for (int i = 0; i < 2; i++)
+                    for (int j = 0; j < 2; j++) mx::joint_matrix_mad(sg, mc[i][j], ma[i], mb[j], mc[i][j]);
+                sycl::group_barrier(sg);
+            }
+            for (int i = 0; i < 2; i++) {
+                for (int j = 0; j < 2; j++) {
+                    if (j == 1 && !two_rows) continue;
+                    mx::joint_matrix_store(sg, mc[i][j], ct.get_multi_ptr<sycl::access::decorated::no>(), 16,
+                                           mx::layout::row_major);
+                    sycl::group_barrier(sg);
+                    for (int e = lane; e < 256; e += 16) {
+                        const int tt = t0 + i * 16 + e / 16, rr = r0 + j * 16 + e % 16;
+                        if (tt < n) y[(size_t)tt * m + rr] = ct[e] + (b ? b[rr] : 0.f);
+                    }
+                    sycl::group_barrier(sg);
                 }
             }
         });

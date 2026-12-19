@@ -18,3 +18,12 @@ flash-form attention (online softmax, 32 queries per tile: 625 → 168 ms) 0.50 
 Now: linear 291 ms (≈2.5 TFLOP/s in f32), attention 168 ms (`RUSTICO_VIT_TIMING=1`).
 Plan target (< 0.3 s for 225 tokens) not reached: what is left is the f32 GEMM; next is an f16 GEMM on the matrix engine
 (joint_matrix), to be checked for accuracy (today 2e-5 against the CPU). Already faster than the CUDA version (0.9 s for 225 tokens).
+
+## f16 on the matrix engine (`RUSTICO_VIT_XMX=1`): not faster, off by default
+`joint_matrix` fp16 → fp32 (16×16×16, the B60 offers it) for the GEMMs of the blocks and the projector, activations and weights
+converted to f16 on the device. It works, but: accuracy is relative 4e-4 to 7e-3 of the largest value against the CPU (f32: 2e-5),
+and the time did not improve (225 tokens: linear 280–314 ms against 291 ms in f32, with one 16×16 tile per sub-group and
+with 32×32 per sub-group). The cost is not the MMA but feeding it: the weight tile is packed from global memory with one 32-bit
+load per lane at a stride of `k`, plus an f32→f16 copy of the activations and a BF16→f16 copy of every weight at each use.
+To make it pay: keep the weights resident in f16 in the packed (VNNI) layout, convert the activations once per block, and
+stage the A and B tiles in local memory with coalesced loads. Reopen with that design.
