@@ -43,7 +43,12 @@
   drafter** sulla B60 (rustico 66,8); profilo per modulo e confronto in `docs/bench/2026-12-19-xenithium-b60.md`: il divario non sono gli
   esperti ma lanci, HC, kernel piccoli e verifica a più righe; piano riordinato. I 120 tok/s dell'utente non riprodotti.
 - X0 chiusa: con `scripts/stream_bench.py` sulla B60 rustico (Q4_K, `--sycl 2`) 64,0 tok/s; Xenithium 96,2 senza drafter (1,50×) e 130,4 con MTP self (2,04×; codice 170,7). I ~120 dell'utente sono coerenti. Build SYCL di rustico in `target/sycl` (ignorata da git).
-- Prossimo: DQ-X1 (formato del checkpoint) e X1, oppure X5+X3 (meno comandi, HC) che non dipendono dal formato.
+- X3 (HC fuso), branch `feature/sycl-hc-launches`: `Backend::hc_combine_mix` + kernel SYCL `rsycl_hc_combine_norm_q8` / `rsycl_hc_low_q8`
+  (5 comandi al posto di 9 per mixer, 1.868 → ~1.550 comandi a token), greedy e `--spec ngram` identici byte per byte, test
+  `crates/rustico-sycl/tests/hc_fuse.rs` bit per bit, clippy workspace ok; **+0,5%** (71,16 → 71,53 tok/s; 4k: 67,75 → 68,20): i vuoti
+  fra i lanci sono ~0,8 ms su 14, il tempo è nei kernel (`docs/bench/2026-12-19-hc-fuse.md`). X5 (grafo) vale al più ~4%: rimandato.
+  Non eseguiti: golden SYCL e `multi_seq` (modello IQ3_XXS non su disco).
+- Prossimo: ridurre il tempo dei kernel (matvec, esperti, GDN) e X2 (verifica a più righe), oppure X1 (formato dei pesi).
 
 ### 2026-12-19 — embeddings e reranking
 - `Logits::Hidden` (stato nascosto finale dell'ultimo token), `Forward::embed_dim/forward_embed`, `Client::embed` (messaggio `Embed` dello scheduler su slot libero), `rustico-server/src/embed.rs`: `/v1/embeddings` (float/base64, dimensions, normalize) e `/v1/rerank` + `/rerank`. Test scheduler e server.

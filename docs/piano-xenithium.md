@@ -133,7 +133,11 @@ verifica a più righe è la parte che pesa di più (3,1 righe = +14% in Xenithiu
 - **Accettazione**: matvec/MoE ≥ 70% della banda a 1 riga e passo a 8 righe ≤ 1,6 × un decode (oggi 2,46×);
   test per riga contro riferimento CPU; decode senza drafter ≥ 85 tok/s (poi 95 con X3–X5).
 
-### X3 — HC fuse, GDN e attenzione di decode
+### X3 — HC fuse, GDN e attenzione di decode — HC fuso fatto 2026-12-19: +0,5% (`docs/bench/2026-12-19-hc-fuse.md`)
+**Esito della prima voce:** `hc_combine_mix` (5 comandi al posto di 9, identico al bit, test `hc_fuse.rs`) vale solo **+0,5%**:
+sulla B60 i vuoti fra i lanci sono ~0,8 ms su 14 ms, il resto è tempo dei kernel. **X5 (grafo) vale al più ~0,6 ms (~4%)** e
+non va fatto prima di aver ridotto il tempo dei kernel; priorità alzata per X2 (verifica a più righe) e per le matvec
+(Q5_K 12288×2048 281 GB/s, esperti 185–245 GB/s, matvec HC 9 µs a chiamata, 132 `rms_norm`, GDN).
 - `hc_fused`: combine+norma e silu+up+gate in due lanci (HC oggi ~1,9 ms, 40% della banda).
 - Proiezioni GDN int8 sul tronco, split-K per forma (`*_DEC_KS` come manopole di tuning in `rustico tune`).
 - QSA gruppo 8 con una chiamata DPAS per kv head; KV `int8-v4` solo dopo X6 (è guadagno di contesto, non di velocità).

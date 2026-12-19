@@ -543,7 +543,15 @@ impl SyclDevice {
         need(inj, n * count, "hc_low inj")?;
         // SAFETY: sizes checked above.
         chk("hc_low_q8", unsafe {
-            rsycl_hc_low_q8(self.c(), ci(n), ci(count), ci(low_rank), f(x), fm(lo2), fm(inj))
+            rsycl_hc_low_q8(
+                self.c(),
+                ci(n),
+                ci(count),
+                ci(low_rank),
+                f(x),
+                fm(lo2),
+                fm(inj),
+            )
         })
     }
 

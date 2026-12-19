@@ -969,10 +969,10 @@ impl Backend for SyclBackend {
         };
         // RUSTICO_SYCL_NO_HC_FUSE=1 runs the two separate calls (A/B measurements, bit comparisons).
         static NO_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let no_fuse = *NO_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_HC_FUSE").is_some());
+        let no_fuse =
+            *NO_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_HC_FUSE").is_some());
         let fused = !no_fuse
-            && n >= 1
-            && n < GEMM_MIN_TOKENS
+            && (1..GEMM_MIN_TOKENS).contains(&n)
             && self.dev.mmvq_on()
             && ne % 32 == 0
             && lr % 32 == 0
@@ -995,8 +995,17 @@ impl Backend for SyclBackend {
             b(2, n * lr)?,
             b(4, n * d.width())?,
         );
-        self.dev
-            .hc_combine_norm_q8(n, ne, count, d.eps, &res.buf, &out.buf, &inject.buf, &w.norm, &xn)?;
+        self.dev.hc_combine_norm_q8(
+            n,
+            ne,
+            count,
+            d.eps,
+            &res.buf,
+            &out.buf,
+            &inject.buf,
+            &w.norm,
+            &xn,
+        )?;
         {
             let _kept = KeptQ8(&self.dev);
             self.matmul_raw(&w.down, &xn, &lo, n)?;
