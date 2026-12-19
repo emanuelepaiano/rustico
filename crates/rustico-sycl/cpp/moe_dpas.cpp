@@ -92,9 +92,8 @@ inline uint16_t q4_0_scale_u16(const uint8_t* row_bytes, int blk) {
 }
 
 template <int M>
-inline esimd::simd<float, M * kW> w4_g128_dot(esimd::simd<uint8_t, kW4BlockBytes> raw,
-                                              esimd::simd<bf16, M * kGroup> a_grp,
-                                              esimd::simd<float, kW> scale) SYCL_ESIMD_FUNCTION {
+inline void w4_g128_accum(esimd::simd<float, M * kW>& acc, esimd::simd<uint8_t, kW4BlockBytes> raw,
+                          esimd::simd<bf16, M * kGroup> a_grp, esimd::simd<float, kW> scale) SYCL_ESIMD_FUNCTION {
     esimd::simd<float, M * kW> gsum(0.f);
 #pragma unroll
     for (int j = 0; j < kCalls; ++j) {
@@ -113,9 +112,10 @@ inline esimd::simd<float, M * kW> w4_g128_dot(esimd::simd<uint8_t, kW4BlockBytes
     }
 #pragma unroll
     for (int r = 0; r < M; ++r) {
-        gsum.template select<kW, 1>(r * kW) *= scale;
+        const esimd::simd<float, kW> row_g = gsum.template select<kW, 1>(r * kW);
+        const esimd::simd<float, kW> row_a = acc.template select<kW, 1>(r * kW);
+        acc.template select<kW, 1>(r * kW) = row_a + row_g * scale;
     }
-    return gsum;
 }
 
 template <int M>
@@ -258,7 +258,7 @@ int launch_moe_gu(rsycl_ctx* c, const float* x, const uint8_t* blobs, const int8
                                 } else {
                                     const esimd::simd<float, kW> sc =
                                         esimd::block_load<sycl::half, kW>(scales + (size_t)g * total_rows + nt * kW);
-                                    acc += w4_g128_dot<KR>(raw, a, sc);
+                                    w4_g128_accum<KR>(acc, raw, a, sc);
                                 }
                             }
                         } else {
@@ -279,28 +279,26 @@ int launch_moe_gu(rsycl_ctx* c, const float* x, const uint8_t* blobs, const int8
                         }
                         esimd::slm_block_store<float, kAcc>((uint32_t)(lid * kAcc * sizeof(float)), acc);
                         esimd::barrier();
-                        if (lid != 0) return;
-                        esimd::simd<float, kAcc> gs(0.f), us(0.f);
+                        // Reduce and apply SwiGLU per row at fixed SIMD width kW=16 (parallel across rows)
+                        // so KR=1,2,4,8 execute identical SIMD16 instruction sequences and emit identical bits.
+                        if (lid >= count_rows) return;
+                        const esimd::simd<float, kW> sg =
+                            shared ? esimd::block_load<float, kW>(sgu_sc + j * kW) : esimd::simd<float, kW>(1.f);
+                        const esimd::simd<float, kW> su =
+                            shared ? esimd::block_load<float, kW>(sgu_sc + SI + j * kW) : esimd::simd<float, kW>(1.f);
+                        for (int r = lid; r < count_rows; r += 2 * KS) {
+                            esimd::simd<float, kW> gr(0.f), ur(0.f);
 #pragma unroll
-                        for (int p = 0; p < KS; ++p) {
-                            gs += esimd::slm_block_load<float, kAcc>((uint32_t)(p * kAcc * sizeof(float)));
-                            us += esimd::slm_block_load<float, kAcc>((uint32_t)((KS + p) * kAcc * sizeof(float)));
-                        }
-                        if (shared) {
-                            const esimd::simd<float, kW> sg = esimd::block_load<float, kW>(sgu_sc + j * kW);
-                            const esimd::simd<float, kW> su = esimd::block_load<float, kW>(sgu_sc + SI + j * kW);
-#pragma unroll
-                            for (int r = 0; r < KR; ++r) {
-                                gs.template select<kW, 1>(r * kW) *= sg;
-                                us.template select<kW, 1>(r * kW) *= su;
+                            for (int p = 0; p < KS; ++p) {
+                                gr += esimd::slm_block_load<float, kW>((uint32_t)((p * kAcc + r * kW) * sizeof(float)));
+                                ur += esimd::slm_block_load<float, kW>(
+                                    (uint32_t)(((KS + p) * kAcc + r * kW) * sizeof(float)));
                             }
-                        }
-                        // Fused SwiGLU: silu(g) * u = g / (1 + exp(-g)) * u
-                        esimd::simd<float, kAcc> hv = gs / (1.f + esimd::exp(-gs)) * us;
-#pragma unroll
-                        for (int r = 0; r < KR; ++r) {
-                            if (r >= count_rows) break;
-                            const esimd::simd<float, kW> row_v = hv.template select<kW, 1>(r * kW);
+                            if (shared) {
+                                gr = gr * sg;
+                                ur = ur * su;
+                            }
+                            const esimd::simd<float, kW> row_v = (gr / (1.f + esimd::exp(-gr))) * ur;
                             if (shared) {
                                 row_v.copy_to(sh_h_out + (size_t)r * SI + j * kW);
                             } else {
@@ -378,7 +376,7 @@ int launch_moe_dn(rsycl_ctx* c, const float* h_in, const float* sh_h_in, const u
                                 } else {
                                     const esimd::simd<float, kW> sc =
                                         esimd::block_load<sycl::half, kW>(scales + (size_t)g * H + j * kW);
-                                    acc += w4_g128_dot<KR>(raw, a, sc);
+                                    w4_g128_accum<KR>(acc, raw, a, sc);
                                 }
                             }
                         } else {
@@ -400,14 +398,25 @@ int launch_moe_dn(rsycl_ctx* c, const float* h_in, const float* sh_h_in, const u
                         if constexpr (KS > 1) {
                             esimd::slm_block_store<float, kAcc>((uint32_t)(part * kAcc * sizeof(float)), acc);
                             esimd::barrier();
-                            if (part != 0) return;
-                            acc = esimd::simd<float, kAcc>(0.f);
+                            if (part >= count_rows) return;
+                            const esimd::simd<float, kW> sc =
+                                shared ? esimd::block_load<float, kW>(sdn_sc + j * kW) : esimd::simd<float, kW>(1.f);
+                            for (int r = part; r < count_rows; r += KS) {
+                                esimd::simd<float, kW> row_v(0.f);
 #pragma unroll
-                            for (int p = 0; p < KS; ++p) {
-                                acc += esimd::slm_block_load<float, kAcc>((uint32_t)(p * kAcc * sizeof(float)));
+                                for (int p = 0; p < KS; ++p) {
+                                    row_v += esimd::slm_block_load<float, kW>(
+                                        (uint32_t)((p * kAcc + r * kW) * sizeof(float)));
+                                }
+                                if (shared) {
+                                    row_v = row_v * sc;
+                                    row_v.copy_to(sh_out + (size_t)r * H + j * kW);
+                                } else {
+                                    const int slot = rt->slot_of[u * kMaxRouteRows + pk.row[r]];
+                                    row_v.copy_to(out + (size_t)slot * H + j * kW);
+                                }
                             }
-                        }
-                        if (shared) {
+                        } else if (shared) {
                             const esimd::simd<float, kW> sc = esimd::block_load<float, kW>(sdn_sc + j * kW);
 #pragma unroll
                             for (int r = 0; r < KR; ++r) {

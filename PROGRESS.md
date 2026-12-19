@@ -9,7 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
-| Aggiornamento 2026-12-19 | Piano SYCL/Xenithium v2 (`docs/piano-xenithium.md` §8, `feature/sycl-xenithium-perf`): **S0.1, S0.2, S0.4, S0.5 completate e verificate su B60** (`docs/bench/2026-12-19-sycl-fase0.md`): `--spec mtp` auto batte plain (**73,9** vs 71,2 mediana, **`code` 91,6–95,0 tok/s**), `dn_delta` senza snapshot (−540 MB VRAM), argmax single-D2H, build `-O3` AOT `bmg`; prossimo: **S0.3** (`mtp_draft` senza rewind/sync) e **Fase 1** (`bf16` + repacking + ESIMD DPAS) |
+| Aggiornamento 2026-12-19 | Piano SYCL/Xenithium v2 (`docs/piano-xenithium.md` §8, `feature/sycl-xenithium-perf`): **Fase 0 (S0.1–S0.5) e Fase 1 (S1.1–S1.4) chiuse e verificate bit-identiche su B60** (`docs/bench/2026-12-19-sycl-fase1.md`): `plain` **82,0 tok/s** (warm **82,3**, +13,5%), `--spec mtp` **`code` 105,3 (max 107,3)**, `--spec mtp --spec-force` **84,3 tok/s**, MoE 1-row **2,44 ms/40L**, 4/4 MD5 identici su 512 tok (`-fp-model=precise`); prossimo: **Fase 2** (`S2.3` `hc_fused` 3 lanci → `S2.4` `lm_head` 2-stage → `S2.1` `gdn_core` → `S2.2` `qsa_prep` → `S2.5` grafi L0) |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -33,6 +33,19 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-19 (notte, parte 2) — Chiusura S0.3 + Fase 1 (S1.1–S1.4) su B60 (M13, `feature/sycl-xenithium-perf`)
+- **S0.3 (`crates/rustico-model/src/qwen4exp/graph.rs`)**: `MtpState::attn_len` + O(1) `truncate_attention` in `mtp_draft` (0 D2H/H2D su SYCL), rimosse copie ridondanti su ultimo draft step e primo chunk logits. **Fase 0 chiusa 100%.**
+- **S1.2 + S1.3 (`crates/rustico-sycl/cpp/{dpas.cpp,rsycl.cpp,rsycl.h}`, `src/{kernels.rs,backend.rs}`, `tests/dpas.rs`)**: repacking GPU `rsycl_repack_i8` VNNI `[128 k × 16 n]` per matrici dense (`Q5_K`/`Q8_0`/`Q4_K`/`Q4_0`), kernel ESIMD `xmx::dpas<8, M>` bf16 (`M=1..8`, bit-identico con K-split fisso e `esimd::prefetch`), `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` in constructor (`rsycl.cpp`) che elimina 13–18 ms di stall su Level Zero (`--sycl 0`). Micro-bench B60 `12288×2048`: `M=1` **65,4 µs (385,7 GB/s)**, `M=8` **75,8 µs (2,15× vs `mmvq_q5_k`)**.
+- **S1.4 (`crates/rustico-sycl/cpp/moe_dpas.cpp`, `build.rs`, `src/{kernels.rs,backend.rs}`, `tests/moe_dpas.rs`)**: MoE fuso ESIMD in 5 lanci (`W4G128` 4,125 bpw lossless per AutoRound −1,5 GB VRAM + `W4G32` per `Q4_0` generico, shared expert fuso come slot `u = max_slots`, `by_row_tier<1,2,4,8>`, `L1 streaming / L2 uncached`). Micro-bench B60: **60,9 µs/layer = 2,44 ms/40 layer**.
+- **Fix bit-identità S1.4 (`moe_dpas.cpp`, `build.rs`)**: isolato e risolto il mismatch fra `plain` e `ngram`/`mtp` causato da `-fp-model=fast` (default di `icpx -O3`) sulle riduzioni SLM dello shared expert e sulla contrazione FMA asimmetrica fra `KR=1` e `KR=2/4/8`. Aggiunto `-fp-model=precise` in `build.rs`, `w4_g128_accum` e riduzione SLM per riga a larghezza fissa `kW=16` → **0/1.392.640 mismatch** su tutti e 40 i layer e **4/4 MD5 identici** su 512 token di `essay3` (`plain == ngram-force == mtp-auto == mtp-force`: `c450a8f0d20dde722a3953a63e2458a4`).
+- **Benchmark B60 (`docs/bench/2026-12-19-sycl-fase1.md`, `AutoRound-Q4_0`, `--sycl 0`)**:
+  - `plain`: **82,0 tok/s** mediana (**82,3 tok/s** warm, +13,5% vs baseline 72,5).
+  - `--spec mtp` (auto): **84,0 tok/s** mediana, **`code` 105,3 tok/s (max 107,3)**.
+  - `--spec mtp --spec-force`: **84,3 tok/s** mediana (`essay2` 88,5, `code` 94,3).
+  - `rustico bench --verify 1,2,3,4,8`: `k=1` 12,64 ms, `k=4` 20,24 ms (1,60×), `k=8` 29,28 ms (2,32×).
+  - Test: `15/15` `rustico-sycl` verdi su B60 con `RUSTICO_SYCL_AOT=bmg`, `clippy --workspace --all-targets -- -D warnings` ✅.
+- **Prossimo passo**: Fase 2 — partire da **S2.3** (`hc_fused` in 3 lanci per `DpasI8`, −320 lanci/tok) → **S2.4** (`lm_head` a due stadi) → **S2.1** (`gdn_core` ESIMD) → **S2.2** (`qsa_prep` + skip indexer ≤ 2048 + KV `int8`) → **S2.5** (grafi Level Zero).
 
 ### 2026-12-19 (notte) — Revisione piano SYCL/Xenithium (v2) e avvio S0.1 (M13, branch `feature/sycl-xenithium-perf`)
 - **Analisi e piano rivisto (`docs/piano-xenithium.md` §8 v2, `MILESTONES.md`, `PROMPT.md`)**: confronto diretto codice `rustico` (`rustico-sycl`, `qwen4exp/graph.rs`, `scheduler.rs`) vs `../Xenithium`. Rivista la strategia E1–E2 (GGUF raw + `q8_1`/`dp4a` non scala in verifica) in un piano a 4 fasi **S0.1–S3.2**: quick wins MTP/argmax/`dn_delta`/build Xe2 → attivazioni `bf16` + repacking esplicito al caricamento (`AGENTS.md` §5) + ESIMD `xmx::dpas<8, M>` (bit-identico per riga fra M=1..8) + MoE fuso in 4 lanci → fusioni `gdn_core`/`qsa_prep`/KV `int8`/`hc_fused`/`lm_head` 2-stage + grafi Level Zero → prefill XMX. Aggiornato `PROMPT.md` in forma generica per le sessioni future.

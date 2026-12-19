@@ -66,12 +66,12 @@ fn moe_dpas_matches_cpu_and_is_bit_identical_across_n() {
         } else {
             0x0032_0000_0002
         });
-        let (h, inter, si, ne_x, nu) = (256usize, 128usize, 256usize, 16usize, 4usize);
+        let (h, inter, si, ne_x, nu) = (2048usize, 512usize, 512usize, 256usize, 8usize);
         let d = MoeDims {
             n_expert: ne_x,
             n_used: nu,
         };
-        let router_v: Vec<f32> = (0..ne_x * h).map(|_| rng.f32() * 0.2).collect();
+        let router_v: Vec<f32> = (0..ne_x * h).map(|_| rng.f32() * 0.5).collect();
         let router_b = f32_bytes(&router_v);
         let (mut gate_b, _, _) = random_weights("q4_0", ne_x * inter, h, &mut rng);
         let (mut up_b, _, _) = random_weights("q4_0", ne_x * inter, h, &mut rng);
@@ -84,7 +84,7 @@ fn moe_dpas_matches_cpu_and_is_bit_identical_across_n() {
         let (sh_gate_b, _, _) = random_weights("q5_k", si, h, &mut rng);
         let (sh_up_b, _, _) = random_weights("q5_k", si, h, &mut rng);
         let (sh_dn_b, _, _) = random_weights("q5_k", h, si, &mut rng);
-        let sh_gi_v: Vec<f32> = (0..h).map(|_| rng.f32() * 0.2).collect();
+        let sh_gi_v: Vec<f32> = (0..h).map(|_| rng.f32() * 0.5).collect();
         let sh_gi_b = f32_bytes(&sh_gi_v);
 
         let views = MoeViews {
@@ -103,8 +103,15 @@ fn moe_dpas_matches_cpu_and_is_bit_identical_across_n() {
         let w_gpu = b.prepare_moe(&d, &views).unwrap();
         let w_cpu = cpu.prepare_moe(&d, &views).unwrap();
 
-        let max_n = 8usize;
-        let xs: Vec<f32> = (0..max_n * h).map(|_| rng.f32() * 0.4).collect();
+        let max_n = 10usize;
+        // Make rows correlated (like real consecutive tokens) so routed experts hit pk.n = 2, 3, 4, 8!
+        let base_x: Vec<f32> = (0..h).map(|_| rng.f32() * 10.0).collect();
+        let mut xs = vec![0.0f32; max_n * h];
+        for r in 0..max_n {
+            for c in 0..h {
+                xs[r * h + c] = base_x[c] + rng.f32() * (r as f32) * 0.5;
+            }
+        }
         let mut cpu_out = vec![0.0f32; max_n * h];
         cpu.moe_ffn(&d, &w_cpu, &xs, &mut cpu_out, max_n).unwrap();
 
@@ -123,8 +130,8 @@ fn moe_dpas_matches_cpu_and_is_bit_identical_across_n() {
         );
         assert!(err < 3.0e-2, "moe_dpas rel_err {err} too large");
 
-        // Bit-for-bit identity across n = 2, 3, 4, 8 vs n = 1!
-        for n in [2usize, 3, 4, 8] {
+        // Bit-for-bit identity across n = 2, 3, 4, 8, 10 vs n = 1!
+        for n in [2usize, 3, 4, 8, 10] {
             let mut xn = b.alloc(n * h).unwrap();
             let mut yn = b.alloc(n * h).unwrap();
             b.upload(&xs[..n * h], &mut xn).unwrap();

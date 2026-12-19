@@ -157,6 +157,7 @@ fn main() {
         cmd.args([
             "-fsycl",
             "-O3",
+            "-fp-model=precise",
             "-fPIC",
             "-shared",
             "-std=c++20",

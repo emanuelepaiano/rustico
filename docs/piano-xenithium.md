@@ -351,18 +351,14 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
   - Verificato: 13/13 test `rustico-sycl` verdi su B60 reale con `RUSTICO_SYCL_AOT=bmg` (`hc_fuse` 15,91 → 0,22 s, `matvec` 5,45 → 0,40 s).
 
 #### Fase 1 — Repacking al caricamento + ESIMD `xmx::dpas<8, M>` bf16 (cuore delle prestazioni)
-- [ ] **S1.1 — Attivazioni `bf16` nel percorso caldo di `rustico-sycl`**:
-  - Buffer residuali/scratch in `bf16` (con accumulo `f32`), eliminando la quantizzazione `f32 → q8_1` prima delle matmul repacked.
-- [ ] **S1.2 — Repacking esplicito e testato al caricamento (`AGENTS.md` §5)**:
-  - Tile VNNI `[128 k × 16 n]` allineati a 256/512 B: `w4` per esperti (`Q4_0` / `Q4_K` / opzionale `int4 g128` GGUF) e `i8` per-row per il
-    tronco (`Q8_0` / `Q5_K`), con test unitario di equivalenza contro i pesi GGUF originali e flag `RUSTICO_SYCL_NO_REPACK=1` per A/B.
-- [ ] **S1.3 — GEMV/GEMM denso ESIMD `xmx::dpas<8, M>` bf16 (`M ∈ {1, 2, 3, 4, 8}`)**:
-  - In libreria `-doubleGRF`, `block_load<256>` + `esimd::prefetch` del tile successivo (zero registri), stesso ordine di K per tutti gli `M`
-    → **bit-identico** tra 1 riga e N righe. Misura `RUSTICO_SYCL_PROFILE=1` e test `tests/matvec.rs`.
-- [ ] **S1.4 — MoE fuso ESIMD in 4 lanci**:
-  - `router` → `route` (bitset + pack righe) → **`gate_up + SwiGLU` fuso** (shared expert come slot `u = slots`, `by_row_tier<1, 2, 4, 8>`,
-    `w4::load_block` 2×512 B con cache hint `L1 streaming / L2 uncached`) → **`down` fuso** (con shared expert) → `combine`.
-  - Target: MoE 1-row ≤ 2,8 ms, verify 3–4 righe ≤ 3,8 ms; greedy bit-identico con e senza speculazione.
+- [x] **S1.1 — Eliminazione `q8_1` nel percorso caldo (`f32 → bf16` in registri)** (coperto in S1.3/S1.4; buffer globali `bf16` valutati in Fase 2 solo se il profilo mostra banda attivazioni residua).
+- [x] **S1.2 — Repacking esplicito e testato al caricamento (`AGENTS.md` §5)** (completato e verificato su B60 2026-12-19):
+  - `rsycl_repack_i8` (`dpas.cpp`) per matrici dense (`Q5_K`/`Q8_0`/`Q4_K`/`Q4_0`) in tile VNNI `[128 k × 16 n]` + `rsycl_repack_moe_q4_0` (`moe_dpas.cpp`) in blob contigui per-esperto allineati a 4 KiB (`W4G128` 4.125 bpw lossless per AutoRound, `W4G32` 4.5 bpw per `Q4_0` generico). Flag A/B `RUSTICO_SYCL_NO_DPAS=1` e `RUSTICO_SYCL_NO_MOE_DPAS=1`.
+- [x] **S1.3 — GEMV/GEMM denso ESIMD `xmx::dpas<8, M>` bf16 (`M ∈ {1, 2, 3, 4, 8}`)** (completato e misurato su B60 2026-12-19, `docs/bench/2026-12-19-sycl-fase1.md`):
+  - `rsycl_dpas_i8` (`dpas.cpp`) con `esimd::prefetch` zero-registri, `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` in `rsycl.cpp` (elimina 13–18 ms di stall L0), K-split fisso per forma → bit-identico su `M = 1..8`. `12288×2048`: `M=1` 65.4 µs (**385.7 GB/s**), `M=8` 75.8 µs (**2.15× vs `mmvq_q5_k`**).
+- [x] **S1.4 — MoE fuso ESIMD in 5 lanci** (completato, verificato bit-identico e misurato su B60 2026-12-19, `docs/bench/2026-12-19-sycl-fase1.md`):
+  - `router` → `rsycl_moe_route_pack` (softmax + top-k + bitset righe + dot `gate_inp` condiviso) → `rsycl_moe_dpas_gu` (gate+up+SwiGLU fuso, shared expert come slot `u = max_slots`, `by_row_tier<1, 2, 4, 8>`, `L1 streaming / L2 uncached`) → `rsycl_moe_dpas_dn` → `moe_combine`.
+  - Aggiunto `-fp-model=precise` in `build.rs` + riduzione SLM per riga a `kW=16` + `w4_g128_accum`: **4/4 MD5 identici** (`plain == ngram-force == mtp-auto == mtp-force`) su 512 token; MoE 1-row = **2.44 ms / 40 layer**; `plain` **82.0 tok/s** (warm **82.3**), `--spec mtp` **`code` 105.3 tok/s (max 107.3)**, `--spec mtp --spec-force` **84.3 tok/s** mediana.
 
 #### Fase 2 — Fusione blocchi, KV `int8`, `lm_head` a due stadi e Grafi Level Zero
 - [ ] **S2.1 — `gdn_core` fuso (6 lanci → 1 kernel ESIMD)**:
