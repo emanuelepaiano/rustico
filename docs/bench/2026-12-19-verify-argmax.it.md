@@ -34,3 +34,10 @@ Ogni passo di bozza scaricava i logit interi (1 MB) e li scorreva sull'host; ora
 (mediana di 8 risposte, per utente): **57,4 → 66,6 tok/s (+16%)** fra percorso con i logit (`RUSTICO_MTP_LOGITS=1 RUSTICO_VERIFY_LOGITS=1`)
 e percorso argmax; una risposta chat greedy di 160 token ha lo stesso md5 (`899f0b17…`) con MTP e senza speculazione.
 Il decode semplice nello stesso client è 64 tok/s, quindi MTP su questo modello/GGUF è ancora solo ~4% sopra.
+
+## Decode greedy semplice (un token per passo)
+Il passo di decode di una richiesta greedy singola (`Sampler::is_plain_greedy`, senza `top_logprobs`) prende l'argmax del dispositivo
+(`Forward::forward_argmax`, `Logits::Argmax` con una riga) invece di scaricare 1 MB di logit e far girare il campionatore sull'host (una
+selezione su 248.320 candidati) fra un token e l'altro. `RUSTICO_VERIFY_LOGITS=1` ripristina il percorso con i logit.
+`serve`, `scripts/stream_bench.py --runs 2` (mediana di 8 risposte, per utente), GGUF Q4_K B60, senza speculazione, alternato:
+**64,8, 66,7 → 75,6, 75,4 tok/s (+14–16%)**; una risposta chat greedy di 200 token ha lo stesso md5 (`4b545f2d…`) nei due casi.

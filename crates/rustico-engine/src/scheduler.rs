@@ -57,6 +57,16 @@ pub trait Forward {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error>;
+    /// Like [`Self::forward`] for one token, but returns only the index of the largest logit (ties
+    /// to the lower index), selected on the device: no logits download. `Ok(None)`: not supported
+    /// (nothing was run), use [`Self::forward`].
+    fn forward_argmax(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+    ) -> Result<Option<u32>, Self::Error> {
+        Ok(None)
+    }
     /// Size of the vectors [`Self::forward_embed`] writes (0: the model cannot embed).
     fn embed_dim(&self) -> usize {
         0
@@ -1422,6 +1432,13 @@ impl<F: Forward> Scheduler<F> {
             [Work::Prefill { slot, end, .. }] => end == self.prompt_len(slot),
             _ => true,
         };
+        // One plain-greedy decode token: the device picks it, the logits stay there.
+        let mut picked: Option<u32> = None;
+        let argmax_ok = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+            && matches!(*batch, [Work::Decode { slot, .. }]
+            if self.slots[slot].active.as_ref().is_some_and(|a| {
+                a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0
+            }));
         let t_pass = Instant::now();
         let r = {
             let mut states: Vec<Option<&mut F::State>> =
@@ -1437,8 +1454,22 @@ impl<F: Forward> Scheduler<F> {
             match (&mut items[..], batch) {
                 // One sequence: logits only where they are used.
                 ([(st, t)], [_]) => {
-                    let out = want.then_some(&mut self.batch_logits[..v]);
-                    self.model.forward(st, t, out)
+                    let first = if argmax_ok {
+                        self.model.forward_argmax(st, t)
+                    } else {
+                        Ok(None)
+                    };
+                    match first {
+                        Ok(Some(id)) => {
+                            picked = Some(id);
+                            Ok(())
+                        }
+                        Ok(None) => {
+                            let out = want.then_some(&mut self.batch_logits[..v]);
+                            self.model.forward(st, t, out)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 (items, _) => self.model.forward_batch(items, &mut self.batch_logits),
             }
@@ -1468,8 +1499,12 @@ impl<F: Forward> Scheduler<F> {
             match *w {
                 Work::Decode { slot, last } => {
                     self.slots[slot].tokens.push(last);
-                    self.logits.copy_from_slice(out);
-                    self.sample(slot);
+                    if let Some(t) = picked {
+                        self.emit(slot, t);
+                    } else {
+                        self.logits.copy_from_slice(out);
+                        self.sample(slot);
+                    }
                     n += 1;
                 }
                 Work::Prefill { slot, next, end } => {

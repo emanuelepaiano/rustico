@@ -129,6 +129,22 @@ where
         self.model.mtp_advance(st, &mut self.ws, tokens)
     }
 
+    fn forward_argmax(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+    ) -> Result<Option<u32>, Self::Error> {
+        if tokens.len() != 1 {
+            return Ok(None);
+        }
+        let mut best = [0.0f32];
+        self.model
+            .forward(st, &mut self.ws, tokens, Logits::Argmax, &mut best)?;
+        self.observe(st)?;
+        self.model.mtp_advance(st, &mut self.ws, tokens)?;
+        Ok(Some(best[0] as u32))
+    }
+
     fn embed_dim(&self) -> usize {
         self.model.dims.n_embd
     }
