@@ -39,7 +39,7 @@ Solo CPU: `cargo build --release --no-default-features --features cpu` e `--cpu`
 Intel Arc / Xe2 (SYCL, tutto il modello sulla scheda): `source /opt/intel/oneapi/setvars.sh`, poi
 `cargo build --release --features sycl -p rustico-cli`; `rustico hw` mostra l'indice del dispositivo, poi
 `rustico serve --sycl <indice> …`. Su una Arc Pro B60 (24 GB) il modello IQ3_XXS va a circa 66 tok/s
-(decode) e 510 tok/s (prefill), circa 71 tok/s in decode con un file a esperti Q4_K fatto da `rustico quantize`; vedi [docs/GUIDA.it.md §7.5](docs/GUIDA.it.md).
+(decode) e 510 tok/s (prefill), circa 72–75 tok/s in decode (client in streaming, 2026-12-19) con un file a esperti Q4_K fatto da `rustico quantize`, 72 con il checkpoint AutoRound W4A16 convertito da `rustico quantize --experts autoround`; vedi [docs/GUIDA.it.md §7.5](docs/GUIDA.it.md).
 
 ## Docker
 

@@ -577,6 +577,10 @@ SYCL is the faster one on the Intel Arc Pro B60 (24 GB): the whole model sits on
 `cargo build --release --features sycl -p rustico-cli`; `rustico hw` lists the devices (the index differs between
 Level Zero and OpenCL), then `rustico serve --sycl <index> …`.
 
+Measured 2026-12-19 with `scripts/stream_bench.py` (median per user, greedy): Q4_K-experts file 72–75 tok/s (64–67 before the arg-max
+was moved to the device), AutoRound Q4_0 experts 72.5; `--spec mtp` accepts 32% of the drafts and does not beat plain decode yet
+(`docs/bench/2026-12-19-verify-argmax.md`, `docs/bench/2026-12-19-autoround-q4_0.md`). The IQ3_XXS figures above predate that change.
+
 Which quantization to choose on this card: the k-quants (Q4_K, Q5_K, Q6_K, Q8_0) are read at 330–400 GB/s, the IQ
 types (IQ1–IQ4_XS) at 160–210 GB/s, so a 4-bit file made of Q4_K/Q5_K experts and a Q5_K/Q6_K trunk should beat
 one with IQ4_XS experts or a Q8_0 trunk ([measurements](bench/2026-12-18-b60-quant-types.md)). `Q3_K` and `Q2_K`
