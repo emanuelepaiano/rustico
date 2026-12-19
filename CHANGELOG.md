@@ -8,6 +8,8 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-19
+
 ### Added
 - `rustico quantize --experts autoround`: AutoRound W4A16 (GPTQ int4 g128) checkpoint → GGUF with Q4_0 experts (exact conversion, repeated group scales), SYCL Q4_0 matvec; MTP block read from the checkpoint (`enorm`/`hnorm` carry the +1; acceptance 9% → 32%). Perplexity +1.56% against the Q4_K GGUF (`docs/bench/2026-12-19-autoround-q4_0.md`).
 - SYCL: fused hyper-connection combine+norm+q8_1 (bit identical, +0.5%), 8 lanes per row for the expert matvec forms (verify at 8 rows −12%), `RUSTICO_SYCL_NO_HC_FUSE=1` to compare.
