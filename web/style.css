@@ -78,3 +78,12 @@ pre.raw{white-space:pre-wrap;word-break:break-word;background:var(--code);border
 .phase{display:flex;gap:18px;flex-wrap:wrap;align-items:center;font-size:13px;min-height:24px;margin-bottom:8px;font-variant-numeric:tabular-nums}
 .phase .ph{display:flex;align-items:center;gap:8px}.phase .ph .bar{width:140px;margin:0}
 .phase .dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}.phase .dot.pre{background:var(--b)}.phase .dot.dec{background:var(--a)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;padding:0 6px 6px}.msg .chips{padding:0 0 6px}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:14px;padding:2px 4px 2px 8px;font-size:12px;background:var(--bg);max-width:260px}
+.chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chip img{height:22px;width:22px;object-fit:cover;border-radius:4px}
+.chip button{padding:0 6px;border:0;background:none;color:var(--mut)}.chip.gone{opacity:.6;text-decoration:line-through}
+.composer>button:first-child{align-self:flex-end}
+.think.on{border-style:solid;border-color:var(--a)}
+.think.on summary{color:var(--a)}.think.on summary::before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:var(--a);animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:scale(1.1)}}
+@media (prefers-reduced-motion:reduce){.think.on summary::before{animation:none}}

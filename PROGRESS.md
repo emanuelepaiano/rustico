@@ -9,7 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
-| Aggiornamento 2026-12-19 | Piano Xenithium: X0–X3 chiuse, decode SYCL plain 72–75 tok/s sulla B60 (Q4_K), AutoRound Q4_0 72,5, MTP 32% di accettazione; prossimo: `docs/piano-xenithium.md` §8 (E0–E6, kernel ESIMD) |
+| Aggiornamento 2026-12-20 | Piano SYCL Speculazione & Throughput v3 (`docs/piano-sycl-spec-v3.md`, V0–V5) **CHIUSO e mergiato in `develop` (senza push)** su Intel Arc Pro B60 (`AutoRound-Q4_0`, `--sycl 0`, `docs/bench/2026-12-20-sycl-spec-v3.md`): **`plain` warm 97,5–98,0 tok/s** (mediana 96,2 — supera Xenithium 94,6–96,2!), **`--spec mtp --spec-force` `stream_bench` 122,5 tok/s mediana (`code` 165,5 / picco 166,1, `essay2` 126,3 / picco 128,1)**, Playground `temp=0,0` **142,4 (`code`) / 141,4 (`prose_it`) tok/s**, Playground default `temp=0,7, top_p=0,95, top_k=40` **122,4–133,0 tok/s (+64–79% vs 74,5)**, `draft_ms` 0,94 ms, `moe_dpas` 2,10 ms/40 layer, MD5 greedy 3/3 bit-identico, 23/23 test `rustico-sycl` AOT verdi |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -21,7 +21,7 @@
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
 | M6 Cache RAM/disco | ✅ prefix cache L1+L2, slot save/restore, n-gram cache, statistiche Engram persistite, metriche; resta opzionale il tier VRAM per Engram (TTFT su prefisso di 7k token: 23.0 s → 4.0 s, dopo riavvio 7.0 s) |
-| M7 Speculative (n-gram, MTP) | 🔄 verifica batch, rollback, drafter n-gram e modello di costo fatti e testati; **nessuno speedup** sul reference (D-040); mancano MTP, sampling con temperatura, stati intermedi |
+| M7 Speculative (n-gram, MTP) | 🔄 verifica batch, rollback, drafter n-gram/prompt-lookup e MTP, modello di costo e **speculative sampling esatto (`temperature > 0`)** fatti e testati; su B60 SYCL MTP arriva a **122,5 tok/s mediana (`code` 166,1)** in greedy e **122,4–133,0 tok/s** a `temp=0,7`; sul reference CUDA restano stati intermedi per posizione |
 | M8 Dashboard | — |
 | M9 Router | — |
 | M10 Docker e release | — |
@@ -33,6 +33,103 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 3) — Piano SYCL Speculazione & Throughput v3 (V0–V5, `feature/sycl-spec-150` → `develop`)
+- **V0 (`docs/piano-sycl-spec-v3.md`, `docs/bench/2026-12-20-sycl-spec-v3-baseline.md`)**: profilo GPU `verify k=1..4` su B60 con testo reale (`--verify-text PROGRESS.md`): individuati i 4 colli reali (`lm_head` 0,85 ms×3 su MTP, `spec_begin` con 60 MB `copy_delta_net` + 11 D2H bloccanti inutili su SYCL, `matvec_f32` router + `moe_route_pack` 256× `exp()`, dirottamento 1-gram su `--spec mtp --spec-force`).
+- **V1 (`crates/rustico-backend/src/backend.rs`, `crates/rustico-sycl/{cpp/lm_head.cpp,cpp/rsycl.h,src/kernels.rs,src/backend.rs,tests/lm_head.rs}`, `crates/rustico-model/src/qwen4exp/graph.rs`)**:
+  - Aggiunti `Backend::matmul_draft_top_k` e kernel ESIMD 1-stage W4G128 `rsycl_lm_head_w4_draft_argmax` (`221,7 µs`, 3,76×) / `rsycl_lm_head_w4_draft_topk` (`273,9 µs`, 3,04×) riusando i tile W4G128 esistenti (0 MB VRAM extra, default `RUSTICO_MTP_DRAFT_VOCAB=131072` + 128 token speciali).
+  - Reso `Model::spec_begin` zero-copy quando `snapshots_supported() == true` (elimina 30× flush lazy DeltaNet, 60 MB copia SSM e 11 D2H bloccanti per passo).
+  - Aggiunto `MtpState::cached_last` per riusare la riga KV dello step 0 in `mtp_advance` (`0` lanci GPU sui passi con `m == 0`).
+- **V2 (`crates/rustico-sycl/{cpp/dpas.cpp,cpp/moe_dpas.cpp,cpp/rsycl.h,src/kernels.rs,src/backend.rs}`)**:
+  - Aggiunti `rsycl_repack_bf16` / `rsycl_dpas_bf16` (`SyclMatrix::DpasBf16`) per i router MoE `F32` (`256×2048`): `8,0/10,3 µs` → **`4,3/4,5 µs` (2,3×)** e `−40 MB` VRAM.
+  - Ottimizzato `rsycl_moe_route_pack` (64T/tok, top-8 diretto su logit F32 + softmax solo sugli 8 vincitori): `14,7/19,1 µs` → **`11,0/16,2 µs`**; layer MoE completo Qwen4 sceso a **`52,4 µs/layer` (`2,10 ms`/40 layer)**. (Prefetch `kW4Stream` e variante 16T provati e scartati da misura reale.)
+- **V3 (`crates/rustico-spec/src/ngram.rs`, `crates/rustico-engine/src/scheduler.rs`, `crates/rustico-cli/src/serve.rs`)**:
+  - Risolto il dirottamento 1-gram su `--spec mtp` (`SpecConfig::ngram`), aggiunto `prompt_lookup` a suffisso variabile (`6..3` greedy, `6..4` sampled) affiancato a MTP, e `SpecCosts::best_draft_for_force` senza collasso a `k=1`.
+- **V4 (`crates/rustico-engine/src/model.rs`)**: confidence early-exit (`cum_q < 0,25`, `RUSTICO_MTP_SAMPLED_STOP_P`) in `mtp_draft_sampled` (esatto Leviathan).
+- **Benchmark finale B60 (`docs/bench/2026-12-20-sycl-spec-v3.md`, `AutoRound-Q4_0`, `--sycl 0 --ctx 8192`)**:
+  - `plain` `stream_bench.py`: **96,2 tok/s mediana (warm 97,5–98,0 tok/s)** — supera Xenithium (`94,6–96,2`).
+  - `--spec mtp --spec-force` `stream_bench.py`: **122,5 tok/s mediana** (`code` **165,5 / picco 166,1**, `essay2` **126,3 / picco 128,1**, `essay1` **118,8**, `essay3` **115,6**).
+  - Playground `temp=0,0`: `code` **142,4**, `prose_it` **141,4**, `prose_en` **119,7** (3/3 MD5 bit-identici a `plain`).
+  - Playground default (`temp=0,7, top_p=0,95, top_k=40`): `code` **133,0**, `prose_en` **124,8**, `prose_it` **122,4 tok/s** (`+64–79%` vs 74,5 iniziale; `draft_ms = 0,94 ms`).
+- **Test**: `rustico-sycl` AOT su B60 **23/23 verdi** (`--test-threads=1`), workspace non-GPU tutto verde (56/56 `rustico-engine`, 8/8 `rustico-spec`, 39/39 `rustico-cli`), `clippy -D warnings` e `fmt --check` verdi. Mergiato in `develop` (senza push).
+
+### 2026-12-20 (parte 2) — GPU 2-stage `matmul_top_k` e speculative sampling esatto per `temperature > 0` (M7/M13, `feature/sycl-temp-spec-sampling` → `develop`)
+- **Problema**: nel Playground web (`web/js/playground.js`) i default sono `temperature = 0.7, top_p = 0.95, top_k = 40`, dove `lm_head` 2-stage e MTP erano disattivi (`74,5 tok/s`, `spec_verifies = 0`).
+- **GPU 2-stage `matmul_top_k` (`crates/rustico-backend/src/backend.rs`, `crates/rustico-sycl/{cpp/rsycl.h,cpp/lm_head.cpp,src/kernels.rs,src/backend.rs,tests/lm_head.rs}`, `crates/rustico-model/src/qwen4exp/graph.rs`)**:
+  - Aggiunto `Backend::matmul_top_k` e kernel `rsycl_lm_head_rescore_cands` che rivaluta con i pesi originali (`Q6_K`) tutti i `top_t × 16` candidati selezionati da `W4G128` `tile_max` restituendo le coppie `(id, logit)` in un singolo D2H (`top_t = (k * 3).div_ceil(16).clamp(24, 64).min(tiles)` → 384 candidati / ~3 KB per riga a `k = 40`).
+  - Aggiunti `Model::forward_top_k` e `Model::mtp_draft_sampled` (`q_i` esatta del drafter sulle candidate top-`k`).
+- **Speculative sampling esatto & Scheduler (`crates/rustico-engine/src/{sampler.rs,scheduler.rs,model.rs}`)**:
+  - Aggiunti `Sampler::fast_top_k()`, `sample_candidates()`, `distribution()`, `distribution_candidates()`, `draw_probs()`, e `speculative_accept(p, q, draft_id)` (Leviathan et al. 2023: rejection sampling esatto + residual `max(0, p − q)` sia per `q = Some(...)` MTP sia per `q = None` Dirac n-gram, più bonus draw da `p_k`).
+  - Collegati `Forward::{forward_top_k, verify_top_k, mtp_draft_sampled}` in `ModelRunner` e `Scheduler` per `temperature > 0` mantenendo il percorso greedy (`temperature == 0.0`) invariato.
+- **Benchmark B60 (`docs/bench/2026-12-20-sycl-temp-spec.md`, `AutoRound-Q4_0`, `--sycl 0 --ctx 8192`, `temp=0,7, top_p=0,95, top_k=40`, 512 tok)**:
+  - Prima (`develop` @ `f32af69`): `74,5 tok/s` (`spec_verifies = 0`).
+  - Plain + `matmul_top_k`: `87,4 tok/s` (`+17%`).
+  - `--spec mtp --spec-force` (`top_t = 24`): `code` **108,4 tok/s** (`42,9%` acc.), `prose` **108,2 tok/s** (`42,0%` acc.), `code2` **104,9 tok/s** (`41,7%` acc.) → **+41–45%** ai default del Playground.
+- **Test**: `sample_candidates_matches_full_sample_when_fast_top_k` ✅, `speculative_accept_preserves_target_distribution_exactly` (40k campioni, TVD < 0,015) ✅, `lm_head_2stage_matches_cpu_top1_and_is_bit_identical_across_m` esteso a `matmul_top_k(k=40)` su B60 ✅, `cargo test --workspace --exclude rustico-cuda --exclude rustico-sycl` (56/56 `rustico-engine`), `clippy -D warnings`, `fmt --check` tutti verdi ✅. Mergiato in `develop` (senza push).
+
+### 2026-12-20 — Chiusura Fase 2 (S2.1–S2.5) e Fase 3 (S3.1–S3.2) su B60 e merge in `develop` (M13, `feature/sycl-xenithium-perf`)
+- **S2.3 (`crates/rustico-sycl/cpp/{blocks.cpp,dpas.cpp}`, `src/{kernels.rs,backend.rs}`)**: HC fuso in 3 lanci su `DpasI8` (`rsycl_hc_combine_norm` + `rsycl_hc_down_dpas` + `rsycl_hc_up_mix_dpas` a `count` stream paralleli = 512T, 13,7 → 8,0 µs) + `rsycl_moe_route_pack` parallelo a sub-group. `verify k=4` 20,24 → **17,28 ms (1,40×)**, `k=8` 29,28 → **23,44 ms (1,89×)**.
+- **S2.4 (`crates/rustico-backend/src/backend.rs`, `crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-sycl/cpp/lm_head.cpp`, `tests/lm_head.rs`)**: `Backend::matmul_argmax` + `lm_head` a due stadi (`W4G128` tile-major ~262 MB, 22 ms load repack → `tile_max` `kW4PastL2` → top-24 tile = 384 candidati → rescore esatto `Q6_K` + 8 B/riga D2H). Micro-bench `248320×2048`: `M=1` **843 µs**, `M=4` **965 µs** (vs 1.650), `M=8` **1.143 µs** (vs 2.600), top-1 100% vs CPU.
+- **S2.1 (`crates/rustico-sycl/cpp/{blocks.cpp,moe_dpas.cpp}`, `src/{kernels.rs,backend.rs}`)**: `rsycl_dn_conv_l2` fuso (log ping-pong), `rsycl_dn_delta_norm_gate` (`float4`-coalesced 1024 WG × 128T + `rms_norm+sigmoid(z)` fuso: 23,7 → **11,5 µs/layer, 2,06×**), `BF16` repacked in `DpasI8`, `moe_route_pack` a 64T/token fissi (24,8 → **14,8 µs**). `plain` warm 85,5 → **92,5 tok/s**, `--spec mtp --spec-force` 90,5 → **102,6 tok/s**.
+- **S2.2 (`crates/rustico-sycl/cpp/blocks.cpp`, `src/{kernels.rs,backend.rs}`, `tests/qsa.rs`)**: `k+v+idx_k` concatenati in un singolo `DpasI8` `kvi`, `rsycl_qsa_prep` (1 lancio da 7), `rsycl_qsa_attend` modalità `dense_pos0 >= 0` che salta l'indexer per `st.len <= top_k` (`−130` lanci/tok → **709 comandi/passo**). `plain` warm **95,4–95,5 tok/s** (parità piena con Xenithium 94,6–96,2!).
+- **S2.5 (`crates/rustico-sycl/tests/graph_probe.rs`, `docs/bench/2026-12-20-sycl-fase2.md`)**: rivalutazione SYCL Command Graphs su Level Zero a 709 comandi/passo (`Logits::Argmax`, 8 B D2H): eager **10,52 ms/tok (95,0 tok/s)** vs graph + 8 B D2H **10,28 ms/tok (97,3 tok/s)** (`−0,24 ms`, `+2,3%` teorico). Confermata **D-045**: si mantiene il percorso eager immediato.
+- **S3.1 (`crates/rustico-sycl/cpp/prefill.cpp` → `librsycl_xl.so` `-doubleGRF`, `build.rs`, `cpp/{blocks.cpp,ctx.h,rsycl.cpp,rsycl.h}`, `src/{kernels.rs,backend.rs}`, `tests/prefill.rs`, `docs/bench/2026-12-20-sycl-fase3.md`)**:
+  - Attivato per `n >= PREFILL_XMX_MIN` (`16`, `n >= 32` per DeltaNet WY; `SyclBackend::uniform_rows() = 15`, opt-out `RUSTICO_SYCL_NO_PREFILL_XMX=1`):
+    - Dense `dpas_i8_prefill` (`bf16` + `esimd::load_2d<16, 16>` + SLM cooperativo `128×64`/WG: `12288×2048 M=256` **306,5 µs / 42,0 TFLOPS, 6,53×**), `hc_down/up_mix_dpas_prefill` (2,55×).
+    - MoE full-batch expert-grouped in segmenti da 16 righe zero-SLM/zero-barriere (`nd_range<1>(..., 4)`, `x_bf16`/`h_bf16`, `down2` 2 tile/item + shared su `dpas_i8_prefill`: `386,6 → 75,2 ms, 5,14×`).
+    - QSA causal Flash-Attention XMX (`dpas<8, 8>` su `QK^T` e `PV`: `28,8 → 5,7 ms, 5,05×`).
+    - DeltaNet `dn_conv_l2` parallelo su `t` (`25,7 → 6,5 ms`) + Chunked WY (`C=32`) interamente ESIMD XMX (`64,9 → 25,2 ms`, `max_s = 0,0002`).
+  - `rustico bench` (`AutoRound-Q4_0`, `--sycl 0`): `pp 512 --batch 256` 391,9 → **1.926,1 tok/s (4,91×)**; `pp 512 --batch 512` → **2.167,7 tok/s (5,53×)**; `pp 1024 --batch 1024` → **2.233,4 tok/s (5,70×)**; `pp 2048 --batch 512` → **1.871,0 tok/s**; `tg 128` **88,7 tok/s**.
+- **S3.2 Validazione finale e merge in `develop` (senza push)**:
+  - `stream_bench.py --runs 2` (`AutoRound-Q4_0`, `--sycl 0`, `--ctx 8192`): `plain` **93,7 mediana (95,2 warm, ttft 0,13–0,14 s)**, `--spec mtp` **98,5 mediana (`code` 129,4 / picco 133,0 tok/s, `essay1` 100,0)**, `--spec mtp --spec-force` **105,2 mediana** (`code` 123,1, `essay2` 107,5, `essay1` 105,4, `essay3` 105,0).
+  - Identità greedy bit-per-bit su 512 token (2.076 char `reasoning_content + content`): `plain == mtp_force` MD5 `a89c4f7d3f961d5d75910d13aa64e253`.
+  - Test: `RUSTICO_SYCL_AOT=bmg RUSTICO_SYCL_DEVICE=0 cargo test --release -p rustico-sycl` **23/23 verdi su B60**; `cargo test --workspace --exclude rustico-cuda`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` tutti verdi. (Nota: i test `#[ignore]` sul GGUF `IQ3_XXS` — `golden_sycl`, `multi_seq` — non eseguiti perché il file non è presente su questo disco.)
+- **Problemi aperti / possibili follow-up**: KV cache quantizzata `int8`/`f16` su SYCL per contesti molto lunghi (`> 8k`), QSA Flash-Attention anche per la path sparsa (`st.len > 2048`), combinazione dinamica n-gram + MTP nello scheduler e catena device-side di `mtp_draft` per portare MTP da 105–133 verso 140–155 tok/s, `F7` throughput multi-utente.
+
+### 2026-12-19 (notte, parte 2) — Chiusura S0.3 + Fase 1 (S1.1–S1.4) su B60 (M13, `feature/sycl-xenithium-perf`)
+- **S0.3 (`crates/rustico-model/src/qwen4exp/graph.rs`)**: `MtpState::attn_len` + O(1) `truncate_attention` in `mtp_draft` (0 D2H/H2D su SYCL), rimosse copie ridondanti su ultimo draft step e primo chunk logits. **Fase 0 chiusa 100%.**
+- **S1.2 + S1.3 (`crates/rustico-sycl/cpp/{dpas.cpp,rsycl.cpp,rsycl.h}`, `src/{kernels.rs,backend.rs}`, `tests/dpas.rs`)**: repacking GPU `rsycl_repack_i8` VNNI `[128 k × 16 n]` per matrici dense (`Q5_K`/`Q8_0`/`Q4_K`/`Q4_0`), kernel ESIMD `xmx::dpas<8, M>` bf16 (`M=1..8`, bit-identico con K-split fisso e `esimd::prefetch`), `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` in constructor (`rsycl.cpp`) che elimina 13–18 ms di stall su Level Zero (`--sycl 0`). Micro-bench B60 `12288×2048`: `M=1` **65,4 µs (385,7 GB/s)**, `M=8` **75,8 µs (2,15× vs `mmvq_q5_k`)**.
+- **S1.4 (`crates/rustico-sycl/cpp/moe_dpas.cpp`, `build.rs`, `src/{kernels.rs,backend.rs}`, `tests/moe_dpas.rs`)**: MoE fuso ESIMD in 5 lanci (`W4G128` 4,125 bpw lossless per AutoRound −1,5 GB VRAM + `W4G32` per `Q4_0` generico, shared expert fuso come slot `u = max_slots`, `by_row_tier<1,2,4,8>`, `L1 streaming / L2 uncached`). Micro-bench B60: **60,9 µs/layer = 2,44 ms/40 layer**.
+- **Fix bit-identità S1.4 (`moe_dpas.cpp`, `build.rs`)**: isolato e risolto il mismatch fra `plain` e `ngram`/`mtp` causato da `-fp-model=fast` (default di `icpx -O3`) sulle riduzioni SLM dello shared expert e sulla contrazione FMA asimmetrica fra `KR=1` e `KR=2/4/8`. Aggiunto `-fp-model=precise` in `build.rs`, `w4_g128_accum` e riduzione SLM per riga a larghezza fissa `kW=16` → **0/1.392.640 mismatch** su tutti e 40 i layer e **4/4 MD5 identici** su 512 token di `essay3` (`plain == ngram-force == mtp-auto == mtp-force`: `c450a8f0d20dde722a3953a63e2458a4`).
+- **Benchmark B60 (`docs/bench/2026-12-19-sycl-fase1.md`, `AutoRound-Q4_0`, `--sycl 0`)**:
+  - `plain`: **82,0 tok/s** mediana (**82,3 tok/s** warm, +13,5% vs baseline 72,5).
+  - `--spec mtp` (auto): **84,0 tok/s** mediana, **`code` 105,3 tok/s (max 107,3)**.
+  - `--spec mtp --spec-force`: **84,3 tok/s** mediana (`essay2` 88,5, `code` 94,3).
+  - `rustico bench --verify 1,2,3,4,8`: `k=1` 12,64 ms, `k=4` 20,24 ms (1,60×), `k=8` 29,28 ms (2,32×).
+  - Test: `15/15` `rustico-sycl` verdi su B60 con `RUSTICO_SYCL_AOT=bmg`, `clippy --workspace --all-targets -- -D warnings` ✅.
+- **Prossimo passo**: Fase 2 — partire da **S2.3** (`hc_fused` in 3 lanci per `DpasI8`, −320 lanci/tok) → **S2.4** (`lm_head` a due stadi) → **S2.1** (`gdn_core` ESIMD) → **S2.2** (`qsa_prep` + skip indexer ≤ 2048 + KV `int8`) → **S2.5** (grafi Level Zero).
+
+### 2026-12-19 (notte) — Revisione piano SYCL/Xenithium (v2) e avvio S0.1 (M13, branch `feature/sycl-xenithium-perf`)
+- **Analisi e piano rivisto (`docs/piano-xenithium.md` §8 v2, `MILESTONES.md`, `PROMPT.md`)**: confronto diretto codice `rustico` (`rustico-sycl`, `qwen4exp/graph.rs`, `scheduler.rs`) vs `../Xenithium`. Rivista la strategia E1–E2 (GGUF raw + `q8_1`/`dp4a` non scala in verifica) in un piano a 4 fasi **S0.1–S3.2**: quick wins MTP/argmax/`dn_delta`/build Xe2 → attivazioni `bf16` + repacking esplicito al caricamento (`AGENTS.md` §5) + ESIMD `xmx::dpas<8, M>` (bit-identico per riga fra M=1..8) + MoE fuso in 4 lanci → fusioni `gdn_core`/`qsa_prep`/KV `int8`/`hc_fused`/`lm_head` 2-stage + grafi Level Zero → prefill XMX. Aggiornato `PROMPT.md` in forma generica per le sessioni future.
+- **S0.1 implementata (`crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-engine/src/scheduler.rs`)**:
+  - `mtp_advance`: eliminato il troncamento agli ultimi `MTP_BATCH` token durante il prefill (ora alimenta l'intero prompt a chunk di `MTP_BATCH = 64`), azzeramento esplicito di `h_prev` in `new_state()`, e separazione `mtp_attn_step` / `mtp_block` così `mtp_advance` salta la metà FFN/MoE il cui output `w.r` era morto (0 differenze sui bit della KV cache MTP, −60%+ lavoro per `mtp_advance`).
+  - `SpecConfig` / `SpecCosts` / `Scheduler`: aggiunto `mtp_max_draft: 3`, corretto lo stimatore di accettazione condizionale da `m / k` a `m / min(m + 1, k)` con EMA separate per `Ngram` e `Mtp`, fallback pulito da `ngram` a `mtp` quando l'n-gram non conviene, e rimosso `spec_skip = 2` sui miss MTP.
+- **S0.2 completata (`crates/rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `src/{kernels.rs,backend.rs}`, `tests/argmax.rs`)**:
+  - Implementato `rsycl_argmax_rows`: riduzione argmax dedicata a 2 KB SLM (contro i 64 KB di `rsycl_topk_parts`) + Stage 2 `PickMerge` su GPU + singolo trasferimento D2H da `8 × rows` byte (`id` + `val`, A/B con `RUSTICO_SYCL_OLD_ARGMAX=1`), attivo su `forward_argmax`, `verify_argmax` e `mtp_draft`.
+  - Verificato compilando con `icpx` su B60 reale (`cargo test --release -p rustico-sycl --test argmax --target-dir target/sycl`): `argmax_rows_matches_host_reference` ✅ (fino a `2 × 248.320`, pareggi fra chunk e righe tutte negative).
+- **S0.4 completata (`crates/rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `src/{kernels.rs,backend.rs}`, `tests/dn_lazy.rs`)**:
+  - Eliminati gli snapshot `ssm` da 2 MB/token in `rsycl_dn_delta` (−540 MB di VRAM e ~5,5× meno traffico SSM in verifica): sostituiti con log leggero `conv`+`ba` (~32 KB/token) e replay lazy in registri nel kernel successivo (con flush su `save_delta_net`/`copy_delta_net`).
+  - Verificato sulla B60 reale (`cargo test --release -p rustico-sycl --test dn_lazy --target-dir target/sycl`): `delta_net_lazy_replay_matches_sequential_bit_for_bit` ✅ (`to_bits()` identico su tutti gli output e stati salvati tra partial accept, full accept, verify consecutive e checkpoint).
+- **S0.5 completata (`crates/rustico-sycl/build.rs`)**:
+  - Passato a `-O3 -std=c++20`, aggiunto `RUSTICO_SYCL_AOT=bmg` (`-fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg"`, `-fsycl-max-parallel-link-jobs=8`), e predisposta seconda libreria condivisa `librsycl_xl.so` (`-doubleGRF`) per i kernel ESIMD a 256 GRF della Fase 1.
+  - Verificato: 13/13 test `rustico-sycl` verdi su B60 reale con `RUSTICO_SYCL_AOT=bmg`.
+- **Benchmark live su B60 (`docs/bench/2026-12-19-sycl-fase0.md`, `AutoRound-Q4_0` + `B60-Q4_K`, `--sycl 2`)**:
+  - Fix aggiuntivo `has_prev` in `MtpState` (`graph.rs`) per eliminare la riga `(x_0, zeros)` a pos 0 di MTP.
+  - `stream_bench.py --runs 2` su `AutoRound-Q4_0`: `plain` 71,2 (warm 75,3); **`--spec mtp` auto 73,9 mediana (`code` 91,6–95,0 tok/s, 61,6% acc., 2,02 tok/step — batte plain per la prima volta!)**; `--spec mtp --spec-force` 66,6 → **70,5 tok/s** (`draft_ms` 1,61 ms, 38,3% acc., 3.806 token greedy identici).
+  - Confermato il collo di bottiglia chiave da `/api/stats`: `verify_extra_ms = 3,44–5,84 ms/tok` (da `mmvq`/`dp4a` lineare in `N`) → serve **Fase 1** (`bf16` + repacking + ESIMD `xmx::dpas<8, M>` + MoE fuso).
+- **Test eseguiti**:
+  - `cargo clippy --workspace --all-targets -- -D warnings`: ✅ 0 warning.
+  - `cargo test --workspace --exclude rustico-cuda`: ✅ tutti verdi (inclusi i 3 nuovi test S0.1).
+  - `RUSTICO_SYCL_AOT=bmg cargo test --release -p rustico-sycl --target-dir target/sycl`: ✅ **13/13 verdi sulla B60 reale** (`argmax`, `dn_lazy`, `hc_fuse`, `matvec` 8/8, `qsa` 2/2).
+- **Prossimo passo**: completare **S0.3** (`mtp_draft` senza `mark/rewind` + sync unico) o avviare subito **Fase 1** (**S1.1–S1.4**: attivazioni `bf16` + repacking VNNI esplicito al caricamento + ESIMD `xmx::dpas<8, M>` dense e MoE fuso in 4 lanci in `librsycl_xl.so`).
+
+### 2026-12-19 (sera) — vision su SYCL (M15, piano `docs/piano-vision-sycl.md`, branch `feature/sycl-vision`)
+- **V1** encoder SYCL della torre `qwen3vl_merger` (`rustico-sycl/cpp/vision.cpp`, `src/vision.rs`; collegato in `rustico-cli/src/vision.rs`): GEMM f32 a tile 64×64, attenzione flash, pesi BF16 residenti sul dispositivo. Corrisponde alla CPU a 2e-5; 225 token in 0,48 s (CPU ~12 s, CUDA 0,9 s). GEMM f16 con `joint_matrix` provato (`RUSTICO_VIT_XMX=1`): non più veloce e meno preciso, spento (`docs/bench/2026-12-19-vision-sycl.md`).
+- **V2** `serve --vision-device auto|gpu|cpu`, pesi rilasciati dopo ogni immagine sotto 4 GiB liberi, warm-up all'avvio.
+- **V3** cache LRU degli embedding per contenuto (`--vision-cache-ram`) e prefix cache con chiave dal contenuto dell'immagine (`Media.hash`, `Scheduler::keyed_prompt`, `Active.key_tokens`, immagini registrate prima dell'import del KV): su B60 192 token ripristinati, prefill 1009 → 197 ms, stessa risposta.
+- **V4** URL `http://` (`--allow-remote-media`, solo indirizzi pubblici, nessun redirect, 20 MB, 10 s) e parti `video` come sequenza di frame. Dipendenza: solo la feature `io-util` di tokio nel server. `https://` non c'è (serve un client TLS: decisione aperta).
+- Test: motore 52, server 85, `cache_tests`, `sycl_matches_cpu` (B60, `--ignored`), prove dal vivo sulla B60 (descrizione di immagine, SSRF rifiutato su loopback e 169.254.169.254, video a 2 frame). Pulizia clippy del build CPU (import inutilizzati, `describe` solo CUDA).
+- **Aperto:** golden contro `llama-mtmd-debug`, `https://`, GEMM f16 con layout VNNI residente, `rustico inspect --mmproj` con la riga di memoria, `rustico describe` su SYCL. Branch non spinto né unito in `develop`.
 
 ### 2026-12-19 — release 0.2.0, docker Intel, piano Xenithium (solo analisi)
 - `main` ← `develop` (63 commit), branch `release/0.2.0` e tag `release-0.2.0` (versione del workspace 0.2.0), nessun push.

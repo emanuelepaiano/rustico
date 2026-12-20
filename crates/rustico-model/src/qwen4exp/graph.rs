@@ -81,16 +81,25 @@ struct Mtp<'m, B: Backend + 'm> {
     head_mix: B::HcMix<'m>,
 }
 
-/// Most tokens the MTP block takes in one pass; a longer forward feeds it only its last ones.
-pub const MTP_BATCH: usize = 16;
+/// Most tokens the MTP block processes per chunk; longer passes are fed in consecutive chunks so
+/// MTP's attention cache sees the full prompt history.
+pub const MTP_BATCH: usize = 64;
 
 /// Per-sequence state of the MTP block: its own attention cache and the main model's residual
 /// at the last position it has seen.
 pub struct MtpState<B: Backend> {
     attn: B::AttentionState,
     zero: AttentionMark,
-    /// `count × n_embd`: the residual `h` that goes with the next token (zeros at the start).
+    /// `count × n_embd`: the residual `h` that goes with the next token.
     h_prev: B::Buffer,
+    /// Rows committed in `attn` so `mtp_draft` can rewind via `truncate_attention` (0 D2H/H2D).
+    attn_len: usize,
+    /// True once at least one token has run so `h_prev` holds a real residual (no garbage
+    /// `(x_0, zeros)` entry is written to MTP's attention cache at position 0).
+    has_prev: bool,
+    /// When `mtp_draft` keeps step 0's KV row at `attn_len` (computed from `(last, h_prev)`),
+    /// remembers `last` so the following `mtp_advance(&[last, ...])` can skip re-running row 0.
+    cached_last: Option<u32>,
 }
 
 /// Buffers of the MTP block (at most [`MTP_BATCH`] tokens).
@@ -445,10 +454,16 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 let zero = b
                     .mark_attention(&m.dims, &attn)
                     .map_err(GraphError::Backend)?;
+                let mut h_prev = b.alloc(d.hc.width()).map_err(GraphError::Backend)?;
+                let zeros = vec![0.0; d.hc.width()];
+                b.upload(&zeros, &mut h_prev).map_err(GraphError::Backend)?;
                 Some(MtpState {
                     attn,
                     zero,
-                    h_prev: b.alloc(d.hc.width()).map_err(GraphError::Backend)?,
+                    h_prev,
+                    attn_len: 0,
+                    has_prev: false,
+                    cached_last: None,
                 })
             }
             None => None,
@@ -531,6 +546,24 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
     /// and a few raw keys.
     pub fn spec_begin(&self, st: &mut State<B>) -> Result<(), GraphError<B::Error>> {
         let (b, be) = (&self.backend, GraphError::Backend);
+        if b.snapshots_supported() {
+            // Backends with per-position snapshots restore any `m < n` directly via `spec_restore`
+            // (`delta_net_restore` + `truncate_attention` + `engram_restore`): avoid flushing lazy
+            // DeltaNet logs, copying 60 MB of SSM shadow states, and blocking D2H `mark_attention`
+            // / `save_engram` reads on every speculative step.
+            let spec = st.spec.get_or_insert_with(|| Spec {
+                shadow: Vec::new(),
+                marks: Vec::new(),
+                engram: None,
+                pos: 0,
+                armed: false,
+                snap_n: 0,
+            });
+            spec.pos = st.pos;
+            spec.armed = true;
+            spec.snap_n = 0;
+            return Ok(());
+        }
         if st.spec.is_none() {
             let shadow = self
                 .layers
@@ -585,6 +618,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let Some(spec) = st.spec.as_mut().filter(|s| s.armed) else {
             return Err(GraphError::Usage("rollback without spec_begin".into()));
         };
+        if spec.shadow.is_empty() && b.snapshots_supported() {
+            return Err(GraphError::Usage(
+                "spec_rollback unavailable when snapshots_supported (use spec_restore)".into(),
+            ));
+        }
         for (((l, ls), sh), mk) in self
             .layers
             .iter()
@@ -833,6 +871,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         b.rewind_attention(&m.dims, &mut ms.attn, &ms.zero)
             .map_err(GraphError::Backend)?;
         let zeros = vec![0.0; self.dims.hc.width()];
+        ms.attn_len = 0;
+        ms.has_prev = false;
+        ms.cached_last = None;
         b.upload(&zeros, &mut ms.h_prev)
             .map_err(GraphError::Backend)
     }
@@ -855,9 +896,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
-    /// The block on `tokens` with the residuals `w.hin` (one per token: the main model's `h` of
-    /// the position before): leaves its residual in `w.r`.
-    fn mtp_block(
+    /// Attention half of the MTP block on `tokens` with residuals `w.hin`: updates `attn`'s KV
+    /// cache and leaves `w.r`, `w.y` and `w.inject` ready for [`Self::mtp_ffn_step`].
+    fn mtp_attn_step(
         &self,
         m: &Mtp<'m, B>,
         attn: &mut B::AttentionState,
@@ -878,8 +919,22 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             .map_err(be)?;
         b.sparse_attention(&m.dims, &m.attn, &w.x, attn, &mut w.y, n)
             .map_err(be)?;
-        b.hc_combine(hc, &mut w.r, &w.y, &w.inject, n).map_err(be)?;
-        b.hc_mix(hc, &m.ffn_mix, &w.r, &mut w.x, Some(&mut w.inject), n)
+        Ok(())
+    }
+
+    /// The full MTP block on `tokens` with the residuals `w.hin` (one per token: the main model's
+    /// `h` of the position before): updates `attn` and leaves the output residual in `w.r`.
+    fn mtp_block(
+        &self,
+        m: &Mtp<'m, B>,
+        attn: &mut B::AttentionState,
+        w: &mut MtpWs<B>,
+        tokens: &[u32],
+    ) -> Result<(), GraphError<B::Error>> {
+        let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
+        let (hc, n) = (&d.hc, tokens.len());
+        self.mtp_attn_step(m, attn, w, tokens)?;
+        b.hc_combine_mix(hc, &m.ffn_mix, &mut w.r, &w.y, &mut w.inject, &mut w.x, n)
             .map_err(be)?;
         b.moe_ffn(&d.moe, &m.ffn, &w.x, &mut w.y, n).map_err(be)?;
         b.hc_combine(hc, &mut w.r, &w.y, &w.inject, n).map_err(be)?;
@@ -887,9 +942,10 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
     }
 
     /// Feeds the MTP block the tokens of the forward pass that has just run on `st` (their
-    /// residuals are still in `ws`), so that its cache follows the sequence. Call after every
-    /// [`Self::forward`] on a state with MTP, and after a verification pass that is kept whole.
-    /// Only the last [`MTP_BATCH`] tokens of a long pass are fed.
+    /// residuals are still in `ws`), so that its attention cache follows the entire sequence.
+    /// Call after every [`Self::forward`] on a state with MTP, and after a verification pass that
+    /// is kept whole. Long passes are processed in chunks of [`MTP_BATCH`], running only the
+    /// attention half (the FFN output `w.r` is unused when advancing the cache).
     pub fn mtp_advance(
         &self,
         st: &mut State<B>,
@@ -904,27 +960,48 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         if n == 0 {
             return Ok(());
         }
-        let k = n.min(MTP_BATCH).min(ws.max_batch);
-        let off = n - k;
         if ws.mtp.is_none() {
             ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
         }
         let w = ws.mtp.as_mut().expect("made above");
-        // Row j goes with the residual of the position before it.
-        if off == 0 {
-            b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
-                .map_err(be)?;
-            if k > 1 {
-                b.copy_rows(&ws.res, 0, &mut w.hin, 1, k - 1, wd)
+        let chunk = MTP_BATCH.min(ws.max_batch);
+        // Qwen4 MTP pairs `(token[j], h[j - 1])` at MTP position `j - 1` (no `(token[0], 0)` row):
+        // on the very first pass (`!ms.has_prev`), skip `tokens[0]` and start at `tokens[1..]`
+        // paired with `ws.res[0..n - 1]`. If `mtp_draft` already kept row `ms.attn_len` for
+        // `tokens[0]` with the same `ms.h_prev`, reuse it directly (0 launches on `m == 0`).
+        let mut start = if let Some(cached) = ms.cached_last.take() {
+            if ms.has_prev && tokens[0] == cached {
+                ms.attn_len += 1;
+                1
+            } else {
+                let _ = b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len);
+                if ms.has_prev { 0 } else { 1 }
+            }
+        } else if ms.has_prev {
+            0
+        } else {
+            1
+        };
+        while start < n {
+            let k = (n - start).min(chunk);
+            if start == 0 {
+                b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
+                    .map_err(be)?;
+                if k > 1 {
+                    b.copy_rows(&ws.res, 0, &mut w.hin, 1, k - 1, wd)
+                        .map_err(be)?;
+                }
+            } else {
+                b.copy_rows(&ws.res, start - 1, &mut w.hin, 0, k, wd)
                     .map_err(be)?;
             }
-        } else {
-            b.copy_rows(&ws.res, off - 1, &mut w.hin, 0, k, wd)
-                .map_err(be)?;
+            self.mtp_attn_step(m, &mut ms.attn, w, &tokens[start..start + k])?;
+            ms.attn_len += k;
+            start += k;
         }
-        self.mtp_block(m, &mut ms.attn, w, &tokens[off..])?;
         b.copy_rows(&ws.res, n - 1, &mut ms.h_prev, 0, 1, wd)
             .map_err(be)?;
+        ms.has_prev = true;
         Ok(())
     }
 
@@ -945,6 +1022,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
             return Ok(());
         };
+        if k == 0 || !ms.has_prev {
+            return Ok(());
+        }
         let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
         let wd = d.hc.width();
         if ws.mtp.is_none() {
@@ -952,27 +1032,49 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
         let Workspace { logits, mtp, .. } = ws;
         let w = mtp.as_mut().expect("made above");
-        let mark = b.mark_attention(&m.dims, &ms.attn).map_err(be)?;
+        // Prefer O(1) `truncate_attention` (0 D2H/H2D on SYCL); fall back to `mark/rewind` on
+        // backends that do not implement `truncate_attention`.
+        ms.cached_last = None;
+        let mark = if b
+            .truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+            .map_err(be)?
+        {
+            None
+        } else {
+            Some(b.mark_attention(&m.dims, &ms.attn).map_err(be)?)
+        };
         b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
             .map_err(be)?;
         let mut tok = last;
         // `RUSTICO_MTP_LOGITS=1`: the logits path (A/B)
         let host_logits = std::env::var_os("RUSTICO_MTP_LOGITS").is_some();
-        for _ in 0..k {
+        let special_base = d.engram.as_ref().map(|(_, e)| (e.eos / 64) * 64);
+        for step in 0..k {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
-            b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
             if min_p <= 0.0 && !host_logits {
-                // only the greedy token is needed: selected on the device, no logits download
+                // Fast W4G128 draft argmax on device (target verify always uses exact logits).
                 let mut best = [Vec::new()];
-                b.top_k_rows(logits, 1, d.n_vocab, 1, &mut best)
-                    .map_err(be)?;
+                b.matmul_draft_top_k(
+                    &self.output,
+                    &w.x,
+                    logits,
+                    1,
+                    d.n_vocab,
+                    1,
+                    special_base,
+                    &mut best,
+                )
+                .map_err(be)?;
                 tok = best[0].first().map_or(0, |&(id, _)| id);
                 out.push(tok);
-                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+                if step + 1 < k {
+                    b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+                }
                 continue;
             }
+            b.matmul(&self.output, &w.x, logits, 1).map_err(be)?;
             b.download(logits, &mut w.host).map_err(be)?;
             let (best, top) =
                 w.host
@@ -991,10 +1093,93 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 }
             }
             out.push(tok);
-            b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+            if step + 1 < k {
+                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+            }
         }
-        b.rewind_attention(&m.dims, &mut ms.attn, &mark)
+        match mark {
+            Some(mk) => b.rewind_attention(&m.dims, &mut ms.attn, &mk).map_err(be)?,
+            None => {
+                // Keep step 0's exact KV row `(last, h_prev)` at `attn_len` for `mtp_advance`.
+                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len + 1)
+                    .map_err(be)?;
+                ms.cached_last = Some(last);
+            }
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::mtp_draft`] for sampled (`temperature > 0`) speculative decoding: at each step
+    /// fetches the top-`top_k` exact head candidates on device via `matmul_top_k` (two-stage W4 +
+    /// exact rescore on SYCL) and lets `pick` sample the next draft token and record its draft
+    /// distribution `q`. Returning `None` from `pick` stops drafting early.
+    pub fn mtp_draft_sampled(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        last: u32,
+        k: usize,
+        top_k: usize,
+        mut pick: impl FnMut(&[(u32, f32)]) -> Option<u32>,
+    ) -> Result<(), GraphError<B::Error>> {
+        let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
+            return Ok(());
+        };
+        if k == 0 || top_k == 0 || !ms.has_prev {
+            return Ok(());
+        }
+        let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
+        let wd = d.hc.width();
+        if ws.mtp.is_none() {
+            ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
+        }
+        let Workspace { logits, mtp, .. } = ws;
+        let w = mtp.as_mut().expect("made above");
+        ms.cached_last = None;
+        let mark = if b
+            .truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+            .map_err(be)?
+        {
+            None
+        } else {
+            Some(b.mark_attention(&m.dims, &ms.attn).map_err(be)?)
+        };
+        b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
             .map_err(be)?;
+        let mut tok = last;
+        let mut cands = [Vec::new()];
+        let special_base = d.engram.as_ref().map(|(_, e)| (e.eos / 64) * 64);
+        for step in 0..k {
+            self.mtp_block(m, &mut ms.attn, w, &[tok])?;
+            b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
+                .map_err(be)?;
+            b.matmul_draft_top_k(
+                &self.output,
+                &w.x,
+                logits,
+                1,
+                d.n_vocab,
+                top_k,
+                special_base,
+                &mut cands,
+            )
+            .map_err(be)?;
+            let Some(next) = pick(&cands[0]) else {
+                break;
+            };
+            tok = next;
+            if step + 1 < k {
+                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+            }
+        }
+        match mark {
+            Some(mk) => b.rewind_attention(&m.dims, &mut ms.attn, &mk).map_err(be)?,
+            None => {
+                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len + 1)
+                    .map_err(be)?;
+                ms.cached_last = Some(last);
+            }
+        }
         Ok(())
     }
 
@@ -1130,6 +1315,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             return Err(GraphError::Usage("head_rows_top_k: sizes".into()));
         }
         b.upload(h, &mut ws.x).map_err(GraphError::Backend)?;
+        if k == 1 {
+            return b
+                .matmul_argmax(&self.output, &ws.x, &mut ws.logits, rows, d.n_vocab, out)
+                .map_err(GraphError::Backend);
+        }
         b.matmul(&self.output, &ws.x, &mut ws.logits, rows)
             .map_err(GraphError::Backend)?;
         b.top_k_rows(&ws.logits, rows, d.n_vocab, k, out)
@@ -1557,12 +1747,22 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 let mut best = vec![Vec::new(); LOGIT_ROWS];
                 for r0 in (0..n).step_by(LOGIT_ROWS) {
                     let rows = LOGIT_ROWS.min(n - r0);
-                    b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
-                        .map_err(be)?;
-                    b.matmul(&self.output, &ws.y, &mut ws.logits, rows)
-                        .map_err(be)?;
-                    b.top_k_rows(&ws.logits, rows, v, 1, &mut best[..rows])
-                        .map_err(be)?;
+                    let src = if r0 == 0 {
+                        &ws.x
+                    } else {
+                        b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                            .map_err(be)?;
+                        &ws.y
+                    };
+                    b.matmul_argmax(
+                        &self.output,
+                        src,
+                        &mut ws.logits,
+                        rows,
+                        v,
+                        &mut best[..rows],
+                    )
+                    .map_err(be)?;
                     for (o, top) in out[r0..r0 + rows].iter_mut().zip(&best) {
                         *o = top.first().map_or(0, |&(id, _)| id) as f32;
                     }
@@ -1574,14 +1774,69 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 let v = d.n_vocab;
                 for r0 in (0..n).step_by(LOGIT_ROWS) {
                     let rows = LOGIT_ROWS.min(n - r0);
-                    b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
-                        .map_err(be)?;
-                    b.matmul(&self.output, &ws.y, &mut ws.logits, rows)
+                    let src = if r0 == 0 {
+                        &ws.x
+                    } else {
+                        b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                            .map_err(be)?;
+                        &ws.y
+                    };
+                    b.matmul(&self.output, src, &mut ws.logits, rows)
                         .map_err(be)?;
                     b.download(&ws.logits, &mut out[r0 * v..(r0 + rows) * v])
                         .map_err(be)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Runs `tokens` and returns the top-`k` `(token_id, exact_logit)` candidates for every
+    /// position in `out[0..tokens.len()]`, avoiding full-vocabulary downloads via `matmul_top_k`.
+    pub fn forward_top_k(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        tokens: &[u32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), GraphError<B::Error>> {
+        let n = tokens.len();
+        if out.len() < n {
+            return Err(GraphError::Usage(format!(
+                "{} output slots for forward_top_k of {n} tokens",
+                out.len()
+            )));
+        }
+        self.forward(st, ws, tokens, Logits::None, &mut [])?;
+        let (b, d, hc, be) = (
+            &self.backend,
+            &self.dims,
+            &self.dims.hc,
+            GraphError::Backend,
+        );
+        b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)
+            .map_err(be)?;
+        let v = d.n_vocab;
+        for r0 in (0..n).step_by(LOGIT_ROWS) {
+            let rows = LOGIT_ROWS.min(n - r0);
+            let src = if r0 == 0 {
+                &ws.x
+            } else {
+                b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                    .map_err(be)?;
+                &ws.y
+            };
+            b.matmul_top_k(
+                &self.output,
+                src,
+                &mut ws.logits,
+                rows,
+                v,
+                k,
+                &mut out[r0..r0 + rows],
+            )
+            .map_err(be)?;
         }
         Ok(())
     }

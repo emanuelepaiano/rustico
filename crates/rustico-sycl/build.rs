@@ -83,6 +83,11 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/rsycl.cpp");
     println!("cargo:rerun-if-changed=cpp/blocks.cpp");
     println!("cargo:rerun-if-changed=cpp/gemm.cpp");
+    println!("cargo:rerun-if-changed=cpp/vision.cpp");
+    println!("cargo:rerun-if-changed=cpp/dpas.cpp");
+    println!("cargo:rerun-if-changed=cpp/moe_dpas.cpp");
+    println!("cargo:rerun-if-changed=cpp/lm_head.cpp");
+    println!("cargo:rerun-if-changed=cpp/prefill.cpp");
     println!("cargo:rerun-if-changed=cpp/ctx.h");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
     println!("cargo:rerun-if-changed=cpp/dequant.h");
@@ -91,15 +96,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_GCC");
     println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_TARGETS");
+    println!("cargo:rerun-if-env-changed=RUSTICO_SYCL_AOT");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let Some(icpx) = find_icpx() else {
         // Host stub: a plain static library of the same C interface.
         println!("cargo:warning=rustico-sycl: no oneAPI (icpx) found, building the host stub");
         let mut objs = Vec::new();
-        for src in ["rsycl", "blocks", "gemm"] {
+        for src in [
+            "rsycl", "blocks", "gemm", "vision", "dpas", "moe_dpas", "lm_head", "prefill",
+        ] {
             let obj = out.join(format!("{src}.o"));
             let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
-                .args(["-O2", "-fPIC", "-std=c++17", "-DRSYCL_STUB", "-c"])
+                .args(["-O3", "-fPIC", "-std=c++20", "-DRSYCL_STUB", "-c"])
                 .arg(format!("cpp/{src}.cpp"))
                 .arg("-o")
                 .arg(&obj)
@@ -124,40 +132,119 @@ fn main() {
     // SYCL: the device code is embedded and finalized only by `icpx -fsycl` at link time, so the
     // library is linked by icpx into a shared object (an object linked by rustc's linker would
     // have no kernels and crash at the first launch).
-    let mut cmd = Command::new(&icpx);
-    cmd.args(["-fsycl", "-O2", "-fPIC", "-shared", "-std=c++17"]);
-    if let Some(g) = gcc_install_dir() {
-        cmd.arg(format!("--gcc-install-dir={}", g.display()));
-    }
-    if let Ok(t) = env::var("RUSTICO_SYCL_TARGETS") {
-        // An ahead-of-time target needs `ocloc`: say so before icpx fails with a less clear error.
-        let aot = t.split(',').any(|x| x.trim() != "spir64");
-        let has_ocloc = Command::new("ocloc").arg("--help").output().is_ok();
-        if aot && !has_ocloc {
+    // Two-library split (S0.5): regular kernels stay at 128 GRF (`librsycl.so`); ESIMD/DPAS
+    // kernels that spill at 128 GRF live in `XL_SRCS` (`librsycl_xl.so`) compiled with
+    // `-doubleGRF` because the `grf_size<256>` property does not reach ESIMD kernels under AOT.
+    let lib_dir = oneapi_lib(&icpx);
+    let gcc_dir = gcc_install_dir();
+    let targets = env::var("RUSTICO_SYCL_TARGETS").ok();
+    let aot_dev = env::var("RUSTICO_SYCL_AOT").ok();
+    let check_ocloc = |label: &str| {
+        if Command::new("ocloc").arg("--help").output().is_err() {
             println!(
-                "cargo:warning=RUSTICO_SYCL_TARGETS={t} needs Intel's offline compiler `ocloc` \
+                "cargo:warning={label} needs Intel's offline compiler `ocloc` \
                  (sudo apt install intel-ocloc), not found in PATH"
             );
         }
-        cmd.arg(format!("-fsycl-targets={t}"));
+    };
+    if let Some(t) = &targets
+        && t.split(',').any(|x| x.trim() != "spir64")
+    {
+        check_ocloc(&format!("RUSTICO_SYCL_TARGETS={t}"));
     }
-    // librsycl.so finds libsycl through its own RUNPATH (the one of the executable does not
-    // apply to the libraries it loads).
-    if let Some(lib) = oneapi_lib(&icpx) {
-        cmd.arg(format!("-Wl,-rpath,{}", lib.display()));
+    if let Some(d) = &aot_dev {
+        check_ocloc(&format!("RUSTICO_SYCL_AOT={d}"));
     }
-    let st = cmd
-        .args(["cpp/rsycl.cpp", "cpp/blocks.cpp", "cpp/gemm.cpp", "-o"])
-        .arg(out.join("librsycl.so"))
-        .status()
-        .expect("icpx");
-    assert!(st.success(), "compiling cpp/rsycl.cpp with icpx failed");
+
+    let build_sycl_so = |name: &str, srcs: &[&str], double_grf: bool, extra_libs: &[&str]| {
+        let mut cmd = Command::new(&icpx);
+        cmd.args([
+            "-fsycl",
+            "-O3",
+            "-fp-model=precise",
+            "-fPIC",
+            "-shared",
+            "-std=c++20",
+            "-fsycl-max-parallel-link-jobs=8",
+        ]);
+        if let Some(g) = &gcc_dir {
+            cmd.arg(format!("--gcc-install-dir={}", g.display()));
+        }
+        if let Some(dev) = &aot_dev {
+            // AOT for a specific Intel GPU generation (e.g. `RUSTICO_SYCL_AOT=bmg`).
+            cmd.arg("-fsycl-targets=spir64_gen");
+            cmd.arg("-Xsycl-target-backend=spir64_gen");
+            if double_grf {
+                cmd.arg(format!("-device {dev} -options -doubleGRF"));
+            } else {
+                cmd.arg(format!("-device {dev}"));
+            }
+        } else if let Some(t) = &targets {
+            cmd.arg(format!("-fsycl-targets={t}"));
+            if double_grf {
+                if t.split(',').any(|x| x.trim() != "spir64") {
+                    cmd.arg("-Xsycl-target-backend");
+                    #[allow(clippy::suspicious_command_arg_space)]
+                    cmd.arg("-options -doubleGRF");
+                } else {
+                    cmd.arg("-Xsycl-target-backend");
+                    cmd.arg("-doubleGRF");
+                }
+            }
+        } else if double_grf {
+            // JIT (`spir64`): IGC runtime accepts `-doubleGRF` directly (no `ocloc` `-options` wrapper).
+            cmd.arg("-Xsycl-target-backend");
+            cmd.arg("-doubleGRF");
+        }
+        // Each shared library finds libsycl (and sibling libs in OUT_DIR) through its own RUNPATH.
+        cmd.arg(format!("-Wl,-rpath,{}", out.display()));
+        if let Some(lib) = &lib_dir {
+            cmd.arg(format!("-Wl,-rpath,{}", lib.display()));
+        }
+        for s in srcs {
+            cmd.arg(s);
+        }
+        if !extra_libs.is_empty() {
+            cmd.arg(format!("-L{}", out.display()));
+            for l in extra_libs {
+                cmd.arg(format!("-l{l}"));
+            }
+        }
+        let st = cmd
+            .arg("-o")
+            .arg(out.join(format!("lib{name}.so")))
+            .status()
+            .expect("icpx");
+        assert!(st.success(), "compiling lib{name}.so with icpx failed");
+    };
+
+    const XL_SRCS: &[&str] = &["cpp/prefill.cpp"];
+    build_sycl_so(
+        "rsycl",
+        &[
+            "cpp/rsycl.cpp",
+            "cpp/blocks.cpp",
+            "cpp/gemm.cpp",
+            "cpp/vision.cpp",
+            "cpp/dpas.cpp",
+            "cpp/moe_dpas.cpp",
+            "cpp/lm_head.cpp",
+        ],
+        false,
+        &[],
+    );
+    if !XL_SRCS.is_empty() {
+        build_sycl_so("rsycl_xl", XL_SRCS, true, &["rsycl"]);
+    }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out.display());
     // For the crates that depend on this one: `DEP_RSYCL_RPATH` (colon-separated).
     let mut rpath = out.display().to_string();
+    if !XL_SRCS.is_empty() {
+        println!("cargo:rustc-link-lib=dylib=rsycl_xl");
+    }
     println!("cargo:rustc-link-lib=dylib=rsycl");
-    if let Some(lib) = oneapi_lib(&icpx) {
+    if let Some(lib) = &lib_dir {
         println!("cargo:rustc-link-search=native={}", lib.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
         rpath = format!("{rpath}:{}", lib.display());

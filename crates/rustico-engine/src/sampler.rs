@@ -135,6 +135,23 @@ impl Sampler {
             && self.matcher.is_none()
     }
 
+    /// When the sampler discards everything outside a bounded `top_k` right at the start (no
+    /// logit bias, penalties or grammar), only those top `k` exact logits are needed from the
+    /// device — avoiding full-vocabulary downloads on sampled (`temperature > 0`) steps.
+    pub fn fast_top_k(&self) -> Option<usize> {
+        let p = self.params;
+        if p.top_k > 0
+            && (p.top_k as usize) <= 256
+            && self.bias.is_empty()
+            && !self.penalties_on()
+            && self.matcher.is_none()
+        {
+            Some(p.top_k as usize)
+        } else {
+            None
+        }
+    }
+
     fn penalties_on(&self) -> bool {
         let p = &self.params;
         p.penalty_last_n > 0
@@ -232,6 +249,182 @@ impl Sampler {
         }
         self.temperature(p.temperature);
         self.dist()
+    }
+
+    /// Samples directly from pre-selected `(token_id, exact_logit)` candidates (valid whenever
+    /// [`Self::fast_top_k`] returns `Some(k)` and `cands` holds the top `k` logits).
+    pub fn sample_candidates(&mut self, cands: &[(u32, f32)]) -> u32 {
+        assert!(!cands.is_empty());
+        let p = self.params;
+        self.cand.clear();
+        self.cand
+            .extend(cands.iter().map(|&(id, logit)| Cand { id, logit, p: 0.0 }));
+        self.sorted = false;
+        self.top_k(p.top_k);
+        self.top_p(p.top_p, p.min_keep);
+        self.min_p(p.min_p, p.min_keep);
+        if p.temperature == 0.0 {
+            let mut best = 0;
+            for (i, c) in self.cand.iter().enumerate().skip(1) {
+                if c.logit > self.cand[best].logit {
+                    best = i;
+                }
+            }
+            return self.cand[best].id;
+        }
+        self.temperature(p.temperature);
+        self.dist()
+    }
+
+    /// Full target probability distribution `(token_id, prob)` over the surviving candidates after
+    /// bias, penalties, grammar, top-k, top-p, min-p and temperature (without drawing from RNG).
+    pub fn distribution(&mut self, logits: &[f32]) -> Vec<(u32, f32)> {
+        assert!(!logits.is_empty());
+        let p = self.params;
+        self.cand.clear();
+        self.cand
+            .extend(logits.iter().enumerate().map(|(i, &logit)| Cand {
+                id: i as u32,
+                logit,
+                p: 0.0,
+            }));
+        self.sorted = false;
+        for &(t, b) in &self.bias {
+            if let Some(c) = self.cand.get_mut(t as usize) {
+                c.logit += b;
+            }
+        }
+        if self.penalties_on() {
+            for (&t, &n) in &self.count {
+                let Some(c) = self.cand.get_mut(t as usize) else {
+                    continue;
+                };
+                if c.logit <= 0.0 {
+                    c.logit *= p.repeat_penalty;
+                } else {
+                    c.logit /= p.repeat_penalty;
+                }
+                c.logit -= n as f32 * p.frequency_penalty + p.presence_penalty;
+            }
+        }
+        if let Some(m) = &self.matcher {
+            let a = m.allowed();
+            for c in &mut self.cand {
+                if !a.contains(c.id) {
+                    c.logit = f32::NEG_INFINITY;
+                }
+            }
+        }
+        self.finish_distribution()
+    }
+
+    /// Probability distribution `(token_id, prob)` from pre-selected top-`k` `(id, logit)`
+    /// candidates (without drawing from RNG).
+    pub fn distribution_candidates(&mut self, cands: &[(u32, f32)]) -> Vec<(u32, f32)> {
+        assert!(!cands.is_empty());
+        self.cand.clear();
+        self.cand
+            .extend(cands.iter().map(|&(id, logit)| Cand { id, logit, p: 0.0 }));
+        self.sorted = false;
+        self.finish_distribution()
+    }
+
+    fn finish_distribution(&mut self) -> Vec<(u32, f32)> {
+        let p = self.params;
+        self.top_k(p.top_k);
+        self.top_p(p.top_p, p.min_keep);
+        self.min_p(p.min_p, p.min_keep);
+        if p.temperature <= 0.0 {
+            let mut best = 0;
+            for (i, c) in self.cand.iter().enumerate().skip(1) {
+                if c.logit > self.cand[best].logit {
+                    best = i;
+                }
+            }
+            return vec![(self.cand[best].id, 1.0)];
+        }
+        self.temperature(p.temperature);
+        self.softmax();
+        self.cand
+            .iter()
+            .filter(|c| c.p > 0.0)
+            .map(|c| (c.id, c.p))
+            .collect()
+    }
+
+    /// Draws one token from a normalized `(token_id, prob)` distribution using this sampler's RNG.
+    pub fn draw_probs(&mut self, probs: &[(u32, f32)]) -> u32 {
+        assert!(!probs.is_empty());
+        let rnd = self.rng.uniform_f64();
+        let sum: f64 = probs.iter().map(|&(_, pr)| pr as f64).sum();
+        let target = sum * rnd;
+        let mut run = 0.0f64;
+        for &(id, pr) in probs {
+            run += pr as f64;
+            if run >= target {
+                return id;
+            }
+        }
+        probs[probs.len() - 1].0
+    }
+
+    /// Exact speculative sampling step (Leviathan et al. 2023): given target distribution `p`,
+    /// optional draft distribution `q` (`None` = deterministic Dirac on `draft_id`, e.g. n-gram),
+    /// and the drafted token `draft_id`:
+    /// - returns `None` if `draft_id` is **accepted**;
+    /// - returns `Some(correction_id)` drawn from `norm(max(0, p - q))` if **rejected**.
+    pub fn speculative_accept(
+        &mut self,
+        p: &[(u32, f32)],
+        q: Option<&[(u32, f32)]>,
+        draft_id: u32,
+    ) -> Option<u32> {
+        let px = p
+            .iter()
+            .find(|&&(id, _)| id == draft_id)
+            .map_or(0.0, |&(_, pr)| pr);
+        let qx = match q {
+            Some(qd) => qd
+                .iter()
+                .find(|&&(id, _)| id == draft_id)
+                .map_or(0.0, |&(_, pr)| pr),
+            None => 1.0,
+        };
+        if px > 0.0 && (qx <= 0.0 || px >= qx) {
+            return None;
+        }
+        let u = self.rng.uniform_f64() as f32;
+        if px > 0.0 && u * qx < px {
+            return None;
+        }
+        // Rejected: sample from normalized residual `max(0, p(t) - q(t))`.
+        let mut res: Vec<(u32, f32)> = Vec::with_capacity(p.len());
+        let mut sum = 0.0f32;
+        for &(id, pr) in p {
+            let qr = match q {
+                Some(qd) => qd
+                    .iter()
+                    .find(|&&(qid, _)| qid == id)
+                    .map_or(0.0, |&(_, v)| v),
+                None => {
+                    if id == draft_id {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            let diff = (pr - qr).max(0.0);
+            if diff > 0.0 {
+                res.push((id, diff));
+                sum += diff;
+            }
+        }
+        if sum > 0.0 {
+            Some(self.draw_probs(&res))
+        } else {
+            Some(self.draw_probs(p))
+        }
     }
 
     fn sort_prefix(&mut self, k: usize) {
@@ -587,5 +780,73 @@ mod tests {
         s.reset();
         let b: Vec<u32> = (0..4000).map(|_| s.sample(&logits)).collect();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn sample_candidates_matches_full_sample_when_fast_top_k() {
+        let logits = [0.2f32, 3.1, -1.0, 2.7, 2.9, 0.5, 1.8, -0.4, 2.2, 1.1];
+        let params = SamplerParams {
+            temperature: 0.7,
+            top_k: 4,
+            top_p: 0.95,
+            min_p: 0.0,
+            min_keep: 0,
+            seed: 123,
+            repeat_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            ..SamplerParams::default()
+        };
+        let mut s_full = Sampler::new(params);
+        let mut s_fast = Sampler::new(params);
+        assert_eq!(s_fast.fast_top_k(), Some(4));
+        let mut cands: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        cands.truncate(4);
+        for _ in 0..500 {
+            assert_eq!(s_full.sample(&logits), s_fast.sample_candidates(&cands));
+        }
+    }
+
+    #[test]
+    fn speculative_accept_preserves_target_distribution_exactly() {
+        let p = vec![(0u32, 0.50f32), (1, 0.30), (2, 0.15), (3, 0.05)];
+        let q = vec![(0u32, 0.25f32), (1, 0.45), (2, 0.20), (3, 0.10)];
+        let mut s = Sampler::new(SamplerParams {
+            temperature: 1.0,
+            seed: 777,
+            ..SamplerParams::default()
+        });
+        let n = 40_000usize;
+        let mut counts = [0usize; 4];
+        for _ in 0..n {
+            let x = s.draw_probs(&q);
+            let out = s.speculative_accept(&p, Some(&q), x).unwrap_or(x);
+            counts[out as usize] += 1;
+        }
+        for &(id, target_p) in &p {
+            let emp = counts[id as usize] as f64 / n as f64;
+            assert!(
+                (emp - target_p as f64).abs() < 0.015,
+                "token {id}: emp={emp:.4} vs target={target_p:.4}"
+            );
+        }
+        // Also check deterministic Dirac draft (`q = None`, e.g. n-gram).
+        let mut counts_d = [0usize; 4];
+        for _ in 0..n {
+            let out = s.speculative_accept(&p, None, 1).unwrap_or(1);
+            counts_d[out as usize] += 1;
+        }
+        for &(id, target_p) in &p {
+            let emp = counts_d[id as usize] as f64 / n as f64;
+            assert!(
+                (emp - target_p as f64).abs() < 0.015,
+                "dirac token {id}: emp={emp:.4} vs target={target_p:.4}"
+            );
+        }
     }
 }

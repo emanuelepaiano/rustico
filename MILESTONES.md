@@ -169,7 +169,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 
 ## M7 — Speculative decoding (n-gram + MTP)
 - [x] Forward di verifica batch (k token draft) con logit per ogni posizione — `Forward::verify` (`Logits::All`)
-- [~] Accept/reject greedy e speculative sampling per temperature > 0 — greedy fatto (solo richieste a temperatura 0); **sampling con temperatura non fatto**
+- [x] Accept/reject greedy e speculative sampling per temperature > 0 — greedy (`temperature == 0.0`, bit-identico) + speculative sampling esatto Leviathan et al. 2023 (`Sampler::speculative_accept`, `Backend::matmul_top_k`, `Model::mtp_draft_sampled`, `docs/bench/2026-12-20-sycl-temp-spec.md`: B60 `temp=0,7` **74,5 → 105–108 tok/s**)
 - [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **stati intermedi per posizione dal kernel verify: fatti su SYCL** (rollback 26 → 0.4 ms, D-044), non su CUDA/Vulkan
 - [x] Drafter n-gram (usa cache M6) — cache per richiesta + dinamica + statica (`Scheduler::enable_speculative`, `serve --spec ngram`)
 - [x] Drafter MTP: blocco `blk.40` con cache propria, bozze multi-step, esperti nello schema di offload comune — `serve --spec mtp` (accettazione 71–74% a k=1); **nessuno speedup** (verifica da 2 token ≈ 2× un decode, D-040), il modello di costo lo tiene spento di default
@@ -281,11 +281,18 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
       - [ ] Passata del drafter sul dispositivo (SYCL) e misura tok/s sulla B60 (≥ 150 tok/s)
       - [ ] Feature tap nelle passate di più sequenze (`forward_group`)
       - [ ] Alberi (7 nodi)
-    - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
-    - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
-    - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)
-    - [ ] F6 Prefill con XMX (≥ 3.000 tok/s)
+    - [x] F3 Kernel di decode ESIMD/DPAS (con repacking esplicito al caricamento) e fusioni (≥ 95 tok/s) — **completato 2026-12-20 (`docs/piano-xenithium.md` §8 S0.1–S2.3, `docs/bench/2026-12-20-sycl-fase2.md`)**: `plain` warm **95,2–95,5 tok/s**, `--spec mtp` auto **98,5 mediana (`code` 133,0)**, `--spec mtp --spec-force` **105,2 mediana**, 709 comandi/passo, MD5 greedy identico
+    - [x] F4 `lm_head` a due stadi e scelta del token sul dispositivo (`S0.2`, `S2.4`) — `rsycl_argmax_rows` (8 B/riga D2H) + `W4G128` shortlist top-24 tile + rescore esatto `Q6_K` (`M=1` 843 µs, `M=4` 965 µs, `M=8` 1.143 µs; top-1 100%)
+    - [x] F5 Grafo del passo su Level Zero (`S2.5`, rivalutato 2026-12-20 a 709 comandi/passo): eager 10,52 vs graph + 8 B D2H 10,28 ms/tok (+2,3% teorico), confermata D-045
+    - [x] F6 Prefill con XMX (`S3.1`, `librsycl_xl.so` `-doubleGRF`, `docs/bench/2026-12-20-sycl-fase3.md`): `pp 512 --batch 256` 391,9 → **1.926,1 tok/s (4,91×)**, `pp 512 --batch 512` → **2.167,7 tok/s (5,53×)**, `pp 1024 --batch 1024` → **2.233,4 tok/s (5,70×)** (dense `load_2d` 42 TFLOPS, MoE zero-SLM, QSA Flash XMX, DeltaNet Chunked WY XMX; l'ulteriore salto a 3,5–4,5k richiederebbe oneDNN W4A8/W8A8 e attivazioni/KV `bf16`/`int8`)
     - [ ] F7 Throughput con più utenti (≥ 300 tok/s a 4 utenti)
+  - Piano SYCL Speculazione & Throughput v3 (`docs/piano-sycl-spec-v3.md`, branch `feature/sycl-spec-150`, **chiuso 2026-12-20**):
+    - [x] V0 Profilo `verify k=1..4` e baseline su B60 (`docs/bench/2026-12-20-sycl-spec-v3-baseline.md`)
+    - [x] V1 Fast MTP Draft Head (`W4G128` 1-stage `131072` + speciali, `222/274 µs`, 0 MB extra) + zero-copy `spec_begin` + `MtpState::cached_last` (`draft_ms` 0,94 ms)
+    - [x] V2 Ottimizzazione `verify` e `plain`: `DpasBf16` router `256×2048` (`4,3 µs`, 2,3×, −40 MB VRAM) + `moe_route_pack` 8-exp (`11,0 µs`), `moe_dpas` **2,10 ms/40 layer** → `plain` warm **97,5–98,0 tok/s** (`qsa_attend_dense` multi-riga rimandata: solo +0,30 ms residui)
+    - [x] V3 Scheduler ibrido Prompt-Lookup (`6..3` greedy, `6..4` sampled) + MTP senza dirottamento 1-gram + `best_draft_for_force` fluido
+    - [x] V4 Confidence early-exit `cum_q < 0,25` su `mtp_draft_sampled` (`temp=0,7` **122,4–133,0 tok/s**, +64–79% vs 74,5; mini-tree completo opzionale futuro)
+    - [x] V5 Validazione finale (`docs/bench/2026-12-20-sycl-spec-v3.md`, `stream_bench` **122,5 mediana / `code` 166,1**, 3/3 MD5 greedy identici, 23/23 `rustico-sycl` AOT verdi) e merge in `develop` (senza push)
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
@@ -325,7 +332,7 @@ Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embed
 - [x] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento — fatto: `rustico-cuda/src/vision.rs` + `kernels/vision.cu`, differenza dalla CPU ≤ 1.3e-5, 0.9 s per 225 token (docs/bench/2026-12-11-vision-encoder-gpu.md)
 - [x] Lato LLM: `Media` nello stato (embedding al posto dei token, posizioni mRoPE t/h/w dalla griglia, il testo dopo l'immagine riparte da `p + max(gh, gw)`), `Backend::set_rope_positions` (CUDA; il riferimento CPU rifiuta); `rustico describe` per provarlo end to end. Non fatti: checkpoint su disco e prefix cache con immagini, MTP dopo un'immagine, immagini multiple per prompt nel CLI
 - [x] Server: `--mmproj`, parti `image_url` (solo URL `data:`) nelle chat, espansione di `<|image_pad|>`, `Request.media`; le richieste con immagini non usano né alimentano le cache (nessun riuso tra turni: da fare con l'hash dell'immagine nelle chiavi)
-- [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti (caricarlo a richiesta o girare sulla CPU)
+- [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti — **piano V1–V4 (encoder SYCL, memoria, cache immagini, URL e video): `docs/piano-vision-sycl.md`, branch `feature/sycl-vision`** (caricarlo a richiesta o girare sulla CPU)
 
 **Uscita:** una foto nella richiesta chat produce una descrizione corretta e il numero di token d'immagine coincide con llama.cpp.
 

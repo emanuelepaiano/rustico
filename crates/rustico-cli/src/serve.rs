@@ -21,6 +21,14 @@ use crate::gpu::GpuArgs;
 use crate::hardware::{self, Hardware};
 use crate::profile::{self, Profile};
 
+/// Where the image tower runs (`--vision-device`).
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
+enum VisionDevice {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
 #[derive(clap::Args)]
 pub struct Args {
     /// First (or only) .gguf file of the model.
@@ -40,6 +48,20 @@ pub struct Args {
     /// `RUSTICO_MMPROJ`). The vision tower runs on the GPU (streaming its weights; falls back to the CPU, ~12 s per image and 2 GB of RAM, with `--cpu` or when VRAM is short).
     #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
     mmproj: Option<PathBuf>,
+    /// Where the image tower runs: `auto` (the GPU of the model, else the CPU; on SYCL the weights
+    /// stay on the device only while 4 GiB stay free), `gpu` or `cpu` (keeps the memory of the
+    /// device for the model; ~12 s for a photo).
+    #[arg(long, value_enum, default_value = "auto", requires = "mmproj")]
+    vision_device: VisionDevice,
+    /// Fetch `http://` image URLs of chat requests (public addresses only: loopback, private and
+    /// link-local ranges are refused, no redirects, 20 MB, 10 s); `https://` is not supported.
+    /// Off: only `data:` URLs.
+    #[arg(long, requires = "mmproj")]
+    allow_remote_media: bool,
+    /// RAM for the embeddings of the images already seen (an image sent again, as in the next turn
+    /// of a conversation, is not encoded again); 0 turns it off.
+    #[arg(long, default_value = "256M", requires = "mmproj")]
+    vision_cache_ram: String,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -540,6 +562,7 @@ where
         sched.enable_speculative(rustico_engine::SpecConfig {
             max_draft,
             block,
+            ngram: a.spec.iter().any(|m| m == "ngram"),
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
@@ -601,14 +624,22 @@ where
         let state = match &a.mmproj {
             Some(p) => {
                 let t = std::time::Instant::now();
-                let enc = crate::vision::ImageTower::load(p, !a.cpu)?;
+                let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
+                let enc = crate::vision::ImageTower::load(
+                    p,
+                    !on_cpu,
+                    a.sycl.filter(|_| !on_cpu),
+                    rustico_moe::parse_size(&a.vision_cache_ram)? as usize,
+                )?;
                 eprintln!(
                     "vision: {} on the {}, loaded in {:.1} s",
                     p.display(),
                     if enc.on_gpu() { "GPU" } else { "CPU" },
                     t.elapsed().as_secs_f64()
                 );
-                state.with_vision(std::sync::Arc::new(enc))
+                state
+                    .with_vision(std::sync::Arc::new(enc))
+                    .with_remote_media(a.allow_remote_media)
             }
             None => state,
         };

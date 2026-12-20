@@ -11,6 +11,13 @@
 #include "ctx.h"
 
 
+// Enable Level Zero immediate command lists by default (before UR initializes) so mixing ESIMD
+// and regular SYCL kernels never stalls on command-list close/submit boundaries (~13 ms saved on
+// k=8 verify). Respects an explicit user override (overwrite = 0).
+__attribute__((constructor)) static void rsycl_init_env() {
+    setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
+}
+
 static std::vector<sycl::device> gpus() {
     std::vector<sycl::device> v;
     for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) v.push_back(d);
@@ -73,6 +80,8 @@ void rsycl_ctx_free(rsycl_ctx* c) {
         if (c->stage) sycl::free(c->stage, c->q);
         if (c->q8) sycl::free(c->q8, c->q);
         if (c->q8k) sycl::free(c->q8k, c->q);
+        if (c->x_bf16) sycl::free(c->x_bf16, c->q);
+        if (c->dn_pf) sycl::free(c->dn_pf, c->q);
     } catch (...) {
     }
     delete c;
@@ -80,7 +89,8 @@ void rsycl_ctx_free(rsycl_ctx* c) {
 void* rsycl_alloc(rsycl_ctx* c, size_t n) {
     try {
         if (c->recording) c->rec_allocs++;
-        return sycl::malloc_device(n ? n : 1, c->q);
+        // 4 KiB alignment guarantees aligned 256B/512B ESIMD block_load / prefetch with cache hints.
+        return sycl::aligned_alloc_device(4096, n ? n : 1, c->q);
     } catch (...) {
         return nullptr;
     }
