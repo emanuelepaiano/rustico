@@ -1572,6 +1572,122 @@ impl Backend for SyclBackend {
         self.top_k_rows(logits, rows, cols, k, out)
     }
 
+    fn matmul_draft_top_k(
+        &self,
+        w: &SyclMatrix<'_>,
+        x: &SyclBuf,
+        logits: &mut SyclBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        special_base: Option<u32>,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        // `RUSTICO_MTP_DRAFT_VOCAB`:
+        //   - unset or 0: full W4G128 vocabulary without Stage-3 Q6_K rescore (best accuracy & speed)
+        //   - > 0: first N BPE tokens + 128 special tokens around `special_base`
+        //   - < 0: disable fast W4 draft and fall back to exact 2-stage `matmul_top_k`
+        static DRAFT_VOCAB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let draft_vocab = *DRAFT_VOCAB.get_or_init(|| {
+            std::env::var("RUSTICO_MTP_DRAFT_VOCAB")
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+        });
+        if draft_vocab >= 0
+            && rows == 1
+            && k <= 256
+            && let SyclMatrix::LmHead2Stage(h) = w
+            && h.rows == cols
+            && x.len >= h.cols
+        {
+            let full_tiles = h.rows.div_ceil(16);
+            let (draft_tiles, special_tile0, special_tiles) =
+                if draft_vocab == 0 || (draft_vocab as usize) >= h.rows {
+                    (full_tiles, 0, 0)
+                } else {
+                    let dt = (draft_vocab as usize).div_ceil(16).min(full_tiles);
+                    let (st0, stn) = match special_base {
+                        Some(sb) => {
+                            let s0 = (sb as usize) / 16;
+                            if s0 >= dt && s0 + 8 <= full_tiles {
+                                (s0, 8)
+                            } else {
+                                (0, 0)
+                            }
+                        }
+                        None => (0, 0),
+                    };
+                    (dt, st0, stn)
+                };
+            let total_tiles = draft_tiles + special_tiles;
+            if k == 1 {
+                let part_vals = self.scratch(120, total_tiles)?;
+                let part_ids = self.scratch(121, total_tiles)?;
+                let pairs = self.scratch(122, 2)?;
+                self.dev.lm_head_w4_draft_argmax(
+                    &h.w4_codes,
+                    &h.w4_scales,
+                    &x.buf,
+                    &part_vals,
+                    &part_ids,
+                    &pairs,
+                    h.rows,
+                    h.cols,
+                    draft_tiles,
+                    special_tile0,
+                    special_tiles,
+                )?;
+                let mut raw = [0u8; 8];
+                pairs.read(&mut raw)?;
+                let id = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes"));
+                let val = f32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+                out[0].clear();
+                out[0].push((id, val));
+                return Ok(());
+            }
+            let top_t = (k * 2).div_ceil(16).clamp(8, 24).min(total_tiles);
+            let n_cands = top_t * 16;
+            let tile_max = self.scratch(123, total_tiles)?;
+            let top_tiles = self.scratch(124, top_t)?;
+            let pairs = self.scratch(122, n_cands * 2)?;
+            self.dev.lm_head_w4_draft_topk(
+                &h.w4_codes,
+                &h.w4_scales,
+                &x.buf,
+                &tile_max,
+                &top_tiles,
+                &pairs,
+                h.rows,
+                h.cols,
+                draft_tiles,
+                special_tile0,
+                special_tiles,
+                top_t,
+            )?;
+            let mut raw = vec![0u8; 8 * n_cands];
+            pairs.read(&mut raw)?;
+            let o = &mut out[0];
+            o.clear();
+            o.reserve(n_cands);
+            for c in 0..n_cands {
+                let off = 8 * c;
+                let id = u32::from_le_bytes(raw[off..off + 4].try_into().expect("4 bytes"));
+                if id == u32::MAX {
+                    continue;
+                }
+                let val = f32::from_le_bytes(raw[off + 4..off + 8].try_into().expect("4 bytes"));
+                o.push((id, val));
+            }
+            rustico_backend::host::merge_top_k(o, k);
+            return Ok(());
+        }
+        self.matmul_top_k(w, x, logits, rows, cols, k, out)
+    }
+
     fn rms_norm(
         &self,
         w: &SyclVector,

@@ -542,6 +542,24 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
     /// and a few raw keys.
     pub fn spec_begin(&self, st: &mut State<B>) -> Result<(), GraphError<B::Error>> {
         let (b, be) = (&self.backend, GraphError::Backend);
+        if b.snapshots_supported() {
+            // Backends with per-position snapshots restore any `m < n` directly via `spec_restore`
+            // (`delta_net_restore` + `truncate_attention` + `engram_restore`): avoid flushing lazy
+            // DeltaNet logs, copying 60 MB of SSM shadow states, and blocking D2H `mark_attention`
+            // / `save_engram` reads on every speculative step.
+            let spec = st.spec.get_or_insert_with(|| Spec {
+                shadow: Vec::new(),
+                marks: Vec::new(),
+                engram: None,
+                pos: 0,
+                armed: false,
+                snap_n: 0,
+            });
+            spec.pos = st.pos;
+            spec.armed = true;
+            spec.snap_n = 0;
+            return Ok(());
+        }
         if st.spec.is_none() {
             let shadow = self
                 .layers
@@ -596,6 +614,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let Some(spec) = st.spec.as_mut().filter(|s| s.armed) else {
             return Err(GraphError::Usage("rollback without spec_begin".into()));
         };
+        if spec.shadow.is_empty() && b.snapshots_supported() {
+            return Err(GraphError::Usage(
+                "spec_rollback unavailable when snapshots_supported (use spec_restore)".into(),
+            ));
+        }
         for (((l, ls), sh), mk) in self
             .layers
             .iter()
@@ -1006,15 +1029,25 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let mut tok = last;
         // `RUSTICO_MTP_LOGITS=1`: the logits path (A/B)
         let host_logits = std::env::var_os("RUSTICO_MTP_LOGITS").is_some();
+        let special_base = d.engram.as_ref().map(|(_, e)| (e.eos / 64) * 64);
         for step in 0..k {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
             if min_p <= 0.0 && !host_logits {
-                // only the greedy token is needed: 2-stage shortlist + exact rescore on device when supported
+                // Fast W4G128 draft argmax on device (target verify always uses exact logits).
                 let mut best = [Vec::new()];
-                b.matmul_argmax(&self.output, &w.x, logits, 1, d.n_vocab, &mut best)
-                    .map_err(be)?;
+                b.matmul_draft_top_k(
+                    &self.output,
+                    &w.x,
+                    logits,
+                    1,
+                    d.n_vocab,
+                    1,
+                    special_base,
+                    &mut best,
+                )
+                .map_err(be)?;
                 tok = best[0].first().map_or(0, |&(id, _)| id);
                 out.push(tok);
                 if step + 1 < k {
@@ -1093,12 +1126,22 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             .map_err(be)?;
         let mut tok = last;
         let mut cands = [Vec::new()];
+        let special_base = d.engram.as_ref().map(|(_, e)| (e.eos / 64) * 64);
         for step in 0..k {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
-            b.matmul_top_k(&self.output, &w.x, logits, 1, d.n_vocab, top_k, &mut cands)
-                .map_err(be)?;
+            b.matmul_draft_top_k(
+                &self.output,
+                &w.x,
+                logits,
+                1,
+                d.n_vocab,
+                top_k,
+                special_base,
+                &mut cands,
+            )
+            .map_err(be)?;
             let Some(next) = pick(&cands[0]) else {
                 break;
             };

@@ -123,6 +123,30 @@ fn lm_head_2stage_matches_cpu_top1_and_is_bit_identical_across_m() {
             );
         }
     }
+    // Check V1 1-stage W4 draft head (`k = 1` argmax and `k = 40` top-k) on row 0.
+    b.upload(&xs[0..h], &mut x1).unwrap();
+    let mut d1 = [Vec::new()];
+    b.matmul_draft_top_k(&w_gpu, &x1, &mut dummy_logits, 1, vocab, 1, None, &mut d1)
+        .unwrap();
+    assert_eq!(d1[0].len(), 1);
+    assert!(
+        (d1[0][0].0 as usize) < vocab,
+        "draft argmax id out of range: {}",
+        d1[0][0].0
+    );
+    let mut dk = [Vec::new()];
+    b.matmul_draft_top_k(&w_gpu, &x1, &mut dummy_logits, 1, vocab, k, None, &mut dk)
+        .unwrap();
+    assert_eq!(dk[0].len(), k);
+    assert_eq!(
+        dk[0][0].0, d1[0][0].0,
+        "draft top-k[0] should match draft argmax"
+    );
+    assert_eq!(
+        dk[0][0].1.to_bits(),
+        d1[0][0].1.to_bits(),
+        "draft top-k[0] value should be bit-identical to draft argmax"
+    );
 }
 
 #[test]
@@ -167,5 +191,21 @@ fn lm_head_2stage_qwen4_bench_b60() {
             "lm_head_2stage 248320x2048 M={m}: {us:6.1} us ({:.2} GB/s eff on 262 MB W4)",
             262.0e6 / (us * 1e3)
         );
+    }
+    let special_base = Some(248_000u32);
+    for (label, kk) in [("draft_argmax(k=1)", 1usize), ("draft_topk(k=40)", 40usize)] {
+        let mut out = [Vec::new()];
+        for _ in 0..5 {
+            b.matmul_draft_top_k(&w, &x, &mut dummy, 1, vocab, kk, special_base, &mut out)
+                .unwrap();
+        }
+        let reps = 50;
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            b.matmul_draft_top_k(&w, &x, &mut dummy, 1, vocab, kk, special_base, &mut out)
+                .unwrap();
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+        eprintln!("lm_head_w4 {label} (248320x2048): {us:6.1} us");
     }
 }

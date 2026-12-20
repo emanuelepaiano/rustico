@@ -229,6 +229,12 @@ int rsycl_lm_head_rescore_argmax(rsycl_ctx*, int type, const void* w_raw, const 
                                  int top_t, int tokens, const uint32_t* tables);
 int rsycl_lm_head_rescore_cands(rsycl_ctx*, int type, const void* w_raw, const float* x, const uint32_t* top_tiles,
                                 uint32_t* out_pairs, int rows, int cols, int top_t, int tokens, const uint32_t* tables);
+int rsycl_lm_head_w4_draft_argmax(rsycl_ctx*, const void* codes, const void* scales, const float* x, float* part_vals,
+                                  uint32_t* part_ids, uint32_t* out_pairs, int rows, int cols, int draft_tiles,
+                                  int special_tile0, int special_tiles);
+int rsycl_lm_head_w4_draft_topk(rsycl_ctx*, const void* codes, const void* scales, const float* x, float* tile_max,
+                                uint32_t* top_tiles, uint32_t* out_pairs, int rows, int cols, int draft_tiles,
+                                int special_tile0, int special_tiles, int top_t);
 
 // High-M ESIMD XMX/DPAS prefill kernels (cpp/prefill.cpp, librsycl_xl.so -doubleGRF, Fase 3 S3.1).
 int rsycl_dpas_i8_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows,

@@ -39,6 +39,40 @@ fn key(ctx: &[u32]) -> u64 {
     h
 }
 
+/// Prompt-lookup drafting: finds the most recent occurrence of the longest suffix of `ctx` of
+/// length `n` in `[min_n..=max_n]` within the trailing `window` tokens of `ctx`, and returns up
+/// to `max_draft` following tokens. Requires `min_n >= 2` to avoid noisy single-token matches.
+pub fn prompt_lookup(
+    ctx: &[u32],
+    max_draft: usize,
+    min_n: usize,
+    max_n: usize,
+    window: usize,
+) -> Vec<u32> {
+    let min_n = min_n.max(2);
+    let max_n = max_n.max(min_n);
+    if max_draft == 0 || ctx.len() <= min_n {
+        return Vec::new();
+    }
+    let start = ctx.len().saturating_sub(window.max(max_n + 1));
+    let hay = &ctx[start..];
+    let hi = max_n.min(hay.len().saturating_sub(1));
+    for n in (min_n..=hi).rev() {
+        let needle = &hay[hay.len() - n..];
+        let last_tok = needle[n - 1];
+        // Search backwards so the most recent matching context wins.
+        let limit = hay.len() - n;
+        for pos in (0..limit).rev() {
+            if hay[pos + n - 1] == last_tok && &hay[pos..pos + n] == needle {
+                let avail = limit - pos;
+                let take = avail.min(max_draft);
+                return hay[pos + n..pos + n + take].to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Counters of lookups, for the hit-rate metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NgramStats {
@@ -490,5 +524,18 @@ mod tests {
         assert!((t.hit_rate() - 0.75).abs() < 1e-9);
         let per = s.source_stats();
         assert_eq!((per[0].hits, per[1].hits, per[2].hits), (1, 1, 1));
+    }
+
+    #[test]
+    fn prompt_lookup_prefers_longest_then_most_recent_suffix() {
+        // Older match [10, 20, 30] -> [1, 2]; newer match [10, 20, 30] -> [9, 8, 7].
+        let ctx = [10, 20, 30, 1, 2, 99, 10, 20, 30, 9, 8, 7, 50, 10, 20, 30];
+        assert_eq!(prompt_lookup(&ctx, 4, 3, 6, 4096), vec![9, 8, 7, 50]);
+        // Longer 4-gram match wins over a more recent 3-gram match.
+        let ctx2 = [5, 10, 20, 30, 42, 43, 10, 20, 30, 99, 5, 10, 20, 30];
+        assert_eq!(prompt_lookup(&ctx2, 3, 3, 6, 4096), vec![42, 43, 10]);
+        // Single/two-token repeats do not trigger when min_n = 3.
+        let ctx3 = [1, 2, 3, 4, 2, 3];
+        assert!(prompt_lookup(&ctx3, 4, 3, 6, 4096).is_empty());
     }
 }

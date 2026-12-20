@@ -562,6 +562,7 @@ where
         sched.enable_speculative(rustico_engine::SpecConfig {
             max_draft,
             block,
+            ngram: a.spec.iter().any(|m| m == "ngram"),
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
