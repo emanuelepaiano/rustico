@@ -1,0 +1,82 @@
+# Esempio di configurazione multi-modello per `rustico serve --config models.yaml`
+# (Piano P3 — stile `llama-swap`, retrocompatibile con `rustico serve --model ...`).
+
+server:
+  host: "127.0.0.1"
+  port: 8182
+  # api_key: "local-dev-key"       # opzionale; accettata sia come Bearer che x-api-key (Anthropic)
+  cors_origin: "*"                 # utile per OpenWebUI da browser/Docker
+  cache_dir: "~/.cache/rustico"
+  default_ttl_s: 600               # scarica i modelli inattivi dopo 10 min (0 = mai)
+  drain_timeout_s: 30              # attesa richieste in-flight prima dello swap
+
+# Gruppi di risorse:
+# - swap: true  → al massimo 1 modello carico nel gruppo (swap automatico su richiesta)
+# - swap: false → più modelli possono convivere contemporaneamente
+groups:
+  rtx3060:
+    swap: true
+    backend: cuda
+    device: 0
+  arc-b60:
+    swap: true
+    backend: sycl
+    device: 0
+  cpu-aux:
+    swap: false
+    backend: cpu
+
+models:
+  # Modello principale Qwen4-35B-A3B sulla RTX 3060 6 GB
+  qwen4-35b-a3b:
+    group: rtx3060
+    model: "~/Modelli/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    # mmproj: "~/Modelli/Qwen4-35b-a3b/mmproj-qwen4.gguf"
+    aliases: ["qwen4", "claude-sonnet-4-20250514"]   # alias comodo per Claude Code
+    ctx: 64000
+    cache_type_k: q4_0
+    cache_type_v: q4_0
+    pre_fault: true
+    spec: ["mtp"]
+    spec_force: true
+    expert_stats: "~/.cache/rustico/qwen4-iq3xxs-experts.bin"
+    engram_stats: "~/.cache/rustico/qwen4-iq3xxs-engram.bin"
+    tool_parser: qwen4
+    reasoning_format: auto
+    pinned: false
+
+  # Esempio futuro (P4.1): Qwen3-Coder-30B-A3B nello stesso gruppo rtx3060 (swap automatico!)
+  qwen3-coder-30b:
+    group: rtx3060
+    model: "~/Modelli/Qwen3-Coder-30B-A3B-IQ4_XS.gguf"
+    aliases: ["coder", "qwen3-coder"]
+    ctx: 65536
+    cache_type_k: q8_0
+    cache_type_v: q4_0
+    pre_fault: true
+    expert_stats: "~/.cache/rustico/qwen3-coder-experts.bin"
+    tool_parser: hermes_json
+    reasoning_format: auto
+
+  # Esempio futuro (P4.2): DeepSeek MoE sulla Intel Arc Pro B60 24 GB (convive con rtx3060!)
+  deepseek-moe:
+    group: arc-b60
+    model: "~/Modelli/DeepSeek-V2-Lite-Chat-Q4_K_M.gguf"
+    aliases: ["deepseek", "dsh-default"]
+    ctx: 32768
+    tool_parser: deepseek
+    reasoning_format: deepseek
+
+  # Esempio futuro (P4.4): piccolo embedding sempre residente su CPU per OpenWebUI RAG
+  # bge-m3:
+  #   group: cpu-aux
+  #   model: "~/Modelli/bge-m3-Q8_0.gguf"
+  #   pinned: true
+  #   ttl_s: 0
+
+# Opzionale: fallback/upstream esterni (unifica il vecchio router.toml)
+upstreams: []
+  # - name: llama-cpp-fallback
+  #   url: "http://127.0.0.1:8080"
+  #   models: ["*"]
+  #   priority: 10
