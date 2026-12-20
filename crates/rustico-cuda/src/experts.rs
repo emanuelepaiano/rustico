@@ -105,7 +105,7 @@ impl CudaOptions {
             half_life: std::env::var("RUSTICO_CACHE_HALF_LIFE")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(24.0),
+                .unwrap_or(64.0),
             admit_margin: std::env::var("RUSTICO_ADMIT_MARGIN")
                 .ok()
                 .and_then(|v| v.parse().ok())

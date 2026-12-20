@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-20 (parte 12) — Tuning Playground `temp=0,7`, `--pre-fault` e tenuta termica CPU (`docs/bench/2026-12-20-cuda-playground-thermal.md`)
+- Diagnosticato dal server live (`/api/stats`) il calo progressivo su generazioni lunghe da Playground: `ThreadPool::spin = 1500 µs` bruciava 400–700% CPU continui durante i gap GPU spingendo il laptop a `90 °C / 1,6 GHz` (`15,5 tok/s`); inoltre `mtp_draft_sampled` usava `cum_q < 0,25` (69% rollback su 6 GB) e `SpecCosts::decode_ms` restava congelato sul picco cold-start (`41 ms`).
+- **Fix applicati**:
+  - `crates/rustico-cpu/src/threads.rs`: `RUSTICO_CPU_SPIN_US` default `0 µs` (parcheggio dopo ~30 µs, **−47% CPU**, `400% → 217%`, boost sostenuto `2,5–2,9 GHz`).
+  - `crates/rustico-engine/src/{model.rs,scheduler.rs}`: regola *prefix-measurable* `max_x q(x) < min_p` prima del draw in `mtp_draft_sampled` (Leviathan esatto, zero bias) + refresh `decode_ms` ogni 64 verify in modalità auto.
+  - `crates/rustico-cuda/src/experts.rs`: default `half_life` `24 → 64` per tagliare il churn di upload su sessioni lunghe.
+  - `crates/rustico-cpu/src/kernels/experts.rs`, `crates/rustico-cli/src/gpu.rs`: flag `--pre-fault` (`MADV_WILLNEED` + pre-touch sequenziale; TTFT `4,94 → 0,72 s`).
+- **Benchmark sostenuto 1.500 token @ Playground `temp=0,7, top_p=0,95, top_k=40`**:
+  - `--ctx 8192`: **54,5 tok/s** medi (picco **63,2**, mai sotto **50,0**, `draft_ms = 1,35 ms`, acc. 64%).
+  - `--ctx 64000 --cache-type-k q4_0`: **50,9 tok/s** stabili da 0 a 1.500 token (`50,8 → 50,9 → 50,3 → 51,0 → 51,6`, zero calo!).
+- **Validazione**: `fmt`, `clippy -D warnings`, `rustico-cpu`, `rustico-engine`, `rustico-moe`, `rustico-cli` tutti verdi; mergiato in `develop` (senza push).
+
 ### 2026-12-20 (parte 11) — Piano CUDA v2: K6 completata e merge in `develop` (`docs/bench/2026-12-20-cuda-strata-final.md`)
 - **K6.1 — Valutazione `nsys` & chiusura `D-035`**: profilo `k6_decode.sqlite` su passo `n=1` caldo (`1.466` lanci GPU, −238 rispetto a K3): wall **16,07–17,13 ms** (`58–62 tok/s` plain), GPU compute **11,92–12,30 ms**, `small_gaps (<50 µs)` **2,44–2,79 ms** (~1,8–2,1 ms netti senza CUPTI), `sync/cpu_gaps` **1,71–2,03 ms**. Il tetto di guadagno di un CUDA Graph completo + Hybrid Doorbell (~1,2–1,6 ms = ~4–7%) non giustifica la riscrittura completa del pool/KV/MoE su indirizzi fissi → **D-035 chiusa con misura**.
 - **K6.2 — Validazione finale e confronto vs Strata 6 GB (`docs/bench/2026-12-20-cuda-strata-final.md`)**:

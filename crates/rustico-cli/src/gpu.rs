@@ -35,6 +35,10 @@ pub struct GpuArgs {
     /// Lock the experts in RAM.
     #[arg(long)]
     pub mlock: bool,
+    /// Pre-fault the mapped experts into RAM sequentially at load time (eliminates cold NVMe
+    /// page-fault stalls on the first tokens at the cost of a few seconds of load time).
+    #[arg(long)]
+    pub pre_fault: bool,
     /// Batch size from which a layer's uncached experts are uploaded and run on the GPU
     /// (default: calibrated at start-up from the CPU expert speed and the PCIe bandwidth).
     #[arg(long)]
@@ -400,6 +404,7 @@ mod imp {
         o.host = HostOptions {
             hugepages: a.hugepages,
             mlock: a.mlock,
+            prefault: a.pre_fault,
         };
         o.prefill_gpu_min_tokens = min_tokens;
         o.decode_pcie_share = a.decode_pcie_share;

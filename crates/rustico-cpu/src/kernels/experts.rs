@@ -439,6 +439,9 @@ pub struct HostOptions {
     pub hugepages: bool,
     /// Lock the bytes in RAM (`mlock`): never paged out under memory pressure.
     pub mlock: bool,
+    /// Sequentially pre-fault the mapped expert pages into RAM at load time (`MADV_WILLNEED` +
+    /// page touch) so the first prompt/tokens do not suffer random NVMe page faults.
+    pub prefault: bool,
 }
 
 /// Expert bytes for the CPU: the model's mmap, or a hugepage copy.
@@ -456,6 +459,9 @@ impl<'m> HostBytes<'m> {
             }
             HostBytes::Copied(buf, src.len())
         } else {
+            if o.prefault && !src.is_empty() {
+                prefault_range(src);
+            }
             if o.mlock && !src.is_empty() {
                 lock_range(src)?;
             }
@@ -470,6 +476,33 @@ impl<'m> HostBytes<'m> {
             HostBytes::Copied(b, n) => &b.as_bytes()[..*n],
         }
     }
+}
+
+/// Advises `MADV_WILLNEED` and sequentially touches each page of `b` so the process's page
+/// tables are populated at load time instead of faulting randomly on the first decode tokens.
+fn prefault_range(b: &[u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let start = b.as_ptr() as usize / page * page;
+        let end = b.as_ptr() as usize + b.len();
+        // SAFETY: the range covers mapped pages of `b` (rounded to page boundaries);
+        // MADV_WILLNEED is a non-destructive kernel readahead hint.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_WILLNEED);
+        }
+        let mut acc = 0u8;
+        let mut off = 0usize;
+        while off < b.len() {
+            acc ^= b[off];
+            off += page;
+        }
+        acc ^= b[b.len() - 1];
+        std::hint::black_box(acc);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = b;
 }
 
 /// `mlock` of the pages under `b`.
