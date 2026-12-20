@@ -281,10 +281,10 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
       - [ ] Passata del drafter sul dispositivo (SYCL) e misura tok/s sulla B60 (≥ 150 tok/s)
       - [ ] Feature tap nelle passate di più sequenze (`forward_group`)
       - [ ] Alberi (7 nodi)
-    - [ ] F3 Kernel di decode ESIMD/DPAS e fusioni (≥ 95 tok/s)
-    - [ ] F4 lm_head a due stadi e scelta del token sul dispositivo
-    - [ ] F5 Grafo del passo su Level Zero (rivedere D-045)
-    - [ ] F6 Prefill con XMX (≥ 3.000 tok/s)
+    - [x] F3 Kernel di decode ESIMD/DPAS (con repacking esplicito al caricamento) e fusioni (≥ 95 tok/s) — **completato 2026-12-20 (`docs/piano-xenithium.md` §8 S0.1–S2.3, `docs/bench/2026-12-20-sycl-fase2.md`)**: `plain` warm **95,2–95,5 tok/s**, `--spec mtp` auto **98,5 mediana (`code` 133,0)**, `--spec mtp --spec-force` **105,2 mediana**, 709 comandi/passo, MD5 greedy identico
+    - [x] F4 `lm_head` a due stadi e scelta del token sul dispositivo (`S0.2`, `S2.4`) — `rsycl_argmax_rows` (8 B/riga D2H) + `W4G128` shortlist top-24 tile + rescore esatto `Q6_K` (`M=1` 843 µs, `M=4` 965 µs, `M=8` 1.143 µs; top-1 100%)
+    - [x] F5 Grafo del passo su Level Zero (`S2.5`, rivalutato 2026-12-20 a 709 comandi/passo): eager 10,52 vs graph + 8 B D2H 10,28 ms/tok (+2,3% teorico), confermata D-045
+    - [x] F6 Prefill con XMX (`S3.1`, `librsycl_xl.so` `-doubleGRF`, `docs/bench/2026-12-20-sycl-fase3.md`): `pp 512 --batch 256` 391,9 → **1.926,1 tok/s (4,91×)**, `pp 512 --batch 512` → **2.167,7 tok/s (5,53×)**, `pp 1024 --batch 1024` → **2.233,4 tok/s (5,70×)** (dense `load_2d` 42 TFLOPS, MoE zero-SLM, QSA Flash XMX, DeltaNet Chunked WY XMX; l'ulteriore salto a 3,5–4,5k richiederebbe oneDNN W4A8/W8A8 e attivazioni/KV `bf16`/`int8`)
     - [ ] F7 Throughput con più utenti (≥ 300 tok/s a 4 utenti)
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.

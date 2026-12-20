@@ -92,28 +92,55 @@ int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, 
 // Elementwise parts of the hyper-connections (see hc.comp for the modes).
 int rsycl_hc(rsycl_ctx*, int mode, int n, int ne, int count, int low_rank, int down_rows, const float* x,
              const float* y, float* o, float* o2);
+// Fused HC combine + per-stream RMSNorm without q8_1 side-effects (for DpasI8 path, S2.3).
+int rsycl_hc_combine_norm(rsycl_ctx*, int n, int ne, int count, float eps, float* res, const float* out,
+                          const float* inject, const float* w, float* xn);
 // `snap` (or null): the state after every token (n x state size), for the speculative rollback.
 int rsycl_dn_conv(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, int n, int ch, int stride, int k,
                   float* snap);
 int rsycl_dn_l2(rsycl_ctx*, float* x, int heads, int hd, int ch, float eps, int n);
+// Lazy-commit DeltaNet recurrence: replays `prev_n` logged tokens (`prev_conv`/`prev_ba`, no output)
+// onto `ssm`, then runs `n` tokens (`conv`/`ba`) writing outputs to `o`; writes final `ssm` iff
+// `write_ssm != 0` (when `write_ssm == 0 && prev_n > 0`, writes the state committed after `prev_n`).
 int rsycl_dn_delta(rsycl_ctx*, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
-                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, float* snap);
+                   float* o, int n, int n_v, int n_k, int hd, int ch, int qk, const float* prev_conv,
+                   const float* prev_ba, int prev_n, int write_ssm);
+// Fused S2.1 DeltaNet conv1d + SiLU + per-head L2 norm on Q/K (+ optional conv snapshot & log_conv write).
+int rsycl_dn_conv_l2(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, float* log_conv, int n,
+                     int ch, int stride, int k, int qk_heads, int hd, float eps, float* snap);
+// Fused S2.1 DeltaNet lazy recurrence + RMSNorm + SiLU(z) gate (+ optional log_ba copy) directly into `normed`.
+int rsycl_dn_delta_norm_gate(rsycl_ctx*, const float* conv, const float* ba, const float* qkvz, const float* dt_bias,
+                             const float* a, const float* norm_w, float* ssm, float* normed, float* log_ba, int n,
+                             int n_v, int n_k, int hd, int ch, int qk, int stride, float eps, const float* prev_conv,
+                             const float* prev_ba, int prev_n, int write_ssm);
 int rsycl_dn_gate(rsycl_ctx*, float* y, const float* z, int n, int vd, int stride, int off);
 int rsycl_qsa_split(rsycl_ctx*, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n);
+// Fused S2.2 QSA prep: qsa_split+rope(q) + rms_norm+rope(k)->k_dst + copy(v)->v_dst + copy(iraw)->raw_dst.
+// `kvi` holds contiguous per-token rows `[k (kvd) | v (kvd) | iraw (ihd)]` (stride `kvi_stride`).
+int rsycl_qsa_prep(rsycl_ctx*, const float* qg, const float* q_norm, const float* kvi, const float* k_norm,
+                   const int32_t* pos, float* q, float* gate, float* k_dst, float* v_dst, float* raw_dst, int n_head,
+                   int n_kv, int hd, int ihd, int kvi_stride, int pos0, int n_dims, float theta_scale, int s0, int s1,
+                   int s2, int s3, int interleaved, float eps, int n);
 int rsycl_qsa_pool(rsycl_ctx*, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks);
 int rsycl_qsa_scores(rsycl_ctx*, const float* q, const float* pooled, float* scores, int pos0, int idx_heads, int ihd,
                      int kpool, int nbmax, int n);
 int rsycl_qsa_select(rsycl_ctx*, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
                      int nbmax, int stride, int n);
 // Attention in nsplit parts per token (part: n·n_head·nsplit·(hd + 2) floats), then their merge.
+// When `dense_pos0 >= 0`, `cells` and `count` may be NULL and token `t` attends positions `0 .. dense_pos0 + t`.
 int rsycl_qsa_attend(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* cells,
                      const uint32_t* count, const float* gate, float* o, float* part, int n_head, int n_kv, int hd,
-                     int stride, int nsplit, int n);
+                     int stride, int nsplit, int n, int dense_pos0);
 int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n);
 // Per row of `x` (`rows × cols`) and chunk `p` of `chunk` columns: the `k` (≤ 32) best of the chunk
 // into `vals` / `ids` at `(row × chunks + p) × k`, best first, ties to the lower column; unused
 // slots get id UINT32_MAX. One work-group per (row, chunk).
 int rsycl_topk_parts(rsycl_ctx*, const float* x, float* vals, uint32_t* ids, int cols, int rows, int chunk, int k);
+// Per row of `x` (`rows × cols`): argmax (ties to lower column) reduced completely on device.
+// `part_vals` / `part_ids` hold `rows × ceil(cols / chunk)` partials; `out_pairs` receives `rows`
+// packed `(uint32_t id, uint32_t float_bits)` pairs (8 bytes/row) for a single tiny D2H read.
+int rsycl_argmax_rows(rsycl_ctx*, const float* x, float* part_vals, uint32_t* part_ids, uint32_t* out_pairs,
+                      int cols, int rows, int chunk);
 // Expert-indexed matvec: slot s uses expert ids[s] of `rows x cols` matrices stacked in w, and x row s / xdiv.
 int rsycl_matvec_ids(rsycl_ctx*, int type, const void* w, const float* x, float* y, const uint32_t* ids, int rows,
                      int cols, int slots, int xdiv, const uint32_t* tables);
@@ -159,6 +186,73 @@ int rsycl_vit_gelu(rsycl_ctx*, float* x, size_t n);
 int rsycl_vit_add(rsycl_ctx*, float* y, const float* x, size_t n);
 int rsycl_vit_rope(rsycl_ctx*, float* qkv, const float* rope, int n, int heads, int hd);
 int rsycl_vit_attention(rsycl_ctx*, const float* qkv, float* out, int n, int heads, int hd, float scale);
+
+// Load-time repacking + ESIMD XMX/DPAS bf16 kernels (cpp/dpas.cpp, Fase 1).
+// Repacks a GGUF matrix (`rows x cols`) into per-row symmetric int8 VNNI [128 k x 16 n] tiles
+// (`n_pad = ceil(rows/16)*16`, `w_dst`: n_pad*cols bytes, `scale_dst`: n_pad floats).
+int rsycl_repack_i8(rsycl_ctx*, int type, const void* w_src, int8_t* w_dst, float* scale_dst, int rows, int cols,
+                    const uint32_t* tables);
+// ESIMD xmx::dpas<8, M> bf16 matmul on repacked int8 weights (`tokens` rows of f32 `x` -> `y`).
+// Bit-identical per row across tokens = 1..8 (fixed K-split per shape).
+int rsycl_dpas_i8(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows, int cols,
+                  int tokens, int stream_l2);
+// Fused HC down projection + `/count` + SiLU (`[0..low_rank)`) + direct `inject` store (`[low_rank..rows)`).
+int rsycl_hc_down_dpas(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* xn, float* lo2,
+                       float* inj_out, int rows, int cols, int low_rank, int count, int tokens);
+// Fused HC up projection + sigmoid gate + stream mix across `count` streams directly into `y` (zero `gate` buffer).
+int rsycl_hc_up_mix_dpas(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* lo2, const float* xn,
+                         float* y, int ne, int count, int low_rank, int tokens);
+
+// Fused MoE ESIMD XMX/DPAS bf16 kernels (cpp/moe_dpas.cpp, Fase 1 S1.4).
+#define RSYCL_MOE_ROUTE_BYTES 4096
+int rsycl_repack_moe_q4_0(rsycl_ctx*, const void* src_q4_0, void* dst_blobs, int n_expert, int rows, int cols,
+                          int dst_total_rows, int dst_row_off, int g32, size_t expert_stride, size_t codes_off,
+                          size_t scales_off);
+int rsycl_moe_route_pack(rsycl_ctx*, const float* logits, const float* x, const float* shared_gate_w, float* wts,
+                         float* gl, void* route_buf, int n_expert, int n_used, int n_embd, int n);
+int rsycl_moe_dpas_gu(rsycl_ctx*, const float* x, const void* blobs, const int8_t* sgu_w, const float* sgu_sc,
+                      const void* route_buf, float* h_out, float* sh_h_out, int n, int n_used, int H, int I, int SI,
+                      int has_shared, int g32, size_t expert_stride, size_t gu_codes_off, size_t gu_scales_off);
+int rsycl_moe_dpas_dn(rsycl_ctx*, const float* h_in, const float* sh_h_in, const void* blobs, const int8_t* sdn_w,
+                      const float* sdn_sc, const void* route_buf, float* out, float* sh_out, int n, int n_used, int H,
+                      int I, int SI, int has_shared, int g32, size_t expert_stride, size_t dn_codes_off,
+                      size_t dn_scales_off);
+
+// Two-stage lm_head (W4G128 shortlist + exact rescore argmax, cpp/lm_head.cpp, Fase 2 S2.4).
+int rsycl_repack_lm_head_w4(rsycl_ctx*, int type, const void* w_src, void* codes_dst, void* scales_dst, int rows,
+                            int cols, const uint32_t* tables);
+int rsycl_lm_head_w4_tilemax(rsycl_ctx*, const void* codes, const void* scales, const float* x, float* tile_max,
+                             int rows, int cols, int tokens);
+int rsycl_lm_head_top_tiles(rsycl_ctx*, const float* tile_max, uint32_t* top_tiles, int tiles, int top_t, int rows);
+int rsycl_lm_head_rescore_argmax(rsycl_ctx*, int type, const void* w_raw, const float* x, const uint32_t* top_tiles,
+                                 float* part_vals, uint32_t* part_ids, uint32_t* out_pairs, int rows, int cols,
+                                 int top_t, int tokens, const uint32_t* tables);
+
+// High-M ESIMD XMX/DPAS prefill kernels (cpp/prefill.cpp, librsycl_xl.so -doubleGRF, Fase 3 S3.1).
+int rsycl_dpas_i8_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows,
+                          int cols, int tokens);
+int rsycl_hc_down_dpas_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* xn, float* lo2,
+                               float* inj_out, int rows, int cols, int low_rank, int count, int tokens);
+int rsycl_hc_up_mix_dpas_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* lo2,
+                                 const float* xn, float* y, int ne, int count, int low_rank, int tokens);
+int rsycl_swiglu_split(rsycl_ctx*, const float* gu, float* h_out, int tokens, int inter);
+int rsycl_moe_route_prefill(rsycl_ctx*, const float* logits, const float* x, const float* shared_gate_w, float* wts,
+                            float* gl, uint32_t* exp_counts, uint32_t* exp_offsets, uint32_t* slot_exp,
+                            uint32_t* slot_local, uint32_t* sorted_tok, uint32_t* sorted_slot, uint32_t* work_buf,
+                            int n_expert, int n_used, int hidden, int tokens);
+int rsycl_moe_dpas_gu_prefill(rsycl_ctx*, const float* x, const void* blobs, const uint32_t* work_buf,
+                              const uint32_t* sorted_tok, const uint32_t* sorted_slot, void* h_bf16_out, int max_works,
+                              int tokens, int H, int I, int g32, size_t expert_stride, size_t gu_codes_off,
+                              size_t gu_scales_off);
+int rsycl_moe_dpas_dn_prefill(rsycl_ctx*, const void* h_bf16_in, const void* blobs, const uint32_t* work_buf,
+                              const uint32_t* sorted_slot, float* out_buf, int max_works, int H, int I, int g32,
+                              size_t expert_stride, size_t dn_codes_off, size_t dn_scales_off);
+int rsycl_qsa_attend_dense_prefill(rsycl_ctx*, const float* q, const float* kc, const float* vc, const float* gate,
+                                   float* o, int n_head, int n_kv, int hd, int n, int dense_pos0);
+int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float* ba, const float* qkvz,
+                                     const float* dt_bias, const float* a, const float* norm_w, float* ssm,
+                                     float* normed, int n, int n_v, int n_k, int hd, int ch, int qk, int stride,
+                                     float eps);
 
 #ifdef __cplusplus
 }

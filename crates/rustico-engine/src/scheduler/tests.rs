@@ -24,6 +24,7 @@ struct Fake {
     /// Offers a draft head (right except when the position is a multiple of 3), and the tokens
     /// `spec_advance` was told about.
     mtp: bool,
+    mtp_draft_lens: Vec<usize>,
     advanced: usize,
     /// Offers a block drafter (right except when the position is a multiple of 4); its passes.
     block: bool,
@@ -161,6 +162,7 @@ impl Forward for Fake {
         out: &mut Vec<u32>,
     ) -> Result<(), FakeError> {
         out.clear();
+        self.mtp_draft_lens.push(k);
         let mut hist = st.hist.clone();
         hist.push(last);
         for _ in 0..k {
@@ -185,6 +187,7 @@ impl Forward for Fake {
     ) -> Result<(), FakeError> {
         self.block_drafts += 1;
         out.clear();
+        self.mtp_draft_lens.push(k);
         let mut hist = st.hist.clone();
         hist.push(last);
         for _ in 0..k {
@@ -1223,6 +1226,93 @@ fn mtp_drafts_keep_greedy_output_identical() {
     assert!(st.spec_verifies > 0 && st.spec_accepted > 0, "{st:?}");
     assert!(st.spec_rollbacks > 0, "{st:?}");
     assert!(s.model().advanced > 0, "kept passes reach the head");
+    // Default mtp_max_draft caps MTP chains at 3 even when max_draft is 8.
+    assert!(
+        s.model()
+            .mtp_draft_lens
+            .iter()
+            .all(|&k| (1..=3).contains(&k)),
+        "mtp chains capped at 3: {:?}",
+        s.model().mtp_draft_lens
+    );
+}
+
+/// Conditional acceptance uses `m / min(m + 1, k)` and tracks n-gram / MTP independently.
+#[test]
+fn spec_costs_conditional_accept_and_separate_sources() {
+    let mut c = SpecCosts {
+        decode_ms: Some(13.0),
+        verify_ms_per_token: Some(7.0),
+        verify_extra_ms: Some(2.0),
+        rollback_ms: Some(0.5),
+        ..SpecCosts::default()
+    };
+    // 2 accepted out of 8 drafted -> 2 successes in 3 Bernoulli trials (p = 2/3, not 2/8).
+    for _ in 0..20 {
+        c.record_accept(DraftSource::Mtp, 2, 8);
+    }
+    assert!(
+        c.accept > 0.60 && c.accept < 0.70,
+        "conditional p should converge near 2/3, got {}",
+        c.accept
+    );
+    // Repeated n-gram misses must not collapse MTP's own acceptance estimate.
+    for _ in 0..20 {
+        c.record_accept(DraftSource::Ngram, 0, 4);
+    }
+    assert!(
+        c.best_draft_for(DraftSource::Mtp, 3, 1.5).is_some(),
+        "MTP remains profitable despite n-gram misses"
+    );
+    assert_eq!(
+        c.best_draft_for(DraftSource::Ngram, 4, 0.0),
+        None,
+        "n-gram with 0% acceptance is not drafted"
+    );
+}
+
+/// A miss (`m == 0`) on MTP does not stall speculation for 2 steps via `spec_skip`.
+#[test]
+fn mtp_miss_does_not_skip_next_step() {
+    let fake = Fake {
+        max_batch: 12,
+        cyclic: true,
+        mtp: true,
+        ..Fake::default()
+    };
+    let mut s = Scheduler::new(
+        fake,
+        SchedulerConfig {
+            n_slots: 1,
+            n_ctx: 512,
+            prefill_chunk: 16,
+            idle_chunk: 0,
+            prompt_checkpoints: false,
+            max_queue: 0,
+        },
+    )
+    .unwrap();
+    s.enable_speculative(SpecConfig {
+        force: true,
+        mtp: true,
+        mtp_max_draft: 2,
+        min_count_context: u32::MAX,
+        min_count_shared: u32::MAX,
+        ..SpecConfig::default()
+    })
+    .unwrap();
+    let prompt: Vec<u32> = (0..9).collect();
+    let h = s.client().submit(req(prompt.clone(), 40)).unwrap();
+    drain(&mut s);
+    assert_eq!(collect(&h).unwrap().0, reference_cyclic(&prompt, 40));
+    // Every decode step after prefill should attempt MTP (no 2-step skip after a miss):
+    // only the single prefill call should be in `calls`, plus at most 1 final decode when
+    // `want == 0` (last token of the request).
+    let single_decodes = s.model().calls.iter().filter(|&&(_, n)| n == 1).count();
+    assert!(
+        single_decodes <= 1,
+        "expected no spec_skip single-token decodes under MTP, got {single_decodes}"
+    );
 }
 
 /// A block drafter drafts `max_draft` tokens per pass, instead of the n-gram caches; the

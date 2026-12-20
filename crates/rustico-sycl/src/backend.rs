@@ -7,6 +7,7 @@
 //!
 //! The block kernels have no host stub (decision D-042): with the stub they return an error.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustico_backend::blocks::{
@@ -38,6 +39,13 @@ fn other(s: impl Into<String>) -> SyclBackendError {
     SyclBackendError::Other(s.into())
 }
 
+const PREFILL_XMX_MIN: usize = 16;
+
+fn use_prefill_xmx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_PREFILL_XMX").is_none())
+}
+
 /// An f32 activation buffer on the device.
 pub struct SyclBuf {
     buf: DeviceBuf,
@@ -50,8 +58,8 @@ pub struct SyclVector {
     gpu: DeviceBuf,
 }
 
-/// A weight matrix on the device in its GGUF layout, or on the host when no kernel handles its
-/// type or it did not fit.
+/// A weight matrix on the device in its GGUF layout, repacked int8 VNNI for ESIMD DPAS, or on the
+/// host when no kernel handles its type or it did not fit.
 pub enum SyclMatrix<'m> {
     Device {
         buf: DeviceBuf,
@@ -59,16 +67,38 @@ pub enum SyclMatrix<'m> {
         rows: usize,
         cols: usize,
     },
+    /// Load-time repacked per-row symmetric int8 in `[128 k × 16 n]` VNNI tiles (`cpp/dpas.cpp`).
+    DpasI8 {
+        w: DeviceBuf,
+        scale: DeviceBuf,
+        rows: usize,
+        cols: usize,
+        stream_l2: bool,
+    },
+    /// Two-stage vocabulary head (S2.4): keeps the exact GGUF buffer for full-logits `matmul` and
+    /// candidate rescoring plus a W4G128 VNNI shortlist for `matmul_argmax` (`cpp/lm_head.cpp`).
+    LmHead2Stage(Box<LmHead2Stage>),
     Host(Matrix<'m>),
+}
+
+pub struct LmHead2Stage {
+    raw: DeviceBuf,
+    ty: QuantType,
+    w4_codes: DeviceBuf,
+    w4_scales: DeviceBuf,
+    rows: usize,
+    cols: usize,
 }
 
 pub struct SyclAttention<'m> {
     q: SyclMatrix<'m>,
-    k: SyclMatrix<'m>,
-    v: SyclMatrix<'m>,
+    /// Fused `[k | v | idx_k]` DpasI8 matrix when all three share type and cols (S2.2, 1 GEMV vs 3).
+    kvi: Option<SyclMatrix<'m>>,
+    k: Option<SyclMatrix<'m>>,
+    v: Option<SyclMatrix<'m>>,
     o: SyclMatrix<'m>,
     idx_q: SyclMatrix<'m>,
-    idx_k: SyclMatrix<'m>,
+    idx_k: Option<SyclMatrix<'m>>,
     q_norm: DeviceBuf,
     k_norm: DeviceBuf,
     idx_q_norm: DeviceBuf,
@@ -142,14 +172,30 @@ pub struct SyclDeltaState {
     ssm_len: usize,
     capture: bool,
     snap: Option<DeltaSnaps>,
+    /// Logged tokens (`0..pending`) from `snap` logically committed onto `ssm`, replayed lazily at
+    /// the start of the next `delta_net` call (or flushed before `save_delta_net` / `copy_delta_net`).
+    pending: AtomicUsize,
 }
 
-/// The DeltaNet state after each token of the last captured pass (`n` positions kept).
+/// Lightweight replay log of the last captured verification pass (`n` positions kept): replaces
+/// per-token 2 MB SSM snapshots with ~32 KB/token of post-L2 `conv` + `ba` activations.
 struct DeltaSnaps {
+    /// Conv history snapshot after each captured token (`cap × conv_len` floats).
     conv: DeviceBuf,
-    ssm: DeviceBuf,
+    /// Double-buffered post-L2 `conv` replay log (`[cur]` holds the last captured pass; `[cur ^ 1]`
+    /// receives the next captured pass without aliasing an in-flight lazy replay).
+    log_conv: [DeviceBuf; 2],
+    /// Double-buffered `beta_alpha` replay log (`cap × 2 * n_v` floats each).
+    log_ba: [DeviceBuf; 2],
+    cur: usize,
+    /// Layer constants (`n_v` floats each) for standalone flushes (`save_delta_net` / `copy_delta_net`).
+    dt_bias: DeviceBuf,
+    a: DeviceBuf,
+    dims: DeltaNetDims,
     cap: usize,
     n: usize,
+    /// True after a captured `delta_net` until `delta_net_restore` or `delta_net_capture(false)`.
+    uncommitted: bool,
 }
 
 /// Stacked expert matrices on the device (`n` matrices of `rows × cols`, one tensor).
@@ -167,7 +213,30 @@ struct SyclShared<'m> {
     gate_inp: SyclMatrix<'m>,
 }
 
-struct DevMoe<'m> {
+struct W4SharedDpas {
+    sgu_w: DeviceBuf,
+    sgu_sc: DeviceBuf,
+    sdn_w: DeviceBuf,
+    sdn_sc: DeviceBuf,
+    gate_inp_w: DeviceBuf,
+    inter: usize,
+}
+
+struct W4DpasMoe<'m> {
+    router: SyclMatrix<'m>,
+    blobs: DeviceBuf,
+    shared: Option<W4SharedDpas>,
+    hidden: usize,
+    inter: usize,
+    g32: bool,
+    expert_stride: usize,
+    gu_codes_off: usize,
+    gu_scales_off: usize,
+    dn_codes_off: usize,
+    dn_scales_off: usize,
+}
+
+struct RawDevMoe<'m> {
     router: SyclMatrix<'m>,
     up: SyclExperts,
     gate: SyclExperts,
@@ -175,11 +244,42 @@ struct DevMoe<'m> {
     shared: Option<SyclShared<'m>>,
 }
 
+enum DevMoe<'m> {
+    W4Dpas(Box<W4DpasMoe<'m>>),
+    Raw(Box<RawDevMoe<'m>>),
+}
+
 /// The MoE of a layer: on the device when every weight made it there, always with the host weights
 /// as the fallback.
 pub struct SyclMoe<'m> {
     dev: Option<DevMoe<'m>>,
     host: MoeWeights<'m>,
+}
+
+fn is_q4_0_g128(data: &[u8], n_expert: usize, rows: usize, cols: usize) -> bool {
+    if cols % 128 != 0 {
+        return false;
+    }
+    let nb_row = cols / 32;
+    let total_rows = n_expert * rows;
+    if data.len() < total_rows * nb_row * 18 {
+        return false;
+    }
+    let groups = cols / 128;
+    for r in 0..total_rows {
+        let row = &data[r * nb_row * 18..];
+        for g in 0..groups {
+            let b0 = g * 4 * 18;
+            let d0 = &row[b0..b0 + 2];
+            for s in 1..4 {
+                let bs = (g * 4 + s) * 18;
+                if &row[bs..bs + 2] != d0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn quant_type(t: G) -> Option<QuantType> {
@@ -364,6 +464,193 @@ impl SyclBackend {
         Ok(Some(buf))
     }
 
+    fn prepare_moe_w4_dpas<'m>(
+        &self,
+        d: &MoeDims,
+        v: &MoeViews<'m>,
+    ) -> Result<Option<W4DpasMoe<'m>>> {
+        if crate::is_stub() || std::env::var_os("RUSTICO_SYCL_NO_MOE_DPAS").is_some() {
+            return Ok(None);
+        }
+        if v.gate.ty != G::Q4_0 || v.up.ty != G::Q4_0 || v.down.ty != G::Q4_0 {
+            return Ok(None);
+        }
+        let (h, inter, ne_x) = (v.gate.cols, v.gate.rows, d.n_expert);
+        if ne_x == 0
+            || ne_x > 1024
+            || d.n_used == 0
+            || d.n_used > 8
+            || h % 128 != 0
+            || inter % 128 != 0
+            || v.up.rows != inter
+            || v.up.cols != h
+            || v.down.rows != h
+            || v.down.cols != inter
+        {
+            return Ok(None);
+        }
+        let router = self.prepare_matrix(&v.router)?;
+        if !matches!(
+            router,
+            SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. } | SyclMatrix::LmHead2Stage(_)
+        ) {
+            return Ok(None);
+        }
+        let shared = match &v.shared {
+            Some(s) => {
+                let (Some(gu_ty), Some(dn_ty)) = (quant_type(s.gate.ty), quant_type(s.down.ty))
+                else {
+                    return Ok(None);
+                };
+                let si = s.gate.rows;
+                if s.gate.ty != s.up.ty
+                    || s.up.rows != si
+                    || s.gate.cols != h
+                    || s.up.cols != h
+                    || s.down.rows != h
+                    || s.down.cols != si
+                    || si % 128 != 0
+                    || h % gu_ty.block().1 != 0
+                    || si % dn_ty.block().1 != 0
+                {
+                    return Ok(None);
+                }
+                let mut gu_bytes = Vec::with_capacity(s.gate.data().len() + s.up.data().len());
+                gu_bytes.extend_from_slice(s.gate.data());
+                gu_bytes.extend_from_slice(s.up.data());
+                let Some(gu_tmp) = self.upload_weights(&gu_bytes)? else {
+                    return Ok(None);
+                };
+                let (Ok(sgu_w), Ok(sgu_sc)) =
+                    (self.dev.alloc(2 * si * h), self.dev.alloc(4 * 2 * si))
+                else {
+                    return Ok(None);
+                };
+                self.dev.repack_i8(
+                    gu_ty,
+                    &gu_tmp,
+                    &sgu_w,
+                    &sgu_sc,
+                    2 * si,
+                    h,
+                    Some(&self.tables),
+                )?;
+                drop(gu_tmp);
+                let Some(dn_tmp) = self.upload_weights(s.down.data())? else {
+                    return Ok(None);
+                };
+                let (Ok(sdn_w), Ok(sdn_sc)) = (self.dev.alloc(h * si), self.dev.alloc(4 * h))
+                else {
+                    return Ok(None);
+                };
+                self.dev
+                    .repack_i8(dn_ty, &dn_tmp, &sdn_w, &sdn_sc, h, si, Some(&self.tables))?;
+                drop(dn_tmp);
+                let gi_host = self.cpu.prepare_vector(&s.gate_inp)?;
+                if gi_host.len() != h {
+                    return Ok(None);
+                }
+                let gate_inp_w = self.vec_buf(&gi_host)?;
+                Some(W4SharedDpas {
+                    sgu_w,
+                    sgu_sc,
+                    sdn_w,
+                    sdn_sc,
+                    gate_inp_w,
+                    inter: si,
+                })
+            }
+            None => None,
+        };
+
+        let all_g128 = is_q4_0_g128(v.gate.data(), ne_x, inter, h)
+            && is_q4_0_g128(v.up.data(), ne_x, inter, h)
+            && is_q4_0_g128(v.down.data(), ne_x, h, inter);
+        let g32 = !all_g128;
+        let s_per_g = if g32 { 4usize } else { 1usize };
+        let (g_h, g_i) = (h / 128, inter / 128);
+        let (tiles_i, tiles_h) = (inter / 16, h / 16);
+        let gu_codes_off = 0usize;
+        let gu_codes_bytes = g_h * (2 * tiles_i) * 1024;
+        let gu_scales_off = gu_codes_bytes;
+        let gu_scales_bytes = g_h * s_per_g * (2 * inter) * 2;
+        let dn_codes_off = (gu_scales_off + gu_scales_bytes).div_ceil(1024) * 1024;
+        let dn_codes_bytes = g_i * tiles_h * 1024;
+        let dn_scales_off = dn_codes_off + dn_codes_bytes;
+        let dn_scales_bytes = g_i * s_per_g * h * 2;
+        let expert_stride = (dn_scales_off + dn_scales_bytes).div_ceil(4096) * 4096;
+
+        let Ok(blobs) = self.dev.alloc(ne_x * expert_stride) else {
+            return Ok(None);
+        };
+        // Repack gate -> up -> down one tensor at a time so peak temp VRAM stays ~144 MB.
+        let Some(tmp_gate) = self.upload_weights(v.gate.data())? else {
+            return Ok(None);
+        };
+        self.dev.repack_moe_q4_0(
+            &tmp_gate,
+            &blobs,
+            ne_x,
+            inter,
+            h,
+            2 * inter,
+            0,
+            g32,
+            expert_stride,
+            gu_codes_off,
+            gu_scales_off,
+        )?;
+        drop(tmp_gate);
+        let Some(tmp_up) = self.upload_weights(v.up.data())? else {
+            return Ok(None);
+        };
+        self.dev.repack_moe_q4_0(
+            &tmp_up,
+            &blobs,
+            ne_x,
+            inter,
+            h,
+            2 * inter,
+            inter,
+            g32,
+            expert_stride,
+            gu_codes_off,
+            gu_scales_off,
+        )?;
+        drop(tmp_up);
+        let Some(tmp_down) = self.upload_weights(v.down.data())? else {
+            return Ok(None);
+        };
+        self.dev.repack_moe_q4_0(
+            &tmp_down,
+            &blobs,
+            ne_x,
+            h,
+            inter,
+            h,
+            0,
+            g32,
+            expert_stride,
+            dn_codes_off,
+            dn_scales_off,
+        )?;
+        drop(tmp_down);
+
+        Ok(Some(W4DpasMoe {
+            router,
+            blobs,
+            shared,
+            hidden: h,
+            inter,
+            g32,
+            expert_stride,
+            gu_codes_off,
+            gu_scales_off,
+            dn_codes_off,
+            dn_scales_off,
+        }))
+    }
+
     fn experts(&self, t: &QTensor<'_>) -> Result<Option<SyclExperts>> {
         let Some(ty) = quant_type(t.ty) else {
             return Ok(None);
@@ -419,6 +706,39 @@ impl SyclBackend {
                     Ok(self
                         .dev
                         .matvec(*ty, buf, x, y, *rows, *cols, n, Some(&self.tables))?)
+                }
+            }
+            SyclMatrix::DpasI8 {
+                w,
+                scale,
+                rows,
+                cols,
+                stream_l2,
+            } => {
+                if n >= PREFILL_XMX_MIN && use_prefill_xmx() {
+                    Ok(self.dev.dpas_i8_prefill(w, scale, x, y, *rows, *cols, n)?)
+                } else {
+                    Ok(self
+                        .dev
+                        .dpas_i8(w, scale, x, y, *rows, *cols, n, *stream_l2)?)
+                }
+            }
+            SyclMatrix::LmHead2Stage(h) => {
+                if n >= GEMM_MIN_TOKENS && crate::kernels::gemm_ok(h.ty, h.cols) {
+                    Ok(self
+                        .dev
+                        .gemm(h.ty, &h.raw, x, y, h.rows, h.cols, n, Some(&self.tables))?)
+                } else {
+                    Ok(self.dev.matvec(
+                        h.ty,
+                        &h.raw,
+                        x,
+                        y,
+                        h.rows,
+                        h.cols,
+                        n,
+                        Some(&self.tables),
+                    )?)
                 }
             }
             SyclMatrix::Host(m) => {
@@ -527,6 +847,63 @@ impl SyclBackend {
             .hc(mode, n, ne, count, lr, down_rows, x, y, o, o2)?)
     }
 
+    /// Commits any lazily logged tokens in `s.snap` onto `s.ssm` (needed before reading/copying
+    /// `s.ssm` directly or reallocating `s.snap`).
+    fn flush_delta_pending(&self, s: &SyclDeltaState) -> Result<()> {
+        let p = s.pending.load(Ordering::Relaxed);
+        if p == 0 {
+            return Ok(());
+        }
+        if let Some(sn) = s.snap.as_ref() {
+            let d = &sn.dims;
+            let use_fused = std::env::var_os("RUSTICO_SYCL_NO_GDN_FUSE").is_none()
+                && d.head_dim <= 128
+                && d.head_dim % 32 == 0;
+            if use_fused {
+                self.dev.dn_delta_norm_gate(
+                    None,
+                    None,
+                    None,
+                    &sn.dt_bias,
+                    &sn.a,
+                    None,
+                    &s.ssm,
+                    None,
+                    None,
+                    0,
+                    d.n_v_heads,
+                    d.n_k_heads,
+                    d.head_dim,
+                    d.conv_channels(),
+                    d.qk_dim(),
+                    d.conv_channels() + d.v_dim(),
+                    d.eps,
+                    Some((&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], p)),
+                    true,
+                )?;
+            } else {
+                self.dev.dn_delta(
+                    None,
+                    None,
+                    &sn.dt_bias,
+                    &sn.a,
+                    &s.ssm,
+                    None,
+                    0,
+                    d.n_v_heads,
+                    d.n_k_heads,
+                    d.head_dim,
+                    d.conv_channels(),
+                    d.qk_dim(),
+                    Some((&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], p)),
+                    true,
+                )?;
+            }
+        }
+        s.pending.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Runs a host op over `ins` (downloaded) and `outs` (downloaded, written back after).
     fn on_host<F>(
         &self,
@@ -577,7 +954,12 @@ impl Backend for SyclBackend {
     // below GEMM_MIN_TOKENS rows every product is the integer matvec, row by row; from it the
     // tiled GEMM (dense and per expert), whose bits differ
     fn uniform_rows(&self) -> usize {
-        GEMM_MIN_TOKENS - 1
+        let m = GEMM_MIN_TOKENS - 1;
+        if use_prefill_xmx() {
+            m.min(PREFILL_XMX_MIN - 1)
+        } else {
+            m
+        }
     }
 
     fn name(&self) -> &str {
@@ -646,6 +1028,83 @@ impl Backend for SyclBackend {
             && t.cols % ty.block().1 == 0
             && let Some(buf) = self.upload_weights(t.data())?
         {
+            // S2.4: two-stage lm_head (W4G128 shortlist + exact original-weight rescore) for large
+            // vocabulary heads (e.g. Q6_K 248320×2048). `RUSTICO_SYCL_NO_LM2STAGE=1` opts out.
+            let lm2_on =
+                !crate::is_stub() && std::env::var_os("RUSTICO_SYCL_NO_LM2STAGE").is_none();
+            let lm2_min_rows: usize = std::env::var("RUSTICO_SYCL_LM2STAGE_MIN_ROWS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(65_536);
+            let lm2_ty = matches!(
+                ty,
+                QuantType::Q6K
+                    | QuantType::Q8_0
+                    | QuantType::Q5K
+                    | QuantType::Q4K
+                    | QuantType::Q4_0
+                    | QuantType::F16
+                    | QuantType::Bf16
+                    | QuantType::F32
+            );
+            if lm2_on && lm2_ty && t.rows >= lm2_min_rows && t.cols % 128 == 0 {
+                let n_pad = t.rows.div_ceil(16) * 16;
+                let groups = t.cols / 128;
+                let codes_bytes = groups * (n_pad / 16) * 1024;
+                let scales_bytes = groups * n_pad * 2;
+                if let (Ok(w4_codes), Ok(w4_scales)) =
+                    (self.dev.alloc(codes_bytes), self.dev.alloc(scales_bytes))
+                {
+                    self.dev.repack_lm_head_w4(
+                        ty,
+                        &buf,
+                        &w4_codes,
+                        &w4_scales,
+                        t.rows,
+                        t.cols,
+                        Some(&self.tables),
+                    )?;
+                    return Ok(SyclMatrix::LmHead2Stage(Box::new(LmHead2Stage {
+                        raw: buf,
+                        ty,
+                        w4_codes,
+                        w4_scales,
+                        rows: t.rows,
+                        cols: t.cols,
+                    })));
+                }
+            }
+            // Explicit load-time repacking (AGENTS.md §5) into VNNI int8 tiles for ESIMD DPAS.
+            // `RUSTICO_SYCL_NO_DPAS=1` disables repacking for A/B comparison.
+            let dpas_on = !crate::is_stub() && std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_none();
+            // Keep Q6_K (`output`, 248320×2048) on its 413 GB/s kernel by default until S2.4
+            // two-stage shortlist (`RUSTICO_SYCL_DPAS_Q6K=1` opts in).
+            let dpas_ty = matches!(
+                ty,
+                QuantType::Q5K
+                    | QuantType::Q8_0
+                    | QuantType::Q4K
+                    | QuantType::Q4_0
+                    | QuantType::Bf16
+            ) || (ty == QuantType::Q6K
+                && std::env::var_os("RUSTICO_SYCL_DPAS_Q6K").is_some());
+            if dpas_on && dpas_ty && t.cols % 16 == 0 && t.rows >= 64 {
+                let n_pad = t.rows.div_ceil(16) * 16;
+                if let (Ok(w), Ok(scale)) =
+                    (self.dev.alloc(n_pad * t.cols), self.dev.alloc(4 * n_pad))
+                {
+                    self.dev
+                        .repack_i8(ty, &buf, &w, &scale, t.rows, t.cols, Some(&self.tables))?;
+                    // `buf` drops here (synchronized by `rsycl_free`), leaving only the repacked copy.
+                    return Ok(SyclMatrix::DpasI8 {
+                        w,
+                        scale,
+                        rows: t.rows,
+                        cols: t.cols,
+                        stream_l2: n_pad * t.cols >= 4 * 1024 * 1024,
+                    });
+                }
+            }
             return Ok(SyclMatrix::Device {
                 buf,
                 ty,
@@ -689,13 +1148,78 @@ impl Backend for SyclBackend {
 
     fn prepare_attention<'m>(&self, d: &QsaDims, v: &QsaViews<'m>) -> Result<SyclAttention<'m>> {
         let h = self.cpu.prepare_attention(d, v)?;
+        let qsa_fuse = !crate::is_stub()
+            && std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_none()
+            && std::env::var_os("RUSTICO_SYCL_NO_QSA_FUSE").is_none();
+        let kvi = if qsa_fuse
+            && v.k.ty == v.v.ty
+            && v.k.ty == v.idx_k.ty
+            && v.k.cols == v.v.cols
+            && v.k.cols == v.idx_k.cols
+            && v.k.n == 1
+            && v.v.n == 1
+            && v.idx_k.n == 1
+            && v.k.cols % 16 == 0
+            && let Some(ty) = quant_type(v.k.ty)
+            && v.k.cols % ty.block().1 == 0
+            && matches!(
+                ty,
+                QuantType::Q5K
+                    | QuantType::Q8_0
+                    | QuantType::Q4K
+                    | QuantType::Q4_0
+                    | QuantType::Bf16
+            ) {
+            let total_rows = v.k.rows + v.v.rows + v.idx_k.rows;
+            let n_pad = total_rows.div_ceil(16) * 16;
+            let mut cat =
+                Vec::with_capacity(v.k.data().len() + v.v.data().len() + v.idx_k.data().len());
+            cat.extend_from_slice(v.k.data());
+            cat.extend_from_slice(v.v.data());
+            cat.extend_from_slice(v.idx_k.data());
+            if let Some(tmp) = self.upload_weights(&cat)?
+                && let (Ok(w_buf), Ok(sc_buf)) =
+                    (self.dev.alloc(n_pad * v.k.cols), self.dev.alloc(4 * n_pad))
+            {
+                self.dev.repack_i8(
+                    ty,
+                    &tmp,
+                    &w_buf,
+                    &sc_buf,
+                    total_rows,
+                    v.k.cols,
+                    Some(&self.tables),
+                )?;
+                Some(SyclMatrix::DpasI8 {
+                    w: w_buf,
+                    scale: sc_buf,
+                    rows: total_rows,
+                    cols: v.k.cols,
+                    stream_l2: n_pad * v.k.cols >= 4 * 1024 * 1024,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (k, vm, idx_k) = if kvi.is_some() {
+            (None, None, None)
+        } else {
+            (
+                Some(self.prepare_matrix(&v.k)?),
+                Some(self.prepare_matrix(&v.v)?),
+                Some(self.prepare_matrix(&v.idx_k)?),
+            )
+        };
         Ok(SyclAttention {
             q: self.prepare_matrix(&v.q)?,
-            k: self.prepare_matrix(&v.k)?,
-            v: self.prepare_matrix(&v.v)?,
+            kvi,
+            k,
+            v: vm,
             o: self.prepare_matrix(&v.o)?,
             idx_q: self.prepare_matrix(&v.idx_q)?,
-            idx_k: self.prepare_matrix(&v.idx_k)?,
+            idx_k,
             q_norm: self.vec_buf(&h.q_norm)?,
             k_norm: self.vec_buf(&h.k_norm)?,
             idx_q_norm: self.vec_buf(&h.idx_q_norm)?,
@@ -705,6 +1229,12 @@ impl Backend for SyclBackend {
 
     fn prepare_moe<'m>(&self, d: &MoeDims, v: &MoeViews<'m>) -> Result<SyclMoe<'m>> {
         let host = self.cpu.prepare_moe(d, v)?;
+        if let Some(w4) = self.prepare_moe_w4_dpas(d, v)? {
+            return Ok(SyclMoe {
+                dev: Some(DevMoe::W4Dpas(Box::new(w4))),
+                host,
+            });
+        }
         let dev = match (
             self.experts(&v.up)?,
             self.experts(&v.gate)?,
@@ -721,19 +1251,26 @@ impl Backend for SyclBackend {
                     }),
                     None => None,
                 };
-                let on_dev = |m: &SyclMatrix<'_>| matches!(m, SyclMatrix::Device { .. });
+                let on_dev = |m: &SyclMatrix<'_>| {
+                    matches!(
+                        m,
+                        SyclMatrix::Device { .. }
+                            | SyclMatrix::DpasI8 { .. }
+                            | SyclMatrix::LmHead2Stage(_)
+                    )
+                };
                 let ok = on_dev(&router)
                     && d.n_expert <= 1024
                     && shared.as_ref().is_none_or(|s| {
                         on_dev(&s.up) && on_dev(&s.gate) && on_dev(&s.down) && on_dev(&s.gate_inp)
                     });
-                ok.then_some(DevMoe {
+                ok.then_some(DevMoe::Raw(Box::new(RawDevMoe {
                     router,
                     up,
                     gate,
                     down,
                     shared,
-                })
+                })))
             }
             _ => None,
         };
@@ -763,6 +1300,7 @@ impl Backend for SyclBackend {
             ssm_len,
             capture: false,
             snap: None,
+            pending: AtomicUsize::new(0),
         })
     }
 
@@ -807,11 +1345,20 @@ impl Backend for SyclBackend {
 
     fn matmul(&self, w: &SyclMatrix<'_>, x: &SyclBuf, y: &mut SyclBuf, n: usize) -> Result<()> {
         match w {
-            SyclMatrix::Device { rows, cols, .. } => {
+            SyclMatrix::Device { rows, cols, .. } | SyclMatrix::DpasI8 { rows, cols, .. } => {
                 if x.len < n * cols || y.len < n * rows {
                     return Err(other(format!(
                         "matmul {n} × {cols} → {rows}: buffers of {} and {}",
                         x.len, y.len
+                    )));
+                }
+                self.matmul_raw(w, &x.buf, &y.buf, n)
+            }
+            SyclMatrix::LmHead2Stage(h) => {
+                if x.len < n * h.cols || y.len < n * h.rows {
+                    return Err(other(format!(
+                        "matmul {n} × {} → {}: buffers of {} and {}",
+                        h.cols, h.rows, x.len, y.len
                     )));
                 }
                 self.matmul_raw(w, &x.buf, &y.buf, n)
@@ -836,15 +1383,37 @@ impl Backend for SyclBackend {
         if rows == 0 {
             return Ok(());
         }
-        if k == 0 || k > 32 || x.len < rows * cols {
+        if k == 0 || k > 32 || cols == 0 || x.len < rows * cols {
             let v = self.host(x, rows * cols)?;
             for (o, row) in out.iter_mut().zip(v.chunks(cols.max(1))).take(rows) {
                 *o = rustico_backend::host::top_k(row, k);
             }
             return Ok(());
         }
-        // each chunk of a row keeps its own best k: rows × chunks × k pairs come back
         let parts = cols.div_ceil(TOPK_CHUNK);
+        // Greedy argmax (`k == 1`): reduce completely on device (2 KB SLM vs 64 KB) and return all
+        // rows in a single tiny D2H transfer (8 bytes/row instead of 2 D2H copies + host merge).
+        // `RUSTICO_SYCL_OLD_ARGMAX=1` keeps the two-copy `topk_parts` path for A/B checks.
+        if k == 1 && std::env::var_os("RUSTICO_SYCL_OLD_ARGMAX").is_none() {
+            let (vals, ids, pairs) = (
+                self.scratch(120, rows * parts)?,
+                self.scratch(121, rows * parts)?,
+                self.scratch(122, rows * 2)?,
+            );
+            self.dev
+                .argmax_rows(&x.buf, &vals, &ids, &pairs, cols, rows, TOPK_CHUNK)?;
+            let mut raw = vec![0u8; 8 * rows];
+            pairs.read(&mut raw)?;
+            for (r, o) in out.iter_mut().enumerate().take(rows) {
+                let id = u32::from_le_bytes(raw[8 * r..8 * r + 4].try_into().expect("4 bytes"));
+                let val =
+                    f32::from_le_bytes(raw[8 * r + 4..8 * r + 8].try_into().expect("4 bytes"));
+                o.clear();
+                o.push((id, val));
+            }
+            return Ok(());
+        }
+        // each chunk of a row keeps its own best k: rows × chunks × k pairs come back
         let n = rows * parts * k;
         let (vals, ids) = (self.scratch(120, n)?, self.scratch(121, n)?);
         self.dev
@@ -862,6 +1431,70 @@ impl Backend for SyclBackend {
             rustico_backend::host::merge_top_k(o, k);
         }
         Ok(())
+    }
+
+    fn matmul_argmax(
+        &self,
+        w: &SyclMatrix<'_>,
+        x: &SyclBuf,
+        logits: &mut SyclBuf,
+        rows: usize,
+        cols: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if let SyclMatrix::LmHead2Stage(h) = w
+            && h.rows == cols
+            && x.len >= rows * h.cols
+        {
+            const TOP_T: usize = 24; // 24 tiles * 16 = 384 exact candidate tokens per row
+            let tiles = h.rows.div_ceil(16);
+            let top_t = TOP_T.min(tiles);
+            let tile_max = self.scratch(123, rows * tiles)?;
+            let top_tiles = self.scratch(124, rows * top_t)?;
+            let part_vals = self.scratch(120, rows * top_t)?;
+            let part_ids = self.scratch(121, rows * top_t)?;
+            let pairs = self.scratch(122, rows * 2)?;
+            self.dev.lm_head_w4_tilemax(
+                &h.w4_codes,
+                &h.w4_scales,
+                &x.buf,
+                &tile_max,
+                h.rows,
+                h.cols,
+                rows,
+            )?;
+            self.dev
+                .lm_head_top_tiles(&tile_max, &top_tiles, tiles, top_t, rows)?;
+            self.dev.lm_head_rescore_argmax(
+                h.ty,
+                &h.raw,
+                &x.buf,
+                &top_tiles,
+                &part_vals,
+                &part_ids,
+                &pairs,
+                h.rows,
+                h.cols,
+                top_t,
+                rows,
+                Some(&self.tables),
+            )?;
+            let mut raw = vec![0u8; 8 * rows];
+            pairs.read(&mut raw)?;
+            for (r, o) in out.iter_mut().enumerate().take(rows) {
+                let id = u32::from_le_bytes(raw[8 * r..8 * r + 4].try_into().expect("4 bytes"));
+                let val =
+                    f32::from_le_bytes(raw[8 * r + 4..8 * r + 8].try_into().expect("4 bytes"));
+                o.clear();
+                o.push((id, val));
+            }
+            return Ok(());
+        }
+        self.matmul(w, x, logits, rows)?;
+        self.top_k_rows(logits, rows, cols, 1, out)
     }
 
     fn rms_norm(
@@ -905,6 +1538,75 @@ impl Backend for SyclBackend {
         inject: Option<&mut SyclBuf>,
         n: usize,
     ) -> Result<()> {
+        // rows of `ne` per stream; the weight is `count` rows: row % count = stream
+        if res.len < n * d.width() || y.len < n * d.n_embd {
+            return Err(other("hc_mix buffers too small"));
+        }
+        static NO_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_fuse =
+            *NO_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_HC_FUSE").is_some());
+        if !no_fuse
+            && d.count <= 8
+            && d.n_embd % 16 == 0
+            && d.low_rank % 128 == 0
+            && let (
+                SyclMatrix::DpasI8 {
+                    w: dw,
+                    scale: dsc,
+                    rows: drows,
+                    cols: dcols,
+                    ..
+                },
+                SyclMatrix::DpasI8 {
+                    w: uw,
+                    scale: usc,
+                    rows: urows,
+                    cols: ucols,
+                    ..
+                },
+            ) = (&w.down, &w.up)
+            && *dcols == d.width()
+            && *urows == d.width()
+            && *ucols == d.low_rank
+        {
+            let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
+            let (xn, lo2) = (b(0, n * d.width())?, b(2, n * d.low_rank)?);
+            let inj_out = if w.down_rows == d.low_rank + d.count {
+                match inject {
+                    Some(inj) => {
+                        if inj.len < n * d.count {
+                            return Err(other("hc_mix inject buffer too small"));
+                        }
+                        Some(&inj.buf)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            self.dev.rms_norm(
+                &res.buf,
+                Some((&w.norm, d.count)),
+                &xn,
+                n * d.count,
+                d.n_embd,
+                d.eps,
+            )?;
+            if n >= PREFILL_XMX_MIN && use_prefill_xmx() {
+                self.dev.hc_down_dpas_prefill(
+                    dw, dsc, &xn, &lo2, inj_out, *drows, *dcols, d.low_rank, d.count, n,
+                )?;
+                return Ok(self.dev.hc_up_mix_dpas_prefill(
+                    uw, usc, &lo2, &xn, &y.buf, d.n_embd, d.count, d.low_rank, n,
+                )?);
+            }
+            self.dev.hc_down_dpas(
+                dw, dsc, &xn, &lo2, inj_out, *drows, *dcols, d.low_rank, d.count, n,
+            )?;
+            return Ok(self
+                .dev
+                .hc_up_mix_dpas(uw, usc, &lo2, &xn, &y.buf, d.n_embd, d.count, d.low_rank, n)?);
+        }
         let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
         let (xn, lo, lo2, inj, gate) = (
             b(0, n * d.width())?,
@@ -913,10 +1615,6 @@ impl Backend for SyclBackend {
             b(3, n * d.count)?,
             b(4, n * d.width())?,
         );
-        // rows of `ne` per stream; the weight is `count` rows: row % count = stream
-        if res.len < n * d.width() || y.len < n * d.n_embd {
-            return Err(other("hc_mix buffers too small"));
-        }
         self.dev.rms_norm(
             &res.buf,
             Some((&w.norm, d.count)),
@@ -972,6 +1670,82 @@ impl Backend for SyclBackend {
         static NO_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_fuse =
             *NO_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_HC_FUSE").is_some());
+        // S2.3: 3-launch fused HC on DpasI8 weights (`combine_norm` + `down_dpas` + `up_mix_dpas`).
+        if !no_fuse
+            && count <= 8
+            && ne % 16 == 0
+            && lr % 128 == 0
+            && w.down_rows == lr + count
+            && res.len >= n * d.width()
+            && out.len >= n * ne
+            && inject.len >= n * count
+            && x.len >= n * ne
+            && let (
+                SyclMatrix::DpasI8 {
+                    w: dw,
+                    scale: dsc,
+                    rows: drows,
+                    cols: dcols,
+                    ..
+                },
+                SyclMatrix::DpasI8 {
+                    w: uw,
+                    scale: usc,
+                    rows: urows,
+                    cols: ucols,
+                    ..
+                },
+            ) = (&w.down, &w.up)
+            && *dcols == d.width()
+            && *urows == d.width()
+            && *ucols == lr
+        {
+            let b = |slot: usize, floats: usize| self.scratch(40 + slot, floats);
+            let (xn, lo2) = (b(0, n * d.width())?, b(2, n * lr)?);
+            self.dev.hc_combine_norm(
+                n,
+                ne,
+                count,
+                d.eps,
+                &res.buf,
+                &out.buf,
+                &inject.buf,
+                &w.norm,
+                &xn,
+            )?;
+            if n >= PREFILL_XMX_MIN && use_prefill_xmx() {
+                self.dev.hc_down_dpas_prefill(
+                    dw,
+                    dsc,
+                    &xn,
+                    &lo2,
+                    Some(&inject.buf),
+                    *drows,
+                    *dcols,
+                    lr,
+                    count,
+                    n,
+                )?;
+                return Ok(self
+                    .dev
+                    .hc_up_mix_dpas_prefill(uw, usc, &lo2, &xn, &x.buf, ne, count, lr, n)?);
+            }
+            self.dev.hc_down_dpas(
+                dw,
+                dsc,
+                &xn,
+                &lo2,
+                Some(&inject.buf),
+                *drows,
+                *dcols,
+                lr,
+                count,
+                n,
+            )?;
+            return Ok(self
+                .dev
+                .hc_up_mix_dpas(uw, usc, &lo2, &xn, &x.buf, ne, count, lr, n)?);
+        }
         let fused = !no_fuse
             && (1..GEMM_MIN_TOKENS).contains(&n)
             && self.dev.mmvq_on()
@@ -1049,26 +1823,135 @@ impl Backend for SyclBackend {
             self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
             self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
         }
-        if state.capture {
-            let fresh = state.snap.as_ref().is_none_or(|s| s.cap < n);
-            if fresh {
-                let cap = n.max(SNAP_POSITIONS);
-                state.snap = Some(DeltaSnaps {
-                    conv: self.dev.alloc(4 * cap * state.conv_len)?,
-                    ssm: self.dev.alloc(4 * cap * state.ssm_len)?,
-                    cap,
-                    n: 0,
-                });
-            }
-            if let Some(sn) = state.snap.as_mut() {
-                sn.n = n;
-            }
+        // If a previous captured pass was never restored or committed (e.g. multi-chunk capture),
+        // fold it into `pending` before running the new tokens.
+        if let Some(sn) = state.snap.as_mut()
+            && sn.uncommitted
+        {
+            state.pending.store(sn.n, Ordering::Relaxed);
+            sn.uncommitted = false;
+        }
+        if state.capture && state.snap.as_ref().is_none_or(|s| s.cap < n) {
+            // Reallocating `snap`: flush any pending replay from the old log first.
+            self.flush_delta_pending(state)?;
+            let cap = n.max(SNAP_POSITIONS);
+            let dt_bias = self.dev.alloc(4 * nv)?;
+            let a = self.dev.alloc(4 * nv)?;
+            self.dev.copy(&w.dt_bias, 0, &dt_bias, 0, 4 * nv)?;
+            self.dev.copy(&w.a, 0, &a, 0, 4 * nv)?;
+            state.snap = Some(DeltaSnaps {
+                conv: self.dev.alloc(4 * cap * state.conv_len)?,
+                log_conv: [self.dev.alloc(4 * cap * ch)?, self.dev.alloc(4 * cap * ch)?],
+                log_ba: [
+                    self.dev.alloc(4 * cap * 2 * nv)?,
+                    self.dev.alloc(4 * cap * 2 * nv)?,
+                ],
+                cur: 0,
+                dt_bias,
+                a,
+                dims: *d,
+                cap,
+                n: 0,
+                uncommitted: false,
+            });
         }
         let snaps = if state.capture {
             state.snap.as_ref()
         } else {
             None
         };
+        static NO_GDN_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_gdn_fuse =
+            *NO_GDN_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_GDN_FUSE").is_some());
+        let use_fused = !no_gdn_fuse && hd <= 128 && hd % 32 == 0 && ch % hd == 0;
+        if use_fused {
+            let next_slot = state.snap.as_ref().map_or(0, |sn| sn.cur ^ 1);
+            let log_conv = if state.capture {
+                state.snap.as_ref().map(|sn| &sn.log_conv[next_slot])
+            } else {
+                None
+            };
+            let log_ba = if state.capture {
+                state.snap.as_ref().map(|sn| &sn.log_ba[next_slot])
+            } else {
+                None
+            };
+            self.dev.dn_conv_l2(
+                &qkvz,
+                &w.conv1d,
+                &state.conv,
+                &conv,
+                log_conv,
+                n,
+                ch,
+                stride,
+                d.conv_kernel,
+                2 * d.n_k_heads,
+                hd,
+                d.eps,
+                snaps.map(|s| &s.conv),
+            )?;
+            let pending = state.pending.load(Ordering::Relaxed);
+            let prev = (pending > 0)
+                .then(|| {
+                    state
+                        .snap
+                        .as_ref()
+                        .map(|sn| (&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], pending))
+                })
+                .flatten();
+            if n >= 32 && prev.is_none() && !state.capture && hd == 128 && use_prefill_xmx() {
+                self.dev.dn_delta_norm_gate_prefill(
+                    &conv,
+                    &ba,
+                    &qkvz,
+                    &w.dt_bias,
+                    &w.a,
+                    &w.norm,
+                    &state.ssm,
+                    &normed,
+                    n,
+                    nv,
+                    d.n_k_heads,
+                    hd,
+                    ch,
+                    d.qk_dim(),
+                    stride,
+                    d.eps,
+                )?;
+            } else {
+                self.dev.dn_delta_norm_gate(
+                    Some(&conv),
+                    Some(&ba),
+                    Some(&qkvz),
+                    &w.dt_bias,
+                    &w.a,
+                    Some(&w.norm),
+                    &state.ssm,
+                    Some(&normed),
+                    log_ba,
+                    n,
+                    nv,
+                    d.n_k_heads,
+                    hd,
+                    ch,
+                    d.qk_dim(),
+                    stride,
+                    d.eps,
+                    prev,
+                    !state.capture,
+                )?;
+            }
+            state.pending.store(0, Ordering::Relaxed);
+            if state.capture
+                && let Some(sn) = state.snap.as_mut()
+            {
+                sn.cur = next_slot;
+                sn.n = n;
+                sn.uncommitted = true;
+            }
+            return self.matmul_raw(&w.out, &normed, &y.buf, n);
+        }
         self.dev.dn_conv(
             &qkvz,
             &w.conv1d,
@@ -1081,21 +1964,47 @@ impl Backend for SyclBackend {
             snaps.map(|s| &s.conv),
         )?;
         self.dev.dn_l2(&conv, 2 * d.n_k_heads, hd, ch, d.eps, n)?;
+        let pending = state.pending.load(Ordering::Relaxed);
+        let prev = (pending > 0)
+            .then(|| {
+                state
+                    .snap
+                    .as_ref()
+                    .map(|sn| (&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], pending))
+            })
+            .flatten();
+        // When `state.capture` is true, leave `state.ssm` at the committed pre-pass state (writing
+        // only the replayed `pending` state if `pending > 0`) and log the tiny `conv`+`ba` inputs
+        // instead of writing 2 MB/token SSM snapshots.
         self.dev.dn_delta(
-            &conv,
-            &ba,
+            Some(&conv),
+            Some(&ba),
             &w.dt_bias,
             &w.a,
             &state.ssm,
-            &o,
+            Some(&o),
             n,
             nv,
             d.n_k_heads,
             hd,
             ch,
             d.qk_dim(),
-            snaps.map(|s| &s.ssm),
+            prev,
+            !state.capture,
         )?;
+        state.pending.store(0, Ordering::Relaxed);
+        if state.capture
+            && let Some(sn) = state.snap.as_mut()
+        {
+            let next_slot = sn.cur ^ 1;
+            self.dev
+                .copy(&conv, 0, &sn.log_conv[next_slot], 0, 4 * n * ch)?;
+            self.dev
+                .copy(&ba, 0, &sn.log_ba[next_slot], 0, 4 * n * 2 * nv)?;
+            sn.cur = next_slot;
+            sn.n = n;
+            sn.uncommitted = true;
+        }
         self.dev
             .rms_norm(&o, Some((&w.norm, 1)), &normed, n * nv, hd, d.eps)?;
         self.dev.dn_gate(&normed, &qkvz, n, vd, stride, ch)?;
@@ -1146,25 +2055,58 @@ impl Backend for SyclBackend {
         };
         let pb: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
         pos_buf.write_async(&pb)?;
-        // projections; x is only read until the indexer query
+        static NO_QSA_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_qsa_fuse =
+            *NO_QSA_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_QSA_FUSE").is_some());
+        let row = |r: usize, f: usize| 4 * r * f;
+        // projections; x is only read until the indexer query (skipped when dense <= top_k)
         let kept = self.keep_q8(&w.q, &x.buf, n);
         self.matmul_raw(&w.q, &x.buf, &qg, n)?;
-        self.dev
-            .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
-        self.rope(&d.rope, &q, &pos_buf, n, d.n_head, hd)?;
-        self.matmul_raw(&w.k, &x.buf, &kr, n)?;
-        self.dev
-            .rms_norm(&kr, Some((&w.k_norm, 1)), &kr, n * d.n_head_kv, hd, d.eps)?;
-        self.rope(&d.rope, &kr, &pos_buf, n, d.n_head_kv, hd)?;
-        self.matmul_raw(&w.v, &x.buf, &vr, n)?;
-        self.matmul_raw(&w.idx_k, &x.buf, &iraw, n)?;
-        let row = |r: usize, f: usize| 4 * r * f;
-        self.dev.copy(&kr, 0, &st.k, row(pos0, kvd), row(n, kvd))?;
-        self.dev.copy(&vr, 0, &st.v, row(pos0, kvd), row(n, kvd))?;
-        self.dev
-            .copy(&iraw, 0, &st.raw, row(pos0, ihd), row(n, ihd))?;
+        if let Some(kvi_m) = &w.kvi {
+            let kvi_buf = b(15, n * (2 * kvd + ihd))?;
+            self.matmul_raw(kvi_m, &x.buf, &kvi_buf, n)?;
+            let theta_scale = d.rope.freq_base.powf(-2.0 / d.rope.n_dims as f32);
+            let s = d.rope.sections.map(|v| v as i32);
+            self.dev.qsa_prep(
+                &qg,
+                &w.q_norm,
+                &kvi_buf,
+                &w.k_norm,
+                &pos_buf,
+                &q,
+                &gate,
+                &st.k,
+                &st.v,
+                &st.raw,
+                d.n_head,
+                d.n_head_kv,
+                hd,
+                ihd,
+                pos0,
+                d.rope.n_dims,
+                theta_scale,
+                s,
+                d.rope.interleaved,
+                d.eps,
+                n,
+            )?;
+        } else {
+            self.dev
+                .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
+            self.rope(&d.rope, &q, &pos_buf, n, d.n_head, hd)?;
+            self.matmul_raw(w.k.as_ref().expect("k"), &x.buf, &kr, n)?;
+            self.dev
+                .rms_norm(&kr, Some((&w.k_norm, 1)), &kr, n * d.n_head_kv, hd, d.eps)?;
+            self.rope(&d.rope, &kr, &pos_buf, n, d.n_head_kv, hd)?;
+            self.matmul_raw(w.v.as_ref().expect("v"), &x.buf, &vr, n)?;
+            self.matmul_raw(w.idx_k.as_ref().expect("idx_k"), &x.buf, &iraw, n)?;
+            self.dev.copy(&kr, 0, &st.k, row(pos0, kvd), row(n, kvd))?;
+            self.dev.copy(&vr, 0, &st.v, row(pos0, kvd), row(n, kvd))?;
+            self.dev
+                .copy(&iraw, 0, &st.raw, row(pos0, ihd), row(n, ihd))?;
+        }
         st.len += n;
-        // pooled keys of the blocks completed by these tokens
+        // pooled keys of the blocks completed by these tokens (always maintained for > top_k)
         let (nb_old, nb_new) = (pos0 / d.kpool, st.len / d.kpool);
         if nb_new > nb_old {
             let m = nb_new - nb_old;
@@ -1189,7 +2131,51 @@ impl Backend for SyclBackend {
             self.dev
                 .copy(&pooled, 0, &st.pooled, row(nb_old, ihd), row(m, ihd))?;
         }
-        // indexer query and block scores
+        let stride = d.top_k + d.kpool;
+        let nsplit = SyclDevice::attend_splits(stride, n);
+        let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
+        // S2.2: when every token's causal prefix fits inside `top_k`, every past position is attended,
+        // so skip `idx_q`, `rms_norm`, `rope`, `qsa_scores` and `qsa_select` (-5 launches/layer!).
+        if !no_qsa_fuse && st.len <= d.top_k {
+            drop(kept);
+            if n >= PREFILL_XMX_MIN
+                && use_prefill_xmx()
+                && hd == 256
+                && d.n_head % d.n_head_kv == 0
+                && d.n_head / d.n_head_kv <= 8
+            {
+                self.dev.qsa_attend_dense_prefill(
+                    &q,
+                    &st.k,
+                    &st.v,
+                    &gate,
+                    &o,
+                    d.n_head,
+                    d.n_head_kv,
+                    hd,
+                    n,
+                    pos0,
+                )?;
+            } else {
+                self.dev.qsa_attend_dense(
+                    &q,
+                    &st.k,
+                    &st.v,
+                    &gate,
+                    &o,
+                    &part,
+                    d.n_head,
+                    d.n_head_kv,
+                    hd,
+                    stride,
+                    nsplit,
+                    n,
+                    pos0,
+                )?;
+            }
+            return self.matmul_raw(&w.o, &o, &y.buf, n);
+        }
+        // indexer query and block scores (needed once sequence length exceeds `top_k`)
         self.matmul_raw(&w.idx_q, &x.buf, &iq, n)?;
         drop(kept);
         self.dev.rms_norm(
@@ -1202,7 +2188,6 @@ impl Backend for SyclBackend {
         )?;
         self.rope(&d.rope, &iq, &pos_buf, n, d.idx_n_head, ihd)?;
         let nbmax = (pos0 + n) / d.kpool;
-        let stride = d.top_k + d.kpool;
         let (cells, count) = (b(11, n * stride)?, b(12, n)?);
         if nbmax > 0 {
             let scores = b(13, n * nbmax)?;
@@ -1227,8 +2212,6 @@ impl Backend for SyclBackend {
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
         }
-        let nsplit = SyclDevice::attend_splits(stride, n);
-        let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
         self.dev.qsa_attend(
             &q,
             &st.k,
@@ -1256,16 +2239,255 @@ impl Backend for SyclBackend {
         y: &mut SyclBuf,
         n: usize,
     ) -> Result<()> {
-        let Some(g) = &w.dev else {
+        let Some(dev_moe) = &w.dev else {
             let ne = w.host.router.cols;
             return self.on_host(&[(x, n * ne)], &mut [(y, n * ne)], |i, o| {
                 self.cpu.moe_ffn(d, &w.host, &i[0], &mut o[0], n)
             });
         };
-        let (SyclMatrix::Device { cols: ne, .. }, nu) = (&g.router, d.n_used) else {
-            unreachable!("checked in prepare_moe")
+        if let DevMoe::W4Dpas(m) = dev_moe {
+            let (ne, ne_x, nu, inter) = (m.hidden, d.n_expert, d.n_used, m.inter);
+            if x.len < n * ne || y.len < n * ne {
+                return Err(other("moe_ffn buffers too small"));
+            }
+            let b = |slot: usize, floats: usize| self.scratch(slot, floats);
+            let shared_gw = m.shared.as_ref().map(|s| &s.gate_inp_w);
+            // S3.1: full-batch expert-grouped XMX prefill (`n > 8`): zero copies, each expert
+            // loaded once across all `n` tokens instead of `ceil(n/8)` chunks.
+            if n >= PREFILL_XMX_MIN && use_prefill_xmx() && ne_x <= 1024 && nu <= 16 {
+                let slots = n * nu;
+                let (logits, wts, h_buf, out_buf) = (
+                    b(0, n * ne_x)?,
+                    b(2, slots)?,
+                    b(5, slots * inter)?,
+                    b(6, slots * ne)?,
+                );
+                let (sh_out, gl) = (b(7, n * ne)?, b(8, n)?);
+                let (exp_counts, exp_offsets, slot_exp, slot_local, sorted_tok, sorted_slot) = (
+                    b(130, ne_x)?,
+                    b(131, ne_x + 1)?,
+                    b(132, slots)?,
+                    b(133, slots)?,
+                    b(134, slots)?,
+                    b(135, slots)?,
+                );
+                let max_works = ne_x + slots.div_ceil(16);
+                let work_buf = b(137, 1 + 3 * max_works)?;
+                self.matmul_raw(&m.router, &x.buf, &logits, n)?;
+                self.dev.moe_route_prefill(
+                    &logits,
+                    &x.buf,
+                    shared_gw,
+                    &wts,
+                    &gl,
+                    &exp_counts,
+                    &exp_offsets,
+                    &slot_exp,
+                    &slot_local,
+                    &sorted_tok,
+                    &sorted_slot,
+                    &work_buf,
+                    ne_x,
+                    nu,
+                    ne,
+                    n,
+                )?;
+                self.dev.moe_dpas_gu_prefill(
+                    &x.buf,
+                    &m.blobs,
+                    &work_buf,
+                    &sorted_tok,
+                    &sorted_slot,
+                    &h_buf,
+                    ne_x,
+                    n,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.gu_codes_off,
+                    m.gu_scales_off,
+                )?;
+                self.dev.moe_dpas_dn_prefill(
+                    &h_buf,
+                    &m.blobs,
+                    &work_buf,
+                    &sorted_slot,
+                    &out_buf,
+                    ne_x,
+                    n,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.dn_codes_off,
+                    m.dn_scales_off,
+                )?;
+                if let Some(s) = &m.shared {
+                    let sh_gu_tmp = b(136, n * 2 * s.inter)?;
+                    let sh_h = b(11, n * s.inter)?;
+                    self.dev.dpas_i8_prefill(
+                        &s.sgu_w,
+                        &s.sgu_sc,
+                        &x.buf,
+                        &sh_gu_tmp,
+                        2 * s.inter,
+                        ne,
+                        n,
+                    )?;
+                    self.dev.swiglu_split(&sh_gu_tmp, &sh_h, n, s.inter)?;
+                    self.dev
+                        .dpas_i8_prefill(&s.sdn_w, &s.sdn_sc, &sh_h, &sh_out, ne, s.inter, n)?;
+                }
+                self.dev.moe_combine(
+                    &out_buf,
+                    &wts,
+                    &sh_out,
+                    &gl,
+                    &y.buf,
+                    ne,
+                    nu,
+                    m.shared.is_some(),
+                    n,
+                )?;
+                return Ok(());
+            }
+            let max_c = n.min(8);
+            let max_slots = max_c * nu;
+            let (logits, wts, h_buf, out_buf) = (
+                b(0, max_c * ne_x)?,
+                b(2, max_slots)?,
+                b(5, max_slots * inter)?,
+                b(6, max_slots * ne)?,
+            );
+            let (sh_out, gl, route_buf) = (b(7, max_c * ne)?, b(8, max_c)?, b(14, 1024)?);
+            let si = m.shared.as_ref().map_or(1, |s| s.inter);
+            let sh_h = b(11, max_c * si)?;
+            let shared_gu = m.shared.as_ref().map(|s| (&s.sgu_w, &s.sgu_sc, s.inter));
+            let shared_dn = m.shared.as_ref().map(|s| (&s.sdn_w, &s.sdn_sc, s.inter));
+            for r0 in (0..n).step_by(8) {
+                let mc = (n - r0).min(8);
+                let (x_chunk, y_chunk) = if r0 == 0 && mc == n {
+                    (&x.buf, &y.buf)
+                } else {
+                    let xc = b(16, mc * ne)?;
+                    let yc = b(17, mc * ne)?;
+                    self.dev.copy(&x.buf, 4 * r0 * ne, &xc, 0, 4 * mc * ne)?;
+                    // Run directly into `yc` and copy back below.
+                    self.matmul_raw(&m.router, &xc, &logits, mc)?;
+                    self.dev.moe_route_pack(
+                        &logits, &xc, shared_gw, &wts, &gl, &route_buf, ne_x, nu, ne, mc,
+                    )?;
+                    self.dev.moe_dpas_gu(
+                        &xc,
+                        &m.blobs,
+                        shared_gu,
+                        &route_buf,
+                        &h_buf,
+                        &sh_h,
+                        mc,
+                        nu,
+                        ne,
+                        inter,
+                        m.g32,
+                        m.expert_stride,
+                        m.gu_codes_off,
+                        m.gu_scales_off,
+                    )?;
+                    self.dev.moe_dpas_dn(
+                        &h_buf,
+                        &sh_h,
+                        &m.blobs,
+                        shared_dn,
+                        &route_buf,
+                        &out_buf,
+                        &sh_out,
+                        mc,
+                        nu,
+                        ne,
+                        inter,
+                        m.g32,
+                        m.expert_stride,
+                        m.dn_codes_off,
+                        m.dn_scales_off,
+                    )?;
+                    self.dev.moe_combine(
+                        &out_buf,
+                        &wts,
+                        &sh_out,
+                        &gl,
+                        &yc,
+                        ne,
+                        nu,
+                        m.shared.is_some(),
+                        mc,
+                    )?;
+                    self.dev.copy(&yc, 0, &y.buf, 4 * r0 * ne, 4 * mc * ne)?;
+                    continue;
+                };
+                // Fast path (`n <= 8`): 5 launches total, zero copies.
+                self.matmul_raw(&m.router, x_chunk, &logits, mc)?;
+                self.dev.moe_route_pack(
+                    &logits, x_chunk, shared_gw, &wts, &gl, &route_buf, ne_x, nu, ne, mc,
+                )?;
+                self.dev.moe_dpas_gu(
+                    x_chunk,
+                    &m.blobs,
+                    shared_gu,
+                    &route_buf,
+                    &h_buf,
+                    &sh_h,
+                    mc,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.gu_codes_off,
+                    m.gu_scales_off,
+                )?;
+                self.dev.moe_dpas_dn(
+                    &h_buf,
+                    &sh_h,
+                    &m.blobs,
+                    shared_dn,
+                    &route_buf,
+                    &out_buf,
+                    &sh_out,
+                    mc,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.dn_codes_off,
+                    m.dn_scales_off,
+                )?;
+                self.dev.moe_combine(
+                    &out_buf,
+                    &wts,
+                    &sh_out,
+                    &gl,
+                    y_chunk,
+                    ne,
+                    nu,
+                    m.shared.is_some(),
+                    mc,
+                )?;
+            }
+            return Ok(());
+        }
+        let DevMoe::Raw(g) = dev_moe else {
+            unreachable!()
         };
-        let (ne, ne_x) = (*ne, d.n_expert);
+        let (ne, nu) = match &g.router {
+            SyclMatrix::Device { cols, .. } | SyclMatrix::DpasI8 { cols, .. } => (*cols, d.n_used),
+            SyclMatrix::LmHead2Stage(h) => (h.cols, d.n_used),
+            SyclMatrix::Host(_) => unreachable!("checked in prepare_moe"),
+        };
+        let ne_x = d.n_expert;
         if x.len < n * ne || y.len < n * ne {
             return Err(other("moe_ffn buffers too small"));
         }
@@ -1347,7 +2569,8 @@ impl Backend for SyclBackend {
         let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
         if let Some(s) = &g.shared {
             let sffn = match &s.up {
-                SyclMatrix::Device { rows, .. } => *rows,
+                SyclMatrix::Device { rows, .. } | SyclMatrix::DpasI8 { rows, .. } => *rows,
+                SyclMatrix::LmHead2Stage(h) => h.rows,
                 SyclMatrix::Host(m) => m.rows,
             };
             let (sg, su, shh) = (b(9, n * sffn)?, b(10, n * sffn)?, b(11, n * sffn)?);
@@ -1464,6 +2687,7 @@ impl Backend for SyclBackend {
     }
 
     fn save_delta_net(&self, s: &SyclDeltaState) -> Result<Vec<f32>> {
+        self.flush_delta_pending(s)?;
         let mut v = self.read_f32(&s.conv, s.conv_len)?;
         v.extend(self.read_f32(&s.ssm, s.ssm_len)?);
         Ok(v)
@@ -1477,6 +2701,11 @@ impl Backend for SyclBackend {
                 s.conv_len + s.ssm_len
             )));
         }
+        s.pending.store(0, Ordering::Relaxed);
+        if let Some(sn) = s.snap.as_mut() {
+            sn.n = 0;
+            sn.uncommitted = false;
+        }
         self.write_f32(&data[..s.conv_len], &s.conv)?;
         self.write_f32(&data[s.conv_len..], &s.ssm)
     }
@@ -1484,6 +2713,12 @@ impl Backend for SyclBackend {
     fn copy_delta_net(&self, dst: &mut SyclDeltaState, src: &SyclDeltaState) -> Result<()> {
         if dst.conv_len != src.conv_len || dst.ssm_len != src.ssm_len {
             return Err(other("states of other dims"));
+        }
+        self.flush_delta_pending(src)?;
+        dst.pending.store(0, Ordering::Relaxed);
+        if let Some(sn) = dst.snap.as_mut() {
+            sn.n = 0;
+            sn.uncommitted = false;
         }
         self.dev
             .copy(&src.conv, 0, &dst.conv, 0, 4 * src.conv_len)?;
@@ -1496,18 +2731,28 @@ impl Backend for SyclBackend {
     }
 
     fn delta_net_capture(&self, s: &mut SyclDeltaState, on: bool) -> Result<()> {
+        if !on
+            && s.capture
+            && let Some(sn) = s.snap.as_mut()
+            && sn.uncommitted
+        {
+            // Full accept (`spec_commit`): defer advancing `ssm` by `sn.n` tokens to the next pass.
+            s.pending.store(sn.n, Ordering::Relaxed);
+            sn.uncommitted = false;
+        }
         s.capture = on;
         Ok(())
     }
 
     fn delta_net_restore(&self, s: &mut SyclDeltaState, j: usize) -> Result<bool> {
-        let Some(sn) = s.snap.as_ref().filter(|sn| j < sn.n) else {
+        let Some(sn) = s.snap.as_mut().filter(|sn| j < sn.n) else {
             return Ok(false);
         };
         self.dev
             .copy(&sn.conv, 4 * j * s.conv_len, &s.conv, 0, 4 * s.conv_len)?;
-        self.dev
-            .copy(&sn.ssm, 4 * j * s.ssm_len, &s.ssm, 0, 4 * s.ssm_len)?;
+        // `s.ssm` is still at the pre-pass state; replay tokens `0..=j` lazily on the next step.
+        s.pending.store(j + 1, Ordering::Relaxed);
+        sn.uncommitted = false;
         Ok(true)
     }
 

@@ -246,3 +246,60 @@ fn attention_matches_the_reference_and_a_token_alone_gives_the_same_bits() {
         }
     }
 }
+
+#[test]
+fn qsa_dense_mode_matches_reference_and_is_bit_identical_across_n() {
+    if is_stub() {
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let mut rng = Rng(0x2026_5220);
+    for (pos0, n) in [(0, 1), (9, 3), (700, 4)] {
+        let rows = pos0 + n;
+        let k: Vec<f32> = (0..rows * KVD).map(|_| rng.f32()).collect();
+        let v: Vec<f32> = (0..rows * KVD).map(|_| rng.f32()).collect();
+        let q: Vec<f32> = (0..n * N_HEAD * HD).map(|_| rng.f32()).collect();
+        let gate: Vec<f32> = (0..n * N_HEAD * HD).map(|_| rng.f32()).collect();
+        let (qb, kb, vb, gb) = (
+            upload(&dev, &q),
+            upload(&dev, &k),
+            upload(&dev, &v),
+            upload(&dev, &gate),
+        );
+        let o = dev.alloc(4 * n * N_HEAD * HD).unwrap();
+        let nsplit = SyclDevice::attend_splits(STRIDE, n);
+        let part = dev.alloc(4 * n * N_HEAD * nsplit * (HD + 2)).unwrap();
+        dev.qsa_attend_dense(
+            &qb, &kb, &vb, &gb, &o, &part, N_HEAD, N_KV, HD, STRIDE, nsplit, n, pos0,
+        )
+        .unwrap();
+        let got_all = floats(&o, n * N_HEAD * HD);
+        for t in 0..n {
+            let p = pos0 + t;
+            let cells: Vec<u32> = (0..=(p as u32)).collect();
+            let want = reference_attention(&q, &k, &v, &gate, &cells, t);
+            let got = &got_all[t * N_HEAD * HD..(t + 1) * N_HEAD * HD];
+            let err = want
+                .iter()
+                .zip(got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(err < 1e-4, "dense pos {p} err {err}");
+            // Single-token dense decode must match batch token bit-for-bit!
+            let q1 = upload(&dev, &q[t * N_HEAD * HD..(t + 1) * N_HEAD * HD]);
+            let g1 = upload(&dev, &gate[t * N_HEAD * HD..(t + 1) * N_HEAD * HD]);
+            let o1 = dev.alloc(4 * N_HEAD * HD).unwrap();
+            let nsplit1 = SyclDevice::attend_splits(STRIDE, 1);
+            let p1 = dev.alloc(4 * N_HEAD * nsplit1 * (HD + 2)).unwrap();
+            dev.qsa_attend_dense(
+                &q1, &kb, &vb, &g1, &o1, &p1, N_HEAD, N_KV, HD, STRIDE, nsplit1, 1, p,
+            )
+            .unwrap();
+            let f1 = floats(&o1, N_HEAD * HD);
+            assert!(
+                f1.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "dense pos {p}: decode and batch differ"
+            );
+        }
+    }
+}

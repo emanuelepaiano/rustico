@@ -32,6 +32,12 @@ struct rsycl_ctx {
     uint8_t* q8k = nullptr;
     size_t q8k_cap = 0;
     uint64_t q8_quantized = 0, q8_reused = 0;
+    // Scratch bf16 activations buffer for S3.1 high-M XMX prefill (grown on demand, freed on ctx free).
+    uint16_t* x_bf16 = nullptr;
+    size_t x_bf16_cap = 0;
+    // Scratch buffer for DeltaNet Chunked WY XMX prefill (grown on demand, freed on ctx free).
+    uint8_t* dn_pf = nullptr;
+    size_t dn_pf_cap = 0;
     // Integer-dot matvec for the types that have one (MMVQ_TYPES in rsycl.cpp: every quantized type but IQ1_S); off: the float decode of rd::lane_sum.
     // Default on, off with RUSTICO_SYCL_NO_MMVQ; rsycl_set_mmvq changes it.
     bool mmvq = true;
