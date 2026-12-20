@@ -1511,6 +1511,48 @@ fn a_request_with_images_starts_fresh_and_leaves_no_state_behind() {
     assert_eq!(s.model().states, 3);
 }
 
+#[test]
+fn multimodal_request_finishing_in_spec_step_does_not_panic() {
+    let fake = Fake {
+        max_batch: 16,
+        media: true,
+        mtp: true,
+        ..Fake::default()
+    };
+    let mut s = Scheduler::new(
+        fake,
+        SchedulerConfig {
+            n_slots: 1,
+            n_ctx: 256,
+            prefill_chunk: 16,
+            idle_chunk: 0,
+            prompt_checkpoints: false,
+            max_queue: 0,
+        },
+    )
+    .unwrap();
+    s.enable_speculative(SpecConfig {
+        force: true,
+        mtp: true,
+        min_count_context: u32::MAX,
+        min_count_shared: u32::MAX,
+        ..SpecConfig::default()
+    })
+    .unwrap();
+    let c = s.client();
+    let mut r = req((0..12).collect(), 10);
+    r.media = vec![image(4, 1, 2)];
+    let h1 = c.submit(r).unwrap();
+    drain(&mut s);
+    let (out1, _) = collect(&h1).unwrap();
+    assert_eq!(out1.len(), 10);
+    assert!(s.stats().spec_verifies > 0);
+    // A subsequent text-only request must succeed cleanly on the reset slot.
+    let h2 = c.submit(req((0..6).collect(), 5)).unwrap();
+    drain(&mut s);
+    assert_eq!(collect(&h2).unwrap().0.len(), 5);
+}
+
 /// With nothing generating, a prompt is read in `idle_chunk` pieces; once another request is
 /// generating, in `prefill_chunk` pieces again. The text does not change either way.
 #[test]
