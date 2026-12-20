@@ -11,7 +11,9 @@
 //!   on a dedicated stream, and used once the upload has completed.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use rustico_cpu::kernels::experts::{ExpertLayer, ExpertTensor, HostBytes, HostOptions};
 use rustico_gguf::GgmlType;
@@ -188,21 +190,202 @@ struct Staging {
     in_flight: bool,
 }
 
+/// Pinned staging slot for the prefill expert ring: paired with per-slot `upload_done` and
+/// `compute_done` events so `upload_stream` never stalls on `main_all` (K2.1).
+struct RingStaging {
+    buf: PinnedBuf<u8>,
+    upload_done: Event,
+    compute_done: Event,
+    in_flight_upload: bool,
+    in_flight_compute: bool,
+}
+
+/// Persistent worker pool copying prefill expert groups from host mmap/RAM into pinned staging
+/// buffers (replaces per-group `std::thread::scope` spawns, K2.1).
+struct StagerPool {
+    shared: Arc<StagerShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy)]
+struct CopyJob {
+    /// Raw pointers into the 3 expert tensors (`gate`, `up`, `down`), valid while `copy_group`
+    /// waits for `done`.
+    src: [*const u8; 3],
+    sizes: [usize; 3],
+    padded: [usize; 3],
+    per: usize,
+    es_ptr: *const usize,
+    es_len: usize,
+    dst_ptr: *mut u8,
+    n_parts: usize,
+}
+
+// SAFETY: `CopyJob` only carries read-only tensor/id pointers and disjoint output ranges written
+// by each worker during the synchronous `copy_group` call; `StagerPool` waits until every worker
+// finishes before returning and releasing the borrows.
+unsafe impl Send for CopyJob {}
+unsafe impl Sync for CopyJob {}
+
+struct StagerState {
+    epoch: u64,
+    stop: bool,
+    job: Option<CopyJob>,
+}
+
+struct StagerShared {
+    state: Mutex<StagerState>,
+    cv: Condvar,
+    done: AtomicUsize,
+}
+
+impl StagerPool {
+    fn new(n_threads: usize) -> Self {
+        let n_workers = n_threads.saturating_sub(1);
+        let shared = Arc::new(StagerShared {
+            state: Mutex::new(StagerState {
+                epoch: 0,
+                stop: false,
+                job: None,
+            }),
+            cv: Condvar::new(),
+            done: AtomicUsize::new(0),
+        });
+        let mut workers = Vec::with_capacity(n_workers);
+        for tid in 1..=n_workers {
+            let sh = shared.clone();
+            workers.push(std::thread::spawn(move || {
+                let mut seen = 0u64;
+                loop {
+                    let job = {
+                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.stop && st.epoch == seen {
+                            st = sh.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        seen = st.epoch;
+                        st.job.expect("job present when epoch advances")
+                    };
+                    Self::run_part(&job, tid);
+                    sh.done.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        Self { shared, workers }
+    }
+
+    fn run_part(job: &CopyJob, tid: usize) {
+        let chunk = job.es_len.div_ceil(job.n_parts).max(1);
+        let start = tid * chunk;
+        if start >= job.es_len {
+            return;
+        }
+        let end = (start + chunk).min(job.es_len);
+        // SAFETY: `es_ptr` covers `es_len` indices, `src[z]` covers every expert `e * sizes[z]`,
+        // and `[start * per .. end * per]` is disjoint across `tid` inside `dst_ptr`.
+        unsafe {
+            let mut dst = job.dst_ptr.add(start * job.per);
+            for idx in start..end {
+                let e = *job.es_ptr.add(idx);
+                for z in 0..3 {
+                    let n = job.sizes[z];
+                    std::ptr::copy_nonoverlapping(job.src[z].add(e * n), dst, n);
+                    dst = dst.add(job.padded[z]);
+                }
+            }
+        }
+    }
+
+    fn copy_group(
+        &self,
+        h: &HostExperts<'_>,
+        es: &[usize],
+        dst: &mut [u8],
+        sizes: [usize; 3],
+        padded: [usize; 3],
+        per: usize,
+    ) {
+        if es.is_empty() {
+            return;
+        }
+        let n_parts = self.workers.len() + 1;
+        if es.len() <= 2 || n_parts == 1 {
+            let mut off = 0;
+            for &e in es {
+                for ((t, &n), &p) in h.tensors().iter().zip(&sizes).zip(&padded) {
+                    dst[off..off + n].copy_from_slice(t.expert(e));
+                    off += p;
+                }
+            }
+            return;
+        }
+        let tensors = h.tensors();
+        let job = CopyJob {
+            src: [
+                tensors[0].bytes.bytes().as_ptr(),
+                tensors[1].bytes.bytes().as_ptr(),
+                tensors[2].bytes.bytes().as_ptr(),
+            ],
+            sizes,
+            padded,
+            per,
+            es_ptr: es.as_ptr(),
+            es_len: es.len(),
+            dst_ptr: dst.as_mut_ptr(),
+            n_parts,
+        };
+        let n_workers = self.workers.len();
+        self.shared.done.store(0, Ordering::Relaxed);
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job = Some(job);
+            st.epoch += 1;
+            self.shared.cv.notify_all();
+        }
+        Self::run_part(&job, 0);
+        while self.shared.done.load(Ordering::Acquire) < n_workers {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for StagerPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            self.shared.cv.notify_all();
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
 pub(crate) struct ExpertCache {
     pub policy: CachePolicy,
     /// Per layer, per slot.
     pub slots: Vec<Vec<Option<Slot>>>,
     staging: Vec<Staging>,
     next: usize,
-    /// Two staging buffers for the prefill expert groups.
+    /// Two staging buffers for the fallback/decode `stream_group` path.
     stream_staging: Vec<Staging>,
+    /// Prefill expert ring staging slots (per-slot `upload_done` + `compute_done` events, K2.1).
+    ring_staging: Vec<RingStaging>,
+    /// Persistent host copy threads for prefill expert groups.
+    stager: StagerPool,
     /// Reusable event ordering `upload_stream` behind `main`.
     sync_ev: Event,
     pub upload_stream: Stream,
 }
 
-/// Threads copying a prefill expert group into its staging buffer.
+/// Threads copying a prefill expert group into its staging buffer (1 host + 3 persistent workers).
 const COPY_THREADS: usize = 4;
+
+/// Number of VRAM/pinned slots in the prefill ring (overlaps DMA with MMQ compute).
+pub(crate) const PREFILL_RING_SLOTS: usize = 3;
 
 /// Staging buffers in flight at most (16 × ~1.15 MiB ≈ 18 MiB pinned RAM).
 const STAGING: usize = 16;
@@ -242,6 +425,8 @@ impl ExpertCache {
             staging: Vec::new(),
             next: 0,
             stream_staging: Vec::new(),
+            ring_staging: Vec::new(),
+            stager: StagerPool::new(COPY_THREADS),
             sync_ev: device.new_event(false)?,
             upload_stream: device.new_stream()?,
         })
@@ -521,22 +706,9 @@ impl ExpertCache {
             st.buf = device.alloc_pinned::<u8>(total)?;
         }
         let host = st.buf.as_mut_slice()?;
-        // RAM → pinned copy on a few threads (one thread reaches ~half the RAM bandwidth).
-        let tensors = h.tensors();
-        std::thread::scope(|sc| {
-            let chunk = es.len().div_ceil(COPY_THREADS).max(1);
-            for (ids, dst) in es.chunks(chunk).zip(host[..total].chunks_mut(chunk * per)) {
-                sc.spawn(move || {
-                    let mut off = 0;
-                    for &e in ids {
-                        for ((t, &n), &p) in tensors.iter().zip(&sizes).zip(&padded) {
-                            dst[off..off + n].copy_from_slice(t.expert(e));
-                            off += p;
-                        }
-                    }
-                });
-            }
-        });
+        // RAM → pinned copy on the persistent stager pool (no per-group OS thread spawns).
+        self.stager
+            .copy_group(h, es, &mut host[..total], sizes, padded, per);
         main.record(&self.sync_ev)?;
         let s = &self.upload_stream;
         s.wait(&self.sync_ev)?;
@@ -568,6 +740,106 @@ impl ExpertCache {
         main.wait(&st.ev)?;
         st.in_flight = true;
         Ok((buf, out, per))
+    }
+
+    /// Prepares `n_slots` VRAM buffers for a layer's prefill ring (`K2.1`): allocates them once
+    /// from `pool` and orders `upload_stream` after any prior `main` work that may have freed
+    /// those pool blocks ONCE for the entire layer (subsequent groups sync per-slot only).
+    /// Returns `(vram_slots, padded_matrix_bytes, per_expert_bytes)`.
+    pub fn begin_prefill_ring(
+        &mut self,
+        device: &Device,
+        pool: &MemPool,
+        main: &Stream,
+        h: &HostExperts<'_>,
+        max_group: usize,
+        n_slots: usize,
+    ) -> Result<(Vec<Arc<DeviceBuf>>, [usize; 3], usize)> {
+        let (_, padded, per) = expert_layout(h);
+        let slot_bytes = (per * max_group).max(1);
+        while self.ring_staging.len() < n_slots {
+            self.ring_staging.push(RingStaging {
+                buf: device.alloc_pinned::<u8>(slot_bytes)?,
+                upload_done: device.new_event(false)?,
+                compute_done: device.new_event(false)?,
+                in_flight_upload: false,
+                in_flight_compute: false,
+            });
+        }
+        for slot in self.ring_staging.iter_mut().take(n_slots) {
+            slot.in_flight_compute = false;
+        }
+        let mut vram = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
+            vram.push(Arc::new(pool.alloc(slot_bytes, main)?));
+        }
+        Ok((vram, padded, per))
+    }
+
+    /// Orders `upload_stream` after everything queued so far on `main` (prior frees of ring VRAM
+    /// blocks, the single pre-packed metadata H2D, and `quantize_q8_1`), right before cached
+    /// expert compute and ring uploads begin.
+    pub fn sync_ring_start(&self, main: &Stream) -> Result<()> {
+        main.record(&self.sync_ev)?;
+        self.upload_stream.wait(&self.sync_ev)
+    }
+
+    /// Stages experts `es` into `ring_staging[slot_idx]` and queues an async H2D copy into
+    /// `vram_slot` on `upload_stream`, waiting only on that specific slot's prior `compute_done`
+    /// event (full DMA/compute overlap across slots, K2.1).
+    pub fn enqueue_ring_group(
+        &mut self,
+        device: &Device,
+        h: &HostExperts<'_>,
+        es: &[usize],
+        vram_slot: &Arc<DeviceBuf>,
+        slot_idx: usize,
+    ) -> Result<()> {
+        let (sizes, padded, per) = expert_layout(h);
+        let total = per * es.len();
+        let st = &mut self.ring_staging[slot_idx];
+        if st.in_flight_upload {
+            st.upload_done.synchronize()?;
+            st.in_flight_upload = false;
+        }
+        if st.buf.len() < total {
+            st.buf = device.alloc_pinned::<u8>(total)?;
+        }
+        let host = st.buf.as_mut_slice()?;
+        self.stager
+            .copy_group(h, es, &mut host[..total], sizes, padded, per);
+        let s = &self.upload_stream;
+        if st.in_flight_compute {
+            s.wait(&st.compute_done)?;
+            st.in_flight_compute = false;
+        }
+        let host = st.buf.as_slice()?;
+        // SAFETY: `vram_slot` holds ≥ `total` bytes and any prior kernel reading it precedes
+        // `st.compute_done` (awaited on `upload_stream` above); `host` is page-locked and kept
+        // untouched until `st.upload_done` completes.
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                vram_slot.dptr(s),
+                &host[..total],
+                s.inner.cu_stream(),
+            )?;
+        }
+        s.record(&st.upload_done)?;
+        st.in_flight_upload = true;
+        Ok(())
+    }
+
+    /// Orders `main` after the H2D copy of `ring_staging[slot_idx]`.
+    pub fn wait_ring_upload(&self, main: &Stream, slot_idx: usize) -> Result<()> {
+        main.wait(&self.ring_staging[slot_idx].upload_done)
+    }
+
+    /// Marks the end of `main` kernels reading `ring_staging[slot_idx]`.
+    pub fn mark_ring_compute_done(&mut self, main: &Stream, slot_idx: usize) -> Result<()> {
+        let st = &mut self.ring_staging[slot_idx];
+        main.record(&st.compute_done)?;
+        st.in_flight_compute = true;
+        Ok(())
     }
 
     pub fn stats(&self) -> CacheStats {

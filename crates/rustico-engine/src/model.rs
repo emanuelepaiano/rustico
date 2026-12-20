@@ -12,6 +12,10 @@ use crate::scheduler::Forward;
 pub struct ModelRunner<'a, 'm, B: Backend + 'm> {
     model: &'a Model<'m, B>,
     ws: Workspace<B>,
+    /// Maximum single-sequence prefill super-chunk (`>= ws.max_batch()`): passes exceeding
+    /// `ws.max_batch()` use [`Model::forward_layer_major`] without bloating the permanent decode
+    /// workspace (`K2.4`).
+    prefill_max: usize,
     /// A block drafter fed by the model's feature taps ([`Self::with_drafter`]).
     drafter: Option<&'a dyn BlockDrafter>,
     /// The last pass's features (host rows).
@@ -56,8 +60,19 @@ impl<'m, B: Backend + 'm> DraftTarget for Target<'_, 'm, B> {
 impl<'a, 'm, B: Backend + 'm> ModelRunner<'a, 'm, B> {
     /// A workspace for forward passes of up to `max_batch` tokens.
     pub fn new(model: &'a Model<'m, B>, max_batch: usize) -> Result<Self, GraphError<B::Error>> {
+        Self::new_with_prefill(model, max_batch, max_batch)
+    }
+
+    /// Keeps the permanent workspace at `ws_batch` tokens while allowing single-sequence idle
+    /// prefills up to `prefill_max` tokens via [`Model::forward_layer_major`] (`K2.4`).
+    pub fn new_with_prefill(
+        model: &'a Model<'m, B>,
+        ws_batch: usize,
+        prefill_max: usize,
+    ) -> Result<Self, GraphError<B::Error>> {
         Ok(Self {
-            ws: model.workspace(max_batch)?,
+            ws: model.workspace(ws_batch)?,
+            prefill_max: prefill_max.max(ws_batch),
             model,
             drafter: None,
             feat: Vec::new(),
@@ -104,7 +119,7 @@ where
     }
 
     fn max_batch(&self) -> usize {
-        self.ws.max_batch()
+        self.prefill_max
     }
 
     fn new_state(&mut self) -> Result<State<B>, Self::Error> {
@@ -117,11 +132,20 @@ where
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error> {
-        match logits {
-            Some(out) => self
+        let use_lm = tokens.len() > self.ws.max_batch();
+        match (use_lm, logits) {
+            (true, Some(out)) => {
+                self.model
+                    .forward_layer_major(st, &mut self.ws, tokens, Logits::Last, out)
+            }
+            (true, None) => {
+                self.model
+                    .forward_layer_major(st, &mut self.ws, tokens, Logits::None, &mut [])
+            }
+            (false, Some(out)) => self
                 .model
                 .forward(st, &mut self.ws, tokens, Logits::Last, out),
-            None => self
+            (false, None) => self
                 .model
                 .forward(st, &mut self.ws, tokens, Logits::None, &mut []),
         }?;

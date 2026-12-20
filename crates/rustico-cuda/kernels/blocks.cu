@@ -1320,6 +1320,27 @@ extern "C" __global__ void moe_combine(float *y, const float *eo, const unsigned
     }
 }
 
+// Direct-indexed prefill MoE scatter-add (K2.1): y[toks[r]][c] += eo[r][c] * wts[r].
+// Avoids allocating n × n_used × width gather/output buffers on large prefill batches.
+extern "C" __global__ void moe_scatter_add(float *y, const float *eo, const unsigned int *toks,
+                                           const float *wts, unsigned int width,
+                                           unsigned long long total) {
+    RUSTICO_FOR_EACH(i, total) {
+        const unsigned long long r = i / width;
+        const unsigned int c = i % width;
+        atomicAdd(&y[(unsigned long long)toks[r] * width + c], eo[i] * wts[r]);
+    }
+}
+
+// Adds the shared expert output in-place: y[t][c] += so[t][c] * sigmoid(sg[t]).
+extern "C" __global__ void moe_add_shared(float *y, const float *so, const float *sg,
+                                          unsigned int width, unsigned long long total) {
+    RUSTICO_FOR_EACH(i, total) {
+        const unsigned long long t = i / width;
+        y[i] += so[i] * sigmoidf_(sg[t]);
+    }
+}
+
 // ---- Engram (reference/engram.rs) --------------------------------------------------------------
 
 // Per-stream gate (engram::gates): x = (norm(key_s)·norm(res_s)) / √n_embd,
@@ -1530,4 +1551,115 @@ extern "C" __global__ void signal_flag(volatile unsigned int *flag, unsigned int
     __threadfence_system();
     *flag = v;
     __threadfence_system();
+}
+
+// MoE routing on GPU (K2): softmax with f64 sum (matching host::softmax), iterative top-`nu`
+// selection with lower-index tie-break, and weight renormalization with WEIGHT_SUM_MIN = 1/16384
+// floor (matching host::route). One block of 256 threads per token; requires ne <= 256, nu <= 32.
+// Writes `out_idx` (n * nu u32) at `out_packed[0 .. n*nu]` and `out_wts` (n * nu f32 bits) at
+// `out_packed[n*nu .. 2*n*nu]` so the host downloads both in a single small D2H copy.
+extern "C" __global__ void moe_route_f32(unsigned int *out_packed, const float *logits,
+                                         unsigned int n, unsigned int ne, unsigned int nu) {
+    const unsigned int t = blockIdx.x;
+    if (t >= n) return;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const float *row = logits + (unsigned long long)t * ne;
+
+    __shared__ float s_max[8];
+    __shared__ double s_sum[8];
+    __shared__ float s_val[8];
+    __shared__ unsigned int s_idx[8];
+    __shared__ float s_sel[32];
+    __shared__ unsigned int s_pick;
+
+    float x = (tid < ne) ? row[tid] : NEG_INF;
+    float mx = x;
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    }
+    if (lane == 0) s_max[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        mx = (lane < 8) ? s_max[lane] : NEG_INF;
+        for (int off = 4; off > 0; off >>= 1) {
+            mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        }
+        if (lane == 0) s_max[0] = mx;
+    }
+    __syncthreads();
+    const float row_max = s_max[0];
+
+    float ex = (tid < ne) ? expf(x - row_max) : 0.0f;
+    double sm = (double)ex;
+    for (int off = 16; off > 0; off >>= 1) {
+        sm += __shfl_down_sync(0xffffffffu, sm, off);
+    }
+    if (lane == 0) s_sum[warp] = sm;
+    __syncthreads();
+    if (warp == 0) {
+        sm = (lane < 8) ? s_sum[lane] : 0.0;
+        for (int off = 4; off > 0; off >>= 1) {
+            sm += __shfl_down_sync(0xffffffffu, sm, off);
+        }
+        if (lane == 0) s_sum[0] = sm;
+    }
+    __syncthreads();
+    const float inv = (float)(1.0 / s_sum[0]);
+    float val = (tid < ne) ? (ex * inv) : NEG_INF;
+
+    unsigned int *out_idx = out_packed + (unsigned long long)t * nu;
+    float *out_wts =
+        (float *)(out_packed + (unsigned long long)n * nu) + (unsigned long long)t * nu;
+
+    for (unsigned int r = 0; r < nu; ++r) {
+        float bv = val;
+        unsigned int bi = tid;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            unsigned int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_val[warp] = bv;
+            s_idx[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            bv = (lane < 8) ? s_val[lane] : NEG_INF;
+            bi = (lane < 8) ? s_idx[lane] : 0xffffffffu;
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, bv, off);
+                unsigned int oi = __shfl_down_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_pick = bi;
+                s_sel[r] = bv;
+                out_idx[r] = bi;
+            }
+        }
+        __syncthreads();
+        if (tid == s_pick) {
+            val = NEG_INF;
+        }
+    }
+
+    if (tid == 0) {
+        double sel_sum = 0.0;
+        for (unsigned int r = 0; r < nu; ++r) {
+            sel_sum += (double)s_sel[r];
+        }
+        const float denom = fmaxf((float)sel_sum, 1.0f / 16384.0f);
+        for (unsigned int r = 0; r < nu; ++r) {
+            out_wts[r] = s_sel[r] / denom;
+        }
+    }
 }

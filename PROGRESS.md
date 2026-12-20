@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K1 completata** (`docs/bench/2026-12-20-cuda-k1.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: `stream_bench` **31,0 → 45,7 tok/s (+47,4%)**, `essay3` 49,7, TTFT ~2× più veloce, `verify k=4` **100,6 → 73,6 ms (−26,8%)**, `slots/layer` 59→60, `pool` load 2,06→2,00 GB); prossima voce: **K2** (Prefill `1.200+ tok/s`: `K2.1` sblocco overlap DMA/compute + pool stager persistente, `K2.2` CPU share prefill v2, `K2.3` `DEQUANT_WIDE` + refill asincrono, `K2.4` prefill `layer-major` + fix `--prefix-block`) |
+| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K2 completata** (`docs/bench/2026-12-20-cuda-k2.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: prompt 7,4K **253,7 → 977,7 tok/s (3,85×)**, `pp4096` cold **873,1 tok/s** / `pp7400` cold **953,3 tok/s** a 100% saturazione PCIe, `pp512@4096` **487,5 tok/s**, `stream_bench` **46,2–47,5 tok/s** con `essay3` **51,4** e TTFT 0,45 s); prossima voce: **K3** (CPU Experts AVX-512 multi-token + 1-barrier + host thread su core 0 + L3 prefetch + thread copia cache asincrono) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -33,6 +33,23 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 7) — Piano CUDA v2: K2 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k2.md`)
+- **Prefill `layer-major` (`crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-engine/src/{model.rs,scheduler.rs}`, `crates/rustico-cli/src/serve.rs`)**:
+  - `Model::forward_layer_major` (sub-chunk mixer sempre fino a `LAYER_MAJOR_SUB = 1024` con buffer temporanei se `ws.max_batch < 1024`, `moe_ffn` + `hc_combine` unici su tutto il super-chunk `n`); `IDLE_BATCH_CUDA = 8192`, `ModelRunner::new_with_prefill`, e super-chunk interi in `scheduler.rs` senza spezzare ogni `p.block` (1024) in prefill idle.
+- **MMQ diretto + `PrefillRing` + pre-pack metadati + `StagerPool` (`crates/rustico-cuda/{kernels/blocks.cu,src/experts.rs,src/backend.rs}`)**:
+  - `moe_scatter_add` e `moe_add_shared`, `xq` quantizzato una volta (`n` righe), sub-batching con invariante `c.nr <= SCATTER_MAX_ROWS (6144)` (~60 MiB scratch invece di ~1,04 GiB).
+  - `StagerPool` persistente a 4 thread, `PrefillRing` 3-slot con eventi `upload_done`/`compute_done`, e **pre-packing dei metadati (`pack_scatter_chunks`)** in un unico H2D per layer prima di avviare `upload_stream` (risolve la serializzazione sul singolo copy engine H2D della RTX 3060 individuata con `nsys`, portando `MoE other` a 1,70 s = ~100% banda PCIe su 11,5 GB).
+  - `want_admit` limita `admit_from_device` ai soli top `slots_per_layer` esperti del layer (taglia ~29% di copie/allocazioni ridondanti).
+- **Routing MoE su GPU (`moe_route_f32`, `crates/rustico-cuda/{kernels/blocks.cu,src/backend.rs,tests/moe_route.rs}`)**:
+  - Softmax f64 + top-`n_used` (tie-break a indice minore identico a `host::route`) + rinormalizzazione `WEIGHT_SUM_MIN` su GPU (elimina lo stallo CPU da 26–27 ms/layer e taglia 16× il D2H del router).
+- **CPU share prefill v2 (`K2.2`) + fix `prepare_rows`**: gather selettivo su GPU dei soli token usati dagli esperti CPU (`PREFILL_CPU_SHARE_MAX_TOKENS = 3072`), rimosso il doppio conteggio di `LEND_MARGIN` in `prepare_rows` (`LEND_BYTES_PER_ROW = 68 KiB`, `LEND_MARGIN = 288 MiB`, `prefill_room = 176 MiB`).
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k2.md`)**:
+  - Prompt 7,4K (`PROGRESS.md[:18000]`, 7.401 tok, `serve --ctx 16384`): **253,7 → 977,7 tok/s (3,85×, 28,80 s → 7,57 s)** a caldo (897,3 cold, 912,1 Run 3 termico, 0 OOM).
+  - `bench`: `pp4096 --batch 4096` cold **873,1 tok/s** (4,69 s), `pp7400 --batch 7400` cold **953,3 tok/s** (7,76 s), `pp512@4096` **487,5 tok/s** / `tg128` **49,24 tok/s** (84,6% hit).
+  - `stream_bench.py`: **46,2 tok/s** mediana dopo 3× 7,4K (47,5 meno caldo), `essay3` **50,3 / max 51,4 tok/s**, TTFT **0,45–0,49 s** (~2× più veloce di K1).
+- **Test**: `fmt`, `clippy -D warnings`, `rustico-cuda` (`moe_route` 1/1, `argmax` 1/1, `dn_lazy` 3/3, `backend_ops` 14/14), `rustico-engine` 57/57, `rustico-model` 9/9, `rustico-moe` 9/9, `golden_full` **464/491 (94,5%)**, `golden_gpu` **6/6** — tutti verdi.
+- **Prossimo passo**: avviare **K3** (CPU Experts AVX-512 multi-token decode-once, 1-barrier + work-stealing + host thread su core 0, L3 prefetch, thread copia cache asincrono).
 
 ### 2026-12-20 (parte 6) — Piano CUDA v2: K1 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k1.md`)
 - **K1.1 (`crates/rustico-cuda/{kernels/basic.cu,src/ops.rs,src/backend.rs,tests/argmax.rs}`)**: kernel GPU `argmax_rows_stage1/2` e `topk_rows_stage1/2` (`k ≤ 64`, pareggi a indice minore) + `CudaBackend::top_k_rows` (D2H 1 MB/riga → 8 B/riga per greedy, 320 B/riga per `top_k=40`).

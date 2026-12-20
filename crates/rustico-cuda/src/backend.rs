@@ -28,7 +28,9 @@ use rustico_gguf::GgmlType;
 use rustico_moe::CacheStats;
 
 use crate::device::{Device, MappedHost, Stream};
-use crate::experts::{CudaOptions, ExpertCache, ExpertPlacement, HostExperts, HostTensor};
+use crate::experts::{
+    CudaOptions, ExpertCache, ExpertPlacement, HostExperts, HostTensor, PREFILL_RING_SLOTS,
+};
 use crate::hostio::{Readback, UploadRing};
 use crate::kernels::Kernels;
 use crate::ops;
@@ -153,6 +155,139 @@ struct GpuExpert<'a> {
     r0: [usize; 3],
 }
 
+/// Descriptor for one pre-packed chunk of `launch_scatter_chunks` (`K2.1`).
+struct ScatterChunk {
+    ptrs_off: usize,
+    off_off: usize,
+    tok_off: usize,
+    wts_off: usize,
+    ng: usize,
+    nr: usize,
+    max_group: usize,
+    ty: [GgmlType; 3],
+}
+
+const SCATTER_MAX_ROWS: usize = 6144;
+
+/// Appends pre-packed metadata for `segs` (split into sub-chunks of `<= SCATTER_MAX_ROWS` pairs)
+/// into `pack` so the entire layer's MoE metadata uploads in ONE async H2D before the ring loop.
+/// `pack[0..SCATTER_MAX_ROWS]` must be initialized with `0..SCATTER_MAX_ROWS as u32` (shared `rel`).
+fn pack_scatter_chunks(
+    pack: &mut Vec<u32>,
+    segs: &[([u64; 3], [GgmlType; 3], usize, usize)],
+    pair_toks: &[u32],
+    pair_wts: &[f32],
+) -> Vec<ScatterChunk> {
+    // Expand any single hot expert with `cnt > SCATTER_MAX_ROWS` into sub-segments so
+    // `c.nr <= SCATTER_MAX_ROWS` is an unconditional invariant (bounds scratch + `rel_v`).
+    let mut flat: Vec<([u64; 3], [GgmlType; 3], usize, usize)> = Vec::with_capacity(segs.len());
+    for &(ptrs, ty, start, cnt) in segs {
+        let mut off = 0;
+        while off < cnt {
+            let take = (cnt - off).min(SCATTER_MAX_ROWS);
+            flat.push((ptrs, ty, start + off, take));
+            off += take;
+        }
+    }
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx < flat.len() {
+        let mut end = idx;
+        let mut nr = 0usize;
+        while end < flat.len() {
+            let cnt = flat[end].3;
+            if nr > 0 && nr + cnt > SCATTER_MAX_ROWS {
+                break;
+            }
+            nr += cnt;
+            end += 1;
+        }
+        let chunk = &flat[idx..end];
+        idx = end;
+        if nr == 0 {
+            continue;
+        }
+        debug_assert!(nr <= SCATTER_MAX_ROWS);
+        let ng = chunk.len();
+        let ty = chunk[0].1;
+        let max_group = chunk.iter().map(|x| x.3).max().unwrap_or(0);
+        // 8-byte align `ptrs_off` for `const unsigned long long*` loads on GPU.
+        if pack.len() % 2 != 0 {
+            pack.push(0);
+        }
+        let ptrs_off = pack.len();
+        for z in [0, 1, 2] {
+            for &(ptrs, _, _, _) in chunk {
+                let p = ptrs[z];
+                pack.extend([p as u32, (p >> 32) as u32]);
+            }
+        }
+        let off_off = pack.len();
+        let mut acc = 0u32;
+        pack.push(0);
+        for &(_, _, _, cnt) in chunk {
+            acc += cnt as u32;
+            pack.push(acc);
+        }
+        let tok_off = pack.len();
+        for &(_, _, start, cnt) in chunk {
+            pack.extend_from_slice(&pair_toks[start..start + cnt]);
+        }
+        let wts_off = pack.len();
+        for &(_, _, start, cnt) in chunk {
+            pack.extend(pair_wts[start..start + cnt].iter().map(|w| w.to_bits()));
+        }
+        out.push(ScatterChunk {
+            ptrs_off,
+            off_off,
+            tok_off,
+            wts_off,
+            ng,
+            nr,
+            max_group,
+            ty,
+        });
+    }
+    out
+}
+
+impl CudaBackend {
+    /// GPU softmax + top-`nu` routing (`K2`): returns `(expert_ids, weights)` of length `n * nu`.
+    /// Matches `host::softmax` + `host::route`; requires `ne <= 256` and `nu <= 32`.
+    pub fn route_logits_gpu(
+        &self,
+        logits: &DeviceBuf,
+        n: usize,
+        ne: usize,
+        nu: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let s = &self.stream;
+        let out_u32 = n * nu;
+        let mut out_dev = self.pool.alloc(2 * out_u32 * 4, s)?;
+        let f = self.f("moe_route_f32")?;
+        let (nu32, neu, nuu) = (u32_of(n)?, u32_of(ne)?, u32_of(nu)?);
+        let cfg = LaunchConfig {
+            grid_dim: (nu32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(out_dev.raw_mut())
+            .arg(logits.raw())
+            .arg(&nu32)
+            .arg(&neu)
+            .arg(&nuu);
+        // SAFETY: matches `moe_route_f32(uint*, const float*, uint, uint, uint)`; `logits` holds
+        // `n × ne` f32, `out_dev` holds `2 × n × nu` u32, `ne <= 256`, `nu <= 32`.
+        unsafe { b.launch(cfg) }?;
+        let mut host = vec![0u32; 2 * out_u32];
+        out_dev.download(&mut host, s)?;
+        let ids = host[..out_u32].to_vec();
+        let wts = host[out_u32..].iter().map(|&b| f32::from_bits(b)).collect();
+        Ok((ids, wts))
+    }
+}
+
 pub struct EngramWeights<'m> {
     /// Stays in the model's mmap (on disk), read through a budgeted row cache.
     rows: Mutex<rustico_cpu::engram::EngramRows<'m>>,
@@ -213,11 +348,12 @@ enum KvRows {
 
 /// Page-locked ring of the small uploads (4 segments).
 /// Passes of more rows than this lend VRAM from the expert cache when the pool lacks room
-/// (`CudaBackend::prepare_rows`): the scratch of a pass is ~0.24 MB per row (measured at 512–4096
-/// rows, `docs/bench/2026-12-18-c1b-lend.md`), plus a margin.
+/// (`CudaBackend::prepare_rows`): with layer-major prefill and direct-indexed MMQ scatter
+/// (`K2.1`), per-row scratch is ~51 KiB (`res + x + y + xq`), plus a ~224 MiB fixed margin for
+/// sub-chunk mixer scratch, prefill ring, and group MMQ buffers.
 const LEND_MIN_ROWS: usize = 600;
-const LEND_BYTES_PER_ROW: usize = 240 << 10;
-const LEND_MARGIN: usize = 256 << 20;
+const LEND_BYTES_PER_ROW: usize = 68 << 10;
+const LEND_MARGIN: usize = 288 << 20;
 /// Size class of a small pass for its scratch reserve: ≤ 16, ≤ 64, ≤ 256, more rows.
 fn reserve_bucket(rows: usize) -> usize {
     match rows {
@@ -306,11 +442,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The layer index in a tensor name `blk.N.…`.
-/// Largest prefill batch in which the CPU helps with the uncached experts: from there on the
-/// uploads are shared among enough tokens and the host copy of the batch costs more than it saves
-/// (RTX 3060 6 GB: pp256 +30%, pp512 +6%, pp768 +1%, pp1024 −3%, pp2048 −20%;
-/// `docs/bench/2026-12-18-c2-prefill-cpu-share.md`).
-const PREFILL_CPU_SHARE_MAX_TOKENS: usize = 768;
+/// Largest prefill batch in which the CPU helps with the uncached experts: selective gather +
+/// download (`K2.2`) copies only the unique tokens touched by CPU experts instead of all `n`
+/// rows, extending the break-even to 3072 tokens.
+const PREFILL_CPU_SHARE_MAX_TOKENS: usize = 3072;
 
 /// Prefill with CPU help: which of the uncached experts of a layer the CPU computes while the
 /// GPU gets the others uploaded. `missing` is sorted by number of users, ascending; the first
@@ -977,6 +1112,124 @@ impl CudaBackend {
         }
     }
 
+    /// Launches pre-packed grouped MMQ + SwiGLU + scatter-add chunks (`K2.1`) with ZERO H2D
+    /// copies on `self.stream`, so the single H2D copy engine stays 100% dedicated to
+    /// `upload_stream`'s `PrefillRing` transfers.
+    ///
+    /// # Safety
+    /// Every matrix pointer baked into `packed` for `chunks` must remain valid and unmodified
+    /// until the kernels queued here on `self.stream` finish.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_scatter_chunks(
+        &self,
+        packed: &DeviceBuf,
+        chunks: &[ScatterChunk],
+        xq: &DeviceBuf,
+        ff: usize,
+        width: usize,
+        y: &mut DeviceBuf,
+    ) -> Result<()> {
+        let s = &self.stream;
+        let pv = packed.raw();
+        for c in chunks {
+            let ptrs = |z: usize| {
+                let base = c.ptrs_off * 4 + z * c.ng * 8;
+                pv.slice(base..base + c.ng * 8)
+            };
+            let off = pv.slice(c.off_off * 4..(c.off_off + c.ng + 1) * 4);
+            let tok_v = pv.slice(c.tok_off * 4..(c.tok_off + c.nr) * 4);
+            let rel_v = pv.slice(0..c.nr * 4);
+            let wts_v = pv.slice(c.wts_off * 4..(c.wts_off + c.nr) * 4);
+
+            let mut gu = self.scratch(2 * c.nr * ff)?;
+            {
+                let gm = gu.raw_mut();
+                let (mut gate, mut up) = gm.split_at_mut(c.nr * ff * 4);
+                // SAFETY: caller guarantees pointers in `packed` stay valid on `s`; `tok_v` holds
+                // token indices `< n` indexing `xq`, `rel_v` holds `0..c.nr` indexing `gate`/`up`.
+                unsafe {
+                    quant::mmq_grouped(
+                        &self.k,
+                        &mut gate,
+                        c.ty[0],
+                        ff,
+                        width,
+                        ff,
+                        &ptrs(0),
+                        &xq.raw().slice(..),
+                        &off,
+                        &tok_v,
+                        &rel_v,
+                        c.ng,
+                        c.max_group,
+                        s,
+                    )?;
+                    quant::mmq_grouped(
+                        &self.k,
+                        &mut up,
+                        c.ty[1],
+                        ff,
+                        width,
+                        ff,
+                        &ptrs(1),
+                        &xq.raw().slice(..),
+                        &off,
+                        &tok_v,
+                        &rel_v,
+                        c.ng,
+                        c.max_group,
+                        s,
+                    )?;
+                }
+            }
+            let mut aq = self.pool.alloc(c.nr * ff / 32 * quant::Q8_1_BYTES, s)?;
+            quant::swiglu_q8_1(
+                &self.k,
+                &mut aq.raw_mut().slice_mut(..),
+                &gu.raw().slice(..),
+                c.nr * ff,
+                s,
+            )?;
+            drop(gu);
+            let mut eo_grp = self.scratch(c.nr * width)?;
+            // SAFETY: `ptrs(2)` addresses down matrices (`width × ff`), `rel_v` indexes `aq` and
+            // `eo_grp` (`c.nr` rows).
+            unsafe {
+                quant::mmq_grouped(
+                    &self.k,
+                    &mut eo_grp.raw_mut().slice_mut(..),
+                    c.ty[2],
+                    width,
+                    ff,
+                    width,
+                    &ptrs(2),
+                    &aq.raw().slice(..),
+                    &off,
+                    &rel_v,
+                    &rel_v,
+                    c.ng,
+                    c.max_group,
+                    s,
+                )?;
+            }
+            drop(aq);
+            let f = self.f("moe_scatter_add")?;
+            let (wu, tot) = (u32_of(width)?, (c.nr * width) as u64);
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(y.raw_mut())
+                .arg(eo_grp.raw())
+                .arg(&tok_v)
+                .arg(&wts_v)
+                .arg(&wu)
+                .arg(&tot);
+            // SAFETY: matches `moe_scatter_add(float*, const float*, const uint*, const float*,
+            // uint, u64)`; `y` holds `n × width`, `eo_grp` holds `c.nr × width`, `tok_v` holds
+            // token indices `< n`, `wts_v` holds `c.nr` f32.
+            unsafe { b.launch(self.k.grid_1d(c.nr * width)) }?;
+        }
+        Ok(())
+    }
+
     /// RoPE positions (t, h, w, e) for tokens at `pos0 ..`: text uses (p, p, p, 0).
     fn positions(&self, pos0: usize, n: usize) -> Result<DeviceBuf> {
         let p: Vec<i32> = (pos0..pos0 + n)
@@ -1557,7 +1810,12 @@ impl Backend for CudaBackend {
         );
         let scratch = peak.saturating_sub(st.in_use);
         if prev > LEND_MIN_ROWS {
-            let per_row = scratch.div_ceil(prev);
+            // Subtract the fixed `LEND_MARGIN` before dividing by `prev` so `rows * row_bytes +
+            // LEND_MARGIN` does not double-count the fixed overhead on subsequent big passes.
+            let per_row = scratch
+                .saturating_sub(LEND_MARGIN)
+                .div_ceil(prev)
+                .max(LEND_BYTES_PER_ROW);
             self.row_bytes.store(per_row + per_row / 16, Relaxed);
         } else if prev > 0 {
             self.small_reserve[reserve_bucket(prev)].fetch_max(scratch, Relaxed);
@@ -3279,35 +3537,54 @@ impl Backend for CudaBackend {
         let (ne, nu, ff, width) = (d.n_expert, d.n_used, w.ff, w.router.cols);
         let mut logits = self.scratch(n * ne)?;
         self.mm(&w.router, x, &mut logits, n)?;
-        let mut lg = vec![0.0f32; n * ne];
         let hybrid = matches!(w.routed, Routed::Host(_));
-        // The CPU experts need the tokens on the host (decode path only).
-        // Blocking copies: 9.5 µs round trip against 21.6 for the spinning readback through
-        // mapped memory (`readback_round_trip`; the driver already spins on small copies).
-        let t0 = std::time::Instant::now();
-        logits.download(&mut lg, s)?;
-        self.tick(0, t0);
-        let mut xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
-            let mut v = vec![0.0f32; n * width];
-            x.download(&mut v, s)?;
-            Some(v)
+        // GPU routing for prefill batches (n >= 16): eliminates ~27 ms/layer single-thread CPU
+        // softmax+sort stall and shrinks router D2H 16× (4–7.5 MB → 260–470 KB).
+        let (sel_flat, wts, mut xh) = if n >= 16 && ne <= 256 && nu <= 32 && nu <= ne {
+            let t0 = std::time::Instant::now();
+            let (ids_u32, wts) = self.route_logits_gpu(&logits, n, ne, nu)?;
+            self.tick(0, t0);
+            let xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
+                let mut v = vec![0.0f32; n * width];
+                x.download(&mut v, s)?;
+                Some(v)
+            } else {
+                None
+            };
+            (ids_u32, wts, xh)
         } else {
-            None
+            let mut lg = vec![0.0f32; n * ne];
+            // Blocking copies: 9.5 µs round trip against 21.6 for the spinning readback through
+            // mapped memory (`readback_round_trip`; the driver already spins on small copies).
+            let t0 = std::time::Instant::now();
+            logits.download(&mut lg, s)?;
+            self.tick(0, t0);
+            let xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
+                let mut v = vec![0.0f32; n * width];
+                x.download(&mut v, s)?;
+                Some(v)
+            } else {
+                None
+            };
+            let mut ids_u32 = Vec::with_capacity(n * nu);
+            let mut wts = vec![0.0f32; n * nu];
+            for t in 0..n {
+                let (e, wt) = host::route(d, &host::softmax(&lg[t * ne..(t + 1) * ne]));
+                wts[t * nu..(t + 1) * nu].copy_from_slice(&wt);
+                ids_u32.extend(e.into_iter().map(|x| x as u32));
+            }
+            (ids_u32, wts, xh)
         };
-
-        // Routing on the host.
-        let mut sel = Vec::with_capacity(n);
-        let mut wts = vec![0.0f32; n * nu];
-        for t in 0..n {
-            let (e, wt) = host::route(d, &host::softmax(&lg[t * ne..(t + 1) * ne]));
-            wts[t * nu..(t + 1) * nu].copy_from_slice(&wt);
-            sel.push(e);
-        }
         // Experts used, in order, with their (token, rank) pairs.
-        let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
-        for (t, es) in sel.iter().enumerate() {
+        let mut counts = vec![0usize; ne];
+        for &e in &sel_flat {
+            counts[e as usize] += 1;
+        }
+        let mut users: Vec<Vec<(usize, usize)>> =
+            counts.into_iter().map(Vec::with_capacity).collect();
+        for (t, es) in sel_flat.chunks_exact(nu).enumerate() {
             for (r, &e) in es.iter().enumerate() {
-                users[e].push((t, r));
+                users[e as usize].push((t, r));
             }
         }
 
@@ -3335,10 +3612,10 @@ impl Backend for CudaBackend {
             }
             Routed::Host(h) => {
                 let c = cache.as_mut().expect("hybrid backend has a cache");
-                for es in &sel {
+                for es in sel_flat.chunks_exact(nu) {
                     c.policy.step(h.layer);
                     for &e in es {
-                        c.policy.touch(h.layer, e as u32);
+                        c.policy.touch(h.layer, e);
                     }
                 }
                 for e in (0..ne).filter(|&e| !users[e].is_empty()) {
@@ -3365,6 +3642,9 @@ impl Backend for CudaBackend {
                 up_mats = mats;
             }
         }
+        // Selective token download for prefill CPU share (`K2.2`): gather and download only the
+        // unique tokens touched by CPU-assigned experts instead of all `n` rows.
+        let mut cpu_tok_map: Option<Vec<u32>> = None;
         if let (Routed::Host(h), Some((t_pair, t_byte))) = (&w.routed, self.opts.prefill_cpu_share)
         {
             if self.cpu.is_some() && missing.len() > 1 && n <= PREFILL_CPU_SHARE_MAX_TOKENS {
@@ -3375,10 +3655,42 @@ impl Backend for CudaBackend {
                     t_byte * h.view().expert_bytes() as f64,
                 );
                 if n_cpu > 0 {
-                    // The CPU needs the tokens on the host.
-                    let mut v = vec![0.0f32; n * width];
-                    x.download(&mut v, s)?;
-                    xh = Some(v);
+                    let mut used_toks: Vec<u32> = Vec::new();
+                    for &e in &missing[..n_cpu] {
+                        for &(t, _) in &users[e] {
+                            used_toks.push(t as u32);
+                        }
+                    }
+                    used_toks.sort_unstable();
+                    used_toks.dedup();
+                    if used_toks.len() < n {
+                        let m = used_toks.len();
+                        let tid_buf = self.upload_new(&used_toks)?;
+                        let mut x_sub = self.scratch(m * width)?;
+                        let f = self.f("gather_rows_f32")?;
+                        let (wu, tot) = (u32_of(width)?, (m * width) as u64);
+                        let mut b = s.inner.launch_builder(&f);
+                        b.arg(x_sub.raw_mut())
+                            .arg(x.raw())
+                            .arg(tid_buf.raw())
+                            .arg(&wu)
+                            .arg(&tot);
+                        // SAFETY: matches `gather_rows_f32(float*, const float*, const uint*,
+                        // uint, u64)`; `used_toks` are `< n` and `x_sub` holds `m × width`.
+                        unsafe { b.launch(self.k.grid_1d(m * width)) }?;
+                        let mut v = vec![0.0f32; m * width];
+                        x_sub.download(&mut v, s)?;
+                        let mut map = vec![0u32; n];
+                        for (compact, &orig) in used_toks.iter().enumerate() {
+                            map[orig as usize] = compact as u32;
+                        }
+                        cpu_tok_map = Some(map);
+                        xh = Some(v);
+                    } else {
+                        let mut v = vec![0.0f32; n * width];
+                        x.download(&mut v, s)?;
+                        xh = Some(v);
+                    }
                     on_cpu.extend_from_slice(&missing[..n_cpu]);
                     missing.drain(..n_cpu);
                 }
@@ -3388,18 +3700,20 @@ impl Backend for CudaBackend {
 
         // Pair order: GPU experts (cached or VRAM), uploaded experts, then the CPU ones.
         let mut ids = Vec::with_capacity(n * nu);
+        let mut pair_wts = Vec::with_capacity(n * nu);
         let mut slot_of = vec![0u32; n * nu];
         let mut segments: Vec<(GpuExpert<'_>, usize, usize)> = Vec::new();
-        let mut push_users = |e: usize, ids: &mut Vec<u32>| {
+        let mut push_users = |e: usize, ids: &mut Vec<u32>, pair_wts: &mut Vec<f32>| {
             let start = ids.len();
             for &(t, r) in &users[e] {
                 slot_of[t * nu + r] = ids.len() as u32;
                 ids.push(t as u32);
+                pair_wts.push(wts[t * nu + r]);
             }
             (start, ids.len() - start)
         };
         for &(e, slot) in &gpu {
-            let (start, cnt) = push_users(e, &mut ids);
+            let (start, cnt) = push_users(e, &mut ids, &mut pair_wts);
             let ge = match (&w.routed, slot) {
                 (Routed::Vram { up, gate, down }, _) => GpuExpert {
                     mats: [gate, up, down],
@@ -3422,7 +3736,7 @@ impl Backend for CudaBackend {
             segments.push((ge, start, cnt));
         }
         for (&e, m) in up_ids.iter().zip(&up_mats) {
-            let (start, cnt) = push_users(e, &mut ids);
+            let (start, cnt) = push_users(e, &mut ids, &mut pair_wts);
             segments.push((
                 GpuExpert {
                     mats: [&m[0], &m[1], &m[2]],
@@ -3435,17 +3749,21 @@ impl Backend for CudaBackend {
         let n_cached = ids.len();
         let mut stream_segs = Vec::with_capacity(streamed.len());
         for &e in &streamed {
-            let (start, cnt) = push_users(e, &mut ids);
+            let (start, cnt) = push_users(e, &mut ids, &mut pair_wts);
             stream_segs.push((e, start, cnt));
         }
         let n_gpu = ids.len();
         let mut cpu_pairs = Vec::new();
         for &e in &on_cpu {
-            let (start, cnt) = push_users(e, &mut ids);
+            let (start, cnt) = push_users(e, &mut ids, &mut pair_wts);
             for (k, &(t, _)) in users[e].iter().enumerate() {
+                let tok = match &cpu_tok_map {
+                    Some(map) => map[t],
+                    None => t as u32,
+                };
                 cpu_pairs.push(Pair {
                     expert: e as u32,
-                    token: t as u32,
+                    token: tok,
                     slot: (start + k - n_gpu) as u32,
                 });
             }
@@ -3465,6 +3783,252 @@ impl Backend for CudaBackend {
                     && t.iter().all(|&ty| quant::has_mmvq(ty))
                     && segments.iter().all(|(g, _, _)| g.mats.map(|m| m.ty) == t)
             });
+
+        // Fast direct-indexed MMQ prefill path (K2.1): quantizes `x` once (`n` rows, not `n * nu`),
+        // streams uncached experts through the 3-slot `PrefillRing` with true DMA/compute overlap,
+        // and scatter-adds directly into `y` without allocating `xg` or full `eo` (17× less VRAM).
+        let use_mmq_scatter = !grouped
+            && !self.opts.exact_matvec
+            && self.blas_mmq()
+            && n >= quant::SGEMM_MIN_BATCH
+            && n_gpu > 0
+            && match &w.routed {
+                Routed::Vram { up, gate, down } => {
+                    quant::has_mmq(&self.k, gate.ty, width)
+                        && quant::has_mmq(&self.k, up.ty, width)
+                        && quant::has_mmq(&self.k, down.ty, ff)
+                }
+                Routed::Host(h) => {
+                    quant::has_mmq(&self.k, h.gate.ty, width)
+                        && quant::has_mmq(&self.k, h.up.ty, width)
+                        && quant::has_mmq(&self.k, h.down.ty, ff)
+                }
+            };
+
+        if use_mmq_scatter {
+            y.check_len::<f32>(n * width)?;
+            y.zero(s)?;
+            // Extract raw pointers for resident/uploaded segments so we can borrow `cache` mutably
+            // to start the PrefillRing BEFORE computing `segments` (overlaps cached compute with
+            // the first streamed groups' PCIe DMA).
+            let seg_ptrs: Vec<([u64; 3], [GgmlType; 3], usize, usize)> = segments
+                .iter()
+                .map(|(g, start, cnt)| {
+                    (
+                        [
+                            g.mats[0].device_ptr(g.r0[0], s),
+                            g.mats[1].device_ptr(g.r0[1], s),
+                            g.mats[2].device_ptr(g.r0[2], s),
+                        ],
+                        g.mats.map(|m| m.ty),
+                        *start,
+                        *cnt,
+                    )
+                })
+                .collect();
+            drop(segments);
+
+            let mut xq = self.pool.alloc(n * width / 32 * quant::Q8_1_BYTES, s)?;
+            quant::quantize_q8_1(
+                &self.k,
+                &mut xq.raw_mut().slice_mut(..),
+                &x.raw().slice(..),
+                n,
+                width,
+                s,
+            )?;
+
+            if !stream_segs.is_empty() {
+                let (Routed::Host(h), Some(c)) = (&w.routed, cache.as_mut()) else {
+                    unreachable!("streamed experts are host experts")
+                };
+                let gsz = self.opts.prefill_group.max(1);
+                let groups: Vec<&[(usize, usize, usize)]> = stream_segs.chunks(gsz).collect();
+                let ids_of =
+                    |g: &[(usize, usize, usize)]| g.iter().map(|x| x.0).collect::<Vec<_>>();
+                let n_ring = groups.len().min(PREFILL_RING_SLOTS);
+                let (ring_vram, padded, per) =
+                    c.begin_prefill_ring(&self.device, &self.pool, s, h, gsz, n_ring)?;
+                let ring_base: Vec<u64> = ring_vram.iter().map(|b| b.dptr(s)).collect();
+                let h_ty = [h.gate.ty, h.up.ty, h.down.ty];
+
+                // Pre-pack ALL metadata (cached + every ring group) into ONE buffer uploaded once
+                // before `upload_stream` starts so `main` issues ZERO H2D copies inside the ring
+                // loop (eliminates single-H2D-engine serialization on consumer GPUs).
+                let mut pack: Vec<u32> = Vec::with_capacity(SCATTER_MAX_ROWS + 2 * n_gpu + 2048);
+                pack.extend(0..SCATTER_MAX_ROWS as u32);
+                let cached_chunks = pack_scatter_chunks(&mut pack, &seg_ptrs, &ids, &pair_wts);
+                let mut grp_chunks: Vec<Vec<ScatterChunk>> = Vec::with_capacity(groups.len());
+                let mut grp_segs: Vec<([u64; 3], [GgmlType; 3], usize, usize)> =
+                    Vec::with_capacity(gsz);
+                for (k, g) in groups.iter().enumerate() {
+                    let base = ring_base[k % n_ring];
+                    grp_segs.clear();
+                    for (idx, &(_, start, cnt)) in g.iter().enumerate() {
+                        let e_base = base + (idx * per) as u64;
+                        let p0 = e_base;
+                        let p1 = p0 + padded[0] as u64;
+                        let p2 = p1 + padded[1] as u64;
+                        grp_segs.push(([p0, p1, p2], h_ty, start, cnt));
+                    }
+                    grp_chunks.push(pack_scatter_chunks(&mut pack, &grp_segs, &ids, &pair_wts));
+                }
+                let packed = self.upload_new(&pack)?;
+                // Sync `upload_stream` after `packed` H2D + `quantize_q8_1`, BEFORE `cached_chunks`
+                // so `H2D(0)` overlaps cached expert compute on `main`.
+                c.sync_ring_start(s)?;
+
+                // Only D2D-admit the top `n_slots` streamed experts by score (avoids intra-layer
+                // cache thrashing and wasted D2D/pool work).
+                let mut want_admit = vec![false; ne];
+                let n_slots = c.slots[h.layer].len();
+                if n_slots > 0 {
+                    let mut ranked: Vec<(usize, f32)> = streamed
+                        .iter()
+                        .map(|&e| (e, c.policy.score(h.layer, e as u32)))
+                        .collect();
+                    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    for &(e, _) in ranked.iter().take(n_slots) {
+                        want_admit[e] = true;
+                    }
+                }
+
+                if !cached_chunks.is_empty() {
+                    // SAFETY: `cache` lock is held and no resident slot is modified until
+                    // `admit_from_device` below (which runs after this kernel on `main`).
+                    unsafe {
+                        self.launch_scatter_chunks(&packed, &cached_chunks, &xq, ff, width, y)?;
+                    }
+                }
+                // Prime group 0 immediately (`prime = 1`): lowest startup latency, and the loop
+                // fills ring slots 1 and 2 while `H2D(0)` is in flight.
+                c.enqueue_ring_group(&self.device, h, &ids_of(groups[0]), &ring_vram[0], 0)?;
+                for k in 0..groups.len() {
+                    let slot_k = k % n_ring;
+                    c.wait_ring_upload(s, slot_k)?;
+                    // SAFETY: `ring_vram[slot_k]` stays alive until the end of the layer and is
+                    // not overwritten by `upload_stream` until `compute_done[slot_k]` fires.
+                    unsafe {
+                        self.launch_scatter_chunks(&packed, &grp_chunks[k], &xq, ff, width, y)?;
+                    }
+                    // Prefill cache warm-up (K1.5): copy top streamed experts D2D at 313 GB/s.
+                    for (idx, &(e, _, _)) in groups[k].iter().enumerate() {
+                        if !want_admit[e] || c.policy.lookup(h.layer, e as u32).is_some() {
+                            continue;
+                        }
+                        let p = self.pool.stats();
+                        // Keep ≥ 176 MiB free during prefill D2D warm-up for the next layer's
+                        // `sub = 1024` QSA mixer scratch (~140 MiB) + shared FFN scratch.
+                        let prefill_room = p.budget.saturating_sub(p.in_use) >= per + (176 << 20);
+                        if let Some(a) = c.policy.admit_where(
+                            h.layer,
+                            e as u32,
+                            self.opts.admit_margin,
+                            prefill_room,
+                            |_| true,
+                        ) {
+                            if let Err(err) = c.admit_from_device(
+                                &self.device,
+                                &self.pool,
+                                s,
+                                h,
+                                &ring_vram[slot_k],
+                                idx * per,
+                                a.slot,
+                            ) {
+                                c.policy.release(h.layer, a.slot);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    c.mark_ring_compute_done(s, slot_k)?;
+                    let next_k = k + 1;
+                    if next_k < groups.len() {
+                        let next_slot = next_k % n_ring;
+                        c.enqueue_ring_group(
+                            &self.device,
+                            h,
+                            &ids_of(groups[next_k]),
+                            &ring_vram[next_slot],
+                            next_slot,
+                        )?;
+                    }
+                }
+            } else if !seg_ptrs.is_empty() {
+                let mut pack: Vec<u32> = Vec::with_capacity(SCATTER_MAX_ROWS + 2 * n_gpu + 256);
+                pack.extend(0..SCATTER_MAX_ROWS as u32);
+                let cached_chunks = pack_scatter_chunks(&mut pack, &seg_ptrs, &ids, &pair_wts);
+                let packed = self.upload_new(&pack)?;
+                // SAFETY: all experts are resident in VRAM or locked cache slots for this call.
+                unsafe {
+                    self.launch_scatter_chunks(&packed, &cached_chunks, &xq, ff, width, y)?;
+                }
+            }
+            drop(xq);
+
+            // Shared expert: add in-place into `y`.
+            if let Some(sw) = &w.shared {
+                let sff = sw.up.rows;
+                let (mut su, mut sg) = (self.scratch(n * sff)?, self.scratch(n * sff)?);
+                self.mm(&sw.up, x, &mut su, n)?;
+                self.mm(&sw.gate, x, &mut sg, n)?;
+                let mut sa = self.scratch(n * sff)?;
+                ops::swiglu_f32(&self.k, &mut sa, &sg, &su, n * sff, s)?;
+                drop(su);
+                drop(sg);
+                let mut so = self.scratch(n * width)?;
+                self.mm(&sw.down, &sa, &mut so, n)?;
+                drop(sa);
+                let mut gl = self.scratch(n)?;
+                self.mm(&sw.gate_inp, x, &mut gl, n)?;
+                let f = self.f("moe_add_shared")?;
+                let (wu, tot) = (u32_of(width)?, (n * width) as u64);
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(y.raw_mut())
+                    .arg(so.raw())
+                    .arg(gl.raw())
+                    .arg(&wu)
+                    .arg(&tot);
+                // SAFETY: matches `moe_add_shared(float*, const float*, const float*, uint, u64)`;
+                // `y` and `so` hold `n × width`, `gl` holds `n` f32.
+                unsafe { b.launch(self.k.grid_1d(n * width)) }?;
+            }
+
+            // CPU experts (prefill CPU share), scattered directly into `y`.
+            if let (Routed::Host(h), false) = (&w.routed, cpu_pairs.is_empty()) {
+                let cpu = self.cpu.as_ref().expect("hybrid backend has CPU workers");
+                let xh = xh.as_ref().expect("prefill CPU share downloaded x");
+                let n_cpu_pairs = np - n_gpu;
+                let mut out = vec![0.0f32; n_cpu_pairs * width];
+                let t0 = std::time::Instant::now();
+                cpu.run(&h.view(), xh, &cpu_pairs, &mut out);
+                self.tick(1, t0);
+                let mut co = self.scratch(out.len())?;
+                self.upload_into(&mut co, &out)?;
+                let mut meta: Vec<u32> = Vec::with_capacity(2 * n_cpu_pairs);
+                meta.extend_from_slice(&ids[n_gpu..np]);
+                meta.extend(pair_wts[n_gpu..np].iter().map(|w| w.to_bits()));
+                let mb = self.upload_new(&meta)?;
+                let mv = mb.raw();
+                let tok_v = mv.slice(..n_cpu_pairs * 4);
+                let wts_v = mv.slice(n_cpu_pairs * 4..2 * n_cpu_pairs * 4);
+                let f = self.f("moe_scatter_add")?;
+                let (wu, tot) = (u32_of(width)?, (n_cpu_pairs * width) as u64);
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(y.raw_mut())
+                    .arg(co.raw())
+                    .arg(&tok_v)
+                    .arg(&wts_v)
+                    .arg(&wu)
+                    .arg(&tot);
+                // SAFETY: matches `moe_scatter_add(...)`; `co` holds `n_cpu_pairs × width`,
+                // `tok_v` holds original token indices `< n`, `wts_v` holds `n_cpu_pairs` f32.
+                unsafe { b.launch(self.k.grid_1d(n_cpu_pairs * width)) }?;
+            }
+            self.tick(2, t_all);
+            self.prof[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
         // One upload: [gate | up | down pointers, u64 per GPU pair (grouped only)] [pair tokens]
         // [slot of each (token, rank)] [routing weights].
         let n_ptr = if grouped { 3 * n_gpu } else { 0 };
