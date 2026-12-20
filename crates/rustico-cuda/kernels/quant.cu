@@ -459,3 +459,260 @@ QUANT_KERNELS(iq3_s, T_IQ3_S)
 QUANT_KERNELS(iq1_s, T_IQ1_S)
 QUANT_KERNELS(iq1_m, T_IQ1_M)
 QUANT_KERNELS(iq4_xs, T_IQ4_XS)
+
+// Coalesced warp-per-row matvec for 1-value types (F32, BF16, F16, K4.1): each warp reads 128
+// contiguous elements per iteration (`float4` / `uint2` per lane = 100% coalesced global loads),
+// reusing every weight across up to 8 tokens (`x` read through L1 cache).
+template <int T> __device__ __forceinline__ void ld4_dense(const u8 *wr, unsigned int c, float &w0,
+                                                           float &w1, float &w2, float &w3);
+
+template <> __device__ __forceinline__ void ld4_dense<T_F32>(const u8 *wr, unsigned int c,
+                                                             float &w0, float &w1, float &w2,
+                                                             float &w3) {
+    const float *p = (const float *)wr + c;
+    if (((unsigned long long)p & 15) == 0) {
+        const float4 v = __ldg((const float4 *)p);
+        w0 = v.x;
+        w1 = v.y;
+        w2 = v.z;
+        w3 = v.w;
+    } else {
+        w0 = __ldg(p);
+        w1 = __ldg(p + 1);
+        w2 = __ldg(p + 2);
+        w3 = __ldg(p + 3);
+    }
+}
+
+template <> __device__ __forceinline__ void ld4_dense<T_BF16>(const u8 *wr, unsigned int c,
+                                                              float &w0, float &w1, float &w2,
+                                                              float &w3) {
+    const unsigned short *p = (const unsigned short *)wr + c;
+    if (((unsigned long long)p & 7) == 0) {
+        const uint2 v = __ldg((const uint2 *)p);
+        w0 = __int_as_float((v.x & 0xffffu) << 16);
+        w1 = __int_as_float(v.x & 0xffff0000u);
+        w2 = __int_as_float((v.y & 0xffffu) << 16);
+        w3 = __int_as_float(v.y & 0xffff0000u);
+    } else {
+        w0 = __int_as_float((unsigned int)__ldg(p) << 16);
+        w1 = __int_as_float((unsigned int)__ldg(p + 1) << 16);
+        w2 = __int_as_float((unsigned int)__ldg(p + 2) << 16);
+        w3 = __int_as_float((unsigned int)__ldg(p + 3) << 16);
+    }
+}
+
+template <> __device__ __forceinline__ void ld4_dense<T_F16>(const u8 *wr, unsigned int c,
+                                                             float &w0, float &w1, float &w2,
+                                                             float &w3) {
+    const unsigned short *p = (const unsigned short *)wr + c;
+    if (((unsigned long long)p & 7) == 0) {
+        const uint2 v = __ldg((const uint2 *)p);
+        w0 = h2f(v.x & 0xffffu);
+        w1 = h2f(v.x >> 16);
+        w2 = h2f(v.y & 0xffffu);
+        w3 = h2f(v.y >> 16);
+    } else {
+        w0 = h2f(__ldg(p));
+        w1 = h2f(__ldg(p + 1));
+        w2 = h2f(__ldg(p + 2));
+        w3 = h2f(__ldg(p + 3));
+    }
+}
+
+// Coalesced warp-per-row matvec for 1-value types (F32, BF16, F16, K4.1):
+// - F32: `float4` (4 floats = 16 B/lane = 128 floats/iter per warp)
+// - BF16/F16: `uint4` (8 halves = 16 B/lane = 256 halves/iter per warp, 128-bit coalesced loads!)
+// Separate `n == 1` specialization keeps register count minimal (~20 regs) for decode.
+template <int T>
+__device__ __forceinline__ float dot4_dense_1(const u8 *wr, const float *x, unsigned int c) {
+    float w0, w1, w2, w3;
+    ld4_dense<T>(wr, c, w0, w1, w2, w3);
+    const float4 xv = __ldg((const float4 *)(x + c));
+    return fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, w3 * xv.w)));
+}
+
+template <int T>
+__device__ void matvec_dense_1_impl(float *y, const u8 *w, const float *x, unsigned int rows,
+                                    unsigned int cols, unsigned int row_bytes) {
+    const unsigned int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    const u8 *wr = w + (unsigned long long)row * row_bytes;
+    float acc = 0.0f;
+    if constexpr (T == T_BF16) {
+        if (((unsigned long long)wr & 15) == 0 && (cols & 7) == 0) {
+            for (unsigned int c = 8 * threadIdx.x; c < cols; c += 256) {
+                const uint4 pk = __ldg((const uint4 *)((const unsigned short *)wr + c));
+                const float4 x0 = __ldg((const float4 *)(x + c));
+                const float4 x1 = __ldg((const float4 *)(x + c + 4));
+                acc = fmaf(__int_as_float((pk.x & 0xffffu) << 16), x0.x, acc);
+                acc = fmaf(__int_as_float(pk.x & 0xffff0000u), x0.y, acc);
+                acc = fmaf(__int_as_float((pk.y & 0xffffu) << 16), x0.z, acc);
+                acc = fmaf(__int_as_float(pk.y & 0xffff0000u), x0.w, acc);
+                acc = fmaf(__int_as_float((pk.z & 0xffffu) << 16), x1.x, acc);
+                acc = fmaf(__int_as_float(pk.z & 0xffff0000u), x1.y, acc);
+                acc = fmaf(__int_as_float((pk.w & 0xffffu) << 16), x1.z, acc);
+                acc = fmaf(__int_as_float(pk.w & 0xffff0000u), x1.w, acc);
+            }
+        } else {
+            for (unsigned int c = 4 * threadIdx.x; c < cols; c += 128)
+                acc += dot4_dense_1<T_BF16>(wr, x, c);
+        }
+    } else if constexpr (T == T_F16) {
+        if (((unsigned long long)wr & 15) == 0 && (cols & 7) == 0) {
+            for (unsigned int c = 8 * threadIdx.x; c < cols; c += 256) {
+                const uint4 pk = __ldg((const uint4 *)((const unsigned short *)wr + c));
+                const float4 x0 = __ldg((const float4 *)(x + c));
+                const float4 x1 = __ldg((const float4 *)(x + c + 4));
+                acc = fmaf(h2f(pk.x & 0xffffu), x0.x, acc);
+                acc = fmaf(h2f(pk.x >> 16), x0.y, acc);
+                acc = fmaf(h2f(pk.y & 0xffffu), x0.z, acc);
+                acc = fmaf(h2f(pk.y >> 16), x0.w, acc);
+                acc = fmaf(h2f(pk.z & 0xffffu), x1.x, acc);
+                acc = fmaf(h2f(pk.z >> 16), x1.y, acc);
+                acc = fmaf(h2f(pk.w & 0xffffu), x1.z, acc);
+                acc = fmaf(h2f(pk.w >> 16), x1.w, acc);
+            }
+        } else {
+            for (unsigned int c = 4 * threadIdx.x; c < cols; c += 128)
+                acc += dot4_dense_1<T_F16>(wr, x, c);
+        }
+    } else {
+        for (unsigned int c = 4 * threadIdx.x; c < cols; c += 128)
+            acc += dot4_dense_1<T>(wr, x, c);
+    }
+    const float s = warp_sum(acc);
+    if (threadIdx.x == 0) y[row] = s;
+}
+
+template <int T, int NC>
+__device__ void matvec_dense_nc_impl(float *y, const u8 *w, const float *x, unsigned int rows,
+                                     unsigned int cols, unsigned int row_bytes, unsigned int n) {
+    const unsigned int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    const unsigned int t0 = blockIdx.y * NC;
+    const unsigned int nt = min((unsigned int)NC, n - t0);
+    const u8 *wr = w + (unsigned long long)row * row_bytes;
+    float acc[NC];
+#pragma unroll
+    for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+    if constexpr (T == T_BF16) {
+        if (((unsigned long long)wr & 15) == 0 && (cols & 7) == 0) {
+            for (unsigned int c = 8 * threadIdx.x; c < cols; c += 256) {
+                const uint4 pk = __ldg((const uint4 *)((const unsigned short *)wr + c));
+                const float w0 = __int_as_float((pk.x & 0xffffu) << 16);
+                const float w1 = __int_as_float(pk.x & 0xffff0000u);
+                const float w2 = __int_as_float((pk.y & 0xffffu) << 16);
+                const float w3 = __int_as_float(pk.y & 0xffff0000u);
+                const float w4 = __int_as_float((pk.z & 0xffffu) << 16);
+                const float w5 = __int_as_float(pk.z & 0xffff0000u);
+                const float w6 = __int_as_float((pk.w & 0xffffu) << 16);
+                const float w7 = __int_as_float(pk.w & 0xffff0000u);
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t < nt) {
+                        const float *xp = x + (unsigned long long)(t0 + t) * cols + c;
+                        const float4 x0 = __ldg((const float4 *)xp);
+                        const float4 x1 = __ldg((const float4 *)(xp + 4));
+                        acc[t] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w, acc[t]))));
+                        acc[t] = fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, acc[t]))));
+                    }
+                }
+            }
+        } else {
+            for (unsigned int c = 4 * threadIdx.x; c < cols; c += 128) {
+                float w0, w1, w2, w3;
+                ld4_dense<T_BF16>(wr, c, w0, w1, w2, w3);
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t < nt) {
+                        const float4 xv = __ldg((const float4 *)(x + (unsigned long long)(t0 + t) * cols + c));
+                        acc[t] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc[t]))));
+                    }
+                }
+            }
+        }
+    } else {
+        for (unsigned int c = 4 * threadIdx.x; c < cols; c += 128) {
+            float w0, w1, w2, w3;
+            ld4_dense<T>(wr, c, w0, w1, w2, w3);
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                if (t < nt) {
+                    const float4 xv = __ldg((const float4 *)(x + (unsigned long long)(t0 + t) * cols + c));
+                    acc[t] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc[t]))));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const float s = warp_sum(acc[t]);
+            if (threadIdx.x == 0) y[(unsigned long long)(t0 + t) * rows + row] = s;
+        }
+    }
+}
+
+template <int T>
+__device__ void matvec_dense_r1_impl(float *y, const u8 *w, const float *x, unsigned int cols,
+                                     unsigned int n) {
+    const unsigned int t0 = blockIdx.y * MV_MAX_COLS;
+    const unsigned int nt = min((unsigned int)MV_MAX_COLS, n - t0);
+    const unsigned int tid = threadIdx.y * 32 + threadIdx.x;
+    float acc[MV_MAX_COLS];
+#pragma unroll
+    for (int t = 0; t < MV_MAX_COLS; ++t) acc[t] = 0.0f;
+    for (unsigned int c = 4 * tid; c < cols; c += 4 * 32 * MV_WARPS) {
+        float w0, w1, w2, w3;
+        ld4_dense<T>(w, c, w0, w1, w2, w3);
+#pragma unroll
+        for (int t = 0; t < MV_MAX_COLS; ++t) {
+            if (t < nt) {
+                const float *xp = x + (unsigned long long)(t0 + t) * cols + c;
+                const float4 xv = __ldg((const float4 *)xp);
+                acc[t] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc[t]))));
+            }
+        }
+    }
+    __shared__ float part[MV_WARPS][MV_MAX_COLS];
+#pragma unroll
+    for (int t = 0; t < MV_MAX_COLS; ++t) {
+        if (t < nt) {
+            const float s = warp_sum(acc[t]);
+            if (threadIdx.x == 0) part[threadIdx.y][t] = s;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y == 0 && threadIdx.x < nt) {
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < MV_WARPS; ++k) s += part[k][threadIdx.x];
+        y[t0 + threadIdx.x] = s;
+    }
+}
+
+#define MATVEC_DENSE_KERNELS(NAME, T)                                                           \
+    extern "C" __global__ void matvec_dense_1_##NAME(float *y, const u8 *w, const float *x,     \
+                                                     unsigned int rows, unsigned int cols,      \
+                                                     unsigned int row_bytes) {                  \
+        matvec_dense_1_impl<T>(y, w, x, rows, cols, row_bytes);                                 \
+    }                                                                                           \
+    extern "C" __global__ void matvec_dense_4_##NAME(float *y, const u8 *w, const float *x,     \
+                                                     unsigned int rows, unsigned int cols,      \
+                                                     unsigned int row_bytes, unsigned int n) {  \
+        matvec_dense_nc_impl<T, 4>(y, w, x, rows, cols, row_bytes, n);                          \
+    }                                                                                           \
+    extern "C" __global__ void matvec_dense_##NAME(float *y, const u8 *w, const float *x,       \
+                                                   unsigned int rows, unsigned int cols,        \
+                                                   unsigned int row_bytes, unsigned int n) {    \
+        matvec_dense_nc_impl<T, MV_MAX_COLS>(y, w, x, rows, cols, row_bytes, n);                \
+    }                                                                                           \
+    extern "C" __global__ void matvec_dense_r1_##NAME(float *y, const u8 *w, const float *x,    \
+                                                      unsigned int cols, unsigned int n) {      \
+        matvec_dense_r1_impl<T>(y, w, x, cols, n);                                              \
+    }
+
+MATVEC_DENSE_KERNELS(f32, T_F32)
+MATVEC_DENSE_KERNELS(bf16, T_BF16)
+MATVEC_DENSE_KERNELS(f16, T_F16)

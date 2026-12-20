@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K3 completata** (`docs/bench/2026-12-20-cuda-k3.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: `stream_bench` **31,0 → 51,5 tok/s (+66,1%)**, `essay3` **53,9**, `tg128@4096` **55,03 tok/s**, `pp512@4096` **726,9–731,0 tok/s (2,07×)**, `verify k=1..4` **24,8 / 32,0 / 44,0 / 50,5 ms** — metà rispetto ai 100,6 ms di K0!); prossima voce: **K4** (GPU verify multi-token `mmvq_expert_multi` + `mmvq_il` dense + fusioni GPU decode + `matvec_f32/bf16` veloce) |
+| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K4 completata** (`docs/bench/2026-12-20-cuda-k4.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: GPU `verify k=4` **26,11 → 22,26 ms (−14,7%)**, −238 lanci/tok, `verify k=1..4` **25,98 / 34,24 / 45,58 / 51,15 ms** → **`r = 0,32`** `≤ 0,50`, `tg128@4096` **54,78 tok/s**, `stream_bench` **51,4 tok/s** anche a caldo `90,5 µs`, `essay3` **54,1**); prossima voce: **K5** (MTP fast draft head `matmul_draft_top_k` + speculative decoding CUDA greedy e `temp=0,7`) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -33,6 +33,17 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 9) — Piano CUDA v2: K4 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k4.md`)
+- **K4.1 (`crates/rustico-cuda/{kernels/mmvq.cu,src/quant.rs,src/backend.rs}`)**: aggiunti `mmvq_grouped_n1` (con `bcast` sulla riga 0 di `xq` condiviso, zero `gather_rows_f32`, bassi registri in decode `n=1`) e `mmvq_grouped_multi_*[_w|_w2]` (raggruppamento per esperto in chunk `≤ 4` token con decodifica pesi singola in verify `n=2..8`).
+- **K4.2 (`crates/rustico-cuda/{kernels/mmvq.cu,src/quant.rs}`)**: introdotto `vec_dot_multi<T, NC>` decode-once per tutti gli 11 tipi quantizzati (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ2_*`, `IQ3_*`, `IQ1_M`), unificato anche per `NC = 1` e `mmvq_warp_rows` (bit-identità garantita tra `n=1` e `n>1`, specializzazione a bassi registri per `T_Q8_0`).
+- **K4.3 (`crates/rustico-cuda/{kernels/quant.cu,kernels/blocks.cu,src/quant.rs,src/backend.rs}`)**: matvec densi coalesced `matvec_dense_*` (`float4` F32, `uint4` BF16/F16, disabilitati solo con `blas.exact`), `hc_combine_rms_norm` fuso via `Backend::hc_combine_mix`, `q8_1` condiviso in `sparse_attention` (−40 lanci/tok) e `moe_ffn` (−80 `quantize_q8_1` + −40 `gather_rows_f32`), più `swiglu_q8_1` fuso sullo shared expert (−40 lanci/tok). Totale lanci `nsys`: **1.704 → ~1.466 (−238 lanci/passo)**.
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k4.md`)**:
+  - `nsys` somma kernel GPU `verify k=4`: **26,11 → 22,26 ms (−14,7%)** (`mmvq_q6_k_4` −26%, `mmvq_q5_k_4` −24%, `mmvq_grouped_iq3_s` −21%, `matvec_f32` −50%).
+  - `bench --depth 4096 --pp 512 --tg 128 --verify 1,2,3,4` (warm `71,3 µs/pair`): `tg128` **54,78 tok/s**, `pp512` **627,0 tok/s**, `verify k=1..4` **25,98 / 34,24 (1,32×) / 45,58 (1,75×) / 51,15 ms (1,97×)** → **`r = 0,32`** (target `≤ 0,50` ampiamente centrato!), picco VRAM **5,39 GB**.
+  - `stream_bench.py`: **51,4 tok/s** mediana anche a caldo `90,5 µs/pair` (`essay3` **53,9 / max 54,1**).
+- **Test**: `fmt`, `clippy -D warnings`, `rustico-cuda` **26/26** (`quant_kernels` 7/7 bit-esatti, `backend_ops` 14/14, `dn_lazy` 3/3, `argmax` 1/1, `moe_route` 1/1), golden CUDA `golden_full` **1/1** + `golden_gpu` **6/6** — tutti verdi.
+- **Prossimo passo**: **K5** (`CudaBackend::matmul_draft_top_k` su sub-vocab + finestra speciali, benchmark MTP/ngram greedy + `temp=0,7`, verifica MD5 bit-identico e aggiornamento D-040).
 
 ### 2026-12-20 (parte 8) — Piano CUDA v2: K3 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k3.md`)
 - **K3.1 (`crates/rustico-cpu/src/kernels/{avx512.rs,mod.rs,tests.rs}`, `THIRD_PARTY*.md`)**: port da Strata (`iq_avx512.cpp`, MIT): `avx512vpopcntdq` per le maschere di segno IQ a 7 bit (`IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`), `IQ3_S` `mask_add`, e kernel multi-token decode-once `dot_multi_fn` (`NT = 1..=8`) per tutti e 6 i formati IQ — verificati **bit-identici allo scalare** (`avx512_multi_token_is_bit_identical_to_scalar`).

@@ -82,6 +82,60 @@ extern "C" __global__ void hc_combine(float *res, const float *out, const float 
     }
 }
 
+// Fused hc_combine + rms_norm_f32 (K4.3): updates `res` in place and writes RMS-normalized `xn`
+// in a single pass over `res` using float4 loads/stores when aligned (1 block per (stream, token)).
+extern "C" __global__ void hc_combine_rms_norm(float *xn, float *res, const float *out,
+                                               const float *inject, const float *norm_w,
+                                               unsigned int n_embd, unsigned int count,
+                                               float eps) {
+    __shared__ float scratch[32];
+    const unsigned int stream = blockIdx.x;
+    const unsigned int tok = blockIdx.y;
+    const unsigned long long ts = (unsigned long long)tok * count + stream;
+    const float g = 2.0f * sigmoidf_(inject[ts]);
+    float *rr = res + ts * n_embd;
+    float *yr = xn + ts * n_embd;
+    const float *orow = out + (unsigned long long)tok * n_embd;
+    const float *wr = norm_w + (unsigned long long)stream * n_embd;
+    float s = 0.0f;
+    if ((n_embd & 3) == 0) {
+        const unsigned int n4 = n_embd >> 2;
+        float4 *rr4 = (float4 *)rr;
+        const float4 *o4 = (const float4 *)orow;
+        for (unsigned int c = threadIdx.x; c < n4; c += blockDim.x) {
+            float4 rv = rr4[c];
+            const float4 ov = o4[c];
+            rv.x += ov.x * g;
+            rv.y += ov.y * g;
+            rv.z += ov.z * g;
+            rv.w += ov.w * g;
+            rr4[c] = rv;
+            s += rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+        }
+        s = block_sum(s, scratch);
+        const float scale = 1.0f / sqrtf(s / n_embd + eps);
+        float4 *yr4 = (float4 *)yr;
+        const float4 *w4 = (const float4 *)wr;
+        for (unsigned int c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 rv = rr4[c];
+            const float4 wv = w4[c];
+            yr4[c] = make_float4(rv.x * scale * wv.x, rv.y * scale * wv.y, rv.z * scale * wv.z,
+                                 rv.w * scale * wv.w);
+        }
+    } else {
+        for (unsigned int c = threadIdx.x; c < n_embd; c += blockDim.x) {
+            const float v = rr[c] + orow[c] * g;
+            rr[c] = v;
+            s += v * v;
+        }
+        s = block_sum(s, scratch);
+        const float scale = 1.0f / sqrtf(s / n_embd + eps);
+        for (unsigned int c = threadIdx.x; c < n_embd; c += blockDim.x) {
+            yr[c] = rr[c] * scale * wr[c];
+        }
+    }
+}
+
 // ---- Gated DeltaNet (reference/deltanet.rs) ----------------------------------------------------
 
 #define DN_MAX_KERNEL 8

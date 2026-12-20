@@ -129,9 +129,29 @@ fn mmvq_warp_kernels(ty: GgmlType, cols: usize) -> Option<(&'static str, &'stati
     }
 }
 
-/// The grouped integer-dot kernel of `ty` (one matrix per expert-token pair).
-fn mmvq_grouped_name(ty: GgmlType) -> Option<&'static str> {
-    Some(match ty {
+/// Low-register single-token grouped MMVQ (K4.2): when `broadcast` is true, every pair reads
+/// `xq` row 0 (no `gather_rows_f32` needed for `n == 1` decode); otherwise pair `p` reads `xq[p]`.
+///
+/// # Safety
+/// Every pointer in `wptr` (`nz * np` u64) must address valid `rows × row_bytes` weights.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mmvq_grouped_n1(
+    k: &Kernels,
+    y: &mut CudaViewMut<'_, u8>,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    wptr: &CudaView<'_, u8>,
+    xq: &CudaView<'_, u8>,
+    np: usize,
+    nz: usize,
+    broadcast: bool,
+    s: &Stream,
+) -> Result<()> {
+    if np == 0 || nz == 0 {
+        return Ok(());
+    }
+    let fallback = match ty {
         GgmlType::Q8_0 => "mmvq_grouped_q8_0",
         GgmlType::Q4_K => "mmvq_grouped_q4_k",
         GgmlType::Q5_K => "mmvq_grouped_q5_k",
@@ -143,49 +163,33 @@ fn mmvq_grouped_name(ty: GgmlType) -> Option<&'static str> {
         GgmlType::IQ3_S => "mmvq_grouped_iq3_s",
         GgmlType::IQ1_M => "mmvq_grouped_iq1_m",
         GgmlType::IQ4_XS => "mmvq_grouped_iq4_xs",
-        _ => return None,
-    })
-}
-
-/// Expert products of one layer in one launch: for table `z < nz` and pair `p < np`,
-/// `y[z·np + p] = W(wptr[z·np + p]) · xq[p]`, every matrix `rows × cols` of type `ty`.
-///
-/// # Safety
-/// Every pointer of `wptr` must address `rows × row_bytes` bytes of `ty` blocks in device memory
-/// that stay alive and unwritten until the kernel has run (the caller holds the matrices).
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn mmvq_grouped(
-    k: &Kernels,
-    y: &mut CudaViewMut<'_, u8>,
-    ty: GgmlType,
-    rows: usize,
-    cols: usize,
-    wptr: &CudaView<'_, u8>,
-    xq: &CudaView<'_, u8>,
-    np: usize,
-    nz: usize,
-    s: &Stream,
-) -> Result<()> {
-    if np == 0 || nz == 0 {
-        return Ok(());
-    }
-    let name =
-        mmvq_grouped_name(ty).ok_or_else(|| CudaError::Kernel(format!("no mmvq for {ty}")))?;
+        _ => return Err(CudaError::Kernel(format!("no mmvq_grouped for {ty}"))),
+    };
     let row_bytes = row_bytes_of(ty, cols)?;
+    let xq_need = if broadcast {
+        cols / 32 * Q8_1_BYTES
+    } else {
+        np * cols / 32 * Q8_1_BYTES
+    };
     if cols % 256 != 0
         || wptr.len() < np * nz * 8
-        || xq.len() < np * cols / 32 * Q8_1_BYTES
+        || xq.len() < xq_need
         || y.len() < np * nz * rows * 4
     {
-        return Err(CudaError::Kernel("mmvq_grouped: bad shape".into()));
+        return Err(CudaError::Kernel("mmvq_grouped_n1: bad shape".into()));
     }
-    // Short rows: 2 or 4 rows per block, 2 or 1 warps each (same bits, see `mmvq_warp_rows`).
     let (name, rpb) = match mmvq_warp_kernels(ty, cols) {
         Some((_, g, rpb)) => (g, rpb),
-        None => (name, if ty == GgmlType::IQ1_M { 2 } else { 1 }),
+        None => (fallback, if ty == GgmlType::IQ1_M { 2 } else { 1 }),
     };
     let f = k.function("mmvq", name)?;
-    let (nr, nc, rb, npp) = (rows as u32, cols as u32, row_bytes as u32, np as u32);
+    let (nr, nc, rb, npp, bc) = (
+        rows as u32,
+        cols as u32,
+        row_bytes as u32,
+        np as u32,
+        u32::from(broadcast),
+    );
     let cfg = LaunchConfig {
         grid_dim: (rows.div_ceil(rpb) as u32, np as u32, nz as u32),
         block_dim: (32, 4, 1),
@@ -193,9 +197,96 @@ pub(crate) unsafe fn mmvq_grouped(
     };
     let mut b = s.inner.launch_builder(&f);
     b.arg(y).arg(wptr).arg(xq);
-    b.arg(&nr).arg(&nc).arg(&rb).arg(&npp);
-    // SAFETY: matches `mmvq_grouped_*(float*, const u64*, const u8*, uint, uint, uint, uint)`;
-    // sizes checked above, the matrices behind the pointers are the caller's contract.
+    b.arg(&nr).arg(&nc).arg(&rb).arg(&npp).arg(&bc);
+    // SAFETY: matches `mmvq_grouped_*(float*, const u64*, const u8*, uint×5)`; sizes checked.
+    unsafe { b.launch(cfg) }?;
+    Ok(())
+}
+
+/// Per-expert multi-token grouped MMVQ (K4.2): group `g < ng` multiplies matrix `wptr[z*ng + g]`
+/// (`rows × cols` of type `ty`) by `xq[tok[off[g]..off[g+1]]]` (at most 4 tokens per group) and
+/// writes `y[(z * np + out_row[p]) * rows]`, reading each expert's weights ONCE across its tokens.
+///
+/// # Safety
+/// Every pointer in `wptr` (`nz * ng` u64) must address valid `rows × row_bytes` weights; `off`
+/// holds `ng + 1` offsets with `1 <= off[g+1] - off[g] <= 4`; `tok` and `out_row` hold valid
+/// indices into `xq` and `y`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mmvq_grouped_multi(
+    k: &Kernels,
+    y: &mut CudaViewMut<'_, u8>,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    wptr: &CudaView<'_, u8>,
+    xq: &CudaView<'_, u8>,
+    off: &CudaView<'_, u8>,
+    tok: &CudaView<'_, u8>,
+    out_row: &CudaView<'_, u8>,
+    np: usize,
+    ng: usize,
+    nz: usize,
+    s: &Stream,
+) -> Result<()> {
+    if np == 0 || ng == 0 || nz == 0 {
+        return Ok(());
+    }
+    macro_rules! gm {
+        ($s:literal) => {
+            [
+                concat!("mmvq_grouped_multi_", $s, "_w"),
+                concat!("mmvq_grouped_multi_", $s, "_w2"),
+                concat!("mmvq_grouped_multi_", $s),
+            ]
+        };
+    }
+    let names = match ty {
+        GgmlType::Q8_0 => gm!("q8_0"),
+        GgmlType::Q4_K => gm!("q4_k"),
+        GgmlType::Q5_K => gm!("q5_k"),
+        GgmlType::Q6_K => gm!("q6_k"),
+        GgmlType::IQ2_XXS => gm!("iq2_xxs"),
+        GgmlType::IQ2_XS => gm!("iq2_xs"),
+        GgmlType::IQ2_S => gm!("iq2_s"),
+        GgmlType::IQ3_XXS => gm!("iq3_xxs"),
+        GgmlType::IQ3_S => gm!("iq3_s"),
+        GgmlType::IQ1_M => gm!("iq1_m"),
+        GgmlType::IQ4_XS => gm!("iq4_xs"),
+        _ => return Err(CudaError::Kernel(format!("no mmvq_grouped_multi for {ty}"))),
+    };
+    let row_bytes = row_bytes_of(ty, cols)?;
+    if cols % 256 != 0
+        || wptr.len() < ng * nz * 8
+        || off.len() < (ng + 1) * 4
+        || tok.len() < np * 4
+        || out_row.len() < np * 4
+        || y.len() < np * nz * rows * 4
+    {
+        return Err(CudaError::Kernel("mmvq_grouped_multi: bad shape".into()));
+    }
+    let (name, rpb) = match mmvq_threads_per_row(ty, cols) {
+        0..=32 => (names[0], 4usize),
+        33..=64 => (names[1], 2usize),
+        _ => (names[2], 1usize),
+    };
+    let f = k.function("mmvq", name)?;
+    let (nr, nc, rb, npp, ngg) = (
+        rows as u32,
+        cols as u32,
+        row_bytes as u32,
+        np as u32,
+        ng as u32,
+    );
+    let cfg = LaunchConfig {
+        grid_dim: (rows.div_ceil(rpb) as u32, ng as u32, nz as u32),
+        block_dim: (32, 4, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b = s.inner.launch_builder(&f);
+    b.arg(y).arg(wptr).arg(xq).arg(off).arg(tok).arg(out_row);
+    b.arg(&nr).arg(&nc).arg(&rb).arg(&npp).arg(&ngg);
+    // SAFETY: matches `mmvq_grouped_multi_*(float*, const u64*, const u8*, const uint*×3, uint×5)`;
+    // sizes checked above and matrix/index validity is the caller's contract.
     unsafe { b.launch(cfg) }?;
     Ok(())
 }
@@ -859,29 +950,112 @@ pub fn matvec(
     n: usize,
     s: &Stream,
 ) -> Result<()> {
-    matvec_view(
+    matvec_view_inner(
         k,
         &mut y.raw_mut().slice_mut(..),
         &w.view(),
         &x.raw().slice(..),
         n,
         s,
+        true,
     )
 }
 
-pub(crate) fn matvec_view(
+fn matvec_view_inner(
     k: &Kernels,
     y: &mut CudaViewMut<'_, u8>,
     w: &WView<'_>,
     x: &CudaView<'_, u8>,
     n: usize,
     s: &Stream,
+    fast_dense: bool,
 ) -> Result<()> {
     if n == 0 || w.rows == 0 {
         return Ok(());
     }
     need(x.len(), n * w.cols)?;
     need(y.len(), n * w.rows)?;
+    // Coalesced warp-per-row path for 1-value dense types (F32, BF16, F16, K4.1); skipped in
+    // `exact` mode so `f32_matvec_matches_its_arithmetic_bit_for_bit` keeps the reference order.
+    if fast_dense
+        && w.cols % 4 == 0
+        && let Some((n1_name, n4_name, n8_name, r1_name)) = match w.ty {
+            GgmlType::F32 => Some((
+                "matvec_dense_1_f32",
+                "matvec_dense_4_f32",
+                "matvec_dense_f32",
+                "matvec_dense_r1_f32",
+            )),
+            GgmlType::BF16 => Some((
+                "matvec_dense_1_bf16",
+                "matvec_dense_4_bf16",
+                "matvec_dense_bf16",
+                "matvec_dense_r1_bf16",
+            )),
+            GgmlType::F16 => Some((
+                "matvec_dense_1_f16",
+                "matvec_dense_4_f16",
+                "matvec_dense_f16",
+                "matvec_dense_r1_f16",
+            )),
+            _ => None,
+        }
+    {
+        let (nr, nc, rb, nn) = (w.rows as u32, w.cols as u32, w.row_bytes as u32, n as u32);
+        if w.rows == 1 {
+            let f = k.function("quant", r1_name)?;
+            let cfg = LaunchConfig {
+                grid_dim: (1, n.div_ceil(MATVEC_MAX_BATCH) as u32, 1),
+                block_dim: (32, MATVEC_WARPS as u32, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(y).arg(&w.data).arg(x).arg(&nc).arg(&nn);
+            // SAFETY: matches `matvec_dense_r1_*(float*, const u8*, const float*, uint, uint)`.
+            unsafe { b.launch(cfg) }?;
+            return Ok(());
+        }
+        let nwarps = if w.rows <= 64 { 1usize } else { 4usize };
+        if n == 1 {
+            let f = k.function("quant", n1_name)?;
+            let cfg = LaunchConfig {
+                grid_dim: (w.rows.div_ceil(nwarps) as u32, 1, 1),
+                block_dim: (32, nwarps as u32, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut b = s.inner.launch_builder(&f);
+            b.arg(y).arg(&w.data).arg(x).arg(&nr).arg(&nc).arg(&rb);
+            // SAFETY: matches `matvec_dense_1_*(float*, const u8*, const float*, uint×3)`.
+            unsafe { b.launch(cfg) }?;
+            return Ok(());
+        }
+        let (name, nc_step) = if n <= 4 {
+            (n4_name, 4usize)
+        } else {
+            (n8_name, MATVEC_MAX_BATCH)
+        };
+        let f = k.function("quant", name)?;
+        let cfg = LaunchConfig {
+            grid_dim: (
+                w.rows.div_ceil(nwarps) as u32,
+                n.div_ceil(nc_step) as u32,
+                1,
+            ),
+            block_dim: (32, nwarps as u32, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(y)
+            .arg(&w.data)
+            .arg(x)
+            .arg(&nr)
+            .arg(&nc)
+            .arg(&rb)
+            .arg(&nn);
+        // SAFETY: matches `matvec_dense_[4_]*(float*, const u8*, const float*, uint×4)`.
+        unsafe { b.launch(cfg) }?;
+        return Ok(());
+    }
     let f = k.function("quant", names(w.ty).expect("checked at upload")[1])?;
     // Tokens per block: the staged chunk of x (32 + 1 floats per 32 values) fits in 48 KiB.
     let tok_bytes = w.cols / 32 * 33 * 4;
@@ -1009,6 +1183,34 @@ pub fn matmul(
 /// Batches up to this size use the matvec kernel.
 pub(crate) const SGEMM_MIN_BATCH: usize = 2 * MATVEC_MAX_BATCH + 1;
 
+/// Multiplies `w` by pre-quantized `q8_1` activations `xq` (`n` rows) when `w` supports MMVQ
+/// (`n < SGEMM_MIN_BATCH` and `!blas.exact`); falls back to [`matmul_view`] using `x` otherwise
+/// (`K4.3`, avoids re-quantizing shared input `x` across parallel projections).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_view_q8(
+    k: &Kernels,
+    blas: &mut Blas,
+    y: &mut CudaViewMut<'_, u8>,
+    w: &WView<'_>,
+    x: &CudaView<'_, u8>,
+    xq: &CudaView<'_, u8>,
+    n: usize,
+    s: &Stream,
+) -> Result<()> {
+    if !blas.exact && n < SGEMM_MIN_BATCH && has_mmvq(w.ty) && w.cols % 256 == 0 {
+        let mut t0 = 0;
+        while t0 < n {
+            let m = (n - t0).min(MATVEC_MAX_BATCH);
+            let mut yv = y.slice_mut(t0 * w.rows * 4..(t0 + m) * w.rows * 4);
+            let xv = xq.slice(t0 * w.cols / 32 * Q8_1_BYTES..);
+            mmvq_view(k, &mut yv, w, &xv, m, s)?;
+            t0 += m;
+        }
+        return Ok(());
+    }
+    matmul_view(k, blas, y, w, x, n, s)
+}
+
 pub(crate) fn matmul_view(
     k: &Kernels,
     blas: &mut Blas,
@@ -1057,7 +1259,7 @@ pub(crate) fn matmul_view_upto(
             }
             return Ok(());
         }
-        return matvec_view(k, y, w, x, n, s);
+        return matvec_view_inner(k, y, w, x, n, s, !blas.exact);
     }
     if !blas.exact && blas.mmq && has_mmq(k, w.ty, w.cols) {
         let xq_len = n * w.cols / 32 * Q8_1_BYTES;
