@@ -373,8 +373,9 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
 - [x] **S2.4 — `lm_head` a due stadi** (completato e misurato su B60 2026-12-19):
   - Metodo default `Backend::matmul_argmax` (`rustico-backend`, collegato in `qwen4exp/graph.rs` su `Logits::Argmax`, `mtp_draft`, `head_rows_top_k(k=1)`) + `SyclMatrix::LmHead2Stage` (`cpp/lm_head.cpp`): repack `W4G128` tile-major (~262 MB, 22 ms al load) → Stage 1 ESIMD `xmx::dpas<8, M>` `tile_max` (`kW4PastL2`, `843 µs` a M=1, `965 µs` a M=4, `1143 µs` a M=8 contro 1090 / 1650 / 2600 µs su `Q6_K`) → Stage 2 top-24 tile (`384` candidati) → Stage 3 rescore esatto sul peso originale `Q6_K` + argmax su GPU (singolo D2H 8 B/riga). Opt-out A/B `RUSTICO_SYCL_NO_LM2STAGE=1`.
   - Risultati B60 (`AutoRound-Q4_0`, `--sycl 0`): `plain` **85,4 tok/s** mediana (warm **85,5**); `--spec mtp` auto **`code` 125,4 tok/s (picco 126,0)**; `--spec mtp --spec-force` **90,5 tok/s** mediana (`essay2` **94,9**, `code` **113,4**). Test `tests/lm_head.rs` (top-1 100% vs CPU `Q6_K`, bit-identico `M=1..8`) verde su B60.
-- [ ] **S2.5 — Grafi SYCL su Level Zero** (riesame di D-045):
-  - Con ~450–500 lanci fusi, zero sync intermedi e upload pinned dei parametri del passo, attivare grafi per decode 1-row, verify e MTP.
+- [x] **S2.5 — Grafi SYCL su Level Zero (riesame di D-045)** (misurato su B60 2026-12-20, `docs/bench/2026-12-20-sycl-fase2.md`):
+  - Probe aggiornato (`tests/graph_probe.rs`, `Logits::Argmax`, `AutoRound-Q4_0`, `--sycl 0`): **709 comandi/passo**, eager **10,52 ms/tok (95,0 tok/s)** vs graph (708 nodi) + 8 B D2H **10,28 ms/tok (97,3 tok/s)** (`−0,24 ms`, `+2,3%` teorico; graph alone `10,17 ms`).
+  - **Decisione**: confermata **D-045** — con `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` e ~709 comandi fusi, l'overhead host è solo 0,24 ms/token; non si introduce un percorso separato a grafi e si procede a S3.1.
 
 #### Fase 3 — Prefill XMX e chiusura
 - [ ] **S3.1 — Prefill XMX DPAS (`M = 16 / 32 / 64`)** sui pesi già repacked di S1.2 + `qsa_attend` flash-prefill + GDN chunked
