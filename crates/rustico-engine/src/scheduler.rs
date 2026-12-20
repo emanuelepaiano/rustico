@@ -178,6 +178,7 @@ pub trait Forward {
         _last: u32,
         _k: usize,
         _top_k: usize,
+        _min_p: f32,
         _sampler: &mut Sampler,
         _out: &mut Vec<u32>,
         _dists: &mut Vec<Vec<(u32, f32)>>,
@@ -486,6 +487,8 @@ pub struct SpecCosts {
     accept_mtp: Option<f64>,
     /// Opportunities skipped since the last probe.
     skipped: u32,
+    /// Verification passes run since `decode_ms` was last updated by a plain decode step.
+    verifies_since_decode: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1644,6 +1647,7 @@ impl<F: Forward> Scheduler<F> {
                 &mut self.spec_costs.decode_ms,
                 t_pass.elapsed().as_secs_f64() * 1e3,
             );
+            self.spec_costs.verifies_since_decode = 0;
         }
         if let Err(e) = r {
             // The states of the batch may be inconsistent: each request fails.
@@ -2309,6 +2313,13 @@ impl<F: Forward> Scheduler<F> {
             a.spec_skip -= 1;
             return false;
         }
+        // Keep `decode_ms` calibrated to warm/thermal reality: if a cold-start spike froze
+        // `decode_ms` high (e.g. 40 ms during initial NVMe page faults), running 1 plain decode
+        // every 64 verifies refreshes the baseline so `best_draft_with` does not over-draft.
+        if !cfg.force && self.spec_costs.verifies_since_decode >= 64 {
+            self.spec_costs.verifies_since_decode = 0;
+            return false;
+        }
         // Positions left, and tokens still wanted: a pass writes `1 + k` positions.
         let room = self.cfg.n_ctx.saturating_sub(slot.tokens.len() + 1);
         let want = a.job.req.max_tokens.saturating_sub(a.generated + 1);
@@ -2463,6 +2474,7 @@ impl<F: Forward> Scheduler<F> {
                     last,
                     kk,
                     top_k,
+                    cfg.mtp_min_p,
                     &mut a.sampler,
                     draft,
                     draft_dists,
@@ -2556,6 +2568,8 @@ impl<F: Forward> Scheduler<F> {
         });
         let took = t_verify.elapsed();
         self.stats.spec_verify_time += took;
+        self.spec_costs.verifies_since_decode =
+            self.spec_costs.verifies_since_decode.saturating_add(1);
         SpecCosts::ema(
             &mut self.spec_costs.verify_ms_per_token,
             took.as_secs_f64() * 1e3 / tokens.len() as f64,

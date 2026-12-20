@@ -279,20 +279,26 @@ where
         last: u32,
         k: usize,
         top_k: usize,
+        min_p: f32,
         sampler: &mut crate::Sampler,
         out: &mut Vec<u32>,
         dists: &mut Vec<Vec<(u32, f32)>>,
     ) -> Result<bool, Self::Error> {
-        // Early-exit threshold on the drawn draft token's probability `q(tok)`: if the draft head
-        // is uncertain (`q(tok) < stop_p`), keep `tok` in the batch (exact Leviathan sampling) but
-        // stop drafting further steps that are unlikely to be reached. `0` disables early exit.
+        // Early-exit thresholds for sampled (`temperature > 0`) MTP drafting:
+        // 1. Before drawing `tok`: `max_p = max_x q(x)` depends ONLY on the prefix (deterministic
+        //    given `q`), so stopping before drawing when `min_p > 0 && max_p < min_p` is a
+        //    prefix-measurable stopping rule that preserves exact Leviathan target sampling while
+        //    skipping uncertain drafts on hybrid GPUs where each extra verify token is costly.
+        // 2. After pushing `tok`: stop extending the chain once cumulative draft confidence
+        //    `cum_q < stop_p` (`max(min_p, RUSTICO_MTP_SAMPLED_STOP_P)`, default `0.25`).
         static STOP_P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let stop_p = *STOP_P.get_or_init(|| {
+        let env_stop_p = *STOP_P.get_or_init(|| {
             std::env::var("RUSTICO_MTP_SAMPLED_STOP_P")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(0.25)
         });
+        let stop_p = env_stop_p.max(min_p);
         out.clear();
         dists.clear();
         let mut cum_q = 1.0f32;
@@ -304,6 +310,12 @@ where
                 let q = sampler.distribution_candidates(cands);
                 if q.is_empty() {
                     return None;
+                }
+                if min_p > 0.0 {
+                    let max_p = q.iter().map(|&(_, pr)| pr).fold(0.0f32, f32::max);
+                    if max_p < min_p {
+                        return None;
+                    }
                 }
                 let tok = sampler.draw_probs(&q);
                 let p_tok = q

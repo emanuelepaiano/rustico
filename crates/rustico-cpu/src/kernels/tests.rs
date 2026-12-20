@@ -377,8 +377,14 @@ fn host_bytes_and_calibration() {
     for o in [
         HostOptions::default(),
         HostOptions {
+            hugepages: false,
+            mlock: false,
+            prefault: true,
+        },
+        HostOptions {
             hugepages: true,
             mlock: false,
+            prefault: false,
         },
     ] {
         let h = HostBytes::new(&src, o).unwrap();

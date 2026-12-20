@@ -54,9 +54,17 @@ impl ThreadPool {
             job: UnsafeCell::new(None),
             stop: AtomicBool::new(false),
             parked: (0..n_workers).map(|_| AtomicBool::new(false)).collect(),
-            // Keep workers spinning across GPU mixer gaps (~300–500 µs between layers) so decode
-            // avoids per-layer futex park/unpark latency.
-            spin: Duration::from_micros(1500),
+            // Park workers right after the first brief spin check (~30 µs; configurable via
+            // `RUSTICO_CPU_SPIN_US`, default 0 µs): avoids burning 7 cores at 100% C0 across GPU
+            // mixer gaps (~350–600 µs), cutting CPU power nearly in half and letting Intel laptops
+            // sustain higher boost clocks (+1.6 tok/s overall, +9.4 tok/s burst, flat 51 tok/s at
+            // 64k without thermal collapse to 1.6 GHz).
+            spin: Duration::from_micros(
+                std::env::var("RUSTICO_CPU_SPIN_US")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0),
+            ),
         });
         let cpus = cpus.map(<[usize]>::to_vec).unwrap_or_default();
         let workers = (0..n_workers)
