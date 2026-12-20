@@ -34,6 +34,17 @@
 
 ## Log sessioni
 
+### 2026-12-20 (parte 4) — Restyling sito `website`, `rustico quantize --mmproj-out` + `Q4_0`, fix scheduler vision+MTP (`feature/quantize-mmproj` → `develop`)
+- **Sito GitHub Pages (branch `website`, commit `1fbb955`, senza push)**: merge di `develop` in `website`, restyling grafico completo con palette "rustico leccese" (`docs/assets/{logo.svg,site.css,site.js}`), home IT/EN (`docs/{it,en}/index.html`) con switcher GPU interattivo e benchmark aggiornati, tutorial B60 IT/EN (`docs/{it,en}/tutorial-b60.html`) aggiornati ad AOT `bmg`, AutoRound `Q4_0` e `--spec mtp --spec-force`, tutte le 13 pagine HTML verificate (0 link/ancore rotte).
+- **Quantizzatore `Q4_0` + export `mmproj-BF16.gguf` (`crates/rustico-quant/src/encode.rs`, `crates/rustico-cli/src/quantize.rs`)**:
+  - Aggiunto `block_q4_0` (riferimento ggml `quantize_row_q4_0_ref`) a `rustico_quant::encode` con test roundtrip.
+  - Aggiunto `--mmproj-out <PATH>` a `rustico quantize`: esporta i 333 tensori `model.visual.*` di Qwen4 (`patch_embed` splittato lungo l'asse temporale `t=0/1`, 2D/4D `BF16` lossless, 1D `F32`, metadati `clip.projector_type = qwen3vl_merger`) in un `mmproj-BF16.gguf` standalone (894 MB, 334 tensori), utilizzabile sia da solo sia insieme a `--out`.
+  - **Validazione golden vs `llama.cpp`**: `RUSTICO_MMPROJ=/home/lele/models/Qwen4-35B-A3B-Q4_0/mmproj-BF16.gguf cargo test --release -p rustico-vision -- --ignored` → **2/2 verdi** (`reads_the_qwen4_mmproj`, `matches_llama_cpp_on_synthetic_images`).
+- **Fix scheduler multimodale + speculative (`crates/rustico-engine/src/scheduler.rs`, `scheduler/tests.rs`)**: corretto panic `busy slot has a state` quando una richiesta con immagini (`had_media`) terminava durante `spec_step` e `finish()` chiamava `slot.reset()` azzerando `slot.state`; aggiunto test di regressione `multimodal_request_finishing_in_spec_step_does_not_panic` (57/57 test `rustico-engine` verdi).
+- **Modelli multimodali generati e verificati live su Intel Arc Pro B60 (`--sycl 0 --spec mtp --spec-force --mmproj`)**:
+  - `/home/lele/models/Qwen4-35B-A3B-Abliterated-AutoRound-Q4_0/` (rinominato con suffisso `Abliterated` + `mmproj-BF16.gguf` estratto con i 2 tensori `merger.linear_fc2` abliterated): vision OK in `1,62 s` (`104,3 tok/s`), post-vision OK.
+  - `/home/lele/models/Qwen4-35B-A3B-Q4_0/` (versione **non abliterated** quantizzata in 6 min dal BF16 stock: 911/911 tensori, esperti `Q4_0`, trunk `Q5_K`, output `Q6_K`, MTP `blk.40` da checkpoint + `mmproj-BF16.gguf` golden): vision OK in `1,00 s` (`158,0 tok/s` decode, `761,2 tok/s` prefill), `code_t0` **133,7 tok/s**, `prose_t07` **110,8 tok/s**, `bench --pp 512 --tg 128 --batch 512` cold `pp 463,0` / `tg 73,26 tok/s`.
+
 ### 2026-12-20 (parte 3) — Piano SYCL Speculazione & Throughput v3 (V0–V5, `feature/sycl-spec-150` → `develop`)
 - **V0 (`docs/piano-sycl-spec-v3.md`, `docs/bench/2026-12-20-sycl-spec-v3-baseline.md`)**: profilo GPU `verify k=1..4` su B60 con testo reale (`--verify-text PROGRESS.md`): individuati i 4 colli reali (`lm_head` 0,85 ms×3 su MTP, `spec_begin` con 60 MB `copy_delta_net` + 11 D2H bloccanti inutili su SYCL, `matvec_f32` router + `moe_route_pack` 256× `exp()`, dirottamento 1-gram su `--spec mtp --spec-force`).
 - **V1 (`crates/rustico-backend/src/backend.rs`, `crates/rustico-sycl/{cpp/lm_head.cpp,cpp/rsycl.h,src/kernels.rs,src/backend.rs,tests/lm_head.rs}`, `crates/rustico-model/src/qwen4exp/graph.rs`)**:
