@@ -109,11 +109,11 @@ impl CudaOptions {
             admit_margin: std::env::var("RUSTICO_ADMIT_MARGIN")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0.5),
+                .unwrap_or(1.0),
             max_uploads_per_layer: std::env::var("RUSTICO_MAX_UPLOADS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(4),
+                .unwrap_or(1),
             exact_matvec: false,
             flash_attention: None,
             paged_kv: true,
@@ -319,9 +319,13 @@ impl UploadWorker {
         let fence = Arc::new(UploadFence::new());
         let f = fence.clone();
         let dev = device.clone();
+        let aux = rustico_cpu::threads::aux_cpu(&rustico_cpu::threads::physical_cores());
         let handle = std::thread::Builder::new()
             .name("rustico-upload".into())
             .spawn(move || {
+                if let Some(c) = aux {
+                    rustico_cpu::threads::pin_to_cpu(c);
+                }
                 let _ = dev.ctx().bind_to_thread();
                 loop {
                     let task = {

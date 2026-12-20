@@ -292,22 +292,25 @@ impl CachePolicy {
         std::fs::rename(tmp, path)
     }
 
-    /// Loads scores saved by [`CachePolicy::save`] for the same shape; returns `false` (and
-    /// changes nothing) on a shape mismatch.
+    /// Loads scores saved by [`CachePolicy::save`] for the same shape (tolerating a ±1 layer
+    /// count difference for an optional MTP block); returns `false` (and changes nothing) on a
+    /// shape mismatch.
     pub fn load(&mut self, path: &Path) -> std::io::Result<bool> {
         let mut buf = Vec::new();
         std::fs::File::open(path)?.read_to_end(&mut buf)?;
         let ne = self.layers.first().map_or(0, |l| l.score.len());
-        let want = 16 + 4 * ne * self.layers.len();
-        let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
-        if buf.len() != want
-            || &buf[..8] != STATS_MAGIC
-            || u32_at(8) != self.layers.len()
-            || u32_at(12) != ne
-        {
+        if buf.len() < 16 || &buf[..8] != STATS_MAGIC {
             return Ok(false);
         }
-        for (li, l) in self.layers.iter_mut().enumerate() {
+        let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
+        let file_layers = u32_at(8);
+        let file_ne = u32_at(12);
+        let want = 16 + 4 * file_ne * file_layers;
+        if buf.len() != want || file_ne != ne || file_layers.abs_diff(self.layers.len()) > 1 {
+            return Ok(false);
+        }
+        let n_load = file_layers.min(self.layers.len());
+        for (li, l) in self.layers.iter_mut().take(n_load).enumerate() {
             for e in 0..ne {
                 let o = 16 + 4 * (li * ne + e);
                 l.score[e] = f32::from_le_bytes(buf[o..o + 4].try_into().unwrap());

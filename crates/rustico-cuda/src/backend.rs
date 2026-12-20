@@ -2696,6 +2696,119 @@ impl Backend for CudaBackend {
         self.mm(w, x, y, n)
     }
 
+    fn matmul_draft_top_k(
+        &self,
+        w: &QMatrix,
+        x: &DeviceBuf,
+        logits: &mut DeviceBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        special_base: Option<u32>,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        let rows = rows.min(out.len());
+        if rows == 0 || cols == 0 || k == 0 {
+            for o in out.iter_mut().take(rows) {
+                o.clear();
+            }
+            return Ok(());
+        }
+        // `RUSTICO_MTP_DRAFT_VOCAB`:
+        //   - unset: default 65536 (first 65k BPE tokens + 128 special tokens around
+        //     `special_base`; cuts Q6_K lm_head time ~3.8× with 0 extra VRAM while preserving
+        //     70%+ MTP acceptance; target verify always scores the full vocab)
+        //   - <= 0: disable sub-vocab restriction and fall back to exact full-vocab `matmul_top_k`
+        static DRAFT_VOCAB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let draft_vocab = *DRAFT_VOCAB.get_or_init(|| {
+            std::env::var("RUSTICO_MTP_DRAFT_VOCAB")
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(65_536)
+        });
+        if draft_vocab > 0
+            && rows == 1
+            && w.rows == cols
+            && (draft_vocab as usize) < cols
+            && logits.bytes() >= cols * 4
+        {
+            let dt = (draft_vocab as usize).min(cols);
+            let (s0, sn) = match special_base {
+                Some(sb) => {
+                    let sb = sb as usize;
+                    let s0 = sb.max(dt);
+                    let sn = (sb + 128).min(cols).saturating_sub(s0);
+                    (s0, sn)
+                }
+                None => (0, 0),
+            };
+            let total = dt + sn;
+            let xq = self.maybe_quantize_q8(x, 1, w.cols)?;
+            {
+                let mut blas = lock(&self.blas);
+                let mut y0 = logits.raw_mut().slice_mut(0..dt * 4);
+                let xv = x.raw().slice(0..w.cols * 4);
+                match &xq {
+                    Some(q) => quant::matmul_view_q8(
+                        &self.k,
+                        &mut blas,
+                        &mut y0,
+                        &w.sub(0, dt),
+                        &xv,
+                        &q.raw().slice(..),
+                        1,
+                        &self.stream,
+                    )?,
+                    None => quant::matmul_view(
+                        &self.k,
+                        &mut blas,
+                        &mut y0,
+                        &w.sub(0, dt),
+                        &xv,
+                        1,
+                        &self.stream,
+                    )?,
+                }
+                if sn > 0 {
+                    let mut ys = logits.raw_mut().slice_mut(dt * 4..total * 4);
+                    match &xq {
+                        Some(q) => quant::matmul_view_q8(
+                            &self.k,
+                            &mut blas,
+                            &mut ys,
+                            &w.sub(s0, sn),
+                            &xv,
+                            &q.raw().slice(..),
+                            1,
+                            &self.stream,
+                        )?,
+                        None => quant::matmul_view(
+                            &self.k,
+                            &mut blas,
+                            &mut ys,
+                            &w.sub(s0, sn),
+                            &xv,
+                            1,
+                            &self.stream,
+                        )?,
+                    }
+                }
+            }
+            self.top_k_rows(logits, 1, total, k, out)?;
+            if sn > 0 {
+                let dt_u32 = dt as u32;
+                let s0_u32 = s0 as u32;
+                for (id, _) in &mut out[0] {
+                    if *id >= dt_u32 {
+                        *id = s0_u32 + (*id - dt_u32);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.matmul_top_k(w, x, logits, rows, cols, k, out)
+    }
+
     fn top_k_rows(
         &self,
         x: &DeviceBuf,
@@ -4683,27 +4796,35 @@ impl Backend for CudaBackend {
                 .map(|e| (e, c.policy.score(h.layer, e as u32)))
                 .collect();
             cands.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            let mut started = 0usize;
+            let mut evictions = 0usize;
             for (e, _) in cands {
-                if started >= self.opts.max_uploads_per_layer || !c.has_free_staging() {
+                if !c.has_free_staging() {
                     break;
                 }
                 let room_now = admit_room();
+                let allow_evict = evictions < self.opts.max_uploads_per_layer;
                 let cache_ref = &mut **c;
                 let slots_ref = &cache_ref.slots[h.layer];
-                if let Some(a) = cache_ref.policy.admit_where(
-                    h.layer,
-                    e as u32,
-                    self.opts.admit_margin,
-                    room_now,
-                    |sl| {
-                        slots_ref[sl as usize]
-                            .as_ref()
-                            .is_none_or(|x| x.is_idle_ref())
-                    },
-                ) {
+                let margin = if allow_evict {
+                    self.opts.admit_margin
+                } else {
+                    f32::INFINITY
+                };
+                if let Some(a) =
+                    cache_ref
+                        .policy
+                        .admit_where(h.layer, e as u32, margin, room_now, |sl| {
+                            slots_ref[sl as usize]
+                                .as_ref()
+                                .is_none_or(|x| x.is_idle_ref())
+                        })
+                {
                     match c.try_start_upload(&self.device, &self.pool, s, h, e, a.slot) {
-                        Ok(true) => started += 1,
+                        Ok(true) => {
+                            if a.evicted.is_some() {
+                                evictions += 1;
+                            }
+                        }
                         Ok(false) => c.policy.release(h.layer, a.slot),
                         Err(err) => {
                             c.policy.release(h.layer, a.slot);

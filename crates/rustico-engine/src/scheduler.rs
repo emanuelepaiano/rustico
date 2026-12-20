@@ -2484,10 +2484,12 @@ impl<F: Forward> Scheduler<F> {
                 self.fail(i, format!("mtp draft: {e}"));
                 return None;
             }
+            let elapsed = t_draft.elapsed();
+            self.stats.spec_draft_time += elapsed;
             if !draft.is_empty() {
                 SpecCosts::ema(
                     &mut self.spec_costs.draft_ms,
-                    t_draft.elapsed().as_secs_f64() * 1e3 / draft.len() as f64,
+                    elapsed.as_secs_f64() * 1e3 / draft.len() as f64,
                 );
                 return Some(DraftSource::Mtp);
             }

@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K4 completata** (`docs/bench/2026-12-20-cuda-k4.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: GPU `verify k=4` **26,11 → 22,26 ms (−14,7%)**, −238 lanci/tok, `verify k=1..4` **25,98 / 34,24 / 45,58 / 51,15 ms** → **`r = 0,32`** `≤ 0,50`, `tg128@4096` **54,78 tok/s**, `stream_bench` **51,4 tok/s** anche a caldo `90,5 µs`, `essay3` **54,1**); prossima voce: **K5** (MTP fast draft head `matmul_draft_top_k` + speculative decoding CUDA greedy e `temp=0,7`) |
+| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K5 completata** (`docs/bench/2026-12-20-cuda-k5.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: `--spec mtp --spec-force` `stream_bench` **56,5 tok/s mediana (+82,3% vs K0 31,0)**, warm `run 1` `code` **53,6 (+18,6%)**, `essay1` **55,1 (+13,8%)**, `essay2` **59,0 (+12,0%)**, `essay3` **60,7 / picco 61,0 (+13,0%)**, `draft_ms` **2,55 ms**, rollback **0,2 ms**, MD5 greedy **3/3 bit-identico**, Playground `temp=0,7` `code` **49,3 (+13,6%)**, **D-040 superata su 6 GB**); prossima voce: **K6** (valutazione `nsys` / CUDA Graphs `D-035`, A/B finale alternato vs Strata 6 GB, suite completa e merge in `develop`) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -33,6 +33,18 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 10) — Piano CUDA v2: K5 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k5.md`)
+- **K5.1 (`crates/rustico-cuda/src/backend.rs`, `crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-cuda/tests/argmax.rs`)**: implementato `CudaBackend::matmul_draft_top_k` sul sub-vocabolario `0..65536` (`RUSTICO_MTP_DRAFT_VOCAB`, **0 MiB VRAM extra**) + finestra 128 token speciali attorno a `special_base` tramite `QMatrix::sub` + `q8_1` condiviso + `top_k_rows` GPU; esteso anche a `min_p > 0` in `Model::mtp_draft` (top-64 su dispositivo invece del D2H 248k logit).
+- **K5.2 — Budget/warm-up MTP & anti-thrashing cache (`crates/rustico-moe/src/{plan.rs,cache.rs}`, `crates/rustico-cli/src/{gpu.rs,serve.rs}`, `crates/rustico-cuda/src/{experts.rs,backend.rs}`, `crates/rustico-cpu/src/threads.rs`, `crates/rustico-engine/src/scheduler.rs`)**:
+  - `PlanOptions::mtp` ora mette gli esperti routati di `blk.40` (432 MiB `Q4_K`) nella cache ibrida `Place::Ram` invece che in VRAM fissa (**51 → 58 slot/layer = +280 slot VRAM**); `gpu::load_with_mtp` + `Model::moe_layers()` includono `blk.40` nel warm-up `--expert-stats`; `CachePolicy::load` tollera ±1 layer tra stats con/senza MTP.
+  - Default `--spec-min-p 0.5` su GPU ibride (0.0 su full-VRAM), `calibrate_threads` tolleranza `0.05 → 0.01` per mantenere gli 8 core fisici in verify, `admit_margin = 1.0` + cap `max_uploads_per_layer = 1` solo sulle evizioni (slot liberi senza cap: `CPU experts` plain **28,07 → 13,93 s**, `code run 0` TTFT **4,52 → 0,55 s**), `UploadWorker` pinnato su `aux_cpu`, e contabilizzazione `spec_draft_time` per MTP.
+- **Fix bit-identità `matvec_dense` (`crates/rustico-cuda/kernels/quant.cu`, `crates/rustico-cuda/tests/quant_kernels.rs`)**: unificato l'ordine FMA tra `matvec_dense_1_impl` e `matvec_dense_nc_impl` (`F32`, `BF16`, `F16`) + test `dense_matvec_one_token_matches_batch_bit_for_bit` → **MD5 greedy `plain` vs `--spec mtp --spec-force` 3/3 bit-identico** (384 token, 157 verifiche, 76% acc., 39 rollback `0,2 ms`).
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k5.md`)**:
+  - `--spec mtp --spec-force` (warm 58 slot, 65k vocab): **`stream_bench` 56,5 tok/s mediana (+82,3% vs K0 31,0)**; su `run 1` caldo batte `plain` su tutti i prompt (`code` **53,6 / +18,6%**, `essay1` **55,1 / +13,8%**, `essay2` **59,0 / +12,0%**, `essay3` **60,7 / picco 61,0 / +13,0%**), verify **35,5 ms**, draft **2,55 ms**, rollback **0,2 ms**, 70% accettazione.
+  - Playground `temp=0,7, top_p=0,95, top_k=40`: `code` **49,3 (+13,6%)**, `essay3` **54,0**, 56% accettazione, `draft_ms` **2,01 ms**.
+  - **D-040 aggiornata**: superata su 6 GB grazie a K1–K5 (`r` 0,90 → 0,32, rollback 26 → 0,2 ms, MTP +12–19%).
+- **Prossimo passo**: **K6** (valutazione `nsys` post-K4/K5 per CUDA Graphs `D-035`, A/B finale alternato contro Strata 6 GB, suite completa e merge in `develop`).
 
 ### 2026-12-20 (parte 9) — Piano CUDA v2: K4 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k4.md`)
 - **K4.1 (`crates/rustico-cuda/{kernels/mmvq.cu,src/quant.rs,src/backend.rs}`)**: aggiunti `mmvq_grouped_n1` (con `bcast` sulla riga 0 di `xq` condiviso, zero `gather_rows_f32`, bassi registri in decode `n=1`) e `mmvq_grouped_multi_*[_w|_w2]` (raggruppamento per esperto in chunk `≤ 4` token con decodifica pesi singola in verify `n=2..8`).
@@ -2662,6 +2674,14 @@
   comunque implementato dietro `--spec mtp` su richiesta dell'utente (limite teorico +0%); misurato:
   accettazione 71–74%, nessuno speedup, spento dal modello di costo di default. Resta aperta solo la
   leva (b) (batch di verifica economico), o il rinvio di O9.
+  **Aggiornamento (2026-12-20, K1–K5 su RTX 3060 6 GB):** **superata!** Con `dn_lazy` + `truncate_attention`
+  (K1, rollback **26 → 0,2 ms**), esperti CPU AVX-512 multi-token decode-once + 8 core fisici (K3),
+  `mmvq` decode-once + `mmvq_grouped_multi` (K4, `verify k=1..4` **25,98 / 34,24 / 45,58 / 51,15 ms**,
+  **`r = 0,32`**), fast sub-vocab `matmul_draft_top_k` 65k + `blk.40` in cache ibrida + `spec_min_p = 0,5`
+  su GPU ibride (K5, `draft_ms = 2,55 ms`), MTP batte `plain` su tutti i prompt caldi su RTX 3060 6 GB:
+  `stream_bench` **56,5 tok/s mediana** (`code` **+18,6%**, `essay1` **+13,8%**, `essay2` **+12,0%**,
+  `essay3` **+13,0% / picco 61,0 tok/s**), Playground `temp=0,7` `code` **+13,6%**, MD5 greedy **3/3 bit-identico**
+  (`docs/bench/2026-12-20-cuda-k5.md`).
 
 
 - **D-041 (2026-12-16)** — Workspace pre-allocati del decode: non si fanno. Misurato: ~1100

@@ -470,7 +470,7 @@ pub fn plan<'a>(
         Some(g) => g.2 += bytes,
         None => groups.push((what, place, bytes)),
     };
-    let mut per_layer = vec![0u64; n_layer];
+    let mut per_layer = vec![0u64; n_layer + usize::from(o.mtp)];
     let (mut ff, mut sff) = (0usize, 0usize);
     let mut arena_used = 0u64;
     for t in tensors {
@@ -482,16 +482,20 @@ pub fn plan<'a>(
             Place::Unused
         } else {
             match r {
-                "routed experts" if !mtp => Place::Ram,
+                "routed experts" => Place::Ram,
                 "token embedding" => Place::Ram,
                 "engram" if t.name.starts_with("per_layer_token_embd") => Place::Disk,
                 _ => Place::Vram,
             }
         };
         if place == Place::Ram && r == "routed experts" {
-            let l = layer.expect("expert tensors are per layer");
+            let l = if mtp {
+                n_layer
+            } else {
+                layer.expect("expert tensors are per layer")
+            };
             per_layer[l] += t.n_bytes() / n_expert as u64;
-            if t.name.contains("ffn_up_exps") {
+            if !mtp && t.name.contains("ffn_up_exps") {
                 ff = t.dims[1] as usize;
             }
         }

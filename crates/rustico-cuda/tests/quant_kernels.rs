@@ -556,3 +556,40 @@ fn f32_matvec_matches_its_arithmetic_bit_for_bit() {
     }
     g.pool.trim();
 }
+
+/// Fast coalesced dense matvec (`matvec_dense_1_*` vs `matvec_dense_4_*` vs `matvec_dense_*`,
+/// K4.3/K5): one-token decode must produce the exact same f32 bits as every row of a multi-token
+/// verification batch (`n = 2..8`) so greedy speculative decoding is bit-identical.
+#[test]
+fn dense_matvec_one_token_matches_batch_bit_for_bit() {
+    let Some(g) = gpu() else { return };
+    let mut blas = Blas::new(&g.pool, &g.s).unwrap();
+    blas.exact = false;
+    for name in ["f32", "bf16", "f16"] {
+        let rows = 37;
+        let (ty, bytes, w) = matrix_from_fixture(name, rows, 64);
+        let cols = w.len() / rows;
+        let qm = QMatrix::upload(&g.pool, &g.s, ty, cols, rows, &bytes).unwrap();
+        for n in [2usize, 3, 4, 5, 8] {
+            let x = data(n * cols, 83 + n as u32);
+            let mut yb = g.pool.alloc(n * rows * 4, &g.s).unwrap();
+            quant::matmul(&g.k, &mut blas, &mut yb, &qm, &g.up(&x), n, &g.s).unwrap();
+            let batch = g.down(&yb, n * rows);
+            for t in 0..n {
+                let mut y1 = g.pool.alloc(rows * 4, &g.s).unwrap();
+                let xt = g.up(&x[t * cols..(t + 1) * cols]);
+                quant::matmul(&g.k, &mut blas, &mut y1, &qm, &xt, 1, &g.s).unwrap();
+                let one = g.down(&y1, rows);
+                for r in 0..rows {
+                    assert_eq!(
+                        one[r].to_bits(),
+                        batch[t * rows + r].to_bits(),
+                        "matvec_dense {name} {cols} cols, {n} tokens, token {t} row {r}"
+                    );
+                }
+            }
+        }
+        eprintln!("matvec_dense {name} {cols} cols: one token = batch row, bit for bit");
+    }
+    g.pool.trim();
+}

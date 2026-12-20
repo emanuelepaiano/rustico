@@ -361,6 +361,17 @@ mod imp {
         m: &'m GgufModel,
         cfg: &ModelConfig,
     ) -> Result<(Model<'m, CudaBackend>, Plan)> {
+        load_with_mtp(a, m, cfg, false)
+    }
+
+    /// Like [`load`], budgeting and loading the optional MTP block (`blk.{n_layer}`) before
+    /// warming up the expert cache so MTP experts get VRAM slots too.
+    pub fn load_with_mtp<'m>(
+        a: &GpuArgs,
+        m: &'m GgufModel,
+        cfg: &ModelConfig,
+        mtp: bool,
+    ) -> Result<(Model<'m, CudaBackend>, Plan)> {
         let d = Dims::from_config(cfg);
         let mut po = PlanOptions::new(a.vram_bytes()?, a.slot_ctx());
         po.ram_budget = a.ram_bytes()?;
@@ -370,6 +381,7 @@ mod imp {
         po.cache_k = crate::inspect::cache_type(&a.cache_type_k)?;
         po.cache_v = crate::inspect::cache_type(&a.cache_type_v)?;
         po.kv_cache_blocks = a.kv_cache_blocks;
+        po.mtp = mtp;
         let plan = crate::inspect::plan_kv(&a.kv_offload, m, &d, &mut po)?;
         let slots = plan.slots_per_layer();
         let layers = sample_layers(m, cfg)?;
@@ -399,7 +411,10 @@ mod imp {
         o.kv_host = po.kv_ram;
         o.paged_kv = !a.no_paged_kv;
         o.kv_cache_blocks = if po.kv_ram { a.kv_cache_blocks } else { 0 };
-        let model = Model::load(CudaBackend::with_options(0, o)?, m, cfg)?;
+        let mut model = Model::load(CudaBackend::with_options(0, o)?, m, cfg)?;
+        if mtp {
+            model.load_mtp(m)?;
+        }
         let warm = match &a.expert_stats {
             Some(p) if p.exists() => model.backend().warm_up_experts(p, model.moe_layers())?,
             _ => 0,
@@ -521,7 +536,10 @@ mod imp {
         if cand.is_empty() || layers.is_empty() {
             return cores.max(1);
         }
-        calibrate_threads(layers, n_used, &cand, 0.05).0
+        // Host participates as worker 0 (K3.2), so using all physical cores has zero
+        // oversubscription and scales compute-bound multi-token verify (`k=2..4`) far better than
+        // a 5%-tolerant single-token DDR4 probe.
+        calibrate_threads(layers, n_used, &cand, 0.01).0
     }
 
     /// `prefill_gpu_min_tokens` from the CPU time per expert-token pair (sample layers) and

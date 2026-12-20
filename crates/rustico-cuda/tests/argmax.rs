@@ -53,3 +53,66 @@ fn gpu_argmax_and_topk_match_host_reference() {
         }
     }
 }
+
+#[test]
+fn matmul_draft_top_k_matches_sub_vocab_and_special_window() {
+    use rustico_backend::QTensor;
+    use rustico_gguf::GgmlType;
+
+    let b = CudaBackend::new(0, 1 << 30).expect("cuda device");
+    let cols = 256usize;
+    let vocab = 80_000usize;
+    let dt = 65_536usize;
+    let special_base = 75_000u32;
+
+    // F32 weights with known row dot products against `x = [1, 0, ..., 0]`:
+    //   - row `i < dt`: w[i, 0] = (i % 97) * 0.01
+    //   - row `12_345` (in sub-vocab): 10.0
+    //   - row `75_042` (in special window `[75_000, 75_128)`): 15.0 (highest overall!)
+    //   - row `78_000` (outside sub-vocab and special window): 25.0 (must be ignored by draft!)
+    let mut w_f32 = vec![0.0f32; vocab * cols];
+    for r in 0..vocab {
+        w_f32[r * cols] = ((r % 97) as f32) * 0.01;
+    }
+    w_f32[12_345 * cols] = 10.0;
+    w_f32[75_042 * cols] = 15.0;
+    w_f32[78_000 * cols] = 25.0;
+    let w_bytes: Vec<u8> = w_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let qt = QTensor::new("output.weight", GgmlType::F32, [cols, vocab, 1], &w_bytes).unwrap();
+    let w = b.prepare_matrix(&qt).unwrap();
+
+    let mut x_host = vec![0.0f32; cols];
+    x_host[0] = 1.0;
+    let mut x = b.alloc(cols).unwrap();
+    b.upload(&x_host, &mut x).unwrap();
+    let mut logits = b.alloc(vocab).unwrap();
+
+    // Without special window: row 12_345 (10.0) wins; rows >= dt are excluded.
+    let mut out1 = [Vec::new()];
+    b.matmul_draft_top_k(&w, &x, &mut logits, 1, vocab, 1, None, &mut out1)
+        .unwrap();
+    assert_eq!(out1[0], vec![(12_345, 10.0)]);
+
+    // With special window at 75_000: row 75_042 (15.0) is remapped to its real vocab id and beats 12_345;
+    // row 78_000 (25.0) outside both windows is still excluded.
+    let mut out_k = [Vec::new()];
+    b.matmul_draft_top_k(
+        &w,
+        &x,
+        &mut logits,
+        1,
+        vocab,
+        8,
+        Some(special_base),
+        &mut out_k,
+    )
+    .unwrap();
+    assert_eq!(out_k[0].len(), 8);
+    assert_eq!(out_k[0][0], (75_042, 15.0));
+    assert_eq!(out_k[0][1], (12_345, 10.0));
+    assert!(
+        out_k[0]
+            .iter()
+            .all(|&(id, _)| (id as usize) < dt || (id >= special_base && id < special_base + 128))
+    );
+}

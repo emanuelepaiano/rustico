@@ -189,6 +189,18 @@ pub fn pin_to(cpu: usize) {
     let _ = cpu;
 }
 
+/// Pins the calling thread to `cpu` on Linux (no-op elsewhere).
+pub fn pin_to_cpu(cpu: usize) {
+    pin_to(cpu);
+}
+
+/// Picks an auxiliary logical CPU outside `primary` (e.g. an SMT sibling of core 0) so
+/// background I/O or PCIe upload threads do not preempt spinning worker cores.
+pub fn aux_cpu(primary: &[usize]) -> Option<usize> {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (0..n).find(|c| !primary.contains(c))
+}
+
 /// One logical CPU per physical core (the first sibling of each), in order.
 pub fn physical_cores() -> Vec<usize> {
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());

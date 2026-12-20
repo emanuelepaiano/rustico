@@ -430,9 +430,12 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
     }
 
-    /// The MoE blocks, layer by layer.
+    /// The MoE blocks, layer by layer (including the MTP block `blk.{n_layer}` when loaded).
     pub fn moe_layers(&self) -> impl Iterator<Item = &B::Moe<'m>> {
-        self.layers.iter().map(|l| &l.ffn)
+        self.layers
+            .iter()
+            .map(|l| &l.ffn)
+            .chain(self.mtp.iter().map(|m| &m.ffn))
     }
 
     pub fn backend(&self) -> &B {
@@ -1082,8 +1085,12 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
-            if min_p <= 0.0 && !host_logits {
-                // Fast W4G128 draft argmax on device (target verify always uses exact logits).
+            if !host_logits {
+                // Fast sub-vocab draft head on device (target verify always uses exact full logits).
+                // When `min_p > 0`, fetch top-64 candidates on device (~0.65 ms, 512 B D2H) instead
+                // of downloading the full 248k logits to CPU (~3 ms); the top-64 softmax sum is
+                // tightly accurate whenever the top token clears `min_p` (e.g. 0.3–0.5).
+                let want_k = if min_p > 0.0 { 64 } else { 1 };
                 let mut best = [Vec::new()];
                 b.matmul_draft_top_k(
                     &self.output,
@@ -1091,12 +1098,21 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     logits,
                     1,
                     d.n_vocab,
-                    1,
+                    want_k,
                     special_base,
                     &mut best,
                 )
                 .map_err(be)?;
-                tok = best[0].first().map_or(0, |&(id, _)| id);
+                let Some(&(id, top)) = best[0].first() else {
+                    break;
+                };
+                if min_p > 0.0 {
+                    let z: f32 = best[0].iter().map(|&(_, v)| (v - top).exp()).sum();
+                    if 1.0 / z < min_p {
+                        break;
+                    }
+                }
+                tok = id;
                 out.push(tok);
                 if step + 1 < k {
                     b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
