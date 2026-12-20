@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); F2 sulla B60: matrici del drafter sul dispositivo, greedy identico, dopo tre giri (drafter 20 → 12,5 ms, top-k della testa sul dispositivo) codice 62,6 → 112–119 tok/s, matematica → 70,0, chat 45,7 e prosa 40,2 ancora sotto la baseline (passo = 3,3 decode, la verifica di 8 righe è 3/4); prossimo: verifica più economica (F1/F3). Aperti in M5: CUDA graphs + workspace del decode (D-035); F3 primo giro: nessuna idea tenuta (limite: load sul layout GGUF), prossimo passo il repacking allineato degli esperti. CUDA: piano `docs/piano-cuda.md` (C0–C9, da Strata) |
+| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K0 completata** (`docs/bench/2026-12-20-cuda-strata-baseline.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: `rustico` `31,0 tok/s` / `7K pp 253,7` vs `Strata 0.1.77` `64,8 tok/s` no-MTP / `68,5 tok/s` MTP / `7K pp 1.194,7 tok/s`); prossima voce: **K1** (`K1.1` GPU `argmax`/`top_k`, `K1.2` `snapshots_supported` DeltaNet lazy replay, `K1.3` floor calibrazione, `K1.4` recupero VRAM, `K1.5` adattamento rapido cache esperti) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -33,6 +33,16 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 5) — Piano CUDA v2 (`docs/piano-cuda-v2.md`) e K0 baseline `rustico` vs `Strata` su RTX 3060 6 GB (`feature/cuda-strata-perf`)
+- **Piano CUDA v2 (`docs/piano-cuda-v2.md`, fasi `K0`–`K6`)**: scritto confrontando `crates/rustico-cuda` e `crates/rustico-cpu` con `../Strata` (MIT) e integrando i risultati `C0`–`C9` e le estensioni `Backend` di SYCL v2/v3.
+- **K0 completata (`docs/bench/2026-12-20-cuda-strata-baseline.md`)** su **RTX 3060 Laptop 6 GB** (`sm_86`, 40→76 °C, nessun thermal throttle, `GSQ-RCO-IQ3_XXS`, PCIe `6,6 GB/s` con IOMMU `DMA-FQ`, RAM `23–24 GB/s`):
+  - **`rustico` CUDA (`develop` @ `1054a68`, 59 slot/layer = 23,2%)**: `stream_bench.py --runs 2 --max-tokens 256` mediana **`31,0 tok/s`** (`code` 37,3, `essay1–3` 28,7–31,0), prompt 7.305 tok **`253,7 tok/s`** (28,80 s); `rustico bench --depth 4096` `tg128` **`49,36 tok/s`** (cache calda 88,1% hit), `pp512` `352,2`, `pp4096 --batch 4096` `580,4 tok/s`; curva `verify` @4096 `k=1` 35,94 ms → `k=2` **80,49 ms (2,24×)** → `k=3` 89,83 → `k=4` 100,60 ms.
+  - **`Strata` ufficiale `0.1.77-linux-x86_64-cuda-cuda13` (stesso modello e prompt)**:
+    - no-MTP (`--spec 2`, 0 draft, 1.937 slot = 18,9%, hit rate **82,9–84,6%**): mediana **`64,8 tok/s`** (**2,09×** `rustico`), prompt 7.305 tok **`1.131,0 tok/s`** (6,46 s, **4,46×**).
+    - MTP (`--mtp blk.40 --spec 3 --spec-min-p 0.5`, 1.322 slot + 512 MiB MTP, acc. 65%): mediana **`68,5 tok/s`** (`code` 69,3 / 71,8, `essay3` 72,1 / 73,0, **2,21×**), prompt 7.305 tok **`1.194,7 tok/s`** (6,11 s, **4,71×**).
+  - **Profilo `nsys` (`verify k=1,2,4`) + 5 scoperte chiave integrate nel piano**: (1) cache esperti lenta ad adattarsi in `rustico` (`half_life=256`, `max_uploads=1` vs decay rapido Strata `0,92` + `ADAPT_FETCH=2`), (2) thread host inattivo in `ThreadPool::run` (7 core invece di 8), (3) prefill `layer-major` con residual stream `R` in RAM pinned (1 passata di 11,2 GB invece di 8× da `--prefix-block 1024`), (4) `matvec_bf16`+`matvec_f32` = 10% GPU e `quantize_q8_1` = 9.835 chiamate, (5) MTP vince anche su 6 GB (+19% su `code`).
+- **Prossimo passo**: avviare **K1** (`K1.1` GPU `argmax`/`top_k`, `K1.2` `snapshots_supported` DeltaNet lazy replay, `K1.3` floor calibrazione, `K1.4` recupero VRAM, `K1.5` adattamento rapido cache esperti).
 
 ### 2026-12-20 (parte 4) — Restyling sito `website`, `rustico quantize --mmproj-out` + `Q4_0`, fix scheduler vision+MTP (`feature/quantize-mmproj` → `develop`)
 - **Sito GitHub Pages (branch `website`, commit `1fbb955`, senza push)**: merge di `develop` in `website`, restyling grafico completo con palette "rustico leccese" (`docs/assets/{logo.svg,site.css,site.js}`), home IT/EN (`docs/{it,en}/index.html`) con switcher GPU interattivo e benchmark aggiornati, tutorial B60 IT/EN (`docs/{it,en}/tutorial-b60.html`) aggiornati ad AOT `bmg`, AutoRound `Q4_0` e `--spec mtp --spec-force`, tutte le 13 pagine HTML verificate (0 link/ancore rotte).
