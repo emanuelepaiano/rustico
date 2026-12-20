@@ -39,6 +39,8 @@ fn other(s: impl Into<String>) -> SyclBackendError {
     SyclBackendError::Other(s.into())
 }
 
+const PREFILL_XMX_MIN: usize = 16;
+
 fn use_prefill_xmx() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_PREFILL_XMX").is_none())
@@ -713,7 +715,7 @@ impl SyclBackend {
                 cols,
                 stream_l2,
             } => {
-                if n > 8 && use_prefill_xmx() {
+                if n >= PREFILL_XMX_MIN && use_prefill_xmx() {
                     Ok(self.dev.dpas_i8_prefill(w, scale, x, y, *rows, *cols, n)?)
                 } else {
                     Ok(self
@@ -952,7 +954,12 @@ impl Backend for SyclBackend {
     // below GEMM_MIN_TOKENS rows every product is the integer matvec, row by row; from it the
     // tiled GEMM (dense and per expert), whose bits differ
     fn uniform_rows(&self) -> usize {
-        GEMM_MIN_TOKENS - 1
+        let m = GEMM_MIN_TOKENS - 1;
+        if use_prefill_xmx() {
+            m.min(PREFILL_XMX_MIN - 1)
+        } else {
+            m
+        }
     }
 
     fn name(&self) -> &str {
@@ -1585,7 +1592,7 @@ impl Backend for SyclBackend {
                 d.n_embd,
                 d.eps,
             )?;
-            if n > 8 && use_prefill_xmx() {
+            if n >= PREFILL_XMX_MIN && use_prefill_xmx() {
                 self.dev.hc_down_dpas_prefill(
                     dw, dsc, &xn, &lo2, inj_out, *drows, *dcols, d.low_rank, d.count, n,
                 )?;
@@ -1706,7 +1713,7 @@ impl Backend for SyclBackend {
                 &w.norm,
                 &xn,
             )?;
-            if n > 8 && use_prefill_xmx() {
+            if n >= PREFILL_XMX_MIN && use_prefill_xmx() {
                 self.dev.hc_down_dpas_prefill(
                     dw,
                     dsc,
@@ -2131,7 +2138,7 @@ impl Backend for SyclBackend {
         // so skip `idx_q`, `rms_norm`, `rope`, `qsa_scores` and `qsa_select` (-5 launches/layer!).
         if !no_qsa_fuse && st.len <= d.top_k {
             drop(kept);
-            if n > 8
+            if n >= PREFILL_XMX_MIN
                 && use_prefill_xmx()
                 && hd == 256
                 && d.n_head % d.n_head_kv == 0
@@ -2247,7 +2254,7 @@ impl Backend for SyclBackend {
             let shared_gw = m.shared.as_ref().map(|s| &s.gate_inp_w);
             // S3.1: full-batch expert-grouped XMX prefill (`n > 8`): zero copies, each expert
             // loaded once across all `n` tokens instead of `ceil(n/8)` chunks.
-            if n > 8 && use_prefill_xmx() && ne_x <= 1024 && nu <= 16 {
+            if n >= PREFILL_XMX_MIN && use_prefill_xmx() && ne_x <= 1024 && nu <= 16 {
                 let slots = n * nu;
                 let (logits, wts, h_buf, out_buf) = (
                     b(0, n * ne_x)?,

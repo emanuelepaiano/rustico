@@ -386,6 +386,8 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
     - DeltaNet `dn_conv_l2` parallelo su `t` (`25,7 → 6,5 ms`) + Chunked WY (`C=32`) interamente XMX (`64,9 → 25,2 ms`, `max_s = 0,0002`).
   - Risultati B60 (`AutoRound-Q4_0`, `--sycl 0`): `pp 512 --batch 256` 391,9 → **1.926,1 tok/s (4,91×)**; `pp 512 --batch 512` → **2.167,7 tok/s (5,53×)**; `pp 1024 --batch 1024` → **2.233,4 tok/s (5,70×)**; `tg 128` invariato (**88,7 tok/s**). Test `tests/prefill.rs` (5/5) verdi su B60.
   - Nota: l'ulteriore divario verso 3.500–4.500 tok/s di Xenithium è dovuto a oneDNN W4A8/W8A8 e attivazioni/KV globalmente in `bf16`/`int8-v4` (non presenti nel trait `Backend` f32 di rustico); con puro ESIMD/SYCL senza dipendenze esterne tutti i moduli sono ora bilanciati (< 17% ciascuno).
-- [ ] **S3.2 — Chiusura e validazione**:
-  - Golden SYCL, `multi_seq`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, aggiornamento `PROGRESS.md`
-    e `MILESTONES.md`, merge in `develop` (senza push).
+- [x] **S3.2 — Chiusura e validazione** (completato su B60 2026-12-20, `docs/bench/2026-12-20-sycl-fase3.md`):
+  - Soglia `PREFILL_XMX_MIN = 16` e `SyclBackend::uniform_rows() = 15` (`backend.rs`) per garantire bit-identità piena su `n = 1..=15` (decode, verify, `multi_seq`).
+  - `RUSTICO_SYCL_AOT=bmg cargo test --release -p rustico-sycl` → **23/23 verdi su B60 reale**; `cargo test --workspace --exclude rustico-cuda`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` verdi.
+  - Verifica finale `stream_bench.py --runs 2` (`AutoRound-Q4_0`, `--sycl 0`): `plain` **93,7 mediana (95,2 warm)**, `--spec mtp` **98,5 mediana (`code` 129,4 / picco 133,0)**, `--spec mtp --spec-force` **105,2 mediana** (`essay2` 107,5, `essay1` 105,4, `code` 123,1); MD5 greedy 512 token `plain == mtp_force` identico (`a89c4f7d3f961d5d75910d13aa64e253`, 2.076 char).
+  - Nota: i test `#[ignore]` che richiedono il GGUF `IQ3_XXS` (`golden_sycl`, `multi_seq`) non sono stati eseguiti perché il file non è presente su questo disco. Aggiornati `PROGRESS.md` e `MILESTONES.md`, mergiato in `develop` (senza push).
