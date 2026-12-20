@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K5 completata** (`docs/bench/2026-12-20-cuda-k5.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: `--spec mtp --spec-force` `stream_bench` **56,5 tok/s mediana (+82,3% vs K0 31,0)**, warm `run 1` `code` **53,6 (+18,6%)**, `essay1` **55,1 (+13,8%)**, `essay2` **59,0 (+12,0%)**, `essay3` **60,7 / picco 61,0 (+13,0%)**, `draft_ms` **2,55 ms**, rollback **0,2 ms**, MD5 greedy **3/3 bit-identico**, Playground `temp=0,7` `code` **49,3 (+13,6%)**, **D-040 superata su 6 GB**); prossima voce: **K6** (valutazione `nsys` / CUDA Graphs `D-035`, A/B finale alternato vs Strata 6 GB, suite completa e merge in `develop`) |
+| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, K0–K6) CHIUSO e mergiato in `develop` (senza push)** (`docs/bench/2026-12-20-cuda-strata-final.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`): `stream_bench` **31,0 → 50–51,5 tok/s** plain (+60–66%) e **56,4–56,5 tok/s** con `--spec mtp --spec-force` (**+82,3%**, `essay3` **60,7 / picco 61,0**, ~83% di Strata su GGUF standard!), prompt lungo 7,4K **253,7 → 881–978 tok/s (3,85×)**, `pp512@4096` **352 → 731 tok/s (2,07×)**, `verify k=4` **100,6 → 51,1 ms (`r = 0,32`)**, rollback **26 → 0,2 ms**, MD5 greedy **3/3 bit-identico**, 64k stabile in **5,59 GB** (0 OOM), `D-040` superata e `D-035` chiusa con profilo `nsys` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -21,7 +21,7 @@
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
 | M6 Cache RAM/disco | ✅ prefix cache L1+L2, slot save/restore, n-gram cache, statistiche Engram persistite, metriche; resta opzionale il tier VRAM per Engram (TTFT su prefisso di 7k token: 23.0 s → 4.0 s, dopo riavvio 7.0 s) |
-| M7 Speculative (n-gram, MTP) | 🔄 verifica batch, rollback, drafter n-gram/prompt-lookup e MTP, modello di costo e **speculative sampling esatto (`temperature > 0`)** fatti e testati; su B60 SYCL MTP arriva a **122,5 tok/s mediana (`code` 166,1)** in greedy e **122,4–133,0 tok/s** a `temp=0,7`; sul reference CUDA restano stati intermedi per posizione |
+| M7 Speculative (n-gram, MTP) | ✅ verifica batch, rollback `0,2 ms` (SYCL e CUDA `dn_lazy`+`truncate_attention`), drafter n-gram/prompt-lookup e MTP, modello di costo e **speculative sampling esatto (`temperature > 0`)** fatti e testati; B60 SYCL MTP **122,5 tok/s mediana (`code` 166,1)** in greedy e **122,4–133,0 tok/s** a `temp=0,7`; RTX 3060 6 GB CUDA MTP **56,5 tok/s mediana (`essay3` 60,7 / picco 61,0, +12–19% vs plain, MD5 3/3 bit-identico, D-040 superata)** |
 | M8 Dashboard | — |
 | M9 Router | — |
 | M10 Docker e release | — |
@@ -33,6 +33,16 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 11) — Piano CUDA v2: K6 completata e merge in `develop` (`docs/bench/2026-12-20-cuda-strata-final.md`)
+- **K6.1 — Valutazione `nsys` & chiusura `D-035`**: profilo `k6_decode.sqlite` su passo `n=1` caldo (`1.466` lanci GPU, −238 rispetto a K3): wall **16,07–17,13 ms** (`58–62 tok/s` plain), GPU compute **11,92–12,30 ms**, `small_gaps (<50 µs)` **2,44–2,79 ms** (~1,8–2,1 ms netti senza CUPTI), `sync/cpu_gaps` **1,71–2,03 ms**. Il tetto di guadagno di un CUDA Graph completo + Hybrid Doorbell (~1,2–1,6 ms = ~4–7%) non giustifica la riscrittura completa del pool/KV/MoE su indirizzi fissi → **D-035 chiusa con misura**.
+- **K6.2 — Validazione finale e confronto vs Strata 6 GB (`docs/bench/2026-12-20-cuda-strata-final.md`)**:
+  - A/B freddo (40–42 °C): `rustico` MTP **56,4 tok/s** (`essay3` 59,6, 5,18 GB) vs `rustico` plain **49,6 tok/s** (`essay3` 55,1, 5,04 GB) → **+13,7% netto da MTP**; con `K5` warm fino a **56,5 mediana / 61,0 picco** (~82–84% di Strata 68,5 tok/s pur leggendo GGUF standard senza file `.strata`).
+  - Prompt lungo 7,4K (RAM calda, senza prefix hit): **881,3 tok/s** (`8,33 s`, fino a **977,7 tok/s** a fresco in K2, ~82–86% di Strata); **nota aperta**: su cold-start NVMe dopo evizione page cache la prima passata `PrefillRing` fa `56,8 s` per page fault casuali sui 4 thread stager (possibile futuro `--pre-fault`).
+  - 64k context (`--ctx 66560 --depth 65536 --pp 512 --tg 64`): **265,7 tok/s pp512** (+46% vs 182), **5,59 GB** picco VRAM, **0 OOM**, 91,7% expert cache hit.
+- **Aggiornamento test (`AGENTS.md` §6)**: in `crates/rustico-cuda/tests/device.rs` (`pool_reuses_blocks_and_respects_budget`), aggiornata la richiesta di overflow da `3 << 20` a `4 << 20` perché K1 ha stretto la size-class `1..4 MiB` del `MemPool` da arrotondamento a 2 MiB a passi da 64 KiB (`3 MiB` non arrotonda più a `4 MiB`).
+- **Suite completa verde**: `cargo fmt --check`, `cargo clippy --workspace --exclude rustico-sycl --all-targets -- -D warnings`, `cargo test --workspace --exclude rustico-sycl --release` (100% PASS), CUDA golden `golden_full` 1/1 + `golden_gpu` 6/6 PASS, MD5 greedy MTP 3/3 bit-identico.
+- **Git**: committata K6 e mergiato `feature/cuda-strata-perf` in `develop` (senza push, `website` intatto).
 
 ### 2026-12-20 (parte 10) — Piano CUDA v2: K5 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k5.md`)
 - **K5.1 (`crates/rustico-cuda/src/backend.rs`, `crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-cuda/tests/argmax.rs`)**: implementato `CudaBackend::matmul_draft_top_k` sul sub-vocabolario `0..65536` (`RUSTICO_MTP_DRAFT_VOCAB`, **0 MiB VRAM extra**) + finestra 128 token speciali attorno a `special_base` tramite `QMatrix::sub` + `q8_1` condiviso + `top_k_rows` GPU; esteso anche a `min_p > 0` in `Model::mtp_draft` (top-64 su dispositivo invece del D2H 248k logit).
@@ -2640,6 +2650,12 @@
   rimandati: il decode ha un round trip host per layer MoE, i grafi coprirebbero solo segmenti di
   ~40 lanci e richiedono indirizzi fissi, cioè prima tutti gli scratch del decode in workspace
   pre-allocati; guadagno massimo = parte non sovrapposta di ~4.8 ms/token di API di lancio.
+  **Chiusura (2026-12-20, K6.1 `docs/bench/2026-12-20-cuda-strata-final.md`):** dopo le fusioni K4
+  (lanci `1.704 → 1.466`), il profilo `nsys` (`k6_decode.sqlite`) misura `small_gaps (<50 µs)` pari a
+  `2,44–2,79 ms` incluso CUPTI (~`1,8–2,1 ms` netti) su un passo caldo da `16,1–17,1 ms` (`gpu 11,9–12,3 ms`).
+  Il guadagno massimo realizzabile con CUDA Graphs + Hybrid Doorbell (`~1,2–1,6 ms`, ~4–7% in MTP/plain)
+  non giustifica la riscrittura completa del pool/KV/MoE su indirizzi fissi (coerente con `D-045` su SYCL).
+  Chiusa definitivamente.
 - **D-036 (2026-12-10)** — `rustico-cpu` ha MSRV 1.89 (intrinseci AVX-512 stabili da 1.89); il
   resto del workspace resta a 1.85. Il lint `chunks_exact_to_as_chunks` (attivo da quella MSRV) è
   disattivato nel crate per non riscrivere i loop sui blocchi GGUF.
@@ -2691,7 +2707,7 @@
   una misura che mostri la GPU in attesa dell'host. Voce M5 chiusa. `docs/bench/2026-12-16-decode-workspace.md`.
 - **D-042 (2026-12-16)** — I kernel dei blocchi SYCL (`cpp/blocks.cpp`) non hanno uno stub host: con `RSYCL_STUB` ogni funzione restituisce 3 e il backend dà un errore, invece di eseguire una copia host dell'algoritmo. Motivo: lo stub del matvec provava la logica di decodifica condivisa (`dequant.h`), ma una seconda implementazione host di DeltaNet/attenzione/MoE/Engram sarebbe codice parallelo da mantenere che non prova nulla sul codice SYCL; la correttezza si verifica sulla B60 contro `CpuBackend`. Conseguenza: i golden test e `rustico run --sycl` richiedono un dispositivo SYCL reale (i test saltano se `devices()` è vuoto).
 - **D-043 (2026-12-16)** — Il prefill SYCL usa un GEMM f32 a tile, non XMX. `joint_matrix` con operandi f16 funziona sulla B60 ma, misurato con lo stesso tile, è più lento (250 contro 281 tok/s: il collo è la decodifica dei pesi in memoria locale) e sposta il top-1 nel golden del modello (errore di prodotto ~3e-4). Da riprovare solo se la decodifica diventa abbastanza economica da lasciare le moltiplicazioni come collo, e con una verifica del top-1 prima di adottarlo.
-- **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); solo SYCL lo implementa. L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
+- **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); implementato su SYCL e (2026-12-20, K1) su CUDA (`dn_lazy` + `engram` capture/restore + `truncate_attention` O(1) con rolling raw-key tail: rollback **26 → 0,2 ms**). L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
 - **D-045 (2026-12-17)** — Niente grafo SYCL del decode per ora. I grafi esistono solo su Level Zero; un probe che riesegue un passo registrato porta Level Zero da 15,59 a 15,02 ms/token, circa quanto OpenCL dà senza grafo. Un decode a grafo vero richiederebbe posizione, lunghezza KV e griglia dell'attenzione come dati sul dispositivo, buffer host stabili per gli upload e una nuova registrazione a ogni cambio di struttura del passo: troppo per l'1–2%. Il probe (`tests/graph_probe.rs`) resta per rimisurare.
 - **D-046 (2026-12-17)** — Pesi del drafter DFlash2 (DQ-1 di `docs/piano-b-line.md`): si convertono con uno
   strumento in `tools/` da safetensors BF16 a GGUF (BF16 o Q8_0, architettura `dflash2`, config e controlli
