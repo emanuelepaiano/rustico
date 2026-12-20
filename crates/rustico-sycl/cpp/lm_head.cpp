@@ -24,6 +24,14 @@ int rsycl_lm_head_rescore_cands(rsycl_ctx*, int, const void*, const float*, cons
                                 int, const uint32_t*) {
     return 3;
 }
+int rsycl_lm_head_w4_draft_argmax(rsycl_ctx*, const void*, const void*, const float*, float*, uint32_t*, uint32_t*, int,
+                                  int, int, int, int) {
+    return 3;
+}
+int rsycl_lm_head_w4_draft_topk(rsycl_ctx*, const void*, const void*, const float*, float*, uint32_t*, uint32_t*, int,
+                                int, int, int, int, int) {
+    return 3;
+}
 
 #else
 
@@ -539,6 +547,238 @@ int rsycl_lm_head_rescore_cands(rsycl_ctx* c, int type, const void* w_raw, const
         case rd::Q4_0:
             return launch_rescore_cands<rd::Q4_0>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
         default: return 2;
+    }
+}
+
+namespace {
+class LmHeadW4DraftArgmaxK;
+class LmHeadW4DraftArgmaxReduceK;
+class LmHeadW4DraftTileMaxK;
+class LmHeadW4DraftCandsK;
+}  // namespace
+
+int rsycl_lm_head_w4_draft_argmax(rsycl_ctx* c, const void* codes_v, const void* scales_v, const float* x,
+                                  float* part_vals, uint32_t* part_ids, uint32_t* out_pairs, int rows, int cols,
+                                  int draft_tiles, int special_tile0, int special_tiles) {
+    if (rows <= 0 || cols <= 0 || (cols % kGroup) != 0) return 2;
+    const int full_tiles = (rows + kW - 1) / kW;
+    const int total_tiles = draft_tiles + special_tiles;
+    if (draft_tiles < 0 || special_tiles < 0 || total_tiles <= 0 || draft_tiles > full_tiles) return 2;
+    if (special_tiles > 0 && (special_tile0 < draft_tiles || special_tile0 + special_tiles > full_tiles)) return 2;
+    const int groups = cols / kGroup;
+    const auto* codes = static_cast<const uint8_t*>(codes_v);
+    const auto* scales = static_cast<const sycl::half*>(scales_v);
+    constexpr int kWg = 16;
+    const size_t global_tiles = ((size_t)(total_tiles + kWg - 1) / kWg) * kWg;
+    try {
+        // Stage 1: per-tile W4G128 argmax (single pass, no Stage-3 Q6_K rescore).
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for<LmHeadW4DraftArgmaxK>(
+                sycl::nd_range<1>(global_tiles, kWg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                    const int ti = (int)it.get_global_id(0);
+                    if (ti >= total_tiles) return;
+                    const int t = (ti < draft_tiles) ? ti : (special_tile0 + (ti - draft_tiles));
+                    const int col0 = t * kW;
+                    const uint8_t* t_codes = codes + (size_t)t * groups * kW4BlockBytes;
+                    const sycl::half* t_scales = scales + (size_t)t * groups * kW;
+                    esimd::simd<float, kW> acc(0.f);
+                    for (int g = 0; g < groups; ++g) {
+                        if (g + 1 < groups) {
+                            const uint8_t* nb = t_codes + (size_t)(g + 1) * kW4BlockBytes;
+#pragma unroll
+                            for (int p = 0; p < kW4BlockBytes / 256; ++p) {
+                                esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t*>(nb + p * 256),
+                                                              kW4PastL2);
+                            }
+                        }
+                        const float* xp = x + (size_t)g * kGroup;
+                        esimd::simd<bf16, kGroup> a;
+                        a.template select<64, 1>(0) = esimd::block_load<float, 64>(xp);
+                        a.template select<64, 1>(64) = esimd::block_load<float, 64>(xp + 64);
+                        const uint8_t* wp = t_codes + (size_t)g * kW4BlockBytes;
+                        const esimd::simd<float, kW> sc =
+                            esimd::block_load<sycl::half, kW>(t_scales + (size_t)g * kW);
+                        w4_g128_accum<1>(acc, wp, a, sc);
+                    }
+                    const int valid = (col0 + kW <= rows) ? kW : (rows - col0);
+                    float bv = -3.4e38f;
+                    uint32_t bi = 0xFFFFFFFFu;
+                    for (int l = 0; l < valid; ++l) {
+                        const float v = (float)acc[l];
+                        if (v > bv) {
+                            bv = v;
+                            bi = (uint32_t)(col0 + l);
+                        }
+                    }
+                    part_vals[ti] = bv;
+                    part_ids[ti] = bi;
+                });
+        }));
+        // Stage 2: reduce `total_tiles` tile winners into a single `(id, val_bits)` pair.
+        constexpr int SG = 16;
+        constexpr int WG = 256;
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sv(sycl::range<1>(WG / SG), h);
+            sycl::local_accessor<uint32_t, 1> si(sycl::range<1>(WG / SG), h);
+            h.parallel_for<LmHeadW4DraftArgmaxReduceK>(
+                sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    const int lid = (int)it.get_local_id(0);
+                    const int sub = lid / SG;
+                    const int lane = lid % SG;
+                    auto sg = it.get_sub_group();
+                    float bv = -3.4e38f;
+                    uint32_t bi = 0xFFFFFFFFu;
+                    for (int ti = lid; ti < total_tiles; ti += WG) {
+                        const float v = part_vals[ti];
+                        const uint32_t id = part_ids[ti];
+                        if (v > bv || (v == bv && id < bi)) {
+                            bv = v;
+                            bi = id;
+                        }
+                    }
+#pragma unroll
+                    for (uint32_t off = SG / 2; off > 0; off >>= 1) {
+                        const float ov = sycl::shift_group_left(sg, bv, off);
+                        const uint32_t oi = sycl::shift_group_left(sg, bi, off);
+                        if (ov > bv || (ov == bv && oi < bi)) {
+                            bv = ov;
+                            bi = oi;
+                        }
+                    }
+                    if (lane == 0) {
+                        sv[sub] = bv;
+                        si[sub] = bi;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (sub == 0) {
+                        bv = sv[lane];
+                        bi = si[lane];
+#pragma unroll
+                        for (uint32_t off = SG / 2; off > 0; off >>= 1) {
+                            const float ov = sycl::shift_group_left(sg, bv, off);
+                            const uint32_t oi = sycl::shift_group_left(sg, bi, off);
+                            if (ov > bv || (ov == bv && oi < bi)) {
+                                bv = ov;
+                                bi = oi;
+                            }
+                        }
+                        if (lane == 0) {
+                            out_pairs[0] = bi;
+                            out_pairs[1] = sycl::bit_cast<uint32_t>(bv);
+                        }
+                    }
+                });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int rsycl_lm_head_w4_draft_topk(rsycl_ctx* c, const void* codes_v, const void* scales_v, const float* x,
+                                float* tile_max, uint32_t* top_tiles, uint32_t* out_pairs, int rows, int cols,
+                                int draft_tiles, int special_tile0, int special_tiles, int top_t) {
+    if (rows <= 0 || cols <= 0 || (cols % kGroup) != 0) return 2;
+    const int full_tiles = (rows + kW - 1) / kW;
+    const int total_tiles = draft_tiles + special_tiles;
+    if (draft_tiles < 0 || special_tiles < 0 || total_tiles <= 0 || draft_tiles > full_tiles) return 2;
+    if (special_tiles > 0 && (special_tile0 < draft_tiles || special_tile0 + special_tiles > full_tiles)) return 2;
+    if (top_t <= 0 || top_t > 64 || top_t > total_tiles) return 2;
+    const int groups = cols / kGroup;
+    const auto* codes = static_cast<const uint8_t*>(codes_v);
+    const auto* scales = static_cast<const sycl::half*>(scales_v);
+    constexpr int kWg = 16;
+    const size_t global_tiles = ((size_t)(total_tiles + kWg - 1) / kWg) * kWg;
+    try {
+        // Stage 1: per-tile W4G128 max over the draft tile subset.
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for<LmHeadW4DraftTileMaxK>(
+                sycl::nd_range<1>(global_tiles, kWg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                    const int ti = (int)it.get_global_id(0);
+                    if (ti >= total_tiles) return;
+                    const int t = (ti < draft_tiles) ? ti : (special_tile0 + (ti - draft_tiles));
+                    const int col0 = t * kW;
+                    const uint8_t* t_codes = codes + (size_t)t * groups * kW4BlockBytes;
+                    const sycl::half* t_scales = scales + (size_t)t * groups * kW;
+                    esimd::simd<float, kW> acc(0.f);
+                    for (int g = 0; g < groups; ++g) {
+                        if (g + 1 < groups) {
+                            const uint8_t* nb = t_codes + (size_t)(g + 1) * kW4BlockBytes;
+#pragma unroll
+                            for (int p = 0; p < kW4BlockBytes / 256; ++p) {
+                                esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t*>(nb + p * 256),
+                                                              kW4PastL2);
+                            }
+                        }
+                        const float* xp = x + (size_t)g * kGroup;
+                        esimd::simd<bf16, kGroup> a;
+                        a.template select<64, 1>(0) = esimd::block_load<float, 64>(xp);
+                        a.template select<64, 1>(64) = esimd::block_load<float, 64>(xp + 64);
+                        const uint8_t* wp = t_codes + (size_t)g * kW4BlockBytes;
+                        const esimd::simd<float, kW> sc =
+                            esimd::block_load<sycl::half, kW>(t_scales + (size_t)g * kW);
+                        w4_g128_accum<1>(acc, wp, a, sc);
+                    }
+                    const bool full_tile = (col0 + kW <= rows);
+                    float mx;
+                    if (full_tile) {
+                        mx = esimd::hmax<float>(acc);
+                    } else {
+                        const int valid = rows - col0;
+                        mx = -3.4e38f;
+                        for (int l = 0; l < valid; ++l) {
+                            const float v = (float)acc[l];
+                            if (v > mx) mx = v;
+                        }
+                    }
+                    tile_max[ti] = mx;
+                });
+        }));
+        // Stage 2: top-`top_t` tile indices in `[0..total_tiles)`.
+        const int rc = rsycl_lm_head_top_tiles(c, tile_max, top_tiles, total_tiles, top_t, 1);
+        if (rc != 0) return rc;
+        // Stage 3: emit W4G128 `(id, val_bits)` for the `top_t` winning tiles (hot in L1/L2, no Q6_K).
+        const size_t cand_wg = 8;
+        const size_t cand_global = ((size_t)(top_t + (int)cand_wg - 1) / cand_wg) * cand_wg;
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for<LmHeadW4DraftCandsK>(
+                sycl::nd_range<1>(cand_global, cand_wg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                    const int idx = (int)it.get_global_id(0);
+                    if (idx >= top_t) return;
+                    const int ti = (int)top_tiles[idx];
+                    const int t = (ti < draft_tiles) ? ti : (special_tile0 + (ti - draft_tiles));
+                    const int col0 = t * kW;
+                    const uint8_t* t_codes = codes + (size_t)t * groups * kW4BlockBytes;
+                    const sycl::half* t_scales = scales + (size_t)t * groups * kW;
+                    esimd::simd<float, kW> acc(0.f);
+                    for (int g = 0; g < groups; ++g) {
+                        const float* xp = x + (size_t)g * kGroup;
+                        esimd::simd<bf16, kGroup> a;
+                        a.template select<64, 1>(0) = esimd::block_load<float, 64>(xp);
+                        a.template select<64, 1>(64) = esimd::block_load<float, 64>(xp + 64);
+                        const uint8_t* wp = t_codes + (size_t)g * kW4BlockBytes;
+                        const esimd::simd<float, kW> sc =
+                            esimd::block_load<sycl::half, kW>(t_scales + (size_t)g * kW);
+                        w4_g128_accum<1>(acc, wp, a, sc);
+                    }
+                    const int base = idx * kW;
+                    for (int l = 0; l < kW; ++l) {
+                        const int row = col0 + l;
+                        const int out_off = 2 * (base + l);
+                        if (row < rows) {
+                            const float v = (float)acc[l];
+                            out_pairs[out_off] = (uint32_t)row;
+                            out_pairs[out_off + 1] = sycl::bit_cast<uint32_t>(v);
+                        } else {
+                            out_pairs[out_off] = 0xFFFFFFFFu;
+                            out_pairs[out_off + 1] = sycl::bit_cast<uint32_t>(-3.4e38f);
+                        }
+                    }
+                });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
     }
 }
 

@@ -105,6 +105,24 @@ unsafe extern "C" {
         count: c_int,
         tokens: c_int,
     ) -> c_int;
+    fn rsycl_repack_bf16(
+        c: *mut RawCtx,
+        ty: c_int,
+        w_src: *const c_void,
+        w_dst: *mut c_void,
+        rows: c_int,
+        cols: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_dpas_bf16(
+        c: *mut RawCtx,
+        w_vnni: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        tokens: c_int,
+    ) -> c_int;
     fn rsycl_hc_up_mix_dpas(
         c: *mut RawCtx,
         w_vnni: *const i8,
@@ -240,6 +258,35 @@ unsafe extern "C" {
         top_t: c_int,
         tokens: c_int,
         tables: *const u32,
+    ) -> c_int;
+    fn rsycl_lm_head_w4_draft_argmax(
+        c: *mut RawCtx,
+        codes: *const c_void,
+        scales: *const c_void,
+        x: *const f32,
+        part_vals: *mut f32,
+        part_ids: *mut u32,
+        out_pairs: *mut u32,
+        rows: c_int,
+        cols: c_int,
+        draft_tiles: c_int,
+        special_tile0: c_int,
+        special_tiles: c_int,
+    ) -> c_int;
+    fn rsycl_lm_head_w4_draft_topk(
+        c: *mut RawCtx,
+        codes: *const c_void,
+        scales: *const c_void,
+        x: *const f32,
+        tile_max: *mut f32,
+        top_tiles: *mut u32,
+        out_pairs: *mut u32,
+        rows: c_int,
+        cols: c_int,
+        draft_tiles: c_int,
+        special_tile0: c_int,
+        special_tiles: c_int,
+        top_t: c_int,
     ) -> c_int;
     fn rsycl_moe_sort(
         c: *mut RawCtx,
@@ -1993,6 +2040,66 @@ impl SyclDevice {
         })
     }
 
+    /// Repacks a GGUF matrix (`rows × cols`, e.g. F32 router) into bf16 VNNI `[128 k × 16 n]` tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_bf16(
+        &self,
+        ty: crate::QuantType,
+        w_src: &DeviceBuf,
+        w_dst: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_dst.bytes < 2 * n_pad * cols {
+            return Err(SyclError::Shape("repack_bf16 dst too small".into()));
+        }
+        let tp = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above.
+        chk("repack_bf16", unsafe {
+            rsycl_repack_bf16(
+                self.c(),
+                ty as c_int,
+                w_src.ptr,
+                w_dst.ptr,
+                ci(rows),
+                ci(cols),
+                tp,
+            )
+        })
+    }
+
+    /// ESIMD `xmx::dpas<8, M>` bf16 matmul on VNNI bf16 weights (bit-identical across M = 1..8).
+    pub fn dpas_bf16(
+        &self,
+        w_vnni: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_vnni.bytes < 2 * n_pad * cols {
+            return Err(SyclError::Shape("dpas_bf16 w_vnni too small".into()));
+        }
+        need(x, tokens * cols, "dpas_bf16 x")?;
+        need(y, tokens * rows, "dpas_bf16 y")?;
+        // SAFETY: sizes checked above.
+        chk("dpas_bf16", unsafe {
+            rsycl_dpas_bf16(
+                self.c(),
+                w_vnni.ptr,
+                f(x),
+                fm(y),
+                ci(rows),
+                ci(cols),
+                ci(tokens),
+            )
+        })
+    }
+
     /// Repacks a stacked Q4_0 expert matrix (`n_expert × rows × cols`) into contiguous per-expert
     /// W4 VNNI blobs (`g32 = false`: W4G128 lossless for AutoRound; `g32 = true`: W4G32 lossless).
     #[allow(clippy::too_many_arguments)]
@@ -2500,6 +2607,88 @@ impl SyclDevice {
                 ci(top_t),
                 ci(tokens),
                 tp,
+            )
+        })
+    }
+
+    /// V1 fast 1-stage W4G128 draft argmax over `draft_tiles` + `special_tiles` (M = 1, 0 Q6_K rescore).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_w4_draft_argmax(
+        &self,
+        codes: &DeviceBuf,
+        scales: &DeviceBuf,
+        x: &DeviceBuf,
+        part_vals: &DeviceBuf,
+        part_ids: &DeviceBuf,
+        out_pairs: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        draft_tiles: usize,
+        special_tile0: usize,
+        special_tiles: usize,
+    ) -> Result<()> {
+        let total_tiles = draft_tiles + special_tiles;
+        need(x, cols, "lm_head_w4_draft_argmax x")?;
+        need(part_vals, total_tiles, "lm_head_w4_draft_argmax part_vals")?;
+        need(part_ids, total_tiles, "lm_head_w4_draft_argmax part_ids")?;
+        need(out_pairs, 2, "lm_head_w4_draft_argmax out_pairs")?;
+        // SAFETY: sizes checked above; tile ranges validated on C++ side.
+        chk("lm_head_w4_draft_argmax", unsafe {
+            rsycl_lm_head_w4_draft_argmax(
+                self.c(),
+                codes.ptr,
+                scales.ptr,
+                f(x),
+                fm(part_vals),
+                um(part_ids),
+                um(out_pairs),
+                ci(rows),
+                ci(cols),
+                ci(draft_tiles),
+                ci(special_tile0),
+                ci(special_tiles),
+            )
+        })
+    }
+
+    /// V1 fast 1-stage W4G128 draft top-k over `draft_tiles` + `special_tiles` (M = 1, 0 Q6_K rescore).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_w4_draft_topk(
+        &self,
+        codes: &DeviceBuf,
+        scales: &DeviceBuf,
+        x: &DeviceBuf,
+        tile_max: &DeviceBuf,
+        top_tiles: &DeviceBuf,
+        out_pairs: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        draft_tiles: usize,
+        special_tile0: usize,
+        special_tiles: usize,
+        top_t: usize,
+    ) -> Result<()> {
+        let total_tiles = draft_tiles + special_tiles;
+        need(x, cols, "lm_head_w4_draft_topk x")?;
+        need(tile_max, total_tiles, "lm_head_w4_draft_topk tile_max")?;
+        need(top_tiles, top_t, "lm_head_w4_draft_topk top_tiles")?;
+        need(out_pairs, top_t * 16 * 2, "lm_head_w4_draft_topk out_pairs")?;
+        // SAFETY: sizes checked above; tile ranges validated on C++ side.
+        chk("lm_head_w4_draft_topk", unsafe {
+            rsycl_lm_head_w4_draft_topk(
+                self.c(),
+                codes.ptr,
+                scales.ptr,
+                f(x),
+                fm(tile_max),
+                um(top_tiles),
+                um(out_pairs),
+                ci(rows),
+                ci(cols),
+                ci(draft_tiles),
+                ci(special_tile0),
+                ci(special_tiles),
+                ci(top_t),
             )
         })
     }

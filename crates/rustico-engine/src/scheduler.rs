@@ -411,6 +411,12 @@ pub struct SpecConfig {
     /// text / from the shared caches.
     pub min_count_context: u32,
     pub min_count_shared: u32,
+    /// Draft from the n-gram caches (`--spec ngram`). When `false` (e.g. `--spec mtp` alone),
+    /// skips the 1-gram-capable `NgramCache` so noisy short matches do not hijack MTP steps.
+    pub ngram: bool,
+    /// Minimum exact suffix length (`>= 2`) for zero-cost prompt-lookup drafting alongside MTP
+    /// (`0`: disabled; default `3` in greedy, `>= 4` in sampled mode).
+    pub prompt_lookup_min_n: usize,
     /// Longest n-gram context of the per-request cache.
     pub ngram_n: usize,
     /// Draft whatever the measured costs say (experiments); by default a draft is tried only
@@ -437,6 +443,8 @@ impl Default for SpecConfig {
             max_draft: 8,
             min_count_context: 1,
             min_count_shared: 2,
+            ngram: true,
+            prompt_lookup_min_n: 3,
             ngram_n: 4,
             force: false,
             mtp: false,
@@ -521,6 +529,37 @@ impl SpecCosts {
             DraftSource::Block => self.accept,
         };
         self.best_draft_with(k, draft_ms, p)
+    }
+
+    /// Optimal draft length `1..=k` maximizing expected `tokens / ms` even when `--spec-force`
+    /// keeps speculation active (avoids collapsing `k` to 1 after every single `m == 0` miss).
+    fn best_draft_for_force(&self, src: DraftSource, k: usize, draft_ms: f64) -> usize {
+        let k = k.max(1);
+        let (Some(t1), Some(cv)) = (self.decode_ms, self.verify_ms_per_token) else {
+            return k.min(3);
+        };
+        let p = match src {
+            DraftSource::Ngram => self.accept_ngram.unwrap_or(self.accept),
+            DraftSource::Mtp => self.accept_mtp.unwrap_or(self.accept),
+            DraftSource::Block => self.accept,
+        }
+        .clamp(0.0, 0.99);
+        let roll = self.rollback_ms.unwrap_or(cv);
+        let extra = self.verify_extra_ms;
+        let (mut best, mut best_tps) = (1usize, 0.0f64);
+        for kk in 1..=k {
+            let tokens: f64 = (0..=kk).map(|j| p.powi(j as i32)).sum();
+            let pass = match extra {
+                Some(e) => t1 + e * kk as f64,
+                None => cv * (kk + 1) as f64,
+            };
+            let ms = pass + draft_ms * kk as f64 + (1.0 - p.powi(kk as i32)) * roll;
+            let tps = tokens / ms;
+            if tps > best_tps {
+                (best, best_tps) = (kk, tps);
+            }
+        }
+        best
     }
 
     fn best_draft_with(&mut self, k: usize, draft_ms: f64, accept: f64) -> Option<usize> {
@@ -2332,36 +2371,53 @@ impl<F: Forward> Scheduler<F> {
         let mut ctx = Vec::with_capacity(slot.tokens.len() + 1);
         ctx.extend_from_slice(&slot.tokens);
         ctx.push(last);
-        a.ctx_cache.observe(&ctx, a.ctx_observed);
-        a.ctx_observed = ctx.len();
-        let set = &mut self.ngram.as_mut().expect("speculation has a set").set;
-        // The shared caches need a stronger signal than the request's own text.
-        let (d1, src) = set.draft_in(&a.ctx_cache, &ctx, k, cfg.min_count_context);
-        *draft = d1;
-        if matches!(
-            src,
-            Some(rustico_spec::ngram::Source::Dynamic | rustico_spec::ngram::Source::Static)
-        ) {
-            let (d2, _) = set.draft_in(&NgramCache::new(1), &ctx, k, cfg.min_count_shared);
-            *draft = d2;
-        }
-        if !draft.is_empty() {
-            let kk = if cfg.force {
-                draft.len()
-            } else {
-                match self
-                    .spec_costs
-                    .best_draft_for(DraftSource::Ngram, draft.len(), 0.0)
-                {
-                    Some(kk) => kk.min(draft.len()),
-                    None => {
-                        draft.clear();
-                        0
+        if cfg.ngram {
+            a.ctx_cache.observe(&ctx, a.ctx_observed);
+            a.ctx_observed = ctx.len();
+            let set = &mut self.ngram.as_mut().expect("speculation has a set").set;
+            // The shared caches need a stronger signal than the request's own text.
+            let (d1, src) = set.draft_in(&a.ctx_cache, &ctx, k, cfg.min_count_context);
+            *draft = d1;
+            if matches!(
+                src,
+                Some(rustico_spec::ngram::Source::Dynamic | rustico_spec::ngram::Source::Static)
+            ) {
+                let (d2, _) = set.draft_in(&NgramCache::new(1), &ctx, k, cfg.min_count_shared);
+                *draft = d2;
+            }
+            if !draft.is_empty() {
+                let kk = if cfg.force {
+                    draft.len()
+                } else {
+                    match self
+                        .spec_costs
+                        .best_draft_for(DraftSource::Ngram, draft.len(), 0.0)
+                    {
+                        Some(kk) => kk.min(draft.len()),
+                        None => {
+                            draft.clear();
+                            0
+                        }
                     }
+                };
+                if kk > 0 {
+                    draft.truncate(kk);
+                    draft_dists.clear();
+                    return Some(DraftSource::Ngram);
                 }
+            }
+        } else if cfg.mtp && cfg.prompt_lookup_min_n >= 2 {
+            // High-precision zero-cost prompt-lookup alongside MTP: only triggers on exact
+            // repeated suffixes (>= 3 tokens in greedy, >= 4 in sampled mode), never 1-grams.
+            let min_n = if sampled {
+                cfg.prompt_lookup_min_n.max(4)
+            } else {
+                cfg.prompt_lookup_min_n
             };
-            if kk > 0 {
-                draft.truncate(kk);
+            let cap_lookup = cfg.max_draft.min(cap).min(4);
+            let pl = rustico_spec::ngram::prompt_lookup(&ctx, cap_lookup, min_n, 6, 4096);
+            if pl.len() >= 2 {
+                *draft = pl;
                 draft_dists.clear();
                 return Some(DraftSource::Ngram);
             }
@@ -2369,13 +2425,19 @@ impl<F: Forward> Scheduler<F> {
         if cfg.mtp && self.model.mtp_supported() {
             let mtp_cap = cfg.mtp_max_draft.max(1).min(cfg.max_draft).min(cap);
             let kk = if cfg.force {
-                k.min(mtp_cap)
+                self.spec_costs
+                    .best_draft_for_force(
+                        DraftSource::Mtp,
+                        mtp_cap,
+                        self.spec_costs.draft_ms.unwrap_or(1.0),
+                    )
+                    .min(mtp_cap)
             } else {
                 self.spec_costs
                     .best_draft_for(
                         DraftSource::Mtp,
                         mtp_cap,
-                        self.spec_costs.draft_ms.unwrap_or(2.0),
+                        self.spec_costs.draft_ms.unwrap_or(1.0),
                     )?
                     .min(mtp_cap)
             };

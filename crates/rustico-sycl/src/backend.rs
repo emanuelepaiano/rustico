@@ -75,6 +75,12 @@ pub enum SyclMatrix<'m> {
         cols: usize,
         stream_l2: bool,
     },
+    /// Load-time repacked bf16 in `[128 k × 16 n]` VNNI tiles for F32 routers (`cpp/dpas.cpp`).
+    DpasBf16 {
+        w: DeviceBuf,
+        rows: usize,
+        cols: usize,
+    },
     /// Two-stage vocabulary head (S2.4): keeps the exact GGUF buffer for full-logits `matmul` and
     /// candidate rescoring plus a W4G128 VNNI shortlist for `matmul_argmax` (`cpp/lm_head.cpp`).
     LmHead2Stage(Box<LmHead2Stage>),
@@ -492,7 +498,10 @@ impl SyclBackend {
         let router = self.prepare_matrix(&v.router)?;
         if !matches!(
             router,
-            SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. } | SyclMatrix::LmHead2Stage(_)
+            SyclMatrix::Device { .. }
+                | SyclMatrix::DpasI8 { .. }
+                | SyclMatrix::DpasBf16 { .. }
+                | SyclMatrix::LmHead2Stage(_)
         ) {
             return Ok(None);
         }
@@ -722,6 +731,9 @@ impl SyclBackend {
                         .dev
                         .dpas_i8(w, scale, x, y, *rows, *cols, n, *stream_l2)?)
                 }
+            }
+            SyclMatrix::DpasBf16 { w, rows, cols } => {
+                Ok(self.dev.dpas_bf16(w, x, y, *rows, *cols, n)?)
             }
             SyclMatrix::LmHead2Stage(h) => {
                 if n >= GEMM_MIN_TOKENS && crate::kernels::gemm_ok(h.ty, h.cols) {
@@ -1088,6 +1100,20 @@ impl Backend for SyclBackend {
                     | QuantType::Bf16
             ) || (ty == QuantType::Q6K
                 && std::env::var_os("RUSTICO_SYCL_DPAS_Q6K").is_some());
+            let bf16_router_on =
+                dpas_on && std::env::var_os("RUSTICO_SYCL_NO_BF16_ROUTER").is_none();
+            if bf16_router_on && ty == QuantType::F32 && t.cols % 16 == 0 && t.rows >= 64 {
+                let n_pad = t.rows.div_ceil(16) * 16;
+                if let Ok(w) = self.dev.alloc(2 * n_pad * t.cols) {
+                    self.dev
+                        .repack_bf16(ty, &buf, &w, t.rows, t.cols, Some(&self.tables))?;
+                    return Ok(SyclMatrix::DpasBf16 {
+                        w,
+                        rows: t.rows,
+                        cols: t.cols,
+                    });
+                }
+            }
             if dpas_on && dpas_ty && t.cols % 16 == 0 && t.rows >= 64 {
                 let n_pad = t.rows.div_ceil(16) * 16;
                 if let (Ok(w), Ok(scale)) =
@@ -1256,6 +1282,7 @@ impl Backend for SyclBackend {
                         m,
                         SyclMatrix::Device { .. }
                             | SyclMatrix::DpasI8 { .. }
+                            | SyclMatrix::DpasBf16 { .. }
                             | SyclMatrix::LmHead2Stage(_)
                     )
                 };
@@ -1345,7 +1372,9 @@ impl Backend for SyclBackend {
 
     fn matmul(&self, w: &SyclMatrix<'_>, x: &SyclBuf, y: &mut SyclBuf, n: usize) -> Result<()> {
         match w {
-            SyclMatrix::Device { rows, cols, .. } | SyclMatrix::DpasI8 { rows, cols, .. } => {
+            SyclMatrix::Device { rows, cols, .. }
+            | SyclMatrix::DpasI8 { rows, cols, .. }
+            | SyclMatrix::DpasBf16 { rows, cols, .. } => {
                 if x.len < n * cols || y.len < n * rows {
                     return Err(other(format!(
                         "matmul {n} × {cols} → {rows}: buffers of {} and {}",
@@ -1570,6 +1599,123 @@ impl Backend for SyclBackend {
         }
         self.matmul(w, x, logits, rows)?;
         self.top_k_rows(logits, rows, cols, k, out)
+    }
+
+    fn matmul_draft_top_k(
+        &self,
+        w: &SyclMatrix<'_>,
+        x: &SyclBuf,
+        logits: &mut SyclBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        special_base: Option<u32>,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        // `RUSTICO_MTP_DRAFT_VOCAB`:
+        //   - unset: default 131072 (first 131k BPE tokens + 128 special tokens around `special_base`;
+        //     `draft_ms` 0.80 ms, covers >99.5% of English/Italian/code BPE tokens)
+        //   - 0: full W4G128 vocabulary without Stage-3 Q6_K rescore
+        //   - < 0: disable fast W4 draft and fall back to exact 2-stage `matmul_top_k`
+        static DRAFT_VOCAB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let draft_vocab = *DRAFT_VOCAB.get_or_init(|| {
+            std::env::var("RUSTICO_MTP_DRAFT_VOCAB")
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(131_072)
+        });
+        if draft_vocab >= 0
+            && rows == 1
+            && k <= 256
+            && let SyclMatrix::LmHead2Stage(h) = w
+            && h.rows == cols
+            && x.len >= h.cols
+        {
+            let full_tiles = h.rows.div_ceil(16);
+            let (draft_tiles, special_tile0, special_tiles) =
+                if draft_vocab == 0 || (draft_vocab as usize) >= h.rows {
+                    (full_tiles, 0, 0)
+                } else {
+                    let dt = (draft_vocab as usize).div_ceil(16).min(full_tiles);
+                    let (st0, stn) = match special_base {
+                        Some(sb) => {
+                            let s0 = (sb as usize) / 16;
+                            if s0 >= dt && s0 + 8 <= full_tiles {
+                                (s0, 8)
+                            } else {
+                                (0, 0)
+                            }
+                        }
+                        None => (0, 0),
+                    };
+                    (dt, st0, stn)
+                };
+            let total_tiles = draft_tiles + special_tiles;
+            if k == 1 {
+                let part_vals = self.scratch(120, total_tiles)?;
+                let part_ids = self.scratch(121, total_tiles)?;
+                let pairs = self.scratch(122, 2)?;
+                self.dev.lm_head_w4_draft_argmax(
+                    &h.w4_codes,
+                    &h.w4_scales,
+                    &x.buf,
+                    &part_vals,
+                    &part_ids,
+                    &pairs,
+                    h.rows,
+                    h.cols,
+                    draft_tiles,
+                    special_tile0,
+                    special_tiles,
+                )?;
+                let mut raw = [0u8; 8];
+                pairs.read(&mut raw)?;
+                let id = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes"));
+                let val = f32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+                out[0].clear();
+                out[0].push((id, val));
+                return Ok(());
+            }
+            let top_t = (k * 2).div_ceil(16).clamp(8, 24).min(total_tiles);
+            let n_cands = top_t * 16;
+            let tile_max = self.scratch(123, total_tiles)?;
+            let top_tiles = self.scratch(124, top_t)?;
+            let pairs = self.scratch(122, n_cands * 2)?;
+            self.dev.lm_head_w4_draft_topk(
+                &h.w4_codes,
+                &h.w4_scales,
+                &x.buf,
+                &tile_max,
+                &top_tiles,
+                &pairs,
+                h.rows,
+                h.cols,
+                draft_tiles,
+                special_tile0,
+                special_tiles,
+                top_t,
+            )?;
+            let mut raw = vec![0u8; 8 * n_cands];
+            pairs.read(&mut raw)?;
+            let o = &mut out[0];
+            o.clear();
+            o.reserve(n_cands);
+            for c in 0..n_cands {
+                let off = 8 * c;
+                let id = u32::from_le_bytes(raw[off..off + 4].try_into().expect("4 bytes"));
+                if id == u32::MAX {
+                    continue;
+                }
+                let val = f32::from_le_bytes(raw[off + 4..off + 8].try_into().expect("4 bytes"));
+                o.push((id, val));
+            }
+            rustico_backend::host::merge_top_k(o, k);
+            return Ok(());
+        }
+        self.matmul_top_k(w, x, logits, rows, cols, k, out)
     }
 
     fn rms_norm(
@@ -2558,7 +2704,9 @@ impl Backend for SyclBackend {
             unreachable!()
         };
         let (ne, nu) = match &g.router {
-            SyclMatrix::Device { cols, .. } | SyclMatrix::DpasI8 { cols, .. } => (*cols, d.n_used),
+            SyclMatrix::Device { cols, .. }
+            | SyclMatrix::DpasI8 { cols, .. }
+            | SyclMatrix::DpasBf16 { cols, .. } => (*cols, d.n_used),
             SyclMatrix::LmHead2Stage(h) => (h.cols, d.n_used),
             SyclMatrix::Host(_) => unreachable!("checked in prepare_moe"),
         };
@@ -2644,7 +2792,9 @@ impl Backend for SyclBackend {
         let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
         if let Some(s) = &g.shared {
             let sffn = match &s.up {
-                SyclMatrix::Device { rows, .. } | SyclMatrix::DpasI8 { rows, .. } => *rows,
+                SyclMatrix::Device { rows, .. }
+                | SyclMatrix::DpasI8 { rows, .. }
+                | SyclMatrix::DpasBf16 { rows, .. } => *rows,
                 SyclMatrix::LmHead2Stage(h) => h.rows,
                 SyclMatrix::Host(m) => m.rows,
             };

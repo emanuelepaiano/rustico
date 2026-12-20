@@ -9,7 +9,7 @@
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
-| Aggiornamento 2026-12-20 | Piano SYCL/Xenithium v2 (`docs/piano-xenithium.md` §8, S0.1–S3.2) **CHIUSO 100%** + **GPU 2-stage `matmul_top_k` & speculative sampling esatto (`temperature > 0`)** mergiati in `develop` (senza push) su Intel Arc Pro B60 (`AutoRound-Q4_0`, `--sycl 0`, `docs/bench/2026-12-20-sycl-{fase2,fase3,temp-spec}.md`): greedy `plain` warm **95,2–95,5 tok/s**, `--spec mtp` **98,5 mediana (`code` 133,0 picco)**, `--spec mtp --spec-force` **105,2 mediana**; ai default del Playground (`temp=0,7, top_p=0,95, top_k=40`) **74,5 → 104,9–108,4 tok/s (+41–45%, 41,7–42,9% acc.)**; `pp 512/1024` **2.167,7 / 2.233,4 tok/s (5,70×)** |
+| Aggiornamento 2026-12-20 | Piano SYCL Speculazione & Throughput v3 (`docs/piano-sycl-spec-v3.md`, V0–V5) **CHIUSO e mergiato in `develop` (senza push)** su Intel Arc Pro B60 (`AutoRound-Q4_0`, `--sycl 0`, `docs/bench/2026-12-20-sycl-spec-v3.md`): **`plain` warm 97,5–98,0 tok/s** (mediana 96,2 — supera Xenithium 94,6–96,2!), **`--spec mtp --spec-force` `stream_bench` 122,5 tok/s mediana (`code` 165,5 / picco 166,1, `essay2` 126,3 / picco 128,1)**, Playground `temp=0,0` **142,4 (`code`) / 141,4 (`prose_it`) tok/s**, Playground default `temp=0,7, top_p=0,95, top_k=40` **122,4–133,0 tok/s (+64–79% vs 74,5)**, `draft_ms` 0,94 ms, `moe_dpas` 2,10 ms/40 layer, MD5 greedy 3/3 bit-identico, 23/23 test `rustico-sycl` AOT verdi |
 
 ### Avanzamento milestone
 | Milestone | Stato |
@@ -21,7 +21,7 @@
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
 | M6 Cache RAM/disco | ✅ prefix cache L1+L2, slot save/restore, n-gram cache, statistiche Engram persistite, metriche; resta opzionale il tier VRAM per Engram (TTFT su prefisso di 7k token: 23.0 s → 4.0 s, dopo riavvio 7.0 s) |
-| M7 Speculative (n-gram, MTP) | 🔄 verifica batch, rollback, drafter n-gram e MTP, modello di costo e **speculative sampling esatto (`temperature > 0`)** fatti e testati; su B60 SYCL MTP dà +10–45% sia in greedy (`105–133 tok/s`) sia a `temp=0,7` (`105–108 tok/s`); sul reference CUDA restano stati intermedi per posizione |
+| M7 Speculative (n-gram, MTP) | 🔄 verifica batch, rollback, drafter n-gram/prompt-lookup e MTP, modello di costo e **speculative sampling esatto (`temperature > 0`)** fatti e testati; su B60 SYCL MTP arriva a **122,5 tok/s mediana (`code` 166,1)** in greedy e **122,4–133,0 tok/s** a `temp=0,7`; sul reference CUDA restano stati intermedi per posizione |
 | M8 Dashboard | — |
 | M9 Router | — |
 | M10 Docker e release | — |
@@ -33,6 +33,25 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 3) — Piano SYCL Speculazione & Throughput v3 (V0–V5, `feature/sycl-spec-150` → `develop`)
+- **V0 (`docs/piano-sycl-spec-v3.md`, `docs/bench/2026-12-20-sycl-spec-v3-baseline.md`)**: profilo GPU `verify k=1..4` su B60 con testo reale (`--verify-text PROGRESS.md`): individuati i 4 colli reali (`lm_head` 0,85 ms×3 su MTP, `spec_begin` con 60 MB `copy_delta_net` + 11 D2H bloccanti inutili su SYCL, `matvec_f32` router + `moe_route_pack` 256× `exp()`, dirottamento 1-gram su `--spec mtp --spec-force`).
+- **V1 (`crates/rustico-backend/src/backend.rs`, `crates/rustico-sycl/{cpp/lm_head.cpp,cpp/rsycl.h,src/kernels.rs,src/backend.rs,tests/lm_head.rs}`, `crates/rustico-model/src/qwen4exp/graph.rs`)**:
+  - Aggiunti `Backend::matmul_draft_top_k` e kernel ESIMD 1-stage W4G128 `rsycl_lm_head_w4_draft_argmax` (`221,7 µs`, 3,76×) / `rsycl_lm_head_w4_draft_topk` (`273,9 µs`, 3,04×) riusando i tile W4G128 esistenti (0 MB VRAM extra, default `RUSTICO_MTP_DRAFT_VOCAB=131072` + 128 token speciali).
+  - Reso `Model::spec_begin` zero-copy quando `snapshots_supported() == true` (elimina 30× flush lazy DeltaNet, 60 MB copia SSM e 11 D2H bloccanti per passo).
+  - Aggiunto `MtpState::cached_last` per riusare la riga KV dello step 0 in `mtp_advance` (`0` lanci GPU sui passi con `m == 0`).
+- **V2 (`crates/rustico-sycl/{cpp/dpas.cpp,cpp/moe_dpas.cpp,cpp/rsycl.h,src/kernels.rs,src/backend.rs}`)**:
+  - Aggiunti `rsycl_repack_bf16` / `rsycl_dpas_bf16` (`SyclMatrix::DpasBf16`) per i router MoE `F32` (`256×2048`): `8,0/10,3 µs` → **`4,3/4,5 µs` (2,3×)** e `−40 MB` VRAM.
+  - Ottimizzato `rsycl_moe_route_pack` (64T/tok, top-8 diretto su logit F32 + softmax solo sugli 8 vincitori): `14,7/19,1 µs` → **`11,0/16,2 µs`**; layer MoE completo Qwen4 sceso a **`52,4 µs/layer` (`2,10 ms`/40 layer)**. (Prefetch `kW4Stream` e variante 16T provati e scartati da misura reale.)
+- **V3 (`crates/rustico-spec/src/ngram.rs`, `crates/rustico-engine/src/scheduler.rs`, `crates/rustico-cli/src/serve.rs`)**:
+  - Risolto il dirottamento 1-gram su `--spec mtp` (`SpecConfig::ngram`), aggiunto `prompt_lookup` a suffisso variabile (`6..3` greedy, `6..4` sampled) affiancato a MTP, e `SpecCosts::best_draft_for_force` senza collasso a `k=1`.
+- **V4 (`crates/rustico-engine/src/model.rs`)**: confidence early-exit (`cum_q < 0,25`, `RUSTICO_MTP_SAMPLED_STOP_P`) in `mtp_draft_sampled` (esatto Leviathan).
+- **Benchmark finale B60 (`docs/bench/2026-12-20-sycl-spec-v3.md`, `AutoRound-Q4_0`, `--sycl 0 --ctx 8192`)**:
+  - `plain` `stream_bench.py`: **96,2 tok/s mediana (warm 97,5–98,0 tok/s)** — supera Xenithium (`94,6–96,2`).
+  - `--spec mtp --spec-force` `stream_bench.py`: **122,5 tok/s mediana** (`code` **165,5 / picco 166,1**, `essay2` **126,3 / picco 128,1**, `essay1` **118,8**, `essay3` **115,6**).
+  - Playground `temp=0,0`: `code` **142,4**, `prose_it` **141,4**, `prose_en` **119,7** (3/3 MD5 bit-identici a `plain`).
+  - Playground default (`temp=0,7, top_p=0,95, top_k=40`): `code` **133,0**, `prose_en` **124,8**, `prose_it` **122,4 tok/s** (`+64–79%` vs 74,5 iniziale; `draft_ms = 0,94 ms`).
+- **Test**: `rustico-sycl` AOT su B60 **23/23 verdi** (`--test-threads=1`), workspace non-GPU tutto verde (56/56 `rustico-engine`, 8/8 `rustico-spec`, 39/39 `rustico-cli`), `clippy -D warnings` e `fmt --check` verdi. Mergiato in `develop` (senza push).
 
 ### 2026-12-20 (parte 2) — GPU 2-stage `matmul_top_k` e speculative sampling esatto per `temperature > 0` (M7/M13, `feature/sycl-temp-spec-sampling` → `develop`)
 - **Problema**: nel Playground web (`web/js/playground.js`) i default sono `temperature = 0.7, top_p = 0.95, top_k = 40`, dove `lm_head` 2-stage e MTP erano disattivi (`74,5 tok/s`, `spec_verifies = 0`).

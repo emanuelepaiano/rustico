@@ -196,6 +196,10 @@ int rsycl_repack_i8(rsycl_ctx*, int type, const void* w_src, int8_t* w_dst, floa
 // Bit-identical per row across tokens = 1..8 (fixed K-split per shape).
 int rsycl_dpas_i8(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows, int cols,
                   int tokens, int stream_l2);
+// Repacks a GGUF matrix (`rows x cols`, e.g. F32 MoE router) into bf16 VNNI [128 k x 16 n] tiles.
+int rsycl_repack_bf16(rsycl_ctx*, int type, const void* w_src, void* w_dst, int rows, int cols, const uint32_t* tables);
+// ESIMD xmx::dpas<8, M> bf16 matmul on repacked bf16 weights (zero conversion, zero scale, bit-identical M=1..8).
+int rsycl_dpas_bf16(rsycl_ctx*, const void* w_vnni, const float* x, float* y, int rows, int cols, int tokens);
 // Fused HC down projection + `/count` + SiLU (`[0..low_rank)`) + direct `inject` store (`[low_rank..rows)`).
 int rsycl_hc_down_dpas(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* xn, float* lo2,
                        float* inj_out, int rows, int cols, int low_rank, int count, int tokens);
@@ -229,6 +233,12 @@ int rsycl_lm_head_rescore_argmax(rsycl_ctx*, int type, const void* w_raw, const 
                                  int top_t, int tokens, const uint32_t* tables);
 int rsycl_lm_head_rescore_cands(rsycl_ctx*, int type, const void* w_raw, const float* x, const uint32_t* top_tiles,
                                 uint32_t* out_pairs, int rows, int cols, int top_t, int tokens, const uint32_t* tables);
+int rsycl_lm_head_w4_draft_argmax(rsycl_ctx*, const void* codes, const void* scales, const float* x, float* part_vals,
+                                  uint32_t* part_ids, uint32_t* out_pairs, int rows, int cols, int draft_tiles,
+                                  int special_tile0, int special_tiles);
+int rsycl_lm_head_w4_draft_topk(rsycl_ctx*, const void* codes, const void* scales, const float* x, float* tile_max,
+                                uint32_t* top_tiles, uint32_t* out_pairs, int rows, int cols, int draft_tiles,
+                                int special_tile0, int special_tiles, int top_t);
 
 // High-M ESIMD XMX/DPAS prefill kernels (cpp/prefill.cpp, librsycl_xl.so -doubleGRF, Fase 3 S3.1).
 int rsycl_dpas_i8_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows,

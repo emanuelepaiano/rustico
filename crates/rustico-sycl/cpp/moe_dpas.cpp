@@ -513,22 +513,22 @@ int rsycl_repack_moe_q4_0(rsycl_ctx* c, const void* src_q4_0, void* dst_blobs, i
     }
 }
 
-// Parallel softmax + top-k + unique active-expert packing (+ optional shared `gate_inp` f32 dot).
-// Launches `n` tokens in parallel with `TPB` threads per token (`4` sub-groups of 16 = 64 threads/token
-// for n <= 4, so n=1 uses 64 threads instead of 16 for 4x faster exp() and shared_gate_w dot; 2 sub-groups
-// = 32 threads/token for n = 5..8 -> max 256 threads/WG).
+// V2.1: 64-thread-per-token (4 sub-groups of 16) exact-F32 top-k directly on raw logits (since exp
+// is strictly monotonic, softmax is computed ONLY on the `n_used` winners — 8 exp() instead of
+// 256!), keeping 4x memory-level parallelism for `shared_gate_w` dot product and zero `exp_to_u`
+// scatter on n=1.
 int rsycl_moe_route_pack(rsycl_ctx* c, const float* logits, const float* x, const float* shared_gate_w, float* wts,
                          float* gl, void* route_buf, int n_expert, int n_used, int n_embd, int n) {
     if (n <= 0 || n > kMaxRouteRows || n_expert <= 0 || n_expert > 1024 || n * n_used > kMaxActiveSlots) return 2;
     constexpr int SG = 16;
-    constexpr int sgs_per_tok = 4;  // 64 threads/tok for all n=1..8 (max 512 threads/WG, bit-identical across n!)
+    constexpr int sgs_per_tok = 4;  // 64 threads/tok for all n=1..8 (4 floats/thread for n_expert=256)
     constexpr int tpb = sgs_per_tok * SG;
     const int wg_size = n * tpb;
     MoeRoutePack* rt = static_cast<MoeRoutePack*>(route_buf);
     try {
         rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
             sycl::local_accessor<uint32_t, 1> sel_ids(sycl::range<1>(kMaxActiveSlots), h);
-            sycl::local_accessor<int16_t, 1> exp_to_u(sycl::range<1>(1024), h);
+            sycl::local_accessor<int16_t, 1> exp_to_u(sycl::range<1>(n > 1 ? 1024 : 1), h);
             sycl::local_accessor<float, 1> sg_v(sycl::range<1>(kMaxRouteRows * 4), h);
             sycl::local_accessor<uint32_t, 1> sg_i(sycl::range<1>(kMaxRouteRows * 4), h);
             h.parallel_for(
@@ -543,50 +543,22 @@ int rsycl_moe_route_pack(rsycl_ctx* c, const float* logits, const float* x, cons
                     const int lane = tlane % SG;
                     const size_t base = (size_t)t * (size_t)n_expert;
 
-                    for (int i = gid; i < n_expert; i += wg_size) exp_to_u[i] = -1;
+                    if (n > 1) {
+                        for (int i = gid; i < n_expert; i += wg_size) exp_to_u[i] = -1;
+                    }
 
-                    // Keep each thread's slice of probabilities in registers (`<= 16` floats for n_expert<=512,
-                    // `<= 32` for n_expert<=1024; for Qwen4 n_expert=256 and tpb=64: ONLY 4 floats/thread!).
-                    float vals[32];
+                    // Keep raw logits in registers (`4` floats/thread for Qwen4 n_expert=256).
+                    float vals[16];
                     const int chunks = (n_expert + tpb - 1) / tpb;
-                    float m = -3.4e38f;
                     for (int j = 0; j < chunks; ++j) {
                         const int idx = j * tpb + tlane;
-                        const float v = (idx < n_expert) ? logits[base + idx] : -3.4e38f;
-                        vals[j] = v;
-                        if (idx < n_expert) m = sycl::fmax(m, v);
-                    }
-                    m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
-                    if (lane == 0) sg_v[t * 4 + sub] = m;
-                    sycl::group_barrier(grp);
-                    m = sg_v[t * 4];
-                    for (int s = 1; s < sgs_per_tok; ++s) m = sycl::fmax(m, sg_v[t * 4 + s]);
-
-                    float sum = 0.f;
-                    for (int j = 0; j < chunks; ++j) {
-                        const int idx = j * tpb + tlane;
-                        if (idx < n_expert) {
-                            const float e = sycl::exp(vals[j] - m);
-                            vals[j] = e;
-                            sum += e;
-                        } else {
-                            vals[j] = -1.f;
-                        }
-                    }
-                    sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
-                    if (lane == 0) sg_v[t * 4 + sub] = sum;
-                    sycl::group_barrier(grp);
-                    float tot_e = 0.f;
-                    for (int s = 0; s < sgs_per_tok; ++s) tot_e += sg_v[t * 4 + s];
-                    const float inv = 1.f / tot_e;
-                    for (int j = 0; j < chunks; ++j) {
-                        if (j * tpb + tlane < n_expert) vals[j] *= inv;
+                        vals[j] = (idx < n_expert) ? logits[base + idx] : -3.4e38f;
                     }
 
-                    float total = 0.f;
-                    float my_wt = 0.f;
+                    float top0 = 0.f;
+                    float my_v = -3.4e38f;
                     for (int k = 0; k < n_used; ++k) {
-                        float bv = -2.f;
+                        float bv = -3.4e38f;
                         uint32_t bi = 0xFFFFFFFFu;
                         for (int j = 0; j < chunks; ++j) {
                             const uint32_t idx = (uint32_t)(j * tpb + tlane);
@@ -611,6 +583,7 @@ int rsycl_moe_route_pack(rsycl_ctx* c, const float* logits, const float* x, cons
                         sycl::group_barrier(grp);
                         float win_v = sg_v[t * 4];
                         uint32_t win_i = sg_i[t * 4];
+#pragma unroll
                         for (int s = 1; s < sgs_per_tok; ++s) {
                             const float ov = sg_v[t * 4 + s];
                             const uint32_t oi = sg_i[t * 4 + s];
@@ -619,15 +592,20 @@ int rsycl_moe_route_pack(rsycl_ctx* c, const float* logits, const float* x, cons
                                 win_i = oi;
                             }
                         }
+                        if (k == 0) top0 = win_v;
                         if (tlane == 0) sel_ids[t * n_used + k] = win_i;
-                        if (tlane == k) my_wt = win_v;
-                        total += win_v;
-                        if ((int)(win_i % (uint32_t)tpb) == tlane) vals[win_i / (uint32_t)tpb] = -1.f;
-                        sycl::group_barrier(grp);
+                        if (tlane == k) my_v = win_v;
+                        if ((int)(win_i % (uint32_t)tpb) == tlane) vals[win_i / (uint32_t)tpb] = -3.4e38f;
+                        if (k + 1 < n_used) sycl::group_barrier(grp);
                     }
-                    if (tlane < n_used) wts[t * n_used + tlane] = my_wt / sycl::fmax(total, 1.f / 16384.f);
+                    // Softmax ONLY over the `n_used` winners (sub-group 0, 8 exp() instead of 256).
+                    if (sub == 0) {
+                        const float ex = (lane < n_used) ? sycl::exp(my_v - top0) : 0.f;
+                        const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
+                        if (lane < n_used) wts[t * n_used + lane] = ex / sycl::fmax(z, 1.f / 16384.f);
+                    }
 
-                    // Shared expert scalar gate dot product `gl[t] = dot(shared_gate_w, x[t])` with `tpb` threads/tok.
+                    // Shared expert scalar gate dot product `gl[t] = dot(shared_gate_w, x[t])` with 64 threads/tok.
                     if (shared_gate_w) {
                         const float* xt = x + (size_t)t * n_embd;
                         float acc = 0.f;
@@ -648,30 +626,42 @@ int rsycl_moe_route_pack(rsycl_ctx* c, const float* logits, const float* x, cons
                         sycl::group_barrier(grp);
                         if (tlane == 0) {
                             float dot = 0.f;
+#pragma unroll
                             for (int s = 0; s < sgs_per_tok; ++s) dot += sg_v[t * 4 + s];
                             gl[t] = dot;
                         }
                     }
 
-                    sycl::group_barrier(grp);
-                    if (gid == 0) {
-                        int cnt = 0;
-                        for (int tt = 0; tt < n; ++tt) {
+                    if (n == 1) {
+                        if (gid == 0) {
                             for (int k = 0; k < n_used; ++k) {
-                                const int slot = tt * n_used + k;
-                                const int e = (int)sel_ids[slot];
-                                int u = (int)exp_to_u[e];
-                                if (u < 0) {
-                                    u = cnt++;
-                                    exp_to_u[e] = (int16_t)u;
-                                    rt->expert[u] = e;
-                                    rt->mask[u] = 0u;
-                                }
-                                rt->mask[u] |= (1u << tt);
-                                rt->slot_of[u * kMaxRouteRows + tt] = slot;
+                                rt->expert[k] = (int32_t)sel_ids[k];
+                                rt->mask[k] = 1u;
+                                rt->slot_of[k * kMaxRouteRows] = k;
                             }
+                            rt->count = n_used;
                         }
-                        rt->count = cnt;
+                    } else {
+                        if (!shared_gate_w) sycl::group_barrier(grp);
+                        if (gid == 0) {
+                            int cnt = 0;
+                            for (int tt = 0; tt < n; ++tt) {
+                                for (int k = 0; k < n_used; ++k) {
+                                    const int slot = tt * n_used + k;
+                                    const int e = (int)sel_ids[slot];
+                                    int u = (int)exp_to_u[e];
+                                    if (u < 0) {
+                                        u = cnt++;
+                                        exp_to_u[e] = (int16_t)u;
+                                        rt->expert[u] = e;
+                                        rt->mask[u] = 0u;
+                                    }
+                                    rt->mask[u] |= (1u << tt);
+                                    rt->slot_of[u * kMaxRouteRows + tt] = slot;
+                                }
+                            }
+                            rt->count = cnt;
+                        }
                     }
                 });
         }));

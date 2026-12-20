@@ -259,8 +259,19 @@ where
         out: &mut Vec<u32>,
         dists: &mut Vec<Vec<(u32, f32)>>,
     ) -> Result<bool, Self::Error> {
+        // Early-exit threshold on the drawn draft token's probability `q(tok)`: if the draft head
+        // is uncertain (`q(tok) < stop_p`), keep `tok` in the batch (exact Leviathan sampling) but
+        // stop drafting further steps that are unlikely to be reached. `0` disables early exit.
+        static STOP_P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let stop_p = *STOP_P.get_or_init(|| {
+            std::env::var("RUSTICO_MTP_SAMPLED_STOP_P")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.25)
+        });
         out.clear();
         dists.clear();
+        let mut cum_q = 1.0f32;
         self.model
             .mtp_draft_sampled(st, &mut self.ws, last, k, top_k, |cands| {
                 if cands.is_empty() {
@@ -271,9 +282,18 @@ where
                     return None;
                 }
                 let tok = sampler.draw_probs(&q);
+                let p_tok = q
+                    .iter()
+                    .find_map(|&(id, pr)| (id == tok).then_some(pr))
+                    .unwrap_or(0.0);
                 out.push(tok);
                 dists.push(q);
-                Some(tok)
+                cum_q *= p_tok;
+                if stop_p > 0.0 && cum_q < stop_p {
+                    None
+                } else {
+                    Some(tok)
+                }
             })?;
         Ok(true)
     }

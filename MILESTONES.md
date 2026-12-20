@@ -286,6 +286,13 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
     - [x] F5 Grafo del passo su Level Zero (`S2.5`, rivalutato 2026-12-20 a 709 comandi/passo): eager 10,52 vs graph + 8 B D2H 10,28 ms/tok (+2,3% teorico), confermata D-045
     - [x] F6 Prefill con XMX (`S3.1`, `librsycl_xl.so` `-doubleGRF`, `docs/bench/2026-12-20-sycl-fase3.md`): `pp 512 --batch 256` 391,9 → **1.926,1 tok/s (4,91×)**, `pp 512 --batch 512` → **2.167,7 tok/s (5,53×)**, `pp 1024 --batch 1024` → **2.233,4 tok/s (5,70×)** (dense `load_2d` 42 TFLOPS, MoE zero-SLM, QSA Flash XMX, DeltaNet Chunked WY XMX; l'ulteriore salto a 3,5–4,5k richiederebbe oneDNN W4A8/W8A8 e attivazioni/KV `bf16`/`int8`)
     - [ ] F7 Throughput con più utenti (≥ 300 tok/s a 4 utenti)
+  - Piano SYCL Speculazione & Throughput v3 (`docs/piano-sycl-spec-v3.md`, branch `feature/sycl-spec-150`, **chiuso 2026-12-20**):
+    - [x] V0 Profilo `verify k=1..4` e baseline su B60 (`docs/bench/2026-12-20-sycl-spec-v3-baseline.md`)
+    - [x] V1 Fast MTP Draft Head (`W4G128` 1-stage `131072` + speciali, `222/274 µs`, 0 MB extra) + zero-copy `spec_begin` + `MtpState::cached_last` (`draft_ms` 0,94 ms)
+    - [x] V2 Ottimizzazione `verify` e `plain`: `DpasBf16` router `256×2048` (`4,3 µs`, 2,3×, −40 MB VRAM) + `moe_route_pack` 8-exp (`11,0 µs`), `moe_dpas` **2,10 ms/40 layer** → `plain` warm **97,5–98,0 tok/s** (`qsa_attend_dense` multi-riga rimandata: solo +0,30 ms residui)
+    - [x] V3 Scheduler ibrido Prompt-Lookup (`6..3` greedy, `6..4` sampled) + MTP senza dirottamento 1-gram + `best_draft_for_force` fluido
+    - [x] V4 Confidence early-exit `cum_q < 0,25` su `mtp_draft_sampled` (`temp=0,7` **122,4–133,0 tok/s**, +64–79% vs 74,5; mini-tree completo opzionale futuro)
+    - [x] V5 Validazione finale (`docs/bench/2026-12-20-sycl-spec-v3.md`, `stream_bench` **122,5 mediana / `code` 166,1**, 3/3 MD5 greedy identici, 23/23 `rustico-sycl` AOT verdi) e merge in `develop` (senza push)
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
