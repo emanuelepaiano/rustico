@@ -169,7 +169,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 
 ## M7 — Speculative decoding (n-gram + MTP)
 - [x] Forward di verifica batch (k token draft) con logit per ogni posizione — `Forward::verify` (`Logits::All`)
-- [~] Accept/reject greedy e speculative sampling per temperature > 0 — greedy fatto (solo richieste a temperatura 0); **sampling con temperatura non fatto**
+- [x] Accept/reject greedy e speculative sampling per temperature > 0 — greedy (`temperature == 0.0`, bit-identico) + speculative sampling esatto Leviathan et al. 2023 (`Sampler::speculative_accept`, `Backend::matmul_top_k`, `Model::mtp_draft_sampled`, `docs/bench/2026-12-20-sycl-temp-spec.md`: B60 `temp=0,7` **74,5 → 105–108 tok/s**)
 - [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **stati intermedi per posizione dal kernel verify: fatti su SYCL** (rollback 26 → 0.4 ms, D-044), non su CUDA/Vulkan
 - [x] Drafter n-gram (usa cache M6) — cache per richiesta + dinamica + statica (`Scheduler::enable_speculative`, `serve --spec ngram`)
 - [x] Drafter MTP: blocco `blk.40` con cache propria, bozze multi-step, esperti nello schema di offload comune — `serve --spec mtp` (accettazione 71–74% a k=1); **nessuno speedup** (verifica da 2 token ≈ 2× un decode, D-040), il modello di costo lo tiene spento di default

@@ -228,6 +228,19 @@ unsafe extern "C" {
         tokens: c_int,
         tables: *const u32,
     ) -> c_int;
+    fn rsycl_lm_head_rescore_cands(
+        c: *mut RawCtx,
+        ty: c_int,
+        w_raw: *const c_void,
+        x: *const f32,
+        top_tiles: *const u32,
+        out_pairs: *mut u32,
+        rows: c_int,
+        cols: c_int,
+        top_t: c_int,
+        tokens: c_int,
+        tables: *const u32,
+    ) -> c_int;
     fn rsycl_moe_sort(
         c: *mut RawCtx,
         ids: *const u32,
@@ -2439,6 +2452,48 @@ impl SyclDevice {
                 top_tiles.ptr as *const u32,
                 fm(part_vals),
                 um(part_ids),
+                um(out_pairs),
+                ci(rows),
+                ci(cols),
+                ci(top_t),
+                ci(tokens),
+                tp,
+            )
+        })
+    }
+
+    /// Exact original-weight rescore of all `top_t * 16` candidates per token row into packed
+    /// `(id, val_bits)` pairs (for two-stage `matmul_top_k` sampling).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_rescore_cands(
+        &self,
+        ty: crate::QuantType,
+        w_raw: &DeviceBuf,
+        x: &DeviceBuf,
+        top_tiles: &DeviceBuf,
+        out_pairs: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        top_t: usize,
+        tokens: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        need(x, tokens * cols, "lm_head_rescore_cands x")?;
+        need(top_tiles, tokens * top_t, "lm_head_rescore_cands top_tiles")?;
+        need(
+            out_pairs,
+            tokens * top_t * 16 * 2,
+            "lm_head_rescore_cands out_pairs",
+        )?;
+        let tp = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above.
+        chk("lm_head_rescore_cands", unsafe {
+            rsycl_lm_head_rescore_cands(
+                self.c(),
+                ty as c_int,
+                w_raw.ptr,
+                f(x),
+                top_tiles.ptr as *const u32,
                 um(out_pairs),
                 ci(rows),
                 ci(cols),

@@ -90,6 +90,39 @@ fn lm_head_2stage_matches_cpu_top1_and_is_bit_identical_across_m() {
             );
         }
     }
+
+    // Two-stage `matmul_top_k(k = 40)` matches CPU top-40 exact logits and is bit-identical across M = 1, 4.
+    let k = 40usize;
+    let mut xm4 = b.alloc(4 * h).unwrap();
+    b.upload(&xs[..4 * h], &mut xm4).unwrap();
+    let mut top4 = vec![Vec::new(); 4];
+    b.matmul_top_k(&w_gpu, &xm4, &mut dummy_logits, 4, vocab, k, &mut top4)
+        .unwrap();
+    for r in 0..4 {
+        assert_eq!(top4[r].len(), k);
+        assert_eq!(top4[r][0].0, single[r].0);
+        // Verify exact rescored logits against CPU for every returned candidate.
+        let row_ref = &cpu_logits[r * vocab..(r + 1) * vocab];
+        for &(id, val) in &top4[r] {
+            let ref_v = row_ref[id as usize];
+            let rel = (val - ref_v).abs() / ref_v.abs().max(1e-6);
+            assert!(rel < 1e-4, "top_k row={r} id={id}: {val} vs {ref_v}");
+        }
+        // Check bit-identity against M = 1 `matmul_top_k`.
+        b.upload(&xs[r * h..(r + 1) * h], &mut x1).unwrap();
+        let mut top1 = [Vec::new()];
+        b.matmul_top_k(&w_gpu, &x1, &mut dummy_logits, 1, vocab, k, &mut top1)
+            .unwrap();
+        assert_eq!(top4[r].len(), top1[0].len());
+        for j in 0..k {
+            assert_eq!(top4[r][j].0, top1[0][j].0, "top_k row={r} rank={j} id");
+            assert_eq!(
+                top4[r][j].1.to_bits(),
+                top1[0][j].1.to_bits(),
+                "top_k row={r} rank={j} bits"
+            );
+        }
+    }
 }
 
 #[test]
