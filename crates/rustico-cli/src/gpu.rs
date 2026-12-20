@@ -88,6 +88,7 @@ fn free_vram() -> anyhow::Result<u64> {
 
 impl GpuArgs {
     /// VRAM the plan may use (`--vram-budget`).
+    #[allow(dead_code)]
     pub fn vram_bytes(&self) -> anyhow::Result<u64> {
         resolve_vram(&self.vram_budget)
     }

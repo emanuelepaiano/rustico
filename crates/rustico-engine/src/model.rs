@@ -145,6 +145,23 @@ where
         Ok(Some(best[0] as u32))
     }
 
+    fn forward_top_k(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        k: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>, Self::Error> {
+        if tokens.len() != 1 || k == 0 {
+            return Ok(None);
+        }
+        let mut out = [Vec::new()];
+        self.model
+            .forward_top_k(st, &mut self.ws, tokens, k, &mut out)?;
+        self.observe(st)?;
+        self.model.mtp_advance(st, &mut self.ws, tokens)?;
+        Ok(Some(std::mem::take(&mut out[0])))
+    }
+
     fn embed_dim(&self) -> usize {
         self.model.dims.n_embd
     }
@@ -232,6 +249,55 @@ where
         self.model.mtp_draft(st, &mut self.ws, last, k, min_p, out)
     }
 
+    fn mtp_draft_sampled(
+        &mut self,
+        st: &mut State<B>,
+        last: u32,
+        k: usize,
+        top_k: usize,
+        sampler: &mut crate::Sampler,
+        out: &mut Vec<u32>,
+        dists: &mut Vec<Vec<(u32, f32)>>,
+    ) -> Result<bool, Self::Error> {
+        // Early-exit threshold on the drawn draft token's probability `q(tok)`: if the draft head
+        // is uncertain (`q(tok) < stop_p`), keep `tok` in the batch (exact Leviathan sampling) but
+        // stop drafting further steps that are unlikely to be reached. `0` disables early exit.
+        static STOP_P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let stop_p = *STOP_P.get_or_init(|| {
+            std::env::var("RUSTICO_MTP_SAMPLED_STOP_P")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.25)
+        });
+        out.clear();
+        dists.clear();
+        let mut cum_q = 1.0f32;
+        self.model
+            .mtp_draft_sampled(st, &mut self.ws, last, k, top_k, |cands| {
+                if cands.is_empty() {
+                    return None;
+                }
+                let q = sampler.distribution_candidates(cands);
+                if q.is_empty() {
+                    return None;
+                }
+                let tok = sampler.draw_probs(&q);
+                let p_tok = q
+                    .iter()
+                    .find_map(|&(id, pr)| (id == tok).then_some(pr))
+                    .unwrap_or(0.0);
+                out.push(tok);
+                dists.push(q);
+                cum_q *= p_tok;
+                if stop_p > 0.0 && cum_q < stop_p {
+                    None
+                } else {
+                    Some(tok)
+                }
+            })?;
+        Ok(true)
+    }
+
     fn spec_advance(&mut self, st: &mut State<B>, tokens: &[u32]) -> Result<(), Self::Error> {
         self.model.mtp_advance(st, &mut self.ws, tokens)
     }
@@ -300,6 +366,26 @@ where
         for (o, &b) in ids.iter_mut().zip(&best) {
             *o = b as u32;
         }
+        self.observe(st)?;
+        Ok(true)
+    }
+
+    fn verify_top_k(
+        &mut self,
+        st: &mut State<B>,
+        tokens: &[u32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<bool, Self::Error> {
+        if k == 0 {
+            return Ok(false);
+        }
+        let captured = self.model.spec_capture(st, tokens.len(), true)?;
+        let r = self.model.forward_top_k(st, &mut self.ws, tokens, k, out);
+        if captured {
+            self.model.spec_capture(st, tokens.len(), false)?;
+        }
+        r?;
         self.observe(st)?;
         Ok(true)
     }

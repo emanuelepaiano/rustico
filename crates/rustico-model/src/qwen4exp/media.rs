@@ -16,6 +16,9 @@ pub struct Media {
     pub gw: usize,
     /// `n × n_embd` f32.
     pub embeds: Arc<Vec<f32>>,
+    /// Hash of the image's content (0: unknown). With it the prefix cache can key the rows of the
+    /// image: the same picture at the same place of the same text gives the same keys and rows.
+    pub hash: u64,
 }
 
 impl Media {
@@ -86,6 +89,7 @@ mod tests {
 
     fn img(start: usize, gh: usize, gw: usize) -> Media {
         Media {
+            hash: 0,
             start,
             gh,
             gw,

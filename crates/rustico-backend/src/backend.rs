@@ -216,6 +216,64 @@ pub trait Backend {
         Ok(())
     }
 
+    /// `y = W x` followed by per-row argmax (`top_k_rows(..., k = 1)`). Backends that keep a
+    /// two-stage shortlist (`W4` tile-max + exact rescore) override this to avoid materializing
+    /// full vocabulary logits on greedy steps.
+    fn matmul_argmax(
+        &self,
+        w: &Self::Matrix<'_>,
+        x: &Self::Buffer,
+        logits: &mut Self::Buffer,
+        rows: usize,
+        cols: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), Self::Error> {
+        self.matmul(w, x, logits, rows)?;
+        self.top_k_rows(logits, rows, cols, 1, out)
+    }
+
+    /// `y = W x` followed by per-row top-`k` (`(token_id, exact_logit)` in descending order).
+    /// Backends with a two-stage shortlist (`W4` tile-max + exact rescore) override this to avoid
+    /// materializing and downloading full vocabulary logits on `top_k` sampling steps.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_top_k(
+        &self,
+        w: &Self::Matrix<'_>,
+        x: &Self::Buffer,
+        logits: &mut Self::Buffer,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), Self::Error> {
+        if k == 1 {
+            return self.matmul_argmax(w, x, logits, rows, cols, out);
+        }
+        self.matmul(w, x, logits, rows)?;
+        self.top_k_rows(logits, rows, cols, k, out)
+    }
+
+    /// Fast approximate head projection for speculative drafters (e.g. MTP): returns top-`k`
+    /// `(token_id, draft_logit)` per row (`k == 1` for greedy, `k > 1` for sampled drafting).
+    /// Because the target model always verifies against exact logits, backends may skip exact
+    /// Stage-3 rescoring or restrict to a high-frequency BPE sub-vocabulary plus a 128-token
+    /// special window starting at `special_base` without affecting target output quality.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_draft_top_k(
+        &self,
+        w: &Self::Matrix<'_>,
+        x: &Self::Buffer,
+        logits: &mut Self::Buffer,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        special_base: Option<u32>,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), Self::Error> {
+        let _ = special_base;
+        self.matmul_top_k(w, x, logits, rows, cols, k, out)
+    }
+
     /// RMS norm with scale `w` of each `w.len()`-wide row of `x` (`n` tokens × `rows` rows each).
     fn rms_norm(
         &self,
