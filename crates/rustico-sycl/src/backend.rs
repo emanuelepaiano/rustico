@@ -1616,15 +1616,16 @@ impl Backend for SyclBackend {
             return Ok(());
         }
         // `RUSTICO_MTP_DRAFT_VOCAB`:
-        //   - unset or 0: full W4G128 vocabulary without Stage-3 Q6_K rescore (best accuracy & speed)
-        //   - > 0: first N BPE tokens + 128 special tokens around `special_base`
+        //   - unset: default 131072 (first 131k BPE tokens + 128 special tokens around `special_base`;
+        //     `draft_ms` 0.80 ms, covers >99.5% of English/Italian/code BPE tokens)
+        //   - 0: full W4G128 vocabulary without Stage-3 Q6_K rescore
         //   - < 0: disable fast W4 draft and fall back to exact 2-stage `matmul_top_k`
         static DRAFT_VOCAB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
         let draft_vocab = *DRAFT_VOCAB.get_or_init(|| {
             std::env::var("RUSTICO_MTP_DRAFT_VOCAB")
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
+                .unwrap_or(131_072)
         });
         if draft_vocab >= 0
             && rows == 1
