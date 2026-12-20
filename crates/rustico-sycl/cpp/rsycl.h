@@ -228,6 +228,32 @@ int rsycl_lm_head_rescore_argmax(rsycl_ctx*, int type, const void* w_raw, const 
                                  float* part_vals, uint32_t* part_ids, uint32_t* out_pairs, int rows, int cols,
                                  int top_t, int tokens, const uint32_t* tables);
 
+// High-M ESIMD XMX/DPAS prefill kernels (cpp/prefill.cpp, librsycl_xl.so -doubleGRF, Fase 3 S3.1).
+int rsycl_dpas_i8_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows,
+                          int cols, int tokens);
+int rsycl_hc_down_dpas_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* xn, float* lo2,
+                               float* inj_out, int rows, int cols, int low_rank, int count, int tokens);
+int rsycl_hc_up_mix_dpas_prefill(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* lo2,
+                                 const float* xn, float* y, int ne, int count, int low_rank, int tokens);
+int rsycl_swiglu_split(rsycl_ctx*, const float* gu, float* h_out, int tokens, int inter);
+int rsycl_moe_route_prefill(rsycl_ctx*, const float* logits, const float* x, const float* shared_gate_w, float* wts,
+                            float* gl, uint32_t* exp_counts, uint32_t* exp_offsets, uint32_t* slot_exp,
+                            uint32_t* slot_local, uint32_t* sorted_tok, uint32_t* sorted_slot, uint32_t* work_buf,
+                            int n_expert, int n_used, int hidden, int tokens);
+int rsycl_moe_dpas_gu_prefill(rsycl_ctx*, const float* x, const void* blobs, const uint32_t* work_buf,
+                              const uint32_t* sorted_tok, const uint32_t* sorted_slot, void* h_bf16_out, int max_works,
+                              int tokens, int H, int I, int g32, size_t expert_stride, size_t gu_codes_off,
+                              size_t gu_scales_off);
+int rsycl_moe_dpas_dn_prefill(rsycl_ctx*, const void* h_bf16_in, const void* blobs, const uint32_t* work_buf,
+                              const uint32_t* sorted_slot, float* out_buf, int max_works, int H, int I, int g32,
+                              size_t expert_stride, size_t dn_codes_off, size_t dn_scales_off);
+int rsycl_qsa_attend_dense_prefill(rsycl_ctx*, const float* q, const float* kc, const float* vc, const float* gate,
+                                   float* o, int n_head, int n_kv, int hd, int n, int dense_pos0);
+int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float* ba, const float* qkvz,
+                                     const float* dt_bias, const float* a, const float* norm_w, float* ssm,
+                                     float* normed, int n, int n_v, int n_k, int hd, int ch, int qk, int stride,
+                                     float eps);
+
 #ifdef __cplusplus
 }
 #endif

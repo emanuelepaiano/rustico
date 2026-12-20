@@ -565,6 +565,131 @@ unsafe extern "C" {
         dil: c_int,
         snap: *mut f32,
     ) -> c_int;
+    fn rsycl_dpas_i8_prefill(
+        c: *mut RawCtx,
+        w_vnni: *const i8,
+        scale: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        tokens: c_int,
+    ) -> c_int;
+    fn rsycl_hc_down_dpas_prefill(
+        c: *mut RawCtx,
+        w_vnni: *const i8,
+        scale: *const f32,
+        xn: *const f32,
+        lo2: *mut f32,
+        inj_out: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        low_rank: c_int,
+        count: c_int,
+        tokens: c_int,
+    ) -> c_int;
+    fn rsycl_hc_up_mix_dpas_prefill(
+        c: *mut RawCtx,
+        w_vnni: *const i8,
+        scale: *const f32,
+        lo2: *const f32,
+        xn: *const f32,
+        y: *mut f32,
+        ne: c_int,
+        count: c_int,
+        low_rank: c_int,
+        tokens: c_int,
+    ) -> c_int;
+    fn rsycl_swiglu_split(
+        c: *mut RawCtx,
+        gu: *const f32,
+        h_out: *mut f32,
+        tokens: c_int,
+        inter: c_int,
+    ) -> c_int;
+    fn rsycl_moe_route_prefill(
+        c: *mut RawCtx,
+        logits: *const f32,
+        x: *const f32,
+        shared_gate_w: *const f32,
+        wts: *mut f32,
+        gl: *mut f32,
+        exp_counts: *mut u32,
+        exp_offsets: *mut u32,
+        slot_exp: *mut u32,
+        slot_local: *mut u32,
+        sorted_tok: *mut u32,
+        sorted_slot: *mut u32,
+        work_buf: *mut u32,
+        n_expert: c_int,
+        n_used: c_int,
+        hidden: c_int,
+        tokens: c_int,
+    ) -> c_int;
+    fn rsycl_moe_dpas_gu_prefill(
+        c: *mut RawCtx,
+        x: *const f32,
+        blobs: *const c_void,
+        work_buf: *const u32,
+        sorted_tok: *const u32,
+        sorted_slot: *const u32,
+        h_bf16_out: *mut c_void,
+        max_works: c_int,
+        tokens: c_int,
+        h: c_int,
+        inter: c_int,
+        g32: c_int,
+        expert_stride: usize,
+        gu_codes_off: usize,
+        gu_scales_off: usize,
+    ) -> c_int;
+    fn rsycl_moe_dpas_dn_prefill(
+        c: *mut RawCtx,
+        h_bf16_in: *const c_void,
+        blobs: *const c_void,
+        work_buf: *const u32,
+        sorted_slot: *const u32,
+        out_buf: *mut f32,
+        max_works: c_int,
+        h: c_int,
+        inter: c_int,
+        g32: c_int,
+        expert_stride: usize,
+        dn_codes_off: usize,
+        dn_scales_off: usize,
+    ) -> c_int;
+    fn rsycl_qsa_attend_dense_prefill(
+        c: *mut RawCtx,
+        q: *const f32,
+        kc: *const f32,
+        vc: *const f32,
+        gate: *const f32,
+        o: *mut f32,
+        n_head: c_int,
+        n_kv: c_int,
+        hd: c_int,
+        n: c_int,
+        dense_pos0: c_int,
+    ) -> c_int;
+    fn rsycl_dn_delta_norm_gate_prefill(
+        c: *mut RawCtx,
+        conv: *const f32,
+        ba: *const f32,
+        qkvz: *const f32,
+        dt_bias: *const f32,
+        a: *const f32,
+        norm_w: *const f32,
+        ssm: *mut f32,
+        normed: *mut f32,
+        n: c_int,
+        n_v: c_int,
+        n_k: c_int,
+        hd: c_int,
+        ch: c_int,
+        qk: c_int,
+        stride: c_int,
+        eps: f32,
+    ) -> c_int;
 }
 
 pub(crate) fn ci(v: usize) -> c_int {
@@ -2447,6 +2572,407 @@ impl SyclDevice {
                 pba,
                 ci(pn),
                 c_int::from(write_ssm),
+            )
+        })
+    }
+
+    /// High-M SLM-tiled ESIMD XMX/DPAS prefill GEMM on `RepackI8` weights (`tokens > 8`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dpas_i8_prefill(
+        &self,
+        w_vnni: &DeviceBuf,
+        scale: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 || tokens == 0 || cols % 16 != 0 {
+            return Err(SyclError::Shape(format!(
+                "dpas_i8_prefill {rows}×{cols}×{tokens}"
+            )));
+        }
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_vnni.bytes < n_pad * cols || scale.bytes < 4 * n_pad {
+            return Err(SyclError::Shape(
+                "dpas_i8_prefill weight buffer too small".into(),
+            ));
+        }
+        need(x, tokens * cols, "dpas_i8_prefill x")?;
+        need(y, tokens * rows, "dpas_i8_prefill y")?;
+        let name = crate::prof::shaped("dpas_i8_pf", rows, cols);
+        crate::prof::weights(name, n_pad * cols + 4 * n_pad);
+        // SAFETY: sizes checked above.
+        chk(name, unsafe {
+            rsycl_dpas_i8_prefill(
+                self.c(),
+                w_vnni.ptr as *const i8,
+                f(scale),
+                f(x),
+                fm(y),
+                ci(rows),
+                ci(cols),
+                ci(tokens),
+            )
+        })
+    }
+
+    /// High-M SLM-tiled fused HC down + SiLU + inject prefill kernel (`tokens > 8`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_dpas_prefill(
+        &self,
+        w_vnni: &DeviceBuf,
+        scale: &DeviceBuf,
+        xn: &DeviceBuf,
+        lo2: &DeviceBuf,
+        inj_out: Option<&DeviceBuf>,
+        rows: usize,
+        cols: usize,
+        low_rank: usize,
+        count: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_vnni.bytes < n_pad * cols || scale.bytes < 4 * n_pad || cols % 16 != 0 {
+            return Err(SyclError::Shape("hc_down_dpas_prefill weight/shape".into()));
+        }
+        need(xn, tokens * cols, "hc_down_dpas_prefill xn")?;
+        need(lo2, tokens * low_rank, "hc_down_dpas_prefill lo2")?;
+        if let Some(inj) = inj_out {
+            need(inj, tokens * count, "hc_down_dpas_prefill inj")?;
+        }
+        // SAFETY: sizes checked above.
+        chk("hc_down_dpas_pf", unsafe {
+            rsycl_hc_down_dpas_prefill(
+                self.c(),
+                w_vnni.ptr as *const i8,
+                f(scale),
+                f(xn),
+                fm(lo2),
+                inj_out.map_or(std::ptr::null_mut(), fm),
+                ci(rows),
+                ci(cols),
+                ci(low_rank),
+                ci(count),
+                ci(tokens),
+            )
+        })
+    }
+
+    /// High-M SLM-tiled fused HC up + sigmoid + stream mix prefill kernel (`tokens > 8`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_up_mix_dpas_prefill(
+        &self,
+        w_vnni: &DeviceBuf,
+        scale: &DeviceBuf,
+        lo2: &DeviceBuf,
+        xn: &DeviceBuf,
+        y: &DeviceBuf,
+        ne: usize,
+        count: usize,
+        low_rank: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let total_rows = count * ne;
+        if ne % 16 != 0
+            || low_rank % 128 != 0
+            || w_vnni.bytes < total_rows * low_rank
+            || scale.bytes < 4 * total_rows
+        {
+            return Err(SyclError::Shape(
+                "hc_up_mix_dpas_prefill weight/shape".into(),
+            ));
+        }
+        need(lo2, tokens * low_rank, "hc_up_mix_dpas_prefill lo2")?;
+        need(xn, tokens * total_rows, "hc_up_mix_dpas_prefill xn")?;
+        need(y, tokens * ne, "hc_up_mix_dpas_prefill y")?;
+        // SAFETY: sizes checked above.
+        chk("hc_up_mix_dpas_pf", unsafe {
+            rsycl_hc_up_mix_dpas_prefill(
+                self.c(),
+                w_vnni.ptr as *const i8,
+                f(scale),
+                f(lo2),
+                f(xn),
+                fm(y),
+                ci(ne),
+                ci(count),
+                ci(low_rank),
+                ci(tokens),
+            )
+        })
+    }
+
+    /// Split `[gate; up]` (`tokens × 2*inter`) -> `SiLU(gate) * up` (`tokens × inter`).
+    pub fn swiglu_split(
+        &self,
+        gu: &DeviceBuf,
+        h_out: &DeviceBuf,
+        tokens: usize,
+        inter: usize,
+    ) -> Result<()> {
+        need(gu, tokens * 2 * inter, "swiglu_split gu")?;
+        need(h_out, tokens * inter, "swiglu_split h_out")?;
+        // SAFETY: sizes checked above.
+        chk("swiglu_split", unsafe {
+            rsycl_swiglu_split(self.c(), f(gu), fm(h_out), ci(tokens), ci(inter))
+        })
+    }
+
+    /// Full-batch MoE routing + expert-grouped 32-row work-list construction for prefill (`tokens > 8`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_prefill(
+        &self,
+        logits: &DeviceBuf,
+        x: &DeviceBuf,
+        shared_gate_w: Option<&DeviceBuf>,
+        wts: &DeviceBuf,
+        gl: &DeviceBuf,
+        exp_counts: &DeviceBuf,
+        exp_offsets: &DeviceBuf,
+        slot_exp: &DeviceBuf,
+        slot_local: &DeviceBuf,
+        sorted_tok: &DeviceBuf,
+        sorted_slot: &DeviceBuf,
+        work_buf: &DeviceBuf,
+        n_expert: usize,
+        n_used: usize,
+        hidden: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let slots = tokens * n_used;
+        let max_works = n_expert + slots.div_ceil(16);
+        need(logits, tokens * n_expert, "moe_route_pf logits")?;
+        need(x, tokens * hidden, "moe_route_pf x")?;
+        if let Some(gw) = shared_gate_w {
+            need(gw, hidden, "moe_route_pf shared_gate_w")?;
+            need(gl, tokens, "moe_route_pf gl")?;
+        }
+        need(wts, slots, "moe_route_pf wts")?;
+        need(exp_counts, n_expert, "moe_route_pf exp_counts")?;
+        need(exp_offsets, n_expert + 1, "moe_route_pf exp_offsets")?;
+        need(slot_exp, slots, "moe_route_pf slot_exp")?;
+        need(slot_local, slots, "moe_route_pf slot_local")?;
+        need(sorted_tok, slots, "moe_route_pf sorted_tok")?;
+        need(sorted_slot, slots, "moe_route_pf sorted_slot")?;
+        need(work_buf, 1 + 3 * max_works, "moe_route_pf work_buf")?;
+        // SAFETY: sizes checked above.
+        chk("moe_route_pf", unsafe {
+            rsycl_moe_route_prefill(
+                self.c(),
+                f(logits),
+                f(x),
+                shared_gate_w.map_or(std::ptr::null(), f),
+                fm(wts),
+                fm(gl),
+                um(exp_counts),
+                um(exp_offsets),
+                um(slot_exp),
+                um(slot_local),
+                um(sorted_tok),
+                um(sorted_slot),
+                um(work_buf),
+                ci(n_expert),
+                ci(n_used),
+                ci(hidden),
+                ci(tokens),
+            )
+        })
+    }
+
+    /// Expert-grouped SLM-cooperative ESIMD W4G128/W4G32 fused gate+up+SwiGLU prefill (`tokens > 8`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dpas_gu_prefill(
+        &self,
+        x: &DeviceBuf,
+        blobs: &DeviceBuf,
+        work_buf: &DeviceBuf,
+        sorted_tok: &DeviceBuf,
+        sorted_slot: &DeviceBuf,
+        h_out: &DeviceBuf,
+        n_expert: usize,
+        tokens: usize,
+        n_used: usize,
+        hidden: usize,
+        inter: usize,
+        g32: bool,
+        expert_stride: usize,
+        gu_codes_off: usize,
+        gu_scales_off: usize,
+    ) -> Result<()> {
+        let slots = tokens * n_used;
+        let max_works = n_expert + slots.div_ceil(16);
+        need(x, tokens * hidden, "moe_dpas_gu_pf x")?;
+        need(work_buf, 1 + 3 * max_works, "moe_dpas_gu_pf work_buf")?;
+        need(sorted_tok, slots, "moe_dpas_gu_pf sorted_tok")?;
+        need(sorted_slot, slots, "moe_dpas_gu_pf sorted_slot")?;
+        if h_out.bytes < 2 * slots * inter {
+            return Err(SyclError::Shape("moe_dpas_gu_pf h_out too small".into()));
+        }
+        if blobs.bytes < n_expert * expert_stride {
+            return Err(SyclError::Shape("moe_dpas_gu_pf blobs too small".into()));
+        }
+        // SAFETY: sizes checked above.
+        chk("moe_dpas_gu_pf", unsafe {
+            rsycl_moe_dpas_gu_prefill(
+                self.c(),
+                f(x),
+                blobs.ptr,
+                work_buf.ptr as *const u32,
+                sorted_tok.ptr as *const u32,
+                sorted_slot.ptr as *const u32,
+                h_out.ptr,
+                ci(max_works),
+                ci(tokens),
+                ci(hidden),
+                ci(inter),
+                c_int::from(g32),
+                expert_stride,
+                gu_codes_off,
+                gu_scales_off,
+            )
+        })
+    }
+
+    /// Expert-grouped SLM-cooperative ESIMD W4G128/W4G32 down projection prefill (`tokens > 8`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dpas_dn_prefill(
+        &self,
+        h_in: &DeviceBuf,
+        blobs: &DeviceBuf,
+        work_buf: &DeviceBuf,
+        sorted_slot: &DeviceBuf,
+        out_buf: &DeviceBuf,
+        n_expert: usize,
+        tokens: usize,
+        n_used: usize,
+        hidden: usize,
+        inter: usize,
+        g32: bool,
+        expert_stride: usize,
+        dn_codes_off: usize,
+        dn_scales_off: usize,
+    ) -> Result<()> {
+        let slots = tokens * n_used;
+        let max_works = n_expert + slots.div_ceil(16);
+        if h_in.bytes < 2 * slots * inter {
+            return Err(SyclError::Shape("moe_dpas_dn_pf h_in too small".into()));
+        }
+        need(work_buf, 1 + 3 * max_works, "moe_dpas_dn_pf work_buf")?;
+        need(sorted_slot, slots, "moe_dpas_dn_pf sorted_slot")?;
+        need(out_buf, slots * hidden, "moe_dpas_dn_pf out_buf")?;
+        if blobs.bytes < n_expert * expert_stride {
+            return Err(SyclError::Shape("moe_dpas_dn_pf blobs too small".into()));
+        }
+        // SAFETY: sizes checked above.
+        chk("moe_dpas_dn_pf", unsafe {
+            rsycl_moe_dpas_dn_prefill(
+                self.c(),
+                h_in.ptr,
+                blobs.ptr,
+                work_buf.ptr as *const u32,
+                sorted_slot.ptr as *const u32,
+                fm(out_buf),
+                ci(max_works),
+                ci(hidden),
+                ci(inter),
+                c_int::from(g32),
+                expert_stride,
+                dn_codes_off,
+                dn_scales_off,
+            )
+        })
+    }
+
+    /// XMX/DPAS bf16 dense causal Flash-Attention for QSA prefill (`n > 8`, `hd == 256`, `g <= 8`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attend_dense_prefill(
+        &self,
+        q: &DeviceBuf,
+        kc: &DeviceBuf,
+        vc: &DeviceBuf,
+        gate: &DeviceBuf,
+        o: &DeviceBuf,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        n: usize,
+        dense_pos0: usize,
+    ) -> Result<()> {
+        let total_kv = dense_pos0 + n;
+        need(q, n * n_head * hd, "qsa_attend_pf q")?;
+        need(kc, total_kv * n_kv * hd, "qsa_attend_pf kc")?;
+        need(vc, total_kv * n_kv * hd, "qsa_attend_pf vc")?;
+        need(gate, n * n_head * hd, "qsa_attend_pf gate")?;
+        need(o, n * n_head * hd, "qsa_attend_pf o")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_attend_pf", unsafe {
+            rsycl_qsa_attend_dense_prefill(
+                self.c(),
+                f(q),
+                f(kc),
+                f(vc),
+                f(gate),
+                fm(o),
+                ci(n_head),
+                ci(n_kv),
+                ci(hd),
+                ci(n),
+                ci(dense_pos0),
+            )
+        })
+    }
+
+    /// Chunked WY ESIMD XMX/DPAS DeltaNet prefill (`C = 32`, `hd == 128`, `n >= 32`, S3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dn_delta_norm_gate_prefill(
+        &self,
+        conv: &DeviceBuf,
+        ba: &DeviceBuf,
+        qkvz: &DeviceBuf,
+        dt_bias: &DeviceBuf,
+        a: &DeviceBuf,
+        norm_w: &DeviceBuf,
+        ssm: &DeviceBuf,
+        normed: &DeviceBuf,
+        n: usize,
+        n_v: usize,
+        n_k: usize,
+        hd: usize,
+        ch: usize,
+        qk: usize,
+        stride: usize,
+        eps: f32,
+    ) -> Result<()> {
+        need(conv, n * ch, "dn_delta_pf conv")?;
+        need(ba, n * 2 * n_v, "dn_delta_pf ba")?;
+        need(qkvz, n * stride, "dn_delta_pf qkvz")?;
+        need(dt_bias, n_v, "dn_delta_pf dt_bias")?;
+        need(a, n_v, "dn_delta_pf a")?;
+        need(norm_w, hd, "dn_delta_pf norm_w")?;
+        need(ssm, n_v * hd * hd, "dn_delta_pf ssm")?;
+        need(normed, n * n_v * hd, "dn_delta_pf normed")?;
+        // SAFETY: sizes checked above.
+        chk("dn_delta_pf", unsafe {
+            rsycl_dn_delta_norm_gate_prefill(
+                self.c(),
+                f(conv),
+                f(ba),
+                f(qkvz),
+                f(dt_bias),
+                f(a),
+                f(norm_w),
+                fm(ssm),
+                fm(normed),
+                ci(n),
+                ci(n_v),
+                ci(n_k),
+                ci(hd),
+                ci(ch),
+                ci(qk),
+                ci(stride),
+                eps,
             )
         })
     }

@@ -87,6 +87,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/dpas.cpp");
     println!("cargo:rerun-if-changed=cpp/moe_dpas.cpp");
     println!("cargo:rerun-if-changed=cpp/lm_head.cpp");
+    println!("cargo:rerun-if-changed=cpp/prefill.cpp");
     println!("cargo:rerun-if-changed=cpp/ctx.h");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
     println!("cargo:rerun-if-changed=cpp/dequant.h");
@@ -102,7 +103,7 @@ fn main() {
         println!("cargo:warning=rustico-sycl: no oneAPI (icpx) found, building the host stub");
         let mut objs = Vec::new();
         for src in [
-            "rsycl", "blocks", "gemm", "vision", "dpas", "moe_dpas", "lm_head",
+            "rsycl", "blocks", "gemm", "vision", "dpas", "moe_dpas", "lm_head", "prefill",
         ] {
             let obj = out.join(format!("{src}.o"));
             let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
@@ -181,14 +182,19 @@ fn main() {
         } else if let Some(t) = &targets {
             cmd.arg(format!("-fsycl-targets={t}"));
             if double_grf {
-                cmd.arg("-Xsycl-target-backend");
-                #[allow(clippy::suspicious_command_arg_space)]
-                cmd.arg("-options -doubleGRF");
+                if t.split(',').any(|x| x.trim() != "spir64") {
+                    cmd.arg("-Xsycl-target-backend");
+                    #[allow(clippy::suspicious_command_arg_space)]
+                    cmd.arg("-options -doubleGRF");
+                } else {
+                    cmd.arg("-Xsycl-target-backend");
+                    cmd.arg("-doubleGRF");
+                }
             }
         } else if double_grf {
+            // JIT (`spir64`): IGC runtime accepts `-doubleGRF` directly (no `ocloc` `-options` wrapper).
             cmd.arg("-Xsycl-target-backend");
-            #[allow(clippy::suspicious_command_arg_space)]
-            cmd.arg("-options -doubleGRF");
+            cmd.arg("-doubleGRF");
         }
         // Each shared library finds libsycl (and sibling libs in OUT_DIR) through its own RUNPATH.
         cmd.arg(format!("-Wl,-rpath,{}", out.display()));
@@ -212,12 +218,7 @@ fn main() {
         assert!(st.success(), "compiling lib{name}.so with icpx failed");
     };
 
-    const XL_SRCS: &[&str] = &[];
-    let mut extra_libs: Vec<&str> = Vec::new();
-    if !XL_SRCS.is_empty() {
-        build_sycl_so("rsycl_xl", XL_SRCS, true, &[]);
-        extra_libs.push("rsycl_xl");
-    }
+    const XL_SRCS: &[&str] = &["cpp/prefill.cpp"];
     build_sycl_so(
         "rsycl",
         &[
@@ -230,16 +231,19 @@ fn main() {
             "cpp/lm_head.cpp",
         ],
         false,
-        &extra_libs,
+        &[],
     );
+    if !XL_SRCS.is_empty() {
+        build_sycl_so("rsycl_xl", XL_SRCS, true, &["rsycl"]);
+    }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out.display());
     // For the crates that depend on this one: `DEP_RSYCL_RPATH` (colon-separated).
     let mut rpath = out.display().to_string();
-    println!("cargo:rustc-link-lib=dylib=rsycl");
     if !XL_SRCS.is_empty() {
         println!("cargo:rustc-link-lib=dylib=rsycl_xl");
     }
+    println!("cargo:rustc-link-lib=dylib=rsycl");
     if let Some(lib) = &lib_dir {
         println!("cargo:rustc-link-search=native={}", lib.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());

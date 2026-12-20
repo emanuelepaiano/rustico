@@ -39,6 +39,11 @@ fn other(s: impl Into<String>) -> SyclBackendError {
     SyclBackendError::Other(s.into())
 }
 
+fn use_prefill_xmx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_PREFILL_XMX").is_none())
+}
+
 /// An f32 activation buffer on the device.
 pub struct SyclBuf {
     buf: DeviceBuf,
@@ -707,9 +712,15 @@ impl SyclBackend {
                 rows,
                 cols,
                 stream_l2,
-            } => Ok(self
-                .dev
-                .dpas_i8(w, scale, x, y, *rows, *cols, n, *stream_l2)?),
+            } => {
+                if n > 8 && use_prefill_xmx() {
+                    Ok(self.dev.dpas_i8_prefill(w, scale, x, y, *rows, *cols, n)?)
+                } else {
+                    Ok(self
+                        .dev
+                        .dpas_i8(w, scale, x, y, *rows, *cols, n, *stream_l2)?)
+                }
+            }
             SyclMatrix::LmHead2Stage(h) => {
                 if n >= GEMM_MIN_TOKENS && crate::kernels::gemm_ok(h.ty, h.cols) {
                     Ok(self
@@ -1574,6 +1585,14 @@ impl Backend for SyclBackend {
                 d.n_embd,
                 d.eps,
             )?;
+            if n > 8 && use_prefill_xmx() {
+                self.dev.hc_down_dpas_prefill(
+                    dw, dsc, &xn, &lo2, inj_out, *drows, *dcols, d.low_rank, d.count, n,
+                )?;
+                return Ok(self.dev.hc_up_mix_dpas_prefill(
+                    uw, usc, &lo2, &xn, &y.buf, d.n_embd, d.count, d.low_rank, n,
+                )?);
+            }
             self.dev.hc_down_dpas(
                 dw, dsc, &xn, &lo2, inj_out, *drows, *dcols, d.low_rank, d.count, n,
             )?;
@@ -1687,6 +1706,23 @@ impl Backend for SyclBackend {
                 &w.norm,
                 &xn,
             )?;
+            if n > 8 && use_prefill_xmx() {
+                self.dev.hc_down_dpas_prefill(
+                    dw,
+                    dsc,
+                    &xn,
+                    &lo2,
+                    Some(&inject.buf),
+                    *drows,
+                    *dcols,
+                    lr,
+                    count,
+                    n,
+                )?;
+                return Ok(self
+                    .dev
+                    .hc_up_mix_dpas_prefill(uw, usc, &lo2, &xn, &x.buf, ne, count, lr, n)?);
+            }
             self.dev.hc_down_dpas(
                 dw,
                 dsc,
@@ -1857,27 +1893,48 @@ impl Backend for SyclBackend {
                         .map(|sn| (&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], pending))
                 })
                 .flatten();
-            self.dev.dn_delta_norm_gate(
-                Some(&conv),
-                Some(&ba),
-                Some(&qkvz),
-                &w.dt_bias,
-                &w.a,
-                Some(&w.norm),
-                &state.ssm,
-                Some(&normed),
-                log_ba,
-                n,
-                nv,
-                d.n_k_heads,
-                hd,
-                ch,
-                d.qk_dim(),
-                stride,
-                d.eps,
-                prev,
-                !state.capture,
-            )?;
+            if n >= 32 && prev.is_none() && !state.capture && hd == 128 && use_prefill_xmx() {
+                self.dev.dn_delta_norm_gate_prefill(
+                    &conv,
+                    &ba,
+                    &qkvz,
+                    &w.dt_bias,
+                    &w.a,
+                    &w.norm,
+                    &state.ssm,
+                    &normed,
+                    n,
+                    nv,
+                    d.n_k_heads,
+                    hd,
+                    ch,
+                    d.qk_dim(),
+                    stride,
+                    d.eps,
+                )?;
+            } else {
+                self.dev.dn_delta_norm_gate(
+                    Some(&conv),
+                    Some(&ba),
+                    Some(&qkvz),
+                    &w.dt_bias,
+                    &w.a,
+                    Some(&w.norm),
+                    &state.ssm,
+                    Some(&normed),
+                    log_ba,
+                    n,
+                    nv,
+                    d.n_k_heads,
+                    hd,
+                    ch,
+                    d.qk_dim(),
+                    stride,
+                    d.eps,
+                    prev,
+                    !state.capture,
+                )?;
+            }
             state.pending.store(0, Ordering::Relaxed);
             if state.capture
                 && let Some(sn) = state.snap.as_mut()
@@ -2074,21 +2131,41 @@ impl Backend for SyclBackend {
         // so skip `idx_q`, `rms_norm`, `rope`, `qsa_scores` and `qsa_select` (-5 launches/layer!).
         if !no_qsa_fuse && st.len <= d.top_k {
             drop(kept);
-            self.dev.qsa_attend_dense(
-                &q,
-                &st.k,
-                &st.v,
-                &gate,
-                &o,
-                &part,
-                d.n_head,
-                d.n_head_kv,
-                hd,
-                stride,
-                nsplit,
-                n,
-                pos0,
-            )?;
+            if n > 8
+                && use_prefill_xmx()
+                && hd == 256
+                && d.n_head % d.n_head_kv == 0
+                && d.n_head / d.n_head_kv <= 8
+            {
+                self.dev.qsa_attend_dense_prefill(
+                    &q,
+                    &st.k,
+                    &st.v,
+                    &gate,
+                    &o,
+                    d.n_head,
+                    d.n_head_kv,
+                    hd,
+                    n,
+                    pos0,
+                )?;
+            } else {
+                self.dev.qsa_attend_dense(
+                    &q,
+                    &st.k,
+                    &st.v,
+                    &gate,
+                    &o,
+                    &part,
+                    d.n_head,
+                    d.n_head_kv,
+                    hd,
+                    stride,
+                    nsplit,
+                    n,
+                    pos0,
+                )?;
+            }
             return self.matmul_raw(&w.o, &o, &y.buf, n);
         }
         // indexer query and block scores (needed once sequence length exceeds `top_k`)
@@ -2167,6 +2244,109 @@ impl Backend for SyclBackend {
                 return Err(other("moe_ffn buffers too small"));
             }
             let b = |slot: usize, floats: usize| self.scratch(slot, floats);
+            let shared_gw = m.shared.as_ref().map(|s| &s.gate_inp_w);
+            // S3.1: full-batch expert-grouped XMX prefill (`n > 8`): zero copies, each expert
+            // loaded once across all `n` tokens instead of `ceil(n/8)` chunks.
+            if n > 8 && use_prefill_xmx() && ne_x <= 1024 && nu <= 16 {
+                let slots = n * nu;
+                let (logits, wts, h_buf, out_buf) = (
+                    b(0, n * ne_x)?,
+                    b(2, slots)?,
+                    b(5, slots * inter)?,
+                    b(6, slots * ne)?,
+                );
+                let (sh_out, gl) = (b(7, n * ne)?, b(8, n)?);
+                let (exp_counts, exp_offsets, slot_exp, slot_local, sorted_tok, sorted_slot) = (
+                    b(130, ne_x)?,
+                    b(131, ne_x + 1)?,
+                    b(132, slots)?,
+                    b(133, slots)?,
+                    b(134, slots)?,
+                    b(135, slots)?,
+                );
+                let max_works = ne_x + slots.div_ceil(16);
+                let work_buf = b(137, 1 + 3 * max_works)?;
+                self.matmul_raw(&m.router, &x.buf, &logits, n)?;
+                self.dev.moe_route_prefill(
+                    &logits,
+                    &x.buf,
+                    shared_gw,
+                    &wts,
+                    &gl,
+                    &exp_counts,
+                    &exp_offsets,
+                    &slot_exp,
+                    &slot_local,
+                    &sorted_tok,
+                    &sorted_slot,
+                    &work_buf,
+                    ne_x,
+                    nu,
+                    ne,
+                    n,
+                )?;
+                self.dev.moe_dpas_gu_prefill(
+                    &x.buf,
+                    &m.blobs,
+                    &work_buf,
+                    &sorted_tok,
+                    &sorted_slot,
+                    &h_buf,
+                    ne_x,
+                    n,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.gu_codes_off,
+                    m.gu_scales_off,
+                )?;
+                self.dev.moe_dpas_dn_prefill(
+                    &h_buf,
+                    &m.blobs,
+                    &work_buf,
+                    &sorted_slot,
+                    &out_buf,
+                    ne_x,
+                    n,
+                    nu,
+                    ne,
+                    inter,
+                    m.g32,
+                    m.expert_stride,
+                    m.dn_codes_off,
+                    m.dn_scales_off,
+                )?;
+                if let Some(s) = &m.shared {
+                    let sh_gu_tmp = b(136, n * 2 * s.inter)?;
+                    let sh_h = b(11, n * s.inter)?;
+                    self.dev.dpas_i8_prefill(
+                        &s.sgu_w,
+                        &s.sgu_sc,
+                        &x.buf,
+                        &sh_gu_tmp,
+                        2 * s.inter,
+                        ne,
+                        n,
+                    )?;
+                    self.dev.swiglu_split(&sh_gu_tmp, &sh_h, n, s.inter)?;
+                    self.dev
+                        .dpas_i8_prefill(&s.sdn_w, &s.sdn_sc, &sh_h, &sh_out, ne, s.inter, n)?;
+                }
+                self.dev.moe_combine(
+                    &out_buf,
+                    &wts,
+                    &sh_out,
+                    &gl,
+                    &y.buf,
+                    ne,
+                    nu,
+                    m.shared.is_some(),
+                    n,
+                )?;
+                return Ok(());
+            }
             let max_c = n.min(8);
             let max_slots = max_c * nu;
             let (logits, wts, h_buf, out_buf) = (
@@ -2180,7 +2360,6 @@ impl Backend for SyclBackend {
             let sh_h = b(11, max_c * si)?;
             let shared_gu = m.shared.as_ref().map(|s| (&s.sgu_w, &s.sgu_sc, s.inter));
             let shared_dn = m.shared.as_ref().map(|s| (&s.sdn_w, &s.sdn_sc, s.inter));
-            let shared_gw = m.shared.as_ref().map(|s| &s.gate_inp_w);
             for r0 in (0..n).step_by(8) {
                 let mc = (n - r0).min(8);
                 let (x_chunk, y_chunk) = if r0 == 0 && mc == n {

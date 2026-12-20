@@ -80,6 +80,8 @@ void rsycl_ctx_free(rsycl_ctx* c) {
         if (c->stage) sycl::free(c->stage, c->q);
         if (c->q8) sycl::free(c->q8, c->q);
         if (c->q8k) sycl::free(c->q8k, c->q);
+        if (c->x_bf16) sycl::free(c->x_bf16, c->q);
+        if (c->dn_pf) sycl::free(c->dn_pf, c->q);
     } catch (...) {
     }
     delete c;

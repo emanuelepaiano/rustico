@@ -389,6 +389,48 @@ int rsycl_dn_conv_l2(rsycl_ctx* c, const float* qkvz, const float* w, float* st,
                      int ch, int stride, int k, int qk_heads, int hd, float eps, float* snap) {
     if (n <= 0 || ch <= 0 || hd <= 0 || (ch % hd) != 0 || hd > 256) return 2;
     const size_t groups = (size_t)(ch / hd);
+    // S3.1: in prefill (`n > 8 && !snap`), all `n` tokens are independent given `st` (read-only) and `qkvz`,
+    // so run `n * groups` WGs in parallel (1 barrier per WG instead of `n` serial barriers), then update `st`.
+    if (n > 8 && !snap) {
+        const int k1 = k - 1;
+        const int e1 = run(c, [&](sycl::handler& h) {
+            h.parallel_for(nd_range<1>(range<1>((size_t)n * groups * (size_t)hd), range<1>((size_t)hd)),
+                           [=](nd_item<1> it) {
+                               const size_t gid = it.get_group(0);
+                               const int t = (int)(gid / groups);
+                               const size_t g = gid % groups;
+                               const size_t lane = it.get_local_id(0);
+                               const size_t cc = g * (size_t)hd + lane;
+                               const bool do_l2 = (int)g < qk_heads;
+                               float sum = 0.f;
+                               for (int i = 0; i < k; ++i) {
+                                   const int src_t = t - (k1 - i);
+                                   const float xv = (src_t < 0) ? st[cc * k1 + (k1 + src_t)]
+                                                                : qkvz[(size_t)src_t * stride + cc];
+                                   sum += xv * w[cc * k + i];
+                               }
+                               float v = sum / (1.f + sycl::exp(-sum));
+                               if (do_l2) {
+                                   const float ss = wg_sum(it, v * v);
+                                   const float sc =
+                                       1.f / sycl::sqrt(ss / (float)hd + eps / (float)hd) / sycl::sqrt((float)hd);
+                                   v *= sc;
+                               }
+                               const size_t dst = (size_t)t * ch + cc;
+                               o[dst] = v;
+                               if (log_conv) log_conv[dst] = v;
+                           });
+        });
+        if (e1) return e1;
+        return items(c, (size_t)ch, [=](nd_item<1> it) {
+            const size_t cc = it.get_global_id(0);
+            if (cc >= (size_t)ch) return;
+            for (int i = 0; i < k1; ++i) {
+                const int src_t = n - k1 + i;
+                st[cc * k1 + i] = qkvz[(size_t)src_t * stride + cc];
+            }
+        });
+    }
     return run(c, [&](sycl::handler& h) {
         h.parallel_for(nd_range<1>(range<1>(groups * (size_t)hd), range<1>((size_t)hd)), [=](nd_item<1> it) {
             const size_t g = it.get_group(0);

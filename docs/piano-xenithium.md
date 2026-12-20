@@ -378,8 +378,14 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
   - **Decisione**: confermata **D-045** — con `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` e ~709 comandi fusi, l'overhead host è solo 0,24 ms/token; non si introduce un percorso separato a grafi e si procede a S3.1.
 
 #### Fase 3 — Prefill XMX e chiusura
-- [ ] **S3.1 — Prefill XMX DPAS (`M = 16 / 32 / 64`)** sui pesi già repacked di S1.2 + `qsa_attend` flash-prefill + GDN chunked
-  (target: ≥ 3.500–4.500 tok/s su B60).
+- [x] **S3.1 — Prefill XMX DPAS (`M = 16 / 32 / 64`) + QSA Flash XMX + DeltaNet Chunked WY XMX** (completato e misurato su B60 2026-12-20, `docs/bench/2026-12-20-sycl-fase3.md`):
+  - Nuova libreria `librsycl_xl.so` (`-doubleGRF`, 256 GRF/thread, `cpp/prefill.cpp`) attivata solo per `n > 8` (`n >= 32` per DeltaNet WY; opt-out `RUSTICO_SYCL_NO_PREFILL_XMX=1`):
+    - Dense `dpas_i8_prefill` (`bf16` + `esimd::load_2d<16, 16>` + SLM cooperativo `128×64`/WG: `12288×2048 M=256` **306,5 µs / 42,0 TFLOPS, 6,53×**), `hc_down/up_mix_dpas_prefill` (`2,55×`).
+    - MoE full-batch expert-grouped in segmenti da 16 righe (`nd_range<1>(..., 4)` zero-SLM/zero-barriere, `x_bf16`/`h_bf16`, `down2` 2 tile/item + shared su `dpas_i8_prefill`: `386,6 → 75,2 ms, 5,14×`).
+    - QSA causal Flash-Attention XMX (`dpas<8, 8>` su `QK^T` e `PV`, zero `part`/`combine`: `28,8 → 5,7 ms, 5,05×`).
+    - DeltaNet `dn_conv_l2` parallelo su `t` (`25,7 → 6,5 ms`) + Chunked WY (`C=32`) interamente XMX (`64,9 → 25,2 ms`, `max_s = 0,0002`).
+  - Risultati B60 (`AutoRound-Q4_0`, `--sycl 0`): `pp 512 --batch 256` 391,9 → **1.926,1 tok/s (4,91×)**; `pp 512 --batch 512` → **2.167,7 tok/s (5,53×)**; `pp 1024 --batch 1024` → **2.233,4 tok/s (5,70×)**; `tg 128` invariato (**88,7 tok/s**). Test `tests/prefill.rs` (5/5) verdi su B60.
+  - Nota: l'ulteriore divario verso 3.500–4.500 tok/s di Xenithium è dovuto a oneDNN W4A8/W8A8 e attivazioni/KV globalmente in `bf16`/`int8-v4` (non presenti nel trait `Backend` f32 di rustico); con puro ESIMD/SYCL senza dipendenze esterne tutti i moduli sono ora bilanciati (< 17% ciascuno).
 - [ ] **S3.2 — Chiusura e validazione**:
   - Golden SYCL, `multi_seq`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, aggiornamento `PROGRESS.md`
     e `MILESTONES.md`, merge in `develop` (senza push).
