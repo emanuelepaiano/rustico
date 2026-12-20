@@ -546,10 +546,11 @@ mod imp {
             bw / 1e9,
             bytes / (1 << 20) as f64
         );
-        // Decode (one token) always goes through the expert cache and the CPU: streaming
-        // every expert of every token would bypass the cache.
+        // Decode (n = 1) and speculative verification batches (n <= 15) stay on the expert cache +
+        // CPU path: streaming every missing expert over PCIe on small batches bypasses the cache
+        // and regresses verify latency when startup calibration sees transient thermal load (K1.3).
         let min =
-            rustico_moe::prefill_gpu_threshold(n_expert, n_used, bytes, t_pair, bw, 512).max(2);
+            rustico_moe::prefill_gpu_threshold(n_expert, n_used, bytes, t_pair, bw, 512).max(16);
         Ok((min, Some((t_pair, 1.0 / bw))))
     }
 }

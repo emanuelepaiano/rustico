@@ -141,6 +141,11 @@ impl CachePolicy {
         l.score[e] * self.decay.powi((l.step - l.last[e]).min(1 << 20) as i32)
     }
 
+    /// Current decayed score of `expert` in `layer`.
+    pub fn score(&self, layer: usize, expert: u32) -> f32 {
+        self.score_now(layer, expert)
+    }
+
     /// Next token in `layer`: scores decay by one step.
     pub fn step(&mut self, layer: usize) {
         self.layers[layer].step += 1;
@@ -169,19 +174,49 @@ impl CachePolicy {
     /// `expert` now scores higher (by `margin`); `None` keeps it on the CPU. The mapping is
     /// updated at once: the caller uploads the expert and must not use the slot until done.
     pub fn admit(&mut self, layer: usize, expert: u32, margin: f32) -> Option<Admission> {
+        self.admit_where(layer, expert, margin, true, |_| true)
+    }
+
+    /// Like [`Self::admit`], restricting free slots (`allow_free`) and candidate slots
+    /// (`allow_slot`, e.g. to skip slots with an upload already in flight).
+    pub fn admit_where(
+        &mut self,
+        layer: usize,
+        expert: u32,
+        margin: f32,
+        allow_free: bool,
+        mut allow_slot: impl FnMut(u32) -> bool,
+    ) -> Option<Admission> {
         if self.layers[layer].slot_of[expert as usize].is_some() || self.slots(layer) == 0 {
             return None;
         }
-        let free = self.layers[layer].in_slot.iter().position(Option::is_none);
+        let free = if allow_free {
+            self.layers[layer]
+                .in_slot
+                .iter()
+                .enumerate()
+                .find(|&(s, x)| x.is_none() && allow_slot(s as u32))
+                .map(|(s, _)| s)
+        } else {
+            None
+        };
         let (slot, evicted) = match free {
             Some(s) => (s as u32, None),
             None => {
-                let (s, victim, vs) = (0..self.slots(layer) as u32)
-                    .map(|s| {
-                        let v = self.layers[layer].in_slot[s as usize].expect("full");
-                        (s, v, self.score_now(layer, v))
-                    })
-                    .min_by(|a, b| a.2.total_cmp(&b.2))?;
+                let mut best: Option<(u32, u32, f32)> = None;
+                for s in 0..self.slots(layer) as u32 {
+                    let Some(v) = self.layers[layer].in_slot[s as usize] else {
+                        continue;
+                    };
+                    if !allow_slot(s) {
+                        continue;
+                    }
+                    let vs = self.score_now(layer, v);
+                    if best.is_none_or(|b| vs.total_cmp(&b.2).is_lt()) {
+                        best = Some((s, v, vs));
+                    }
+                }
+                let (s, victim, vs) = best?;
                 if self.score_now(layer, expert) <= vs + margin {
                     return None;
                 }

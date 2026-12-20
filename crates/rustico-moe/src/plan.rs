@@ -320,10 +320,12 @@ fn row_bytes(ty: GgmlType, n: usize) -> Result<u64, PlanError> {
 }
 
 /// Bytes the CUDA memory pool takes for a request (`rustico_cuda::size_class`: multiples of
-/// 512 B up to 1 MiB, of 2 MiB above).
+/// 512 B up to 1 MiB, of 64 KiB up to 4 MiB, of 2 MiB above).
 fn pool_bytes(bytes: usize) -> u64 {
     let r = if bytes <= MIB as usize {
         512
+    } else if bytes <= 4 * MIB as usize {
+        64 << 10
     } else {
         2 * MIB as usize
     };
@@ -441,8 +443,8 @@ const ARENA_ALIGN: u64 = 256;
 const ARENA_CHUNK: u64 = 64 * MIB;
 const ARENA_OWN_MIN: u64 = 16 * MIB;
 
-/// Bytes the SGEMM path dequantizes at once (`rustico_cuda::quant`).
-pub const GEMM_TILE: u64 = 64 * MIB;
+/// Bytes the SGEMM path dequantizes at once (`rustico_cuda::quant`, allocated lazily on prefill).
+pub const GEMM_TILE: u64 = 16 * MIB;
 
 /// The plan for the model whose tensors are `tensors`.
 pub fn plan<'a>(

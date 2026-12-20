@@ -923,10 +923,14 @@ pub(crate) fn matvec_view(
     Ok(())
 }
 
-/// cuBLAS on one stream, with a scratch buffer for dequantized weight tiles.
+/// cuBLAS on one stream, with a small persistent q8_1 scratch for decode matvecs and lazy
+/// pool-backed buffers for prefill MMQ activations and dequantized SGEMM tiles (K1.4).
 pub struct Blas {
     inner: CudaBlas,
-    scratch: DeviceBuf,
+    pool: MemPool,
+    /// Persistent scratch for small-batch `quantize_q8_1` (`Q8_BUF_BYTES`, zero allocations on
+    /// the decode hot path).
+    q8_buf: DeviceBuf,
     /// Small batches with the f32 matvec (the reference's arithmetic) instead of the
     /// integer-dot kernel on q8_1 activations.
     /// Also keeps the SGEMM in full f32: otherwise it runs on TF32 tensor cores (10-bit
@@ -939,8 +943,11 @@ pub struct Blas {
     tf32: Option<bool>,
 }
 
-/// Bytes of dequantized weights per SGEMM tile.
-const TILE_BYTES: usize = 64 << 20;
+/// Persistent q8_1 scratch kept on `Blas` for decode/verify `mmvq` (256 KiB covers up to
+/// n = 14, cols = 16384 without touching the pool).
+const Q8_BUF_BYTES: usize = 256 << 10;
+/// Maximum bytes of dequantized weights per SGEMM tile (allocated lazily on prefill only).
+const TILE_BYTES: usize = 16 << 20;
 
 impl Blas {
     pub fn new(pool: &MemPool, s: &Stream) -> Result<Self> {
@@ -948,7 +955,8 @@ impl Blas {
             .map_err(|e| CudaError::Kernel(format!("cuBLAS: {e:?}")))?;
         Ok(Self {
             inner,
-            scratch: pool.alloc(TILE_BYTES, s)?,
+            pool: pool.clone(),
+            q8_buf: pool.alloc(Q8_BUF_BYTES, s)?,
             exact: false,
             mmq: std::env::var("RUSTICO_NO_MMQ").map_or(true, |v| v != "1"),
             tf32: None,
@@ -1029,12 +1037,16 @@ pub(crate) fn matmul_view_upto(
     let mmvq = !blas.exact && has_mmvq(w.ty) && w.cols % 256 == 0;
     if n < SGEMM_MIN_BATCH || (mmvq && n <= mmvq_max) {
         if mmvq {
-            let mut xq = blas
-                .scratch
-                .raw_mut()
-                .slice_mut(..n * w.cols / 32 * Q8_1_BYTES);
+            let xq_len = n * w.cols / 32 * Q8_1_BYTES;
+            let mut tmp = if xq_len > blas.q8_buf.bytes() {
+                Some(blas.pool.alloc(xq_len, s)?)
+            } else {
+                None
+            };
+            let qbuf = tmp.as_mut().unwrap_or(&mut blas.q8_buf);
+            let mut xq = qbuf.raw_mut().slice_mut(..xq_len);
             quantize_q8_1(k, &mut xq, x, n, w.cols, s)?;
-            let xq = blas.scratch.raw().slice(..n * w.cols / 32 * Q8_1_BYTES);
+            let xq = qbuf.raw().slice(..xq_len);
             let mut t0 = 0;
             while t0 < n {
                 let m = (n - t0).min(MATVEC_MAX_BATCH);
@@ -1049,17 +1061,17 @@ pub(crate) fn matmul_view_upto(
     }
     if !blas.exact && blas.mmq && has_mmq(k, w.ty, w.cols) {
         let xq_len = n * w.cols / 32 * Q8_1_BYTES;
-        if xq_len <= TILE_BYTES {
-            let mut xq = blas.scratch.raw_mut().slice_mut(..xq_len);
-            quantize_q8_1(k, &mut xq, x, n, w.cols, s)?;
-            let xq = blas.scratch.raw().slice(..xq_len);
-            return mmq_view(k, y, w, &xq, n, s);
-        }
+        let mut xq_buf = blas.pool.alloc(xq_len, s)?;
+        let mut xq = xq_buf.raw_mut().slice_mut(..xq_len);
+        quantize_q8_1(k, &mut xq, x, n, w.cols, s)?;
+        let xq = xq_buf.raw().slice(..xq_len);
+        return mmq_view(k, y, w, &xq, n, s);
     }
     need(x.len(), n * w.cols)?;
     need(y.len(), n * w.rows)?;
     blas.math_mode()?;
     let tile = (TILE_BYTES / 4 / w.cols).clamp(1, w.rows);
+    let mut tile_buf = blas.pool.alloc(tile * w.cols * 4, s)?;
     let mut r0 = 0;
     while r0 < w.rows {
         let rows = tile.min(w.rows - r0);
@@ -1070,7 +1082,7 @@ pub(crate) fn matmul_view_upto(
             row_bytes: w.row_bytes,
             data: w.data.slice(r0 * w.row_bytes..(r0 + rows) * w.row_bytes),
         };
-        dequant_view(k, &mut blas.scratch.raw_mut().slice_mut(..), &wt, s)?;
+        dequant_view(k, &mut tile_buf.raw_mut().slice_mut(..), &wt, s)?;
         // Row-major Y (n × rows) is column-major Yᵀ (rows × n, ld rows); the tile is a
         // column-major (cols × rows) matrix, X a column-major (cols × n) one:
         // Yᵀ[r0..r0+rows, :] = tileᵀ · X.
@@ -1093,11 +1105,7 @@ pub(crate) fn matmul_view_upto(
         // `n × rows` matrix with leading dimension `rows`, so the last element written is
         // `(n − 1)·rows + r0 + rows − 1 < n·rows`.
         unsafe {
-            let a = blas
-                .scratch
-                .raw()
-                .transmute::<f32>(a_len)
-                .expect("tile fits");
+            let a = tile_buf.raw().transmute::<f32>(a_len).expect("tile fits");
             let b = x.transmute::<f32>(n * w.cols).expect("checked");
             let mut cv = y.slice_mut(r0 * 4..);
             let mut c = cv.transmute_mut::<f32>(c_len).expect("checked");

@@ -11,6 +11,7 @@
 //! on the backend's stream; `download` waits for them.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
 use rustico_backend::blocks::{
@@ -163,11 +164,40 @@ pub struct EngramWeights<'m> {
     conv1d: DeviceBuf,
 }
 
+/// Initial per-position snapshot capacity for speculative verification (grows on demand).
+const SNAP_POSITIONS: usize = 8;
+/// Minimum rolling raw-key tail kept per attention layer for O(1) `truncate_attention`.
+const IDX_TAIL_MIN_ROWS: usize = 64;
+
+struct DeltaSnaps {
+    /// Per-position conv state snapshots (`cap × conv_len`).
+    conv: DeviceBuf,
+    /// Double-buffered post-L2-norm conv outputs (`cap × ch` each).
+    log_conv: [DeviceBuf; 2],
+    /// Double-buffered `g` (`cap × nv` each).
+    log_g: [DeviceBuf; 2],
+    /// Double-buffered `beta` (`cap × nv` each).
+    log_beta: [DeviceBuf; 2],
+    /// Active log slot (`0` or `1`) holding the last captured pass.
+    cur: usize,
+    dims: DeltaNetDims,
+    cap: usize,
+    /// Number of tokens in the last captured pass.
+    n: AtomicUsize,
+    /// True when `ssm` has not yet been advanced past the last captured pass.
+    uncommitted: AtomicBool,
+}
+
 pub struct DeltaNetState {
     /// `conv_channels × (conv_kernel − 1)`, oldest first.
     conv: DeviceBuf,
     /// `n_v_heads` matrices `head_dim²`, ggml layout.
     ssm: DeviceBuf,
+    conv_len: usize,
+    capture: bool,
+    /// Logged tokens in `snap.log_*[snap.cur]` waiting to be replayed onto `ssm`.
+    pending: AtomicUsize,
+    snap: Option<DeltaSnaps>,
 }
 
 /// KV cache and indexer keys of one sparse-attention layer, grown by doubling.
@@ -199,7 +229,7 @@ fn reserve_bucket(rows: usize) -> usize {
 }
 
 /// Slack kept on top of the scratch of the small passes.
-const LEND_SMALL_MARGIN: usize = 64 << 20;
+const LEND_SMALL_MARGIN: usize = 32 << 20;
 
 const UPLOAD_RING_BYTES: usize = 4 << 20;
 
@@ -230,6 +260,12 @@ pub struct AttentionState {
     kvc: Option<KvBlockCache>,
     /// Raw indexer keys of the current incomplete block (`kpool` rows).
     idx_raw: DeviceBuf,
+    /// Rolling ring of the last `idx_tail_cap` raw indexer keys (`idx_tail_cap` a multiple of
+    /// `kpool`) for O(1) D2D `truncate_attention` without D2H.
+    idx_tail: DeviceBuf,
+    idx_tail_cap: usize,
+    /// Lowest position whose raw indexer key is currently valid in `idx_tail`.
+    idx_tail_lo: usize,
     /// One pooled key per complete block.
     pooled: DeviceBuf,
     cap: usize,
@@ -238,11 +274,20 @@ pub struct AttentionState {
     rope_ext: Option<Vec<i32>>,
 }
 
+struct EngramSnaps {
+    prev: Vec<Vec<Option<u32>>>,
+    conv: DeviceBuf,
+    cap: usize,
+}
+
 pub struct EngramState {
     /// Predecessors, most recent first.
     prev: Vec<Option<u32>>,
     /// `width × history`, oldest first.
     conv: DeviceBuf,
+    conv_len: usize,
+    capture: bool,
+    snap: Option<EngramSnaps>,
 }
 
 impl AttentionState {
@@ -1325,6 +1370,100 @@ impl CudaBackend {
         unsafe { b.launch(self.k.grid_1d(total)) }?;
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_delta_replay(
+        &self,
+        d: &DeltaNetDims,
+        ssm_ptr: u64,
+        out_ptr: u64,
+        conv_ptr: u64,
+        g_ptr: u64,
+        beta_ptr: u64,
+        prev_conv_ptr: u64,
+        prev_g_ptr: u64,
+        prev_beta_ptr: u64,
+        n_prev: usize,
+        n: usize,
+        write_ssm: bool,
+    ) -> Result<()> {
+        let s = &self.stream;
+        let f = self.f("dn_delta_replay")?;
+        let (nk, nvu, hdu, chu, npu, nn, ws) = (
+            u32_of(d.n_k_heads)?,
+            u32_of(d.n_v_heads)?,
+            u32_of(d.head_dim)?,
+            u32_of(d.conv_channels())?,
+            u32_of(n_prev)?,
+            u32_of(n)?,
+            u32::from(write_ssm),
+        );
+        let cfg = LaunchConfig {
+            grid_dim: (d.n_v_heads as u32, d.head_dim.div_ceil(4) as u32, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = s.inner.launch_builder(&f);
+        b.arg(&out_ptr)
+            .arg(&ssm_ptr)
+            .arg(&conv_ptr)
+            .arg(&g_ptr)
+            .arg(&beta_ptr)
+            .arg(&prev_conv_ptr)
+            .arg(&prev_g_ptr)
+            .arg(&prev_beta_ptr)
+            .arg(&nk)
+            .arg(&nvu)
+            .arg(&hdu)
+            .arg(&chu)
+            .arg(&npu)
+            .arg(&nn)
+            .arg(&ws);
+        // SAFETY: matches `dn_delta_replay(float*, float*, const float*×6, uint×7)`.
+        // `ssm_ptr` addresses `nv × hd²` f32; when `n > 0`, `out_ptr`, `conv_ptr`, `g_ptr`,
+        // `beta_ptr` address `n × nv·hd`, `n × ch`, `n × nv`, `n × nv`; when `n_prev > 0`,
+        // `prev_*` address the logged `n_prev` tokens. `hd` is a multiple of 32 up to 256.
+        unsafe { b.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Commits any lazily logged tokens in `s.snap` onto `s.ssm` (needed before reading/copying
+    /// `s.ssm`, running the chunked WY path, or reallocating `s.snap`).
+    fn flush_delta_pending(&self, s: &DeltaNetState) -> Result<()> {
+        let p = s.pending.swap(0, Ordering::Relaxed);
+        let u = s
+            .snap
+            .as_ref()
+            .is_some_and(|sn| sn.uncommitted.swap(false, Ordering::Relaxed));
+        let count = if u {
+            s.snap
+                .as_ref()
+                .map_or(0, |sn| sn.n.swap(0, Ordering::Relaxed))
+        } else {
+            p
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        if let Some(sn) = s.snap.as_ref() {
+            let st = &self.stream;
+            self.launch_delta_replay(
+                &sn.dims,
+                s.ssm.dptr(st),
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                sn.log_conv[sn.cur].dptr(st),
+                sn.log_g[sn.cur].dptr(st),
+                sn.log_beta[sn.cur].dptr(st),
+                count,
+                0,
+                true,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Bytes of one KV cache row of `kvd` values of type `ty`.
@@ -1427,9 +1566,10 @@ impl Backend for CudaBackend {
             rows * self.row_bytes.load(Relaxed) + LEND_MARGIN
         } else {
             let seen = self.small_reserve[reserve_bucket(rows)].load(Relaxed);
-            // Unseen sizes: the per-row estimate of the big passes.
+            // Unseen sizes: the per-row estimate of the big passes plus room for `stream_group`
+            // (two prefill expert groups in flight) when entering prefill batches (`rows > 16`).
             let est = if rows > 16 {
-                rows * self.row_bytes.load(Relaxed)
+                rows * self.row_bytes.load(Relaxed) + (48 << 20)
             } else {
                 0
             };
@@ -1740,13 +1880,16 @@ impl Backend for CudaBackend {
 
     fn new_delta_net_state(&self, d: &DeltaNetDims) -> Result<DeltaNetState> {
         let s = &self.stream;
+        let conv_len = d.conv_channels() * (d.conv_kernel - 1);
         Ok(DeltaNetState {
-            conv: self
-                .pool
-                .alloc_zeros::<f32>((d.conv_channels() * (d.conv_kernel - 1)).max(1), s)?,
+            conv: self.pool.alloc_zeros::<f32>(conv_len.max(1), s)?,
             ssm: self
                 .pool
                 .alloc_zeros::<f32>(d.n_v_heads * d.head_dim * d.head_dim, s)?,
+            conv_len,
+            capture: false,
+            pending: AtomicUsize::new(0),
+            snap: None,
         })
     }
 
@@ -1773,12 +1916,18 @@ impl Backend for CudaBackend {
                 KvRows::Device(z()?)
             })
         };
+        let tail_cap = IDX_TAIL_MIN_ROWS.max(2 * d.kpool).div_ceil(d.kpool) * d.kpool;
         Ok(AttentionState {
             k: kv(self.opts.cache_k)?,
             v: kv(self.opts.cache_v)?,
             idx_raw: self
                 .pool
                 .alloc_zeros::<f32>(d.kpool * d.idx_head_dim, &self.stream)?,
+            idx_tail: self
+                .pool
+                .alloc_zeros::<f32>(tail_cap * d.idx_head_dim, &self.stream)?,
+            idx_tail_cap: tail_cap,
+            idx_tail_lo: 0,
             pooled: z()?,
             kvc: None,
             cap: 0,
@@ -1793,15 +1942,20 @@ impl Backend for CudaBackend {
     }
 
     fn new_engram_state(&self, p: &EngramParams) -> Result<EngramState> {
+        let conv_len = p.width() * p.history();
         Ok(EngramState {
             prev: vec![None; p.ngram_size - 1],
             conv: self
                 .pool
-                .alloc_zeros::<f32>((p.width() * p.history()).max(1), &self.stream)?,
+                .alloc_zeros::<f32>(conv_len.max(1), &self.stream)?,
+            conv_len,
+            capture: false,
+            snap: None,
         })
     }
 
     fn save_delta_net(&self, s: &DeltaNetState) -> Result<Vec<f32>> {
+        self.flush_delta_pending(s)?;
         let nc = s.conv.len_of::<f32>();
         let mut out = vec![0.0f32; nc + s.ssm.len_of::<f32>()];
         s.conv.download(&mut out[..nc], &self.stream)?;
@@ -1818,6 +1972,11 @@ impl Backend for CudaBackend {
                 data.len()
             )));
         }
+        s.pending.store(0, Ordering::Relaxed);
+        if let Some(sn) = s.snap.as_ref() {
+            sn.n.store(0, Ordering::Relaxed);
+            sn.uncommitted.store(false, Ordering::Relaxed);
+        }
         s.conv.upload(&data[..nc], &self.stream)?;
         s.ssm.upload(&data[nc..], &self.stream)
     }
@@ -1826,9 +1985,92 @@ impl Backend for CudaBackend {
         if dst.conv.bytes() != src.conv.bytes() || dst.ssm.bytes() != src.ssm.bytes() {
             return Err(invalid("copy_delta_net: states of other dims"));
         }
+        self.flush_delta_pending(src)?;
+        dst.pending.store(0, Ordering::Relaxed);
+        if let Some(sn) = dst.snap.as_ref() {
+            sn.n.store(0, Ordering::Relaxed);
+            sn.uncommitted.store(false, Ordering::Relaxed);
+        }
         dst.conv
             .copy_from(&src.conv, src.conv.bytes(), &self.stream)?;
         dst.ssm.copy_from(&src.ssm, src.ssm.bytes(), &self.stream)
+    }
+
+    fn snapshots_supported(&self) -> bool {
+        true
+    }
+
+    fn delta_net_capture(&self, s: &mut DeltaNetState, on: bool) -> Result<()> {
+        if !on
+            && s.capture
+            && let Some(sn) = s.snap.as_ref()
+            && sn.uncommitted.swap(false, Ordering::Relaxed)
+        {
+            // Full accept (`spec_commit`): defer advancing `ssm` by `sn.n` tokens to the next pass.
+            s.pending
+                .store(sn.n.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        s.capture = on;
+        Ok(())
+    }
+
+    fn delta_net_restore(&self, s: &mut DeltaNetState, j: usize) -> Result<bool> {
+        let Some(sn) = s
+            .snap
+            .as_ref()
+            .filter(|sn| j < sn.n.load(Ordering::Relaxed))
+        else {
+            return Ok(false);
+        };
+        if s.conv_len > 0 {
+            s.conv
+                .copy_f32_range(0, &sn.conv, j * s.conv_len, s.conv_len, &self.stream)?;
+        }
+        // `s.ssm` is still at the pre-pass state; replay tokens `0..=j` lazily on the next step.
+        s.pending.store(j + 1, Ordering::Relaxed);
+        sn.uncommitted.store(false, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn engram_capture(&self, s: &mut EngramState, on: bool) -> Result<()> {
+        s.capture = on;
+        Ok(())
+    }
+
+    fn engram_restore(&self, s: &mut EngramState, j: usize) -> Result<bool> {
+        let Some(sn) = s.snap.as_ref().filter(|sn| j < sn.prev.len()) else {
+            return Ok(false);
+        };
+        if s.conv_len > 0 {
+            s.conv
+                .copy_f32_range(0, &sn.conv, j * s.conv_len, s.conv_len, &self.stream)?;
+        }
+        s.prev.clone_from(&sn.prev[j]);
+        Ok(true)
+    }
+
+    fn truncate_attention(&self, d: &QsaDims, s: &mut AttentionState, len: usize) -> Result<bool> {
+        if len > s.len {
+            return Ok(false);
+        }
+        let kp = d.kpool;
+        let tail = len % kp;
+        let b_start = len - tail;
+        if tail > 0 {
+            if b_start < s.idx_tail_lo {
+                return Ok(false);
+            }
+            let ihd = d.idx_head_dim;
+            let slot = b_start % s.idx_tail_cap;
+            s.idx_raw
+                .copy_f32_range(0, &s.idx_tail, slot * ihd, tail * ihd, &self.stream)?;
+        }
+        s.len = len;
+        if s.idx_tail_lo > len {
+            s.idx_tail_lo = len;
+        }
+        s.kvc = None;
+        Ok(true)
     }
 
     fn mark_attention(&self, d: &QsaDims, s: &AttentionState) -> Result<AttentionMark> {
@@ -1853,10 +2095,23 @@ impl Backend for CudaBackend {
                 s.len
             )));
         }
+        let tail = m.len % d.kpool;
+        let b_start = m.len - tail;
         if !m.raw.is_empty() {
             s.idx_raw.upload(&m.raw, &self.stream)?;
+            let slot = b_start % s.idx_tail_cap;
+            s.idx_tail.copy_f32_range(
+                slot * d.idx_head_dim,
+                &s.idx_raw,
+                0,
+                tail * d.idx_head_dim,
+                &self.stream,
+            )?;
         }
         s.len = m.len;
+        if b_start < s.idx_tail_lo || s.idx_tail_lo > m.len {
+            s.idx_tail_lo = b_start;
+        }
         // The decode block cache may hold copies of rows that will be written again.
         s.kvc = None;
         Ok(())
@@ -1984,6 +2239,13 @@ impl Backend for CudaBackend {
         }
         self.stream.synchronize()?;
         s.len = from + rows;
+        let b_start = s.len - tail;
+        if tail > 0 {
+            let slot = b_start % s.idx_tail_cap;
+            s.idx_tail
+                .copy_f32_range(slot * ihd, &s.idx_raw, 0, tail * ihd, &self.stream)?;
+        }
+        s.idx_tail_lo = b_start;
         s.kvc = None;
         Ok(())
     }
@@ -2002,6 +2264,9 @@ impl Backend for CudaBackend {
             return Err(invalid("load_engram: mark of another Engram shape"));
         }
         s.prev.clone_from(&m.prev);
+        if let Some(sn) = s.snap.as_mut() {
+            sn.prev.clear();
+        }
         s.conv.upload(&m.conv, &self.stream)
     }
 
@@ -2027,6 +2292,92 @@ impl Backend for CudaBackend {
 
     fn matmul(&self, w: &QMatrix, x: &DeviceBuf, y: &mut DeviceBuf, n: usize) -> Result<()> {
         self.mm(w, x, y, n)
+    }
+
+    fn top_k_rows(
+        &self,
+        x: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        let rows = rows.min(out.len());
+        if rows == 0 || cols == 0 || k == 0 {
+            for o in out.iter_mut().take(rows) {
+                o.clear();
+            }
+            return Ok(());
+        }
+        let k_eff = k.min(cols);
+        let s = &self.stream;
+        if k_eff == 1 {
+            let parts = cols.div_ceil(4096).clamp(1, 128);
+            let mut part_idx = self.pool.alloc(rows * parts * 4, s)?;
+            let mut part_val = self.pool.alloc(rows * parts * 4, s)?;
+            let mut out_u32 = self.pool.alloc(2 * rows * 4, s)?;
+            ops::argmax_rows(
+                &self.k,
+                x,
+                rows,
+                cols,
+                &mut part_idx,
+                &mut part_val,
+                &mut out_u32,
+                s,
+            )?;
+            let mut host = vec![0u32; 2 * rows];
+            out_u32.download(&mut host, s)?;
+            for (r, o) in out.iter_mut().take(rows).enumerate() {
+                let idx = host[2 * r];
+                let val = f32::from_bits(host[2 * r + 1]);
+                o.clear();
+                if idx != u32::MAX {
+                    o.push((idx, val));
+                }
+            }
+            return Ok(());
+        }
+        let parts = cols.div_ceil(4096).max(1);
+        if k_eff <= 64 && parts * k_eff <= 4096 {
+            let n_cand = parts * k_eff;
+            let mut part_idx = self.pool.alloc(rows * n_cand * 4, s)?;
+            let mut part_val = self.pool.alloc(rows * n_cand * 4, s)?;
+            let mut out_u32 = self.pool.alloc(2 * rows * k_eff * 4, s)?;
+            ops::topk_rows(
+                &self.k,
+                x,
+                rows,
+                cols,
+                k_eff,
+                &mut part_idx,
+                &mut part_val,
+                &mut out_u32,
+                s,
+            )?;
+            let mut host = vec![0u32; 2 * rows * k_eff];
+            out_u32.download(&mut host, s)?;
+            for (r, o) in out.iter_mut().take(rows).enumerate() {
+                o.clear();
+                o.reserve(k_eff);
+                let base = r * k_eff;
+                for t in 0..k_eff {
+                    let idx = host[2 * (base + t)];
+                    if idx == u32::MAX {
+                        break;
+                    }
+                    let val = f32::from_bits(host[2 * (base + t) + 1]);
+                    o.push((idx, val));
+                }
+            }
+            return Ok(());
+        }
+        let mut v = vec![0.0f32; rows * cols];
+        self.download(x, &mut v)?;
+        for (o, row) in out.iter_mut().zip(v.chunks(cols)).take(rows) {
+            *o = host::top_k(row, k_eff);
+        }
+        Ok(())
     }
 
     fn rms_norm(
@@ -2208,98 +2559,239 @@ impl Backend for CudaBackend {
         let mut ba = self.scratch(n * 2 * nv)?;
         self.mm(&w.beta_alpha, x, &mut ba, n)?;
 
-        let (mut g, mut beta) = (self.scratch(n * nv)?, self.scratch(n * nv)?);
+        // If a previous captured pass was never restored or committed (e.g. consecutive captured
+        // calls), fold it into `pending` before running the new tokens.
+        if let Some(sn) = state.snap.as_ref()
+            && sn.uncommitted.swap(false, Ordering::Relaxed)
         {
-            let f = self.f("dn_gate_beta")?;
-            let (nvu, nn) = (u32_of(nv)?, u32_of(n)?);
-            let mut b = s.inner.launch_builder(&f);
-            b.arg(g.raw_mut()).arg(beta.raw_mut()).arg(ba.raw());
-            b.arg(w.dt_bias.raw()).arg(w.a.raw()).arg(&nvu).arg(&nn);
-            // SAFETY: matches `dn_gate_beta(float*, float*, const float*, const float*,
-            // const float*, uint, uint)`; g, beta hold n × nv, ba n × 2nv, dt_bias and a nv f32.
-            unsafe { b.launch(self.k.grid_1d(n * nv)) }?;
+            state
+                .pending
+                .store(sn.n.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        let mut conv = self.scratch(n * ch)?;
-        {
-            let f = self.f("dn_conv")?;
-            let (chu, st, kk, nn) = (
-                u32_of(ch)?,
-                u32_of(stride)?,
-                u32_of(d.conv_kernel)?,
-                u32_of(n)?,
-            );
-            let mut b = s.inner.launch_builder(&f);
-            b.arg(conv.raw_mut())
-                .arg(state.conv.raw_mut())
-                .arg(proj.raw());
-            b.arg(w.conv1d.raw()).arg(&chu).arg(&st).arg(&kk).arg(&nn);
-            // SAFETY: matches `dn_conv(float*, float*, const float*, const float*, uint×4)`;
-            // conv holds n × ch, the state ch × (kernel − 1), proj n × stride (stride ≥ ch) and
-            // conv1d ch × kernel f32; kernel ≤ 8 (checked at prepare).
-            unsafe { b.launch(self.k.grid_1d(ch)) }?;
+        if state.capture && state.snap.as_ref().is_none_or(|sn| sn.cap < n) {
+            self.flush_delta_pending(state)?;
+            let cap = n.max(SNAP_POSITIONS);
+            state.snap = Some(DeltaSnaps {
+                conv: self
+                    .pool
+                    .alloc_zeros::<f32>((cap * state.conv_len).max(1), s)?,
+                log_conv: [
+                    self.pool.alloc_zeros::<f32>(cap * ch, s)?,
+                    self.pool.alloc_zeros::<f32>(cap * ch, s)?,
+                ],
+                log_g: [
+                    self.pool.alloc_zeros::<f32>(cap * nv, s)?,
+                    self.pool.alloc_zeros::<f32>(cap * nv, s)?,
+                ],
+                log_beta: [
+                    self.pool.alloc_zeros::<f32>(cap * nv, s)?,
+                    self.pool.alloc_zeros::<f32>(cap * nv, s)?,
+                ],
+                cur: 0,
+                dims: *d,
+                cap,
+                n: AtomicUsize::new(0),
+                uncommitted: AtomicBool::new(false),
+            });
         }
-        {
-            let f = self.f("dn_l2_norm")?;
-            let (hdu, chu) = (u32_of(hd)?, u32_of(ch)?);
-            let mut b = s.inner.launch_builder(&f);
-            b.arg(conv.raw_mut()).arg(&hdu).arg(&chu).arg(&d.eps);
-            // SAFETY: matches `dn_l2_norm(float*, uint, uint, float)`; blocks (h, t) with
-            // h < 2·n_k_heads touch the q and k heads of row t of conv (n × ch).
-            unsafe { b.launch(grid2(2 * d.n_k_heads, n, row_threads(hd), 0)) }?;
-        }
+
         let mut o = self.scratch(n * vd)?;
-        if hd == 128 && n >= DN_CHUNK_MIN {
-            // Prefill: the chunked (WY) form, the state in registers across the chunks.
-            let (c, cols) = dn_chunk_cfg();
-            let name = if c == 32 {
-                "dn_delta_chunked_32_64"
+        if state.capture {
+            let pending = state.pending.load(Ordering::Relaxed);
+            let sn = state.snap.as_mut().expect("capture allocates snap");
+            let next_slot = sn.cur ^ 1;
+            {
+                let f = self.f("dn_gate_beta")?;
+                let (nvu, nn) = (u32_of(nv)?, u32_of(n)?);
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(sn.log_g[next_slot].raw_mut())
+                    .arg(sn.log_beta[next_slot].raw_mut())
+                    .arg(ba.raw())
+                    .arg(w.dt_bias.raw())
+                    .arg(w.a.raw())
+                    .arg(&nvu)
+                    .arg(&nn);
+                // SAFETY: matches `dn_gate_beta(float*, float*, const float*×3, uint×2)`;
+                // `log_g[next_slot]` and `log_beta[next_slot]` hold ≥ n × nv f32 (`cap >= n`).
+                unsafe { b.launch(self.k.grid_1d(n * nv)) }?;
+            }
+            {
+                let f = self.f("dn_conv")?;
+                let (chu, st, kk, nn) = (
+                    u32_of(ch)?,
+                    u32_of(stride)?,
+                    u32_of(d.conv_kernel)?,
+                    u32_of(n)?,
+                );
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(sn.log_conv[next_slot].raw_mut())
+                    .arg(state.conv.raw_mut())
+                    .arg(sn.conv.raw_mut())
+                    .arg(proj.raw())
+                    .arg(w.conv1d.raw())
+                    .arg(&chu)
+                    .arg(&st)
+                    .arg(&kk)
+                    .arg(&nn);
+                // SAFETY: matches `dn_conv(float*×3, const float*×2, uint×4)`; `log_conv` holds
+                // ≥ n × ch, `state.conv` ch × (k−1), `sn.conv` ≥ n × ch × (k−1), `proj` n × stride.
+                unsafe { b.launch(self.k.grid_1d(ch)) }?;
+            }
+            {
+                let f = self.f("dn_l2_norm")?;
+                let (hdu, chu) = (u32_of(hd)?, u32_of(ch)?);
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(sn.log_conv[next_slot].raw_mut())
+                    .arg(&hdu)
+                    .arg(&chu)
+                    .arg(&d.eps);
+                // SAFETY: matches `dn_l2_norm(float*, uint, uint, float)`; `log_conv[next_slot]`
+                // holds ≥ n × ch f32.
+                unsafe { b.launch(grid2(2 * d.n_k_heads, n, row_threads(hd), 0)) }?;
+            }
+            let (pc, pg, pb) = if pending > 0 {
+                (
+                    sn.log_conv[sn.cur].dptr(s),
+                    sn.log_g[sn.cur].dptr(s),
+                    sn.log_beta[sn.cur].dptr(s),
+                )
             } else {
-                "dn_delta_chunked_16_64"
+                (NULL, NULL, NULL)
             };
-            let f = self.f(name)?;
-            let smem = ((2 * c * 132 + c * cols + 2 * c * c + 4 * c) * 4) as u32;
-            f.set_attribute(
-                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                smem as i32,
-            )
-            .map_err(|e| CudaError::Kernel(format!("{name}: shared memory {smem}: {e:?}")))?;
-            let (nk, nvu, chu, nn) = (u32_of(d.n_k_heads)?, u32_of(nv)?, u32_of(ch)?, u32_of(n)?);
-            let cfg = LaunchConfig {
-                grid_dim: (nv as u32, (hd / cols) as u32, 1),
-                block_dim: (2 * cols as u32, 1, 1),
-                shared_mem_bytes: smem,
-            };
-            let mut b = s.inner.launch_builder(&f);
-            b.arg(o.raw_mut()).arg(state.ssm.raw_mut()).arg(conv.raw());
-            b.arg(g.raw()).arg(beta.raw());
-            b.arg(&nk).arg(&nvu).arg(&chu).arg(&nn);
-            // SAFETY: matches `dn_delta_chunked_*(float*, float*, const float*, const float*,
-            // const float*, uint×4)`; o holds n × nv·128, the state nv × 128², conv n × ch, g and
-            // beta n × nv; block (h, y) owns columns [y·cols, y·cols + cols) of head h's state;
-            // the dynamic shared memory is the kernel's layout for (c, cols), allowed above.
-            unsafe { b.launch(cfg) }?;
+            self.launch_delta_replay(
+                d,
+                state.ssm.dptr(s),
+                o.dptr(s),
+                sn.log_conv[next_slot].dptr(s),
+                sn.log_g[next_slot].dptr(s),
+                sn.log_beta[next_slot].dptr(s),
+                pc,
+                pg,
+                pb,
+                pending,
+                n,
+                false,
+            )?;
+            state.pending.store(0, Ordering::Relaxed);
+            sn.cur = next_slot;
+            sn.n.store(n, Ordering::Relaxed);
+            sn.uncommitted.store(true, Ordering::Relaxed);
         } else {
-            let f = self.f("dn_delta")?;
-            let (nk, nvu, hdu, chu, nn) = (
-                u32_of(d.n_k_heads)?,
-                u32_of(nv)?,
-                u32_of(hd)?,
-                u32_of(ch)?,
-                u32_of(n)?,
-            );
-            let cfg = LaunchConfig {
-                grid_dim: (nv as u32, hd.div_ceil(4) as u32, 1),
-                block_dim: (32, 4, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut b = s.inner.launch_builder(&f);
-            b.arg(o.raw_mut()).arg(state.ssm.raw_mut()).arg(conv.raw());
-            b.arg(g.raw()).arg(beta.raw());
-            b.arg(&nk).arg(&nvu).arg(&hdu).arg(&chu).arg(&nn);
-            // SAFETY: matches `dn_delta(float*, float*, const float*, const float*, const float*,
-            // uint×5)`; o holds n × nv·hd, the state nv × hd², conv n × ch, g and beta n × nv;
-            // hd is a multiple of 32 up to 256 (checked at prepare).
-            unsafe { b.launch(cfg) }?;
+            let (mut g, mut beta) = (self.scratch(n * nv)?, self.scratch(n * nv)?);
+            {
+                let f = self.f("dn_gate_beta")?;
+                let (nvu, nn) = (u32_of(nv)?, u32_of(n)?);
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(g.raw_mut()).arg(beta.raw_mut()).arg(ba.raw());
+                b.arg(w.dt_bias.raw()).arg(w.a.raw()).arg(&nvu).arg(&nn);
+                // SAFETY: matches `dn_gate_beta(float*, float*, const float*, const float*,
+                // const float*, uint, uint)`; g, beta hold n × nv, ba n × 2nv, dt_bias and a nv f32.
+                unsafe { b.launch(self.k.grid_1d(n * nv)) }?;
+            }
+            let mut conv = self.scratch(n * ch)?;
+            {
+                let f = self.f("dn_conv")?;
+                let (chu, st, kk, nn) = (
+                    u32_of(ch)?,
+                    u32_of(stride)?,
+                    u32_of(d.conv_kernel)?,
+                    u32_of(n)?,
+                );
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(conv.raw_mut())
+                    .arg(state.conv.raw_mut())
+                    .arg(&NULL)
+                    .arg(proj.raw());
+                b.arg(w.conv1d.raw()).arg(&chu).arg(&st).arg(&kk).arg(&nn);
+                // SAFETY: matches `dn_conv(float*×3, const float*×2, uint×4)` with null `conv_snap`;
+                // conv holds n × ch, the state ch × (kernel − 1), proj n × stride (stride ≥ ch) and
+                // conv1d ch × kernel f32; kernel ≤ 8 (checked at prepare).
+                unsafe { b.launch(self.k.grid_1d(ch)) }?;
+            }
+            {
+                let f = self.f("dn_l2_norm")?;
+                let (hdu, chu) = (u32_of(hd)?, u32_of(ch)?);
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(conv.raw_mut()).arg(&hdu).arg(&chu).arg(&d.eps);
+                // SAFETY: matches `dn_l2_norm(float*, uint, uint, float)`; blocks (h, t) with
+                // h < 2·n_k_heads touch the q and k heads of row t of conv (n × ch).
+                unsafe { b.launch(grid2(2 * d.n_k_heads, n, row_threads(hd), 0)) }?;
+            }
+            let pending = state.pending.load(Ordering::Relaxed);
+            if hd == 128 && n >= DN_CHUNK_MIN {
+                if pending > 0 {
+                    self.flush_delta_pending(state)?;
+                }
+                // Prefill: the chunked (WY) form, the state in registers across the chunks.
+                let (c, cols) = dn_chunk_cfg();
+                let name = if c == 32 {
+                    "dn_delta_chunked_32_64"
+                } else {
+                    "dn_delta_chunked_16_64"
+                };
+                let f = self.f(name)?;
+                let smem = ((2 * c * 132 + c * cols + 2 * c * c + 4 * c) * 4) as u32;
+                f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem as i32,
+                )
+                .map_err(|e| CudaError::Kernel(format!("{name}: shared memory {smem}: {e:?}")))?;
+                let (nk, nvu, chu, nn) =
+                    (u32_of(d.n_k_heads)?, u32_of(nv)?, u32_of(ch)?, u32_of(n)?);
+                let cfg = LaunchConfig {
+                    grid_dim: (nv as u32, (hd / cols) as u32, 1),
+                    block_dim: (2 * cols as u32, 1, 1),
+                    shared_mem_bytes: smem,
+                };
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(o.raw_mut()).arg(state.ssm.raw_mut()).arg(conv.raw());
+                b.arg(g.raw()).arg(beta.raw());
+                b.arg(&nk).arg(&nvu).arg(&chu).arg(&nn);
+                // SAFETY: matches `dn_delta_chunked_*(float*, float*, const float*, const float*,
+                // const float*, uint×4)`; o holds n × nv·128, the state nv × 128², conv n × ch, g and
+                // beta n × nv; block (h, y) owns columns [y·cols, y·cols + cols) of head h's state;
+                // the dynamic shared memory is the kernel's layout for (c, cols), allowed above.
+                unsafe { b.launch(cfg) }?;
+            } else if pending > 0 {
+                let sn = state.snap.as_ref().expect("pending replay requires snap");
+                self.launch_delta_replay(
+                    d,
+                    state.ssm.dptr(s),
+                    o.dptr(s),
+                    conv.dptr(s),
+                    g.dptr(s),
+                    beta.dptr(s),
+                    sn.log_conv[sn.cur].dptr(s),
+                    sn.log_g[sn.cur].dptr(s),
+                    sn.log_beta[sn.cur].dptr(s),
+                    pending,
+                    n,
+                    true,
+                )?;
+                state.pending.store(0, Ordering::Relaxed);
+            } else {
+                let f = self.f("dn_delta")?;
+                let (nk, nvu, hdu, chu, nn) = (
+                    u32_of(d.n_k_heads)?,
+                    u32_of(nv)?,
+                    u32_of(hd)?,
+                    u32_of(ch)?,
+                    u32_of(n)?,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (nv as u32, hd.div_ceil(4) as u32, 1),
+                    block_dim: (32, 4, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut b = s.inner.launch_builder(&f);
+                b.arg(o.raw_mut()).arg(state.ssm.raw_mut()).arg(conv.raw());
+                b.arg(g.raw()).arg(beta.raw());
+                b.arg(&nk).arg(&nvu).arg(&hdu).arg(&chu).arg(&nn);
+                // SAFETY: matches `dn_delta(float*, float*, const float*, const float*, const float*,
+                // uint×5)`; o holds n × nv·hd, the state nv × hd², conv n × ch, g and beta n × nv;
+                // hd is a multiple of 32 up to 256 (checked at prepare).
+                unsafe { b.launch(cfg) }?;
+            }
         }
         let mut gated = self.scratch(n * vd)?;
         {
@@ -2394,6 +2886,24 @@ impl Backend for CudaBackend {
         raw.copy_f32_range(0, &st.idx_raw, 0, carry * ihd, s)?;
         self.mm_rows(&w.idx_k, 0, ihd, x, 0, &mut raw, carry, n)?;
         st.len = pos0 + n;
+        // Maintain the rolling raw-key tail for O(1) `truncate_attention`.
+        let keep = n.min(st.idx_tail_cap);
+        let p_start = st.len - keep;
+        let raw_off = carry + n - keep;
+        let slot = p_start % st.idx_tail_cap;
+        let first = keep.min(st.idx_tail_cap - slot);
+        st.idx_tail
+            .copy_f32_range(slot * ihd, &raw, raw_off * ihd, first * ihd, s)?;
+        if first < keep {
+            st.idx_tail.copy_f32_range(
+                0,
+                &raw,
+                (raw_off + first) * ihd,
+                (keep - first) * ihd,
+                s,
+            )?;
+        }
+        st.idx_tail_lo = st.idx_tail_lo.max(st.len.saturating_sub(st.idx_tail_cap));
 
         // Pooled keys of the blocks completed by this batch (`raw` starts at block b_before).
         let (b_before, b_after) = (pos0 / kp, st.len / kp);
@@ -2719,20 +3229,33 @@ impl Backend for CudaBackend {
         'tokens: for t in 0..n {
             let (es, _) = host::route(d, &host::softmax(&lg[t * ne..(t + 1) * ne]));
             for e in es {
-                if started == max {
+                if started == max || !c.has_free_staging() {
                     break 'tokens;
                 }
                 if c.policy.lookup(h.layer, e as u32).is_some() {
                     continue;
                 }
-                if let Some(a) = c.policy.admit(h.layer, e as u32, self.opts.admit_margin) {
-                    if let Err(err) =
-                        c.start_upload(&self.device, &self.pool, &self.stream, h, e, a.slot)
-                    {
-                        c.policy.release(h.layer, a.slot);
-                        return Err(err);
+                let cache_ref = &mut *c;
+                let slots_ref = &cache_ref.slots[h.layer];
+                if let Some(a) = cache_ref.policy.admit_where(
+                    h.layer,
+                    e as u32,
+                    self.opts.admit_margin,
+                    true,
+                    |sl| {
+                        slots_ref[sl as usize]
+                            .as_ref()
+                            .is_none_or(|x| x.done || x.ready.is_complete().unwrap_or(false))
+                    },
+                ) {
+                    match c.try_start_upload(&self.device, &self.pool, &self.stream, h, e, a.slot) {
+                        Ok(true) => started += 1,
+                        Ok(false) => c.policy.release(h.layer, a.slot),
+                        Err(err) => {
+                            c.policy.release(h.layer, a.slot);
+                            return Err(err);
+                        }
                     }
-                    started += 1;
                 }
             }
         }
@@ -2791,17 +3314,16 @@ impl Backend for CudaBackend {
         // Where each used expert runs.
         // Admissions leave the pool the room the small passes' scratch needs (else a later pass
         // finds the budget spent by the cache).
-        let admit_room = {
+        let admit_room = || {
             let p = self.pool.stats();
             let reserve = self.small_reserve[0].load(std::sync::atomic::Ordering::Relaxed)
                 + LEND_SMALL_MARGIN
                 + (2 << 20);
-            p.budget.saturating_sub(p.in_use) >= reserve + (64 << 20)
+            p.budget.saturating_sub(p.in_use) >= reserve + (16 << 20)
         };
         let mut cache = self.cache.as_ref().map(lock);
         let mut streamed: Vec<usize> = Vec::new();
         let mut on_cpu: Vec<usize> = Vec::new();
-        let mut admit: Vec<(usize, u32)> = Vec::new();
         let mut missing: Vec<usize> = Vec::new();
         // Decode: missing experts copied to the GPU in this step (C3), and their matrices.
         let mut up_ids: Vec<usize> = Vec::new();
@@ -2825,43 +3347,22 @@ impl Backend for CudaBackend {
                         // Prefill: streamed to the GPU in groups for this layer (some, below,
                         // may go to the CPU).
                         None if xh.is_none() => missing.push(e),
-                        None => {
-                            on_cpu.push(e);
-                            if admit.len() < self.opts.max_uploads_per_layer
-                                && c.policy.lookup(h.layer, e as u32).is_none()
-                            {
-                                if let Some(a) =
-                                    c.policy.admit(h.layer, e as u32, self.opts.admit_margin)
-                                {
-                                    if a.evicted.is_none() && !admit_room {
-                                        // A new slot would eat the room the passes' scratch
-                                        // needs (a replacement costs nothing extra).
-                                        c.policy.release(h.layer, a.slot);
-                                    } else {
-                                        admit.push((e, a.slot));
-                                    }
-                                }
-                            }
-                        }
+                        None => on_cpu.push(e),
                     }
                 }
             }
         }
 
         if let (Routed::Host(h), Some(c), true) = (&w.routed, cache.as_mut(), xh.is_some()) {
-            // Decode: part of the missing experts goes over PCIe instead of to the CPU. The ones
-            // being admitted to the cache already have their own upload.
+            // Decode: part of the missing experts goes over PCIe instead of to the CPU.
             let k = (on_cpu.len() as f32 * self.opts.decode_pcie_share).round() as usize;
-            let cand: Vec<usize> = on_cpu
-                .iter()
-                .copied()
-                .filter(|&e| !admit.iter().any(|&(a, _)| a == e))
-                .collect();
-            let k = k.min(cand.len());
+            let k = k.min(on_cpu.len());
             if k > 0 {
-                up_ids.extend_from_slice(&cand[cand.len() - k..]);
-                on_cpu.retain(|e| !up_ids.contains(e));
-                up_mats = c.stream_group(&self.device, &self.pool, s, h, &up_ids, 0)?;
+                let split = on_cpu.len() - k;
+                up_ids.extend_from_slice(&on_cpu[split..]);
+                on_cpu.truncate(split);
+                let (_, mats, _) = c.stream_group(&self.device, &self.pool, s, h, &up_ids, 0)?;
+                up_mats = mats;
             }
         }
         if let (Routed::Host(h), Some((t_pair, t_byte))) = (&w.routed, self.opts.prefill_cpu_share)
@@ -3097,6 +3598,7 @@ impl Backend for CudaBackend {
                             None => None,
                         };
                         let segs: Vec<(GpuExpert<'_>, usize, usize)> = cur
+                            .1
                             .iter()
                             .zip(groups[k])
                             .map(|(m, &(_, start, cnt))| {
@@ -3131,6 +3633,37 @@ impl Backend for CudaBackend {
                             }
                         }
                         drop(segs);
+                        // Prefill cache warm-up (K1.5): experts are already in VRAM (`cur.0`), so
+                        // hot ones copy D2D into cache slots at 313 GB/s (zero PCIe traffic).
+                        let per = cur.2;
+                        for (idx, &(e, _, _)) in groups[k].iter().enumerate() {
+                            if c.policy.lookup(h.layer, e as u32).is_some() {
+                                continue;
+                            }
+                            let p = self.pool.stats();
+                            let prefill_room =
+                                p.budget.saturating_sub(p.in_use) >= per + (128 << 20);
+                            if let Some(a) = c.policy.admit_where(
+                                h.layer,
+                                e as u32,
+                                self.opts.admit_margin,
+                                prefill_room,
+                                |_| true,
+                            ) {
+                                if let Err(err) = c.admit_from_device(
+                                    &self.device,
+                                    &self.pool,
+                                    s,
+                                    h,
+                                    &cur.0,
+                                    idx * per,
+                                    a.slot,
+                                ) {
+                                    c.policy.release(h.layer, a.slot);
+                                    return Err(err);
+                                }
+                            }
+                        }
                         match next {
                             Some(nx) => cur = nx,
                             None => break,
@@ -3191,12 +3724,41 @@ impl Backend for CudaBackend {
                             )?),
                             None => None,
                         };
-                        for (m, &(_, start, cnt)) in cur.iter().zip(groups[k]) {
+                        for (m, &(_, start, cnt)) in cur.1.iter().zip(groups[k]) {
                             let g = GpuExpert {
                                 mats: [&m[0], &m[1], &m[2]],
                                 r0: [0, 0, 0],
                             };
                             ffn(&g, start, cnt)?;
+                        }
+                        let per = cur.2;
+                        for (idx, &(e, _, _)) in groups[k].iter().enumerate() {
+                            if c.policy.lookup(h.layer, e as u32).is_some() {
+                                continue;
+                            }
+                            let p = self.pool.stats();
+                            let prefill_room =
+                                p.budget.saturating_sub(p.in_use) >= per + (128 << 20);
+                            if let Some(a) = c.policy.admit_where(
+                                h.layer,
+                                e as u32,
+                                self.opts.admit_margin,
+                                prefill_room,
+                                |_| true,
+                            ) {
+                                if let Err(err) = c.admit_from_device(
+                                    &self.device,
+                                    &self.pool,
+                                    s,
+                                    h,
+                                    &cur.0,
+                                    idx * per,
+                                    a.slot,
+                                ) {
+                                    c.policy.release(h.layer, a.slot);
+                                    return Err(err);
+                                }
+                            }
                         }
                         match next {
                             Some(nx) => cur = nx,
@@ -3235,12 +3797,48 @@ impl Backend for CudaBackend {
             self.upload_into(&mut co, &out)?;
             eo.copy_f32_range(n_gpu * width, &co, 0, out.len(), s)?;
         }
-        // Cache admissions: uploads on their own stream, used from a later step.
-        if let (Routed::Host(h), Some(c)) = (&w.routed, cache.as_mut()) {
-            for &(e, slot) in &admit {
-                if let Err(err) = c.start_upload(&self.device, &self.pool, s, h, e, slot) {
-                    c.policy.release(h.layer, slot);
-                    return Err(err);
+        // Cache admissions (decode): pick the highest-scoring missed experts first, non-blocking
+        // on the upload staging ring so the host thread never stalls on PCIe (K1.5).
+        if let (Routed::Host(h), Some(c), true) = (
+            &w.routed,
+            cache.as_mut(),
+            streamed.is_empty() && self.opts.max_uploads_per_layer > 0,
+        ) {
+            let mut cands: Vec<(usize, f32)> = on_cpu
+                .iter()
+                .chain(&up_ids)
+                .copied()
+                .filter(|&e| c.policy.lookup(h.layer, e as u32).is_none())
+                .map(|e| (e, c.policy.score(h.layer, e as u32)))
+                .collect();
+            cands.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let mut started = 0usize;
+            for (e, _) in cands {
+                if started >= self.opts.max_uploads_per_layer || !c.has_free_staging() {
+                    break;
+                }
+                let room_now = admit_room();
+                let cache_ref = &mut **c;
+                let slots_ref = &cache_ref.slots[h.layer];
+                if let Some(a) = cache_ref.policy.admit_where(
+                    h.layer,
+                    e as u32,
+                    self.opts.admit_margin,
+                    room_now,
+                    |sl| {
+                        slots_ref[sl as usize]
+                            .as_ref()
+                            .is_none_or(|x| x.done || x.ready.is_complete().unwrap_or(false))
+                    },
+                ) {
+                    match c.try_start_upload(&self.device, &self.pool, s, h, e, a.slot) {
+                        Ok(true) => started += 1,
+                        Ok(false) => c.policy.release(h.layer, a.slot),
+                        Err(err) => {
+                            c.policy.release(h.layer, a.slot);
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
@@ -3313,6 +3911,21 @@ impl Backend for CudaBackend {
         let (ne, width, nh, hd) = (p.n_embd, p.width(), p.n_heads(), p.head_dim);
         res.check_len::<f32>(n * width)?;
 
+        if state.capture && state.snap.as_ref().is_none_or(|sn| sn.cap < n) {
+            let cap = n.max(SNAP_POSITIONS);
+            state.snap = Some(EngramSnaps {
+                prev: Vec::with_capacity(cap),
+                conv: self
+                    .pool
+                    .alloc_zeros::<f32>((cap * state.conv_len).max(1), s)?,
+                cap,
+            });
+        }
+        if state.capture
+            && let Some(sn) = state.snap.as_mut()
+        {
+            sn.prev.clear();
+        }
         // Hash and table rows on the host.
         let mut emb = vec![0.0f32; n * nh * hd];
         let mut table = lock(&w.rows);
@@ -3321,6 +3934,11 @@ impl Backend for CudaBackend {
             state.prev.rotate_right(1);
             if let Some(first) = state.prev.first_mut() {
                 *first = Some(tok);
+            }
+            if state.capture
+                && let Some(sn) = state.snap.as_mut()
+            {
+                sn.prev.push(state.prev.clone());
             }
             for (&r, out) in rows.iter().zip(e.chunks_mut(hd)) {
                 table.read(r, out).map_err(invalid)?;
@@ -3379,15 +3997,25 @@ impl Backend for CudaBackend {
             u32_of(n)?,
         );
         let mut b = s.inner.launch_builder(&f);
-        b.arg(res.raw_mut())
-            .arg(state.conv.raw_mut())
-            .arg(normed.raw());
-        b.arg(gated.raw()).arg(w.conv1d.raw());
-        b.arg(&wu).arg(&ku).arg(&dil).arg(&hl).arg(&nn);
-        // SAFETY: matches `engram_conv(float*, float*, const float*, const float*, const float*,
-        // uint×5)`; res, normed, gated hold n × width, the history width × hlen (hlen ≤ 64,
-        // checked at prepare) and conv1d width × kernel f32.
-        unsafe { b.launch(self.k.grid_1d(width)) }?;
+        b.arg(res.raw_mut()).arg(state.conv.raw_mut());
+        if state.capture
+            && let Some(sn) = state.snap.as_mut()
+        {
+            b.arg(sn.conv.raw_mut());
+            b.arg(normed.raw()).arg(gated.raw()).arg(w.conv1d.raw());
+            b.arg(&wu).arg(&ku).arg(&dil).arg(&hl).arg(&nn);
+            // SAFETY: matches `engram_conv(float*×3, const float*×3, uint×5)`; `sn.conv` holds
+            // ≥ n × width × hlen f32 (`cap >= n`), other buffers checked above.
+            unsafe { b.launch(self.k.grid_1d(width)) }?;
+        } else {
+            b.arg(&NULL);
+            b.arg(normed.raw()).arg(gated.raw()).arg(w.conv1d.raw());
+            b.arg(&wu).arg(&ku).arg(&dil).arg(&hl).arg(&nn);
+            // SAFETY: matches `engram_conv(float*×3, const float*×3, uint×5)` with null
+            // `hist_snap`; res, normed, gated hold n × width, the history width × hlen (hlen ≤ 64,
+            // checked at prepare) and conv1d width × kernel f32.
+            unsafe { b.launch(self.k.grid_1d(width)) }?;
+        }
         Ok(())
     }
 }

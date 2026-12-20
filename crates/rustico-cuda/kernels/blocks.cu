@@ -89,9 +89,9 @@ extern "C" __global__ void hc_combine(float *res, const float *out, const float 
 // Causal depthwise conv + SiLU over n consecutive tokens (deltanet::conv_step): one thread per
 // channel; `qkv` rows have `stride` values (the q|k|v channels first), `state` holds the last
 // kernel − 1 inputs per channel, oldest first, and is advanced.
-extern "C" __global__ void dn_conv(float *out, float *state, const float *qkv, const float *w,
-                                   unsigned int ch, unsigned int stride, unsigned int kernel,
-                                   unsigned int n) {
+extern "C" __global__ void dn_conv(float *out, float *state, float *conv_snap, const float *qkv,
+                                   const float *w, unsigned int ch, unsigned int stride,
+                                   unsigned int kernel, unsigned int n) {
     RUSTICO_FOR_EACH(c, ch) {
         const unsigned int k1 = kernel - 1;
         float st[DN_MAX_KERNEL];
@@ -106,6 +106,10 @@ extern "C" __global__ void dn_conv(float *out, float *state, const float *qkv, c
             out[(unsigned long long)t * ch + c] = siluf_(sum);
             for (unsigned int i = 0; i + 1 < k1; ++i) st[i] = st[i + 1];
             if (k1 > 0) st[k1 - 1] = x;
+            if (conv_snap && k1 > 0) {
+                float *dst = conv_snap + ((unsigned long long)t * ch + c) * k1;
+                for (unsigned int i = 0; i < k1; ++i) dst[i] = st[i];
+            }
         }
         for (unsigned int i = 0; i < k1; ++i) state[c * k1 + i] = st[i];
     }
@@ -191,6 +195,89 @@ extern "C" __global__ void dn_delta(float *out, float *ssm, const float *conv, c
 #pragma unroll
     for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
         if (e < per) row[lane + 32 * e] = m[e];
+}
+
+// Lazy-snapshot variant of `dn_delta`: replays `n_prev` committed tokens from (`prev_conv`,
+// `prev_g`, `prev_beta`) into `m[e]`, writes `m[e]` back to `ssm` when committing without writing
+// the current pass (`n_prev > 0 && write_ssm == 0`), runs `n` new tokens producing `out`, and
+// writes final `ssm` only when `write_ssm != 0`. Supports `n == 0` (flush-only, `out` may be
+// null).
+extern "C" __global__ void dn_delta_replay(float *out, float *ssm, const float *conv,
+                                           const float *g, const float *beta,
+                                           const float *prev_conv, const float *prev_g,
+                                           const float *prev_beta, unsigned int nk,
+                                           unsigned int nv, unsigned int hd, unsigned int ch,
+                                           unsigned int n_prev, unsigned int n,
+                                           unsigned int write_ssm) {
+    const unsigned int h = blockIdx.x;
+    const unsigned int j = blockIdx.y * DN_ROWS + threadIdx.y;
+    if (j >= hd) return;
+    const unsigned int lane = threadIdx.x, per = hd / 32;
+    const unsigned int kh = h % nk, qk = nk * hd;
+    float *row = ssm + (unsigned long long)h * hd * hd + (unsigned long long)j * hd;
+    float m[DN_MAX_PER_LANE];
+#pragma unroll
+    for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+        if (e < per) m[e] = row[lane + 32 * e];
+    for (unsigned int t = 0; t < n_prev; ++t) {
+        const float *ct = prev_conv + (unsigned long long)t * ch;
+        const float *k = ct + qk + kh * hd;
+        const float v = ct[2 * qk + h * hd + j];
+        const float decay = expf(prev_g[(unsigned long long)t * nv + h]);
+        const float b = prev_beta[(unsigned long long)t * nv + h];
+        float kv[DN_MAX_PER_LANE];
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) {
+                m[e] *= decay;
+                kv[e] = k[lane + 32 * e];
+                s += m[e] * kv[e];
+            }
+        s = warp_sum(s);
+        const float delta = (v - s) * b;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) m[e] += kv[e] * delta;
+    }
+    if (n_prev > 0 && write_ssm == 0) {
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) row[lane + 32 * e] = m[e];
+    }
+    const float scale = 1.0f / sqrtf((float)hd);
+    for (unsigned int t = 0; t < n; ++t) {
+        const float *ct = conv + (unsigned long long)t * ch;
+        const float *q = ct + kh * hd, *k = ct + qk + kh * hd;
+        const float v = ct[2 * qk + h * hd + j];
+        const float decay = expf(g[(unsigned long long)t * nv + h]);
+        const float b = beta[(unsigned long long)t * nv + h];
+        float kv[DN_MAX_PER_LANE];
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) {
+                m[e] *= decay;
+                kv[e] = k[lane + 32 * e];
+                s += m[e] * kv[e];
+            }
+        s = warp_sum(s);
+        const float delta = (v - s) * b;
+        float o = 0.0f;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) {
+                m[e] += kv[e] * delta;
+                o += m[e] * q[lane + 32 * e];
+            }
+        o = warp_sum(o);
+        if (lane == 0) out[(unsigned long long)t * nv * hd + h * hd + j] = o * scale;
+    }
+    if (write_ssm != 0) {
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) row[lane + 32 * e] = m[e];
+    }
 }
 
 // The delta rule in chunks of C tokens (WY form of the gated delta rule, as in the chunked
@@ -1279,10 +1366,10 @@ extern "C" __global__ void engram_gated(float *gated, const float *value, const 
 // Dilated causal conv + SiLU (engram::conv_step) over n consecutive tokens, then
 // res += gated + conv. One thread per channel; `hist` holds `hlen` inputs per channel, oldest
 // first, and is advanced. Tap j reads the input (kernel − 1 − j)·dil steps back.
-extern "C" __global__ void engram_conv(float *res, float *hist, const float *normed,
-                                       const float *gated, const float *w, unsigned int width,
-                                       unsigned int kernel, unsigned int dil, unsigned int hlen,
-                                       unsigned int n) {
+extern "C" __global__ void engram_conv(float *res, float *hist, float *hist_snap,
+                                       const float *normed, const float *gated, const float *w,
+                                       unsigned int width, unsigned int kernel, unsigned int dil,
+                                       unsigned int hlen, unsigned int n) {
     RUSTICO_FOR_EACH(c, width) {
         float hc[ENGRAM_MAX_HIST];
         for (unsigned int i = 0; i < hlen; ++i) hc[i] = hist[c * hlen + i];
@@ -1299,6 +1386,10 @@ extern "C" __global__ void engram_conv(float *res, float *hist, const float *nor
             if (hlen > 0) {
                 for (unsigned int k = 0; k + 1 < hlen; ++k) hc[k] = hc[k + 1];
                 hc[hlen - 1] = x;
+                if (hist_snap) {
+                    float *dst = hist_snap + ((unsigned long long)t * width + c) * hlen;
+                    for (unsigned int k = 0; k < hlen; ++k) dst[k] = hc[k];
+                }
             }
         }
         for (unsigned int i = 0; i < hlen; ++i) hist[c * hlen + i] = hc[i];
