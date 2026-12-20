@@ -105,6 +105,14 @@ int rsycl_dn_l2(rsycl_ctx*, float* x, int heads, int hd, int ch, float eps, int 
 int rsycl_dn_delta(rsycl_ctx*, const float* conv, const float* ba, const float* dt_bias, const float* a, float* ssm,
                    float* o, int n, int n_v, int n_k, int hd, int ch, int qk, const float* prev_conv,
                    const float* prev_ba, int prev_n, int write_ssm);
+// Fused S2.1 DeltaNet conv1d + SiLU + per-head L2 norm on Q/K (+ optional conv snapshot & log_conv write).
+int rsycl_dn_conv_l2(rsycl_ctx*, const float* qkvz, const float* w, float* st, float* o, float* log_conv, int n,
+                     int ch, int stride, int k, int qk_heads, int hd, float eps, float* snap);
+// Fused S2.1 DeltaNet lazy recurrence + RMSNorm + SiLU(z) gate (+ optional log_ba copy) directly into `normed`.
+int rsycl_dn_delta_norm_gate(rsycl_ctx*, const float* conv, const float* ba, const float* qkvz, const float* dt_bias,
+                             const float* a, const float* norm_w, float* ssm, float* normed, float* log_ba, int n,
+                             int n_v, int n_k, int hd, int ch, int qk, int stride, float eps, const float* prev_conv,
+                             const float* prev_ba, int prev_n, int write_ssm);
 int rsycl_dn_gate(rsycl_ctx*, float* y, const float* z, int n, int vd, int stride, int off);
 int rsycl_qsa_split(rsycl_ctx*, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n);
 int rsycl_qsa_pool(rsycl_ctx*, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks);

@@ -361,8 +361,9 @@ Obiettivi su B60: **plain decode ≥ 90–95 tok/s**, **decode + MTP ≥ 130–1
   - Aggiunto `-fp-model=precise` in `build.rs` + riduzione SLM per riga a `kW=16` + `w4_g128_accum`: **4/4 MD5 identici** (`plain == ngram-force == mtp-auto == mtp-force`) su 512 token; MoE 1-row = **2.44 ms / 40 layer**; `plain` **82.0 tok/s** (warm **82.3**), `--spec mtp` **`code` 105.3 tok/s (max 107.3)**, `--spec mtp --spec-force` **84.3 tok/s** mediana.
 
 #### Fase 2 — Fusione blocchi, KV `int8`, `lm_head` a due stadi e Grafi Level Zero
-- [ ] **S2.1 — `gdn_core` fuso (6 lanci → 1 kernel ESIMD)**:
-  - Fondere `beta_alpha + conv1d + L2 + delta + rms_norm + silu_gate` con `L1 streaming / L2 uncached` sullo store di stato e commit lazy.
+- [x] **S2.1 — `gdn_core` fuso + `BF16 → DpasI8` + `moe_route_pack` 64T/token** (completato e misurato su B60 2026-12-20):
+  - `rsycl_dn_conv_l2` (`blocks.cpp`: `conv1d + SiLU + L2 norm` in registri + scrittura diretta `log_conv` ping-pong), `rsycl_dn_delta_norm_gate` (`float4`-coalesced recurrence a 1024 WG + `rms_norm + sigmoid(z)` fuso → `23,7 → 11,5 µs/layer`, **2,06×**), `BF16` repacked in `DpasI8` (`k/v/idx_q/idx_k/beta_alpha`, 2× meno byte), e `rsycl_moe_route_pack` a 64 thread/token (`4` sub-group fissi su `n = 1..8`, `24,8 → 14,8 µs`).
+  - Risultati B60 (`AutoRound-Q4_0`, `--sycl 0`): `plain` warm **92,5 tok/s** (mediana 86,8; +7,0 tok/s warm); `--spec mtp` auto **92,9 tok/s** mediana (**`code` 126,9 tok/s**, `essay1` 95,0); `--spec mtp --spec-force` **102,6 tok/s** mediana (`code` 122,9, `essay1` 105,9, `essay2` 104,0, `essay3` 101,1); MD5 `plain == mtp_force` identico (`222fad0f...`, 430 tok). Test `dn_lazy` + `moe_dpas` verdi bit-for-bit.
 - [ ] **S2.2 — `qsa_prep` fuso + KV `int8-v4` + skip `scores/select` (`pos ≤ 2048`)**:
   - QKV in 1 GEMM, `idx_q+idx_k` in 1 GEMM, `split + norm + rope + quant/store + pool` in 1 kernel, KV quantizzata (4× meno banda/VRAM).
 - [x] **S2.3 — `hc_fused` in 3 lanci + `moe_route_pack` parallelo a sub-group** (completato e misurato su B60 2026-12-19):

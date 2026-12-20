@@ -20,6 +20,11 @@ int rsycl_dn_conv(rsycl_ctx*, const float*, const float*, float*, float*, int, i
 int rsycl_dn_l2(rsycl_ctx*, float*, int, int, int, float, int) STUB()
 int rsycl_dn_delta(rsycl_ctx*, const float*, const float*, const float*, const float*, float*, float*, int, int, int,
                    int, int, int, const float*, const float*, int, int) STUB()
+int rsycl_dn_conv_l2(rsycl_ctx*, const float*, const float*, float*, float*, float*, int, int, int, int, int, int,
+                     float, float*) STUB()
+int rsycl_dn_delta_norm_gate(rsycl_ctx*, const float*, const float*, const float*, const float*, const float*,
+                             const float*, float*, float*, float*, int, int, int, int, int, int, int, float,
+                             const float*, const float*, int, int) STUB()
 int rsycl_dn_gate(rsycl_ctx*, float*, const float*, int, int, int, int) STUB()
 int rsycl_qsa_split(rsycl_ctx*, const float*, const float*, float*, float*, int, int, float, int) STUB()
 int rsycl_qsa_pool(rsycl_ctx*, const float*, const float*, float*, int, int, int, float, int) STUB()
@@ -371,6 +376,194 @@ int rsycl_dn_gate(rsycl_ctx* c, float* y, const float* z, int n, int vd, int str
         if (i >= total) return;
         const size_t t = i / vd, cc = i % vd;
         y[i] *= 1.f / (1.f + sycl::exp(-z[t * stride + off + cc]));
+    });
+}
+
+// S2.1 fused DeltaNet conv1d + SiLU + per-head L2 norm on Q/K (+ optional snap & log_conv write).
+// One WG of `hd` threads per `hd`-channel block (`ch / hd` groups): Q/K heads L2-normalize in registers
+// without ever writing/re-reading intermediate conv outputs.
+int rsycl_dn_conv_l2(rsycl_ctx* c, const float* qkvz, const float* w, float* st, float* o, float* log_conv, int n,
+                     int ch, int stride, int k, int qk_heads, int hd, float eps, float* snap) {
+    if (n <= 0 || ch <= 0 || hd <= 0 || (ch % hd) != 0 || hd > 256) return 2;
+    const size_t groups = (size_t)(ch / hd);
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>(groups * (size_t)hd), range<1>((size_t)hd)), [=](nd_item<1> it) {
+            const size_t g = it.get_group(0);
+            const size_t lane = it.get_local_id(0);
+            const size_t cc = g * (size_t)hd + lane;
+            const bool do_l2 = (int)g < qk_heads;
+            const int k1 = k - 1;
+            float s[8], wt[8];
+            for (int i = 0; i < k1; ++i) s[i] = st[cc * k1 + i];
+            for (int i = 0; i < k; ++i) wt[i] = w[cc * k + i];
+            for (int t = 0; t < n; ++t) {
+                const float xv = qkvz[(size_t)t * stride + cc];
+                float sum = 0.f;
+                for (int i = 0; i < k1; ++i) sum += s[i] * wt[i];
+                sum += xv * wt[k1];
+                float v = sum / (1.f + sycl::exp(-sum));
+                for (int i = 0; i + 1 < k1; ++i) s[i] = s[i + 1];
+                s[k1 - 1] = xv;
+                if (snap) {
+                    for (int i = 0; i < k1; ++i) snap[((size_t)t * ch + cc) * k1 + i] = s[i];
+                }
+                if (do_l2) {
+                    const float ss = wg_sum(it, v * v);
+                    const float sc = 1.f / sycl::sqrt(ss / (float)hd + eps / (float)hd) / sycl::sqrt((float)hd);
+                    v *= sc;
+                }
+                const size_t dst = (size_t)t * ch + cc;
+                o[dst] = v;
+                if (log_conv) log_conv[dst] = v;
+            }
+            for (int i = 0; i < k1; ++i) st[cc * k1 + i] = s[i];
+        });
+    });
+}
+
+// S2.1 high-bandwidth DeltaNet lazy recurrence + fused RMSNorm + sigmoid(z) gate (2 fast kernels):
+//   1) `float4`-coalesced recurrence (`1024` WGs x `128` threads = 51 WGs/Xe-core, 4 floats/lane = zero spill,
+//      single 128-byte coalesced load+store per sub-group -> ~10 us/layer vs 23.7 us single-WG).
+//   2) Fused `rms_norm + sigmoid(z)` gate (`n * n_v` WGs of `hd` threads, ~1.8 us/layer, replaces 2 launches).
+int rsycl_dn_delta_norm_gate(rsycl_ctx* c, const float* conv, const float* ba, const float* qkvz, const float* dt_bias,
+                             const float* a, const float* norm_w, float* ssm, float* normed, float* log_ba, int n,
+                             int n_v, int n_k, int hd, int ch, int qk, int stride, float eps, const float* prev_conv,
+                             const float* prev_ba, int prev_n, int write_ssm) {
+    if ((n <= 0 && prev_n <= 0) || n_v <= 0 || hd <= 0 || (hd % 32) != 0 || hd > 256) return 2;
+    const size_t groups = (size_t)n_v * (size_t)hd / 4;
+    const int e1 = run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>(groups * 128), range<1>(128)),
+                       [=](nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           auto sg = it.get_sub_group();
+                           const uint32_t groups_per_head = (uint32_t)hd / 4;
+                           const size_t gid = it.get_group(0);
+                           const uint32_t hh = (uint32_t)(gid / groups_per_head);
+                           const uint32_t j = (uint32_t)(gid % groups_per_head) * 4 + (uint32_t)sg.get_group_id()[0];
+                           const uint32_t lane = (uint32_t)sg.get_local_id()[0];
+                           const uint32_t kh = hh % (uint32_t)n_k;
+                           const size_t row = ((size_t)hh * hd + j) * (size_t)hd;
+                           const float dt_b = dt_bias[hh];
+                           const float a_h = a[hh];
+
+                           if (hd == 128) {
+                               // Coalesced float4 path: 32 lanes * 4 floats = 128 contiguous floats = 1 transaction!
+                               sycl::float4* ssm4 = reinterpret_cast<sycl::float4*>(ssm + row);
+                               sycl::float4 m = ssm4[lane];
+                               for (int t = 0; t < prev_n; ++t) {
+                                   const size_t cb = (size_t)t * ch;
+                                   const float sp = prev_ba[(size_t)t * 2 * n_v + n_v + hh] + dt_b;
+                                   const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a_h;
+                                   const float beta = 1.f / (1.f + sycl::exp(-prev_ba[(size_t)t * 2 * n_v + hh]));
+                                   const float decay = sycl::exp(g);
+                                   const sycl::float4 kv =
+                                       reinterpret_cast<const sycl::float4*>(prev_conv + cb + qk + (size_t)kh * hd)[lane];
+                                   m *= decay;
+                                   float dot_k = m.x() * kv.x() + m.y() * kv.y() + m.z() * kv.z() + m.w() * kv.w();
+                                   dot_k = sycl::reduce_over_group(sg, dot_k, sycl::plus<float>());
+                                   const float delta =
+                                       (prev_conv[cb + 2 * (size_t)qk + (size_t)hh * hd + j] - dot_k) * beta;
+                                   m += kv * delta;
+                               }
+                               if (prev_n > 0 && !write_ssm) ssm4[lane] = m;
+                               const float scale = 1.f / sycl::sqrt((float)hd);
+                               for (int t = 0; t < n; ++t) {
+                                   const size_t cb = (size_t)t * ch;
+                                   const float sp = ba[(size_t)t * 2 * n_v + n_v + hh] + dt_b;
+                                   const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a_h;
+                                   const float beta = 1.f / (1.f + sycl::exp(-ba[(size_t)t * 2 * n_v + hh]));
+                                   const float decay = sycl::exp(g);
+                                   if (log_ba && j == 0 && lane == 0) {
+                                       log_ba[(size_t)t * 2 * n_v + hh] = ba[(size_t)t * 2 * n_v + hh];
+                                       log_ba[(size_t)t * 2 * n_v + n_v + hh] = ba[(size_t)t * 2 * n_v + n_v + hh];
+                                   }
+                                   const sycl::float4 kv =
+                                       reinterpret_cast<const sycl::float4*>(conv + cb + qk + (size_t)kh * hd)[lane];
+                                   const sycl::float4 qv =
+                                       reinterpret_cast<const sycl::float4*>(conv + cb + (size_t)kh * hd)[lane];
+                                   m *= decay;
+                                   float dot_k = m.x() * kv.x() + m.y() * kv.y() + m.z() * kv.z() + m.w() * kv.w();
+                                   dot_k = sycl::reduce_over_group(sg, dot_k, sycl::plus<float>());
+                                   const float delta =
+                                       (conv[cb + 2 * (size_t)qk + (size_t)hh * hd + j] - dot_k) * beta;
+                                   m += kv * delta;
+                                   float dot_q = m.x() * qv.x() + m.y() * qv.y() + m.z() * qv.z() + m.w() * qv.w();
+                                   dot_q = sycl::reduce_over_group(sg, dot_q, sycl::plus<float>());
+                                   if (lane == 0) normed[((size_t)t * n_v + hh) * hd + j] = dot_q * scale;
+                               }
+                               if (write_ssm) ssm4[lane] = m;
+                           } else {
+                               const uint32_t reps = (uint32_t)hd / 32;
+                               float m[8];
+                               for (uint32_t r = 0; r < reps; ++r) m[r] = ssm[row + lane + 32 * r];
+                               for (int t = 0; t < prev_n; ++t) {
+                                   const size_t cb = (size_t)t * ch;
+                                   const float sp = prev_ba[(size_t)t * 2 * n_v + n_v + hh] + dt_b;
+                                   const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a_h;
+                                   const float beta = 1.f / (1.f + sycl::exp(-prev_ba[(size_t)t * 2 * n_v + hh]));
+                                   const float decay = sycl::exp(g);
+                                   float dot_k = 0.f;
+                                   for (uint32_t r = 0; r < reps; ++r) {
+                                       m[r] *= decay;
+                                       dot_k += m[r] * prev_conv[cb + qk + (size_t)kh * hd + lane + 32 * r];
+                                   }
+                                   dot_k = sycl::reduce_over_group(sg, dot_k, sycl::plus<float>());
+                                   const float delta =
+                                       (prev_conv[cb + 2 * (size_t)qk + (size_t)hh * hd + j] - dot_k) * beta;
+                                   for (uint32_t r = 0; r < reps; ++r)
+                                       m[r] += prev_conv[cb + qk + (size_t)kh * hd + lane + 32 * r] * delta;
+                               }
+                               if (prev_n > 0 && !write_ssm) {
+                                   for (uint32_t r = 0; r < reps; ++r) ssm[row + lane + 32 * r] = m[r];
+                               }
+                               const float scale = 1.f / sycl::sqrt((float)hd);
+                               for (int t = 0; t < n; ++t) {
+                                   const size_t cb = (size_t)t * ch;
+                                   const float sp = ba[(size_t)t * 2 * n_v + n_v + hh] + dt_b;
+                                   const float g = (sp > 20.f ? sp : sycl::log(1.f + sycl::exp(sp))) * a_h;
+                                   const float beta = 1.f / (1.f + sycl::exp(-ba[(size_t)t * 2 * n_v + hh]));
+                                   const float decay = sycl::exp(g);
+                                   if (log_ba && j == 0 && lane == 0) {
+                                       log_ba[(size_t)t * 2 * n_v + hh] = ba[(size_t)t * 2 * n_v + hh];
+                                       log_ba[(size_t)t * 2 * n_v + n_v + hh] = ba[(size_t)t * 2 * n_v + n_v + hh];
+                                   }
+                                   float dot_k = 0.f;
+                                   for (uint32_t r = 0; r < reps; ++r) {
+                                       m[r] *= decay;
+                                       dot_k += m[r] * conv[cb + qk + (size_t)kh * hd + lane + 32 * r];
+                                   }
+                                   dot_k = sycl::reduce_over_group(sg, dot_k, sycl::plus<float>());
+                                   const float delta =
+                                       (conv[cb + 2 * (size_t)qk + (size_t)hh * hd + j] - dot_k) * beta;
+                                   float dot_q = 0.f;
+                                   for (uint32_t r = 0; r < reps; ++r) {
+                                       m[r] += conv[cb + qk + (size_t)kh * hd + lane + 32 * r] * delta;
+                                       dot_q += m[r] * conv[cb + (size_t)kh * hd + lane + 32 * r];
+                                   }
+                                   dot_q = sycl::reduce_over_group(sg, dot_q, sycl::plus<float>());
+                                   if (lane == 0) normed[((size_t)t * n_v + hh) * hd + j] = dot_q * scale;
+                               }
+                               if (write_ssm) {
+                                   for (uint32_t r = 0; r < reps; ++r) ssm[row + lane + 32 * r] = m[r];
+                               }
+                           }
+                       });
+    });
+    if (e1 != 0 || n <= 0) return e1;
+    // Fused in-place RMSNorm + sigmoid(z) gate across `n * n_v` heads (`hd` threads per WG).
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>((size_t)n * (size_t)n_v * (size_t)hd), range<1>((size_t)hd)),
+                       [=](nd_item<1> it) {
+                           const size_t g = it.get_group(0);
+                           const size_t t = g / (size_t)n_v;
+                           const size_t hh = g % (size_t)n_v;
+                           const size_t j = it.get_local_id(0);
+                           const size_t idx = (t * (size_t)n_v + hh) * (size_t)hd + j;
+                           const float ov = normed[idx];
+                           const float ss = wg_sum(it, ov * ov);
+                           const float nsc = 1.f / sycl::sqrt(ss / (float)hd + eps);
+                           const float zv = qkvz[t * (size_t)stride + (size_t)ch + hh * (size_t)hd + j];
+                           normed[idx] = ov * nsc * norm_w[j] * (1.f / (1.f + sycl::exp(-zv)));
+                       });
     });
 }
 

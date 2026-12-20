@@ -318,6 +318,46 @@ unsafe extern "C" {
         prev_n: c_int,
         write_ssm: c_int,
     ) -> c_int;
+    fn rsycl_dn_conv_l2(
+        c: *mut RawCtx,
+        qkvz: *const f32,
+        w: *const f32,
+        st: *mut f32,
+        o: *mut f32,
+        log_conv: *mut f32,
+        n: c_int,
+        ch: c_int,
+        stride: c_int,
+        k: c_int,
+        qk_heads: c_int,
+        hd: c_int,
+        eps: f32,
+        snap: *mut f32,
+    ) -> c_int;
+    fn rsycl_dn_delta_norm_gate(
+        c: *mut RawCtx,
+        conv: *const f32,
+        ba: *const f32,
+        qkvz: *const f32,
+        dt_bias: *const f32,
+        a: *const f32,
+        norm_w: *const f32,
+        ssm: *mut f32,
+        normed: *mut f32,
+        log_ba: *mut f32,
+        n: c_int,
+        n_v: c_int,
+        n_k: c_int,
+        hd: c_int,
+        ch: c_int,
+        qk: c_int,
+        stride: c_int,
+        eps: f32,
+        prev_conv: *const f32,
+        prev_ba: *const f32,
+        prev_n: c_int,
+        write_ssm: c_int,
+    ) -> c_int;
     fn rsycl_dn_gate(
         c: *mut RawCtx,
         y: *mut f32,
@@ -2121,6 +2161,133 @@ impl SyclDevice {
                 ci(top_t),
                 ci(tokens),
                 tp,
+            )
+        })
+    }
+
+    /// S2.1 fused DeltaNet conv1d + SiLU + per-head L2 norm on Q/K (+ optional snap & log_conv write).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dn_conv_l2(
+        &self,
+        qkvz: &DeviceBuf,
+        w: &DeviceBuf,
+        st: &DeviceBuf,
+        o: &DeviceBuf,
+        log_conv: Option<&DeviceBuf>,
+        n: usize,
+        ch: usize,
+        stride: usize,
+        k: usize,
+        qk_heads: usize,
+        hd: usize,
+        eps: f32,
+        snap: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        need(qkvz, n * stride, "dn_conv_l2 qkvz")?;
+        need(w, ch * k, "dn_conv_l2 w")?;
+        need(st, ch * (k - 1), "dn_conv_l2 st")?;
+        need(o, n * ch, "dn_conv_l2 o")?;
+        if let Some(lc) = log_conv {
+            need(lc, n * ch, "dn_conv_l2 log_conv")?;
+        }
+        if let Some(s) = snap {
+            need(s, n * ch * (k - 1), "dn_conv_l2 snap")?;
+        }
+        // SAFETY: sizes checked above.
+        chk("dn_conv_l2", unsafe {
+            rsycl_dn_conv_l2(
+                self.c(),
+                f(qkvz),
+                f(w),
+                fm(st),
+                fm(o),
+                log_conv.map_or(std::ptr::null_mut(), fm),
+                ci(n),
+                ci(ch),
+                ci(stride),
+                ci(k),
+                ci(qk_heads),
+                ci(hd),
+                eps,
+                snap.map_or(std::ptr::null_mut(), fm),
+            )
+        })
+    }
+
+    /// S2.1 fused DeltaNet lazy recurrence + RMSNorm + sigmoid(z) gate (+ optional log_ba copy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dn_delta_norm_gate(
+        &self,
+        conv: Option<&DeviceBuf>,
+        ba: Option<&DeviceBuf>,
+        qkvz: Option<&DeviceBuf>,
+        dt_bias: &DeviceBuf,
+        a: &DeviceBuf,
+        norm_w: Option<&DeviceBuf>,
+        ssm: &DeviceBuf,
+        normed: Option<&DeviceBuf>,
+        log_ba: Option<&DeviceBuf>,
+        n: usize,
+        n_v: usize,
+        n_k: usize,
+        hd: usize,
+        ch: usize,
+        qk: usize,
+        stride: usize,
+        eps: f32,
+        prev: Option<(&DeviceBuf, &DeviceBuf, usize)>,
+        write_ssm: bool,
+    ) -> Result<()> {
+        if n > 0 {
+            need(conv.expect("conv"), n * ch, "dn_delta_norm_gate conv")?;
+            need(ba.expect("ba"), n * 2 * n_v, "dn_delta_norm_gate ba")?;
+            need(qkvz.expect("qkvz"), n * stride, "dn_delta_norm_gate qkvz")?;
+            need(norm_w.expect("norm_w"), hd, "dn_delta_norm_gate norm_w")?;
+            need(
+                normed.expect("normed"),
+                n * n_v * hd,
+                "dn_delta_norm_gate normed",
+            )?;
+            if let Some(lb) = log_ba {
+                need(lb, n * 2 * n_v, "dn_delta_norm_gate log_ba")?;
+            }
+        }
+        need(dt_bias, n_v, "dn_delta_norm_gate dt_bias")?;
+        need(a, n_v, "dn_delta_norm_gate a")?;
+        need(ssm, n_v * hd * hd, "dn_delta_norm_gate ssm")?;
+        let (pc, pba, pn) = match prev {
+            Some((c, b, k)) if k > 0 => {
+                need(c, k * ch, "dn_delta_norm_gate prev_conv")?;
+                need(b, k * 2 * n_v, "dn_delta_norm_gate prev_ba")?;
+                (f(c), f(b), k)
+            }
+            _ => (std::ptr::null(), std::ptr::null(), 0),
+        };
+        // SAFETY: sizes checked above.
+        chk("dn_delta_norm_gate", unsafe {
+            rsycl_dn_delta_norm_gate(
+                self.c(),
+                conv.map_or(std::ptr::null(), f),
+                ba.map_or(std::ptr::null(), f),
+                qkvz.map_or(std::ptr::null(), f),
+                f(dt_bias),
+                f(a),
+                norm_w.map_or(std::ptr::null(), f),
+                fm(ssm),
+                normed.map_or(std::ptr::null_mut(), fm),
+                log_ba.map_or(std::ptr::null_mut(), fm),
+                ci(n),
+                ci(n_v),
+                ci(n_k),
+                ci(hd),
+                ci(ch),
+                ci(qk),
+                ci(stride),
+                eps,
+                pc,
+                pba,
+                ci(pn),
+                c_int::from(write_ssm),
             )
         })
     }

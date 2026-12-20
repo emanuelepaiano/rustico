@@ -173,10 +173,12 @@ pub struct SyclDeltaState {
 struct DeltaSnaps {
     /// Conv history snapshot after each captured token (`cap × conv_len` floats).
     conv: DeviceBuf,
-    /// Post-L2 `conv` activations of the captured pass (`cap × ch` floats).
-    log_conv: DeviceBuf,
-    /// `beta_alpha` activations of the captured pass (`cap × 2 * n_v` floats).
-    log_ba: DeviceBuf,
+    /// Double-buffered post-L2 `conv` replay log (`[cur]` holds the last captured pass; `[cur ^ 1]`
+    /// receives the next captured pass without aliasing an in-flight lazy replay).
+    log_conv: [DeviceBuf; 2],
+    /// Double-buffered `beta_alpha` replay log (`cap × 2 * n_v` floats each).
+    log_ba: [DeviceBuf; 2],
+    cur: usize,
     /// Layer constants (`n_v` floats each) for standalone flushes (`save_delta_net` / `copy_delta_net`).
     dt_bias: DeviceBuf,
     a: DeviceBuf,
@@ -839,22 +841,49 @@ impl SyclBackend {
         }
         if let Some(sn) = s.snap.as_ref() {
             let d = &sn.dims;
-            self.dev.dn_delta(
-                None,
-                None,
-                &sn.dt_bias,
-                &sn.a,
-                &s.ssm,
-                None,
-                0,
-                d.n_v_heads,
-                d.n_k_heads,
-                d.head_dim,
-                d.conv_channels(),
-                d.qk_dim(),
-                Some((&sn.log_conv, &sn.log_ba, p)),
-                true,
-            )?;
+            let use_fused = std::env::var_os("RUSTICO_SYCL_NO_GDN_FUSE").is_none()
+                && d.head_dim <= 128
+                && d.head_dim % 32 == 0;
+            if use_fused {
+                self.dev.dn_delta_norm_gate(
+                    None,
+                    None,
+                    None,
+                    &sn.dt_bias,
+                    &sn.a,
+                    None,
+                    &s.ssm,
+                    None,
+                    None,
+                    0,
+                    d.n_v_heads,
+                    d.n_k_heads,
+                    d.head_dim,
+                    d.conv_channels(),
+                    d.qk_dim(),
+                    d.conv_channels() + d.v_dim(),
+                    d.eps,
+                    Some((&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], p)),
+                    true,
+                )?;
+            } else {
+                self.dev.dn_delta(
+                    None,
+                    None,
+                    &sn.dt_bias,
+                    &sn.a,
+                    &s.ssm,
+                    None,
+                    0,
+                    d.n_v_heads,
+                    d.n_k_heads,
+                    d.head_dim,
+                    d.conv_channels(),
+                    d.qk_dim(),
+                    Some((&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], p)),
+                    true,
+                )?;
+            }
         }
         s.pending.store(0, Ordering::Relaxed);
         Ok(())
@@ -1032,7 +1061,11 @@ impl Backend for SyclBackend {
             // two-stage shortlist (`RUSTICO_SYCL_DPAS_Q6K=1` opts in).
             let dpas_ty = matches!(
                 ty,
-                QuantType::Q5K | QuantType::Q8_0 | QuantType::Q4K | QuantType::Q4_0
+                QuantType::Q5K
+                    | QuantType::Q8_0
+                    | QuantType::Q4K
+                    | QuantType::Q4_0
+                    | QuantType::Bf16
             ) || (ty == QuantType::Q6K
                 && std::env::var_os("RUSTICO_SYCL_DPAS_Q6K").is_some());
             if dpas_on && dpas_ty && t.cols % 16 == 0 && t.rows >= 64 {
@@ -1698,8 +1731,12 @@ impl Backend for SyclBackend {
             self.dev.copy(&w.a, 0, &a, 0, 4 * nv)?;
             state.snap = Some(DeltaSnaps {
                 conv: self.dev.alloc(4 * cap * state.conv_len)?,
-                log_conv: self.dev.alloc(4 * cap * ch)?,
-                log_ba: self.dev.alloc(4 * cap * 2 * nv)?,
+                log_conv: [self.dev.alloc(4 * cap * ch)?, self.dev.alloc(4 * cap * ch)?],
+                log_ba: [
+                    self.dev.alloc(4 * cap * 2 * nv)?,
+                    self.dev.alloc(4 * cap * 2 * nv)?,
+                ],
+                cur: 0,
                 dt_bias,
                 a,
                 dims: *d,
@@ -1713,6 +1750,77 @@ impl Backend for SyclBackend {
         } else {
             None
         };
+        static NO_GDN_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_gdn_fuse =
+            *NO_GDN_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_GDN_FUSE").is_some());
+        let use_fused = !no_gdn_fuse && hd <= 128 && hd % 32 == 0 && ch % hd == 0;
+        if use_fused {
+            let next_slot = state.snap.as_ref().map_or(0, |sn| sn.cur ^ 1);
+            let log_conv = if state.capture {
+                state.snap.as_ref().map(|sn| &sn.log_conv[next_slot])
+            } else {
+                None
+            };
+            let log_ba = if state.capture {
+                state.snap.as_ref().map(|sn| &sn.log_ba[next_slot])
+            } else {
+                None
+            };
+            self.dev.dn_conv_l2(
+                &qkvz,
+                &w.conv1d,
+                &state.conv,
+                &conv,
+                log_conv,
+                n,
+                ch,
+                stride,
+                d.conv_kernel,
+                2 * d.n_k_heads,
+                hd,
+                d.eps,
+                snaps.map(|s| &s.conv),
+            )?;
+            let pending = state.pending.load(Ordering::Relaxed);
+            let prev = (pending > 0)
+                .then(|| {
+                    state
+                        .snap
+                        .as_ref()
+                        .map(|sn| (&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], pending))
+                })
+                .flatten();
+            self.dev.dn_delta_norm_gate(
+                Some(&conv),
+                Some(&ba),
+                Some(&qkvz),
+                &w.dt_bias,
+                &w.a,
+                Some(&w.norm),
+                &state.ssm,
+                Some(&normed),
+                log_ba,
+                n,
+                nv,
+                d.n_k_heads,
+                hd,
+                ch,
+                d.qk_dim(),
+                stride,
+                d.eps,
+                prev,
+                !state.capture,
+            )?;
+            state.pending.store(0, Ordering::Relaxed);
+            if state.capture
+                && let Some(sn) = state.snap.as_mut()
+            {
+                sn.cur = next_slot;
+                sn.n = n;
+                sn.uncommitted = true;
+            }
+            return self.matmul_raw(&w.out, &normed, &y.buf, n);
+        }
         self.dev.dn_conv(
             &qkvz,
             &w.conv1d,
@@ -1731,7 +1839,7 @@ impl Backend for SyclBackend {
                 state
                     .snap
                     .as_ref()
-                    .map(|sn| (&sn.log_conv, &sn.log_ba, pending))
+                    .map(|sn| (&sn.log_conv[sn.cur], &sn.log_ba[sn.cur], pending))
             })
             .flatten();
         // When `state.capture` is true, leave `state.ssm` at the committed pre-pass state (writing
@@ -1757,8 +1865,12 @@ impl Backend for SyclBackend {
         if state.capture
             && let Some(sn) = state.snap.as_mut()
         {
-            self.dev.copy(&conv, 0, &sn.log_conv, 0, 4 * n * ch)?;
-            self.dev.copy(&ba, 0, &sn.log_ba, 0, 4 * n * 2 * nv)?;
+            let next_slot = sn.cur ^ 1;
+            self.dev
+                .copy(&conv, 0, &sn.log_conv[next_slot], 0, 4 * n * ch)?;
+            self.dev
+                .copy(&ba, 0, &sn.log_ba[next_slot], 0, 4 * n * 2 * nv)?;
+            sn.cur = next_slot;
             sn.n = n;
             sn.uncommitted = true;
         }
