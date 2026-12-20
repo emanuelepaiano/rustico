@@ -43,12 +43,12 @@ fn lm_head_2stage_matches_cpu_top1_and_is_bit_identical_across_m() {
     let cpu_top1: Vec<(u32, f32)> = (0..max_m)
         .map(|r| {
             let row = &cpu_logits[r * vocab..(r + 1) * vocab];
-            let (id, val) = row
-                .iter()
-                .enumerate()
-                .fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| {
-                    if v > a.1 { (i, v) } else { a }
-                });
+            let (id, val) =
+                row.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| {
+                        if v > a.1 { (i, v) } else { a }
+                    });
             (id as u32, val)
         })
         .collect();

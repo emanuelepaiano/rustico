@@ -27,11 +27,14 @@ int rsycl_dn_delta_norm_gate(rsycl_ctx*, const float*, const float*, const float
                              const float*, const float*, int, int) STUB()
 int rsycl_dn_gate(rsycl_ctx*, float*, const float*, int, int, int, int) STUB()
 int rsycl_qsa_split(rsycl_ctx*, const float*, const float*, float*, float*, int, int, float, int) STUB()
+int rsycl_qsa_prep(rsycl_ctx*, const float*, const float*, const float*, const float*, const int32_t*, float*, float*,
+                   float*, float*, float*, int, int, int, int, int, int, int, float, int, int, int, int, int, float,
+                   int) STUB()
 int rsycl_qsa_pool(rsycl_ctx*, const float*, const float*, float*, int, int, int, float, int) STUB()
 int rsycl_qsa_scores(rsycl_ctx*, const float*, const float*, float*, int, int, int, int, int, int) STUB()
 int rsycl_qsa_select(rsycl_ctx*, float*, uint32_t*, uint32_t*, int, int, int, int, int, int) STUB()
 int rsycl_qsa_attend(rsycl_ctx*, const float*, const float*, const float*, const uint32_t*, const uint32_t*,
-                     const float*, float*, float*, int, int, int, int, int, int) STUB()
+                     const float*, float*, float*, int, int, int, int, int, int, int) STUB()
 int rsycl_moe_route(rsycl_ctx*, const float*, uint32_t*, float*, int, int, int) STUB()
 int rsycl_topk_parts(rsycl_ctx*, const float*, float*, uint32_t*, int, int, int, int) STUB()
 int rsycl_argmax_rows(rsycl_ctx*, const float*, float*, uint32_t*, uint32_t*, int, int, int) STUB()
@@ -584,6 +587,84 @@ int rsycl_qsa_split(rsycl_ctx* c, const float* qg, const float* w, float* q, flo
     });
 }
 
+// S2.2 fused QSA prep: replaces qsa_split + rope(q) + rms_norm(k) + rope(k) + 3 copies (7 launches -> 1).
+int rsycl_qsa_prep(rsycl_ctx* c, const float* qg, const float* q_norm, const float* kvi, const float* k_norm,
+                   const int32_t* pos, float* q, float* gate, float* k_dst, float* v_dst, float* raw_dst, int n_head,
+                   int n_kv, int hd, int ihd, int kvi_stride, int pos0, int n_dims, float theta_scale, int s0, int s1,
+                   int s2, int s3, int interleaved, float eps, int n) {
+    if (n <= 0 || hd > (int)WG) return n <= 0 ? 0 : 2;
+    const int kvd = n_kv * hd;
+    const int per_tok = n_head + n_kv + 2;
+    const uint32_t half_ = (uint32_t)n_dims / 2u;
+    const uint32_t sect = (uint32_t)(s0 + s1 + s2 + s3);
+    return run(c, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm(range<1>(WG), h);
+        h.parallel_for(nd_range<1>(range<1>((size_t)n * (size_t)per_tok * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const size_t g = it.get_group(0);
+            const size_t t = g / (size_t)per_tok;
+            const int role = (int)(g % (size_t)per_tok);
+            const int lane = (int)it.get_local_id(0);
+            auto apply_rope_and_store = [&](float* dst_row) {
+                sycl::group_barrier(it.get_group());
+                if ((uint32_t)lane < half_) {
+                    const uint32_t i = (uint32_t)lane;
+                    uint32_t k = 0;
+                    if (sect > 0) {
+                        const uint32_t sector = i % sect;
+                        if (interleaved) {
+                            if (sector % 3 == 1 && sector < 3u * (uint32_t)s1) k = 1;
+                            else if (sector % 3 == 2 && sector < 3u * (uint32_t)s2) k = 2;
+                            else if (sector % 3 == 0 && sector < 3u * (uint32_t)s0) k = 0;
+                            else k = 3;
+                        } else if (sector < (uint32_t)s0) k = 0;
+                        else if (sector < (uint32_t)(s0 + s1)) k = 1;
+                        else if (sector < (uint32_t)(s0 + s1 + s2)) k = 2;
+                        else k = 3;
+                    }
+                    float theta = (float)pos[4 * t + k];
+                    for (uint32_t j = 0; j < i; ++j) theta *= theta_scale;
+                    const float cs = sycl::cos(theta), sn = sycl::sin(theta);
+                    const float x0 = sm[i], x1 = sm[i + half_];
+                    dst_row[i] = x0 * cs - x1 * sn;
+                    dst_row[i + half_] = x0 * sn + x1 * cs;
+                }
+                if (lane >= (int)(2 * half_) && lane < hd) {
+                    dst_row[lane] = sm[lane];
+                }
+            };
+            if (role < n_head) {
+                const size_t hh = (size_t)role;
+                const size_t src = (t * (size_t)n_head + hh) * 2 * (size_t)hd;
+                const size_t dst = (t * (size_t)n_head + hh) * (size_t)hd;
+                const float v = (lane < hd) ? qg[src + lane] : 0.f;
+                const float s = wg_sum(it, v * v);
+                const float sc = 1.f / sycl::sqrt(s / (float)hd + eps);
+                if (lane < hd) {
+                    sm[lane] = v * sc * q_norm[lane];
+                    gate[dst + lane] = qg[src + hd + lane];
+                }
+                apply_rope_and_store(q + dst);
+            } else if (role < n_head + n_kv) {
+                const size_t kh = (size_t)(role - n_head);
+                const float* kr = kvi + t * (size_t)kvi_stride + kh * (size_t)hd;
+                const float v = (lane < hd) ? kr[lane] : 0.f;
+                const float s = wg_sum(it, v * v);
+                const float sc = 1.f / sycl::sqrt(s / (float)hd + eps);
+                if (lane < hd) sm[lane] = v * sc * k_norm[lane];
+                apply_rope_and_store(k_dst + ((size_t)pos0 + t) * (size_t)kvd + kh * (size_t)hd);
+            } else if (role == n_head + n_kv) {
+                const float* vr = kvi + t * (size_t)kvi_stride + (size_t)kvd;
+                float* vd = v_dst + ((size_t)pos0 + t) * (size_t)kvd;
+                for (int i = lane; i < kvd; i += (int)WG) vd[i] = vr[i];
+            } else {
+                const float* ir = kvi + t * (size_t)kvi_stride + 2 * (size_t)kvd;
+                float* rd_out = raw_dst + ((size_t)pos0 + t) * (size_t)ihd;
+                for (int i = lane; i < ihd; i += (int)WG) rd_out[i] = ir[i];
+            }
+        });
+    });
+}
+
 int rsycl_qsa_pool(rsycl_ctx* c, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks) {
     return wg1(c, (size_t)blocks, [=](nd_item<1> it) {
         const size_t b = it.get_group(0);
@@ -724,7 +805,7 @@ constexpr uint32_t ATT_CHUNK = 32, ATT_TILE = 16, ATT_HD = 256, ATT_G = 8;
 
 int rsycl_qsa_attend(rsycl_ctx* c, const float* q, const float* kc, const float* vc, const uint32_t* cells,
                      const uint32_t* count, const float* gate, float* o, float* part, int n_head, int n_kv, int hd,
-                     int stride, int nsplit, int n) {
+                     int stride, int nsplit, int n, int dense_pos0) {
     if (n <= 0) return 0;
     const int g = n_head / n_kv;
     if (hd > (int)ATT_HD || hd % 32 || g > (int)ATT_G || nsplit < 1 || nsplit > 1024) return 2;
@@ -745,7 +826,7 @@ int rsycl_qsa_attend(rsycl_ctx* c, const float* q, const float* kc, const float*
             const uint32_t nw = (uint32_t)WG / 32, gg = (uint32_t)g, uhd = (uint32_t)hd, nd = uhd / 32;
             const uint32_t nh = (uint32_t)n_head, h0 = kvh * gg;
             const size_t kvd = (size_t)n_kv * hd, col = (size_t)kvh * hd;
-            const uint32_t nc = count[t];
+            const uint32_t nc = (dense_pos0 >= 0) ? ((uint32_t)dense_pos0 + t + 1u) : count[t];
             const uint32_t c0 = sycl::min(j * per, nc), c1 = sycl::min(nc, c0 + per);
             const bool head = w < gg;
             float m = -3.4e38f, s = 0.f;
@@ -756,7 +837,7 @@ int rsycl_qsa_attend(rsycl_ctx* c, const float* q, const float* kc, const float*
             const float scale = 1.f / sycl::sqrt((float)hd);
             for (uint32_t cb = c0; cb < c1; cb += ATT_CHUNK) {
                 const uint32_t len = sycl::min(ATT_CHUNK, c1 - cb);
-                if (tid < len) rows[tid] = cells[(size_t)t * stride + cb + tid];
+                if (tid < len) rows[tid] = (dense_pos0 >= 0) ? (cb + tid) : cells[(size_t)t * stride + cb + tid];
                 sycl::group_barrier(grp);  // rows, qs; the previous chunk's lg and tile are consumed
                 // logits: a sub-group per cell, the g heads at once
                 for (uint32_t ci = w; ci < len; ci += nw) {

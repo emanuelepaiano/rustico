@@ -115,15 +115,22 @@ int rsycl_dn_delta_norm_gate(rsycl_ctx*, const float* conv, const float* ba, con
                              const float* prev_ba, int prev_n, int write_ssm);
 int rsycl_dn_gate(rsycl_ctx*, float* y, const float* z, int n, int vd, int stride, int off);
 int rsycl_qsa_split(rsycl_ctx*, const float* qg, const float* w, float* q, float* gate, int n_head, int hd, float eps, int n);
+// Fused S2.2 QSA prep: qsa_split+rope(q) + rms_norm+rope(k)->k_dst + copy(v)->v_dst + copy(iraw)->raw_dst.
+// `kvi` holds contiguous per-token rows `[k (kvd) | v (kvd) | iraw (ihd)]` (stride `kvi_stride`).
+int rsycl_qsa_prep(rsycl_ctx*, const float* qg, const float* q_norm, const float* kvi, const float* k_norm,
+                   const int32_t* pos, float* q, float* gate, float* k_dst, float* v_dst, float* raw_dst, int n_head,
+                   int n_kv, int hd, int ihd, int kvi_stride, int pos0, int n_dims, float theta_scale, int s0, int s1,
+                   int s2, int s3, int interleaved, float eps, int n);
 int rsycl_qsa_pool(rsycl_ctx*, const float* raw, const float* w, float* o, int first, int kpool, int ihd, float eps, int blocks);
 int rsycl_qsa_scores(rsycl_ctx*, const float* q, const float* pooled, float* scores, int pos0, int idx_heads, int ihd,
                      int kpool, int nbmax, int n);
 int rsycl_qsa_select(rsycl_ctx*, float* scores, uint32_t* cells, uint32_t* count, int pos0, int kpool, int top_k,
                      int nbmax, int stride, int n);
 // Attention in nsplit parts per token (part: n·n_head·nsplit·(hd + 2) floats), then their merge.
+// When `dense_pos0 >= 0`, `cells` and `count` may be NULL and token `t` attends positions `0 .. dense_pos0 + t`.
 int rsycl_qsa_attend(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* cells,
                      const uint32_t* count, const float* gate, float* o, float* part, int n_head, int n_kv, int hd,
-                     int stride, int nsplit, int n);
+                     int stride, int nsplit, int n, int dense_pos0);
 int rsycl_moe_route(rsycl_ctx*, const float* logits, uint32_t* ids, float* wts, int n_expert, int n_used, int n);
 // Per row of `x` (`rows × cols`) and chunk `p` of `chunk` columns: the `k` (≤ 32) best of the chunk
 // into `vals` / `ids` at `(row × chunks + p) × k`, best first, ties to the lower column; unused

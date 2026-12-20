@@ -378,6 +378,34 @@ unsafe extern "C" {
         eps: f32,
         n: c_int,
     ) -> c_int;
+    fn rsycl_qsa_prep(
+        c: *mut RawCtx,
+        qg: *const f32,
+        q_norm: *const f32,
+        kvi: *const f32,
+        k_norm: *const f32,
+        pos: *const i32,
+        q: *mut f32,
+        gate: *mut f32,
+        k_dst: *mut f32,
+        v_dst: *mut f32,
+        raw_dst: *mut f32,
+        n_head: c_int,
+        n_kv: c_int,
+        hd: c_int,
+        ihd: c_int,
+        kvi_stride: c_int,
+        pos0: c_int,
+        n_dims: c_int,
+        theta_scale: f32,
+        s0: c_int,
+        s1: c_int,
+        s2: c_int,
+        s3: c_int,
+        interleaved: c_int,
+        eps: f32,
+        n: c_int,
+    ) -> c_int;
     fn rsycl_qsa_pool(
         c: *mut RawCtx,
         raw: *const f32,
@@ -429,6 +457,7 @@ unsafe extern "C" {
         stride: c_int,
         nsplit: c_int,
         n: c_int,
+        dense_pos0: c_int,
     ) -> c_int;
     fn rsycl_moe_route(
         c: *mut RawCtx,
@@ -1116,6 +1145,136 @@ impl SyclDevice {
                 ci(hd),
                 ci(stride),
                 ci(nsplit),
+                ci(n),
+                -1,
+            )
+        })
+    }
+
+    /// S2.2 dense attention (`pos0 + n <= top_k`): skips `cells`/`count` and attends `0..pos0 + t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attend_dense(
+        &self,
+        q: &DeviceBuf,
+        kc: &DeviceBuf,
+        vc: &DeviceBuf,
+        gate: &DeviceBuf,
+        o: &DeviceBuf,
+        part: &DeviceBuf,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        stride: usize,
+        nsplit: usize,
+        n: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        if hd > 256
+            || hd % 32 != 0
+            || n_kv == 0
+            || n_head / n_kv > 8
+            || !(1..=1024).contains(&nsplit)
+        {
+            return Err(SyclError::Shape(format!(
+                "attention dims hd {hd}, heads {n_head}/{n_kv}, {nsplit} parts"
+            )));
+        }
+        need(part, n * n_head * nsplit * (hd + 2), "qsa_attend part")?;
+        need(q, n * n_head * hd, "qsa_attend q")?;
+        need(gate, n * n_head * hd, "qsa_attend gate")?;
+        need(o, n * n_head * hd, "qsa_attend o")?;
+        let kvd = n_kv * hd;
+        need(kc, (pos0 + n) * kvd, "qsa_attend kc")?;
+        need(vc, (pos0 + n) * kvd, "qsa_attend vc")?;
+        // SAFETY: sizes checked above; dense mode attends `0..pos0 + t`.
+        chk("qsa_attend_dense", unsafe {
+            rsycl_qsa_attend(
+                self.c(),
+                f(q),
+                f(kc),
+                f(vc),
+                std::ptr::null(),
+                std::ptr::null(),
+                f(gate),
+                fm(o),
+                fm(part),
+                ci(n_head),
+                ci(n_kv),
+                ci(hd),
+                ci(stride),
+                ci(nsplit),
+                ci(n),
+                ci(pos0),
+            )
+        })
+    }
+
+    /// S2.2 fused QSA prep (`qsa_split + rope(q) + rms_norm+rope(k)->st.k + copy(v)->st.v + copy(iraw)->st.raw`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep(
+        &self,
+        qg: &DeviceBuf,
+        q_norm: &DeviceBuf,
+        kvi: &DeviceBuf,
+        k_norm: &DeviceBuf,
+        pos: &DeviceBuf,
+        q: &DeviceBuf,
+        gate: &DeviceBuf,
+        k_dst: &DeviceBuf,
+        v_dst: &DeviceBuf,
+        raw_dst: &DeviceBuf,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        ihd: usize,
+        pos0: usize,
+        n_dims: usize,
+        theta_scale: f32,
+        sections: [i32; 4],
+        interleaved: bool,
+        eps: f32,
+        n: usize,
+    ) -> Result<()> {
+        let kvd = n_kv * hd;
+        let kvi_stride = 2 * kvd + ihd;
+        need(qg, n * n_head * 2 * hd, "qsa_prep qg")?;
+        need(q_norm, hd, "qsa_prep q_norm")?;
+        need(kvi, n * kvi_stride, "qsa_prep kvi")?;
+        need(k_norm, hd, "qsa_prep k_norm")?;
+        need(pos, 4 * n, "qsa_prep pos")?;
+        need(q, n * n_head * hd, "qsa_prep q")?;
+        need(gate, n * n_head * hd, "qsa_prep gate")?;
+        need(k_dst, (pos0 + n) * kvd, "qsa_prep k_dst")?;
+        need(v_dst, (pos0 + n) * kvd, "qsa_prep v_dst")?;
+        need(raw_dst, (pos0 + n) * ihd, "qsa_prep raw_dst")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_prep", unsafe {
+            rsycl_qsa_prep(
+                self.c(),
+                f(qg),
+                f(q_norm),
+                f(kvi),
+                f(k_norm),
+                pos.ptr as *const i32,
+                fm(q),
+                fm(gate),
+                fm(k_dst),
+                fm(v_dst),
+                fm(raw_dst),
+                ci(n_head),
+                ci(n_kv),
+                ci(hd),
+                ci(ihd),
+                ci(kvi_stride),
+                ci(pos0),
+                ci(n_dims),
+                theta_scale,
+                sections[0],
+                sections[1],
+                sections[2],
+                sections[3],
+                c_int::from(interleaved),
+                eps,
                 ci(n),
             )
         })

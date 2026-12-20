@@ -85,11 +85,13 @@ pub struct LmHead2Stage {
 
 pub struct SyclAttention<'m> {
     q: SyclMatrix<'m>,
-    k: SyclMatrix<'m>,
-    v: SyclMatrix<'m>,
+    /// Fused `[k | v | idx_k]` DpasI8 matrix when all three share type and cols (S2.2, 1 GEMV vs 3).
+    kvi: Option<SyclMatrix<'m>>,
+    k: Option<SyclMatrix<'m>>,
+    v: Option<SyclMatrix<'m>>,
     o: SyclMatrix<'m>,
     idx_q: SyclMatrix<'m>,
-    idx_k: SyclMatrix<'m>,
+    idx_k: Option<SyclMatrix<'m>>,
     q_norm: DeviceBuf,
     k_norm: DeviceBuf,
     idx_q_norm: DeviceBuf,
@@ -1128,13 +1130,78 @@ impl Backend for SyclBackend {
 
     fn prepare_attention<'m>(&self, d: &QsaDims, v: &QsaViews<'m>) -> Result<SyclAttention<'m>> {
         let h = self.cpu.prepare_attention(d, v)?;
+        let qsa_fuse = !crate::is_stub()
+            && std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_none()
+            && std::env::var_os("RUSTICO_SYCL_NO_QSA_FUSE").is_none();
+        let kvi = if qsa_fuse
+            && v.k.ty == v.v.ty
+            && v.k.ty == v.idx_k.ty
+            && v.k.cols == v.v.cols
+            && v.k.cols == v.idx_k.cols
+            && v.k.n == 1
+            && v.v.n == 1
+            && v.idx_k.n == 1
+            && v.k.cols % 16 == 0
+            && let Some(ty) = quant_type(v.k.ty)
+            && v.k.cols % ty.block().1 == 0
+            && matches!(
+                ty,
+                QuantType::Q5K
+                    | QuantType::Q8_0
+                    | QuantType::Q4K
+                    | QuantType::Q4_0
+                    | QuantType::Bf16
+            ) {
+            let total_rows = v.k.rows + v.v.rows + v.idx_k.rows;
+            let n_pad = total_rows.div_ceil(16) * 16;
+            let mut cat =
+                Vec::with_capacity(v.k.data().len() + v.v.data().len() + v.idx_k.data().len());
+            cat.extend_from_slice(v.k.data());
+            cat.extend_from_slice(v.v.data());
+            cat.extend_from_slice(v.idx_k.data());
+            if let Some(tmp) = self.upload_weights(&cat)?
+                && let (Ok(w_buf), Ok(sc_buf)) =
+                    (self.dev.alloc(n_pad * v.k.cols), self.dev.alloc(4 * n_pad))
+            {
+                self.dev.repack_i8(
+                    ty,
+                    &tmp,
+                    &w_buf,
+                    &sc_buf,
+                    total_rows,
+                    v.k.cols,
+                    Some(&self.tables),
+                )?;
+                Some(SyclMatrix::DpasI8 {
+                    w: w_buf,
+                    scale: sc_buf,
+                    rows: total_rows,
+                    cols: v.k.cols,
+                    stream_l2: n_pad * v.k.cols >= 4 * 1024 * 1024,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (k, vm, idx_k) = if kvi.is_some() {
+            (None, None, None)
+        } else {
+            (
+                Some(self.prepare_matrix(&v.k)?),
+                Some(self.prepare_matrix(&v.v)?),
+                Some(self.prepare_matrix(&v.idx_k)?),
+            )
+        };
         Ok(SyclAttention {
             q: self.prepare_matrix(&v.q)?,
-            k: self.prepare_matrix(&v.k)?,
-            v: self.prepare_matrix(&v.v)?,
+            kvi,
+            k,
+            v: vm,
             o: self.prepare_matrix(&v.o)?,
             idx_q: self.prepare_matrix(&v.idx_q)?,
-            idx_k: self.prepare_matrix(&v.idx_k)?,
+            idx_k,
             q_norm: self.vec_buf(&h.q_norm)?,
             k_norm: self.vec_buf(&h.k_norm)?,
             idx_q_norm: self.vec_buf(&h.idx_q_norm)?,
@@ -1924,25 +1991,58 @@ impl Backend for SyclBackend {
         };
         let pb: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
         pos_buf.write_async(&pb)?;
-        // projections; x is only read until the indexer query
+        static NO_QSA_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_qsa_fuse =
+            *NO_QSA_FUSE.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_QSA_FUSE").is_some());
+        let row = |r: usize, f: usize| 4 * r * f;
+        // projections; x is only read until the indexer query (skipped when dense <= top_k)
         let kept = self.keep_q8(&w.q, &x.buf, n);
         self.matmul_raw(&w.q, &x.buf, &qg, n)?;
-        self.dev
-            .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
-        self.rope(&d.rope, &q, &pos_buf, n, d.n_head, hd)?;
-        self.matmul_raw(&w.k, &x.buf, &kr, n)?;
-        self.dev
-            .rms_norm(&kr, Some((&w.k_norm, 1)), &kr, n * d.n_head_kv, hd, d.eps)?;
-        self.rope(&d.rope, &kr, &pos_buf, n, d.n_head_kv, hd)?;
-        self.matmul_raw(&w.v, &x.buf, &vr, n)?;
-        self.matmul_raw(&w.idx_k, &x.buf, &iraw, n)?;
-        let row = |r: usize, f: usize| 4 * r * f;
-        self.dev.copy(&kr, 0, &st.k, row(pos0, kvd), row(n, kvd))?;
-        self.dev.copy(&vr, 0, &st.v, row(pos0, kvd), row(n, kvd))?;
-        self.dev
-            .copy(&iraw, 0, &st.raw, row(pos0, ihd), row(n, ihd))?;
+        if let Some(kvi_m) = &w.kvi {
+            let kvi_buf = b(15, n * (2 * kvd + ihd))?;
+            self.matmul_raw(kvi_m, &x.buf, &kvi_buf, n)?;
+            let theta_scale = d.rope.freq_base.powf(-2.0 / d.rope.n_dims as f32);
+            let s = d.rope.sections.map(|v| v as i32);
+            self.dev.qsa_prep(
+                &qg,
+                &w.q_norm,
+                &kvi_buf,
+                &w.k_norm,
+                &pos_buf,
+                &q,
+                &gate,
+                &st.k,
+                &st.v,
+                &st.raw,
+                d.n_head,
+                d.n_head_kv,
+                hd,
+                ihd,
+                pos0,
+                d.rope.n_dims,
+                theta_scale,
+                s,
+                d.rope.interleaved,
+                d.eps,
+                n,
+            )?;
+        } else {
+            self.dev
+                .qsa_split(&qg, &w.q_norm, &q, &gate, d.n_head, hd, d.eps, n)?;
+            self.rope(&d.rope, &q, &pos_buf, n, d.n_head, hd)?;
+            self.matmul_raw(w.k.as_ref().expect("k"), &x.buf, &kr, n)?;
+            self.dev
+                .rms_norm(&kr, Some((&w.k_norm, 1)), &kr, n * d.n_head_kv, hd, d.eps)?;
+            self.rope(&d.rope, &kr, &pos_buf, n, d.n_head_kv, hd)?;
+            self.matmul_raw(w.v.as_ref().expect("v"), &x.buf, &vr, n)?;
+            self.matmul_raw(w.idx_k.as_ref().expect("idx_k"), &x.buf, &iraw, n)?;
+            self.dev.copy(&kr, 0, &st.k, row(pos0, kvd), row(n, kvd))?;
+            self.dev.copy(&vr, 0, &st.v, row(pos0, kvd), row(n, kvd))?;
+            self.dev
+                .copy(&iraw, 0, &st.raw, row(pos0, ihd), row(n, ihd))?;
+        }
         st.len += n;
-        // pooled keys of the blocks completed by these tokens
+        // pooled keys of the blocks completed by these tokens (always maintained for > top_k)
         let (nb_old, nb_new) = (pos0 / d.kpool, st.len / d.kpool);
         if nb_new > nb_old {
             let m = nb_new - nb_old;
@@ -1967,7 +2067,31 @@ impl Backend for SyclBackend {
             self.dev
                 .copy(&pooled, 0, &st.pooled, row(nb_old, ihd), row(m, ihd))?;
         }
-        // indexer query and block scores
+        let stride = d.top_k + d.kpool;
+        let nsplit = SyclDevice::attend_splits(stride, n);
+        let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
+        // S2.2: when every token's causal prefix fits inside `top_k`, every past position is attended,
+        // so skip `idx_q`, `rms_norm`, `rope`, `qsa_scores` and `qsa_select` (-5 launches/layer!).
+        if !no_qsa_fuse && st.len <= d.top_k {
+            drop(kept);
+            self.dev.qsa_attend_dense(
+                &q,
+                &st.k,
+                &st.v,
+                &gate,
+                &o,
+                &part,
+                d.n_head,
+                d.n_head_kv,
+                hd,
+                stride,
+                nsplit,
+                n,
+                pos0,
+            )?;
+            return self.matmul_raw(&w.o, &o, &y.buf, n);
+        }
+        // indexer query and block scores (needed once sequence length exceeds `top_k`)
         self.matmul_raw(&w.idx_q, &x.buf, &iq, n)?;
         drop(kept);
         self.dev.rms_norm(
@@ -1980,7 +2104,6 @@ impl Backend for SyclBackend {
         )?;
         self.rope(&d.rope, &iq, &pos_buf, n, d.idx_n_head, ihd)?;
         let nbmax = (pos0 + n) / d.kpool;
-        let stride = d.top_k + d.kpool;
         let (cells, count) = (b(11, n * stride)?, b(12, n)?);
         if nbmax > 0 {
             let scores = b(13, n * nbmax)?;
@@ -2005,8 +2128,6 @@ impl Backend for SyclBackend {
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
         }
-        let nsplit = SyclDevice::attend_splits(stride, n);
-        let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
         self.dev.qsa_attend(
             &q,
             &st.k,
