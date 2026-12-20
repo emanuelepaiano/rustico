@@ -1838,8 +1838,9 @@ impl Backend for CudaBackend {
             // scratch; admissions stop 64 MiB above that, so this rarely has to lend.
             let room = |p: crate::pool::PoolStats| p.budget.saturating_sub(p.in_use);
             if room(st) < need {
-                self.device.synchronize()?;
                 let mut c = lock(cache);
+                c.drain_uploads();
+                self.device.synchronize()?;
                 let layers: Vec<usize> = (0..c.slots.len())
                     .filter(|&l| !c.slots[l].is_empty())
                     .collect();
@@ -1873,8 +1874,9 @@ impl Backend for CudaBackend {
         if !fits() {
             // Lend the pass the coldest slots (they come back through admissions), a few at a
             // time. Nothing queued may still read them.
-            self.device.synchronize()?;
             let mut c = lock(cache);
+            c.drain_uploads();
+            self.device.synchronize()?;
             let layers: Vec<usize> = (0..c.slots.len())
                 .filter(|&l| !c.slots[l].is_empty())
                 .collect();
@@ -2085,18 +2087,20 @@ impl Backend for CudaBackend {
                             .map_err(|e| invalid(format!("{}: {e}", t.name)))?,
                     })
                 };
+                let c = self.cache.as_ref().expect("hybrid backend has a cache");
+                let mut cache_guard = lock(c);
                 let h = HostExperts {
                     layer,
                     gate: host(&v.gate)?,
                     up: host(&v.up)?,
                     down: host(&v.down)?,
+                    upload_fence: Some(cache_guard.upload_fence()),
                 };
                 h.view()
                     .check()
                     .map_err(|e| invalid(format!("{}: {e}", v.up.name)))?;
-                let c = self.cache.as_ref().expect("hybrid backend has a cache");
                 let slots = slots_per_layer.min(d.n_expert);
-                lock(c).add_layer(&h, d.n_expert, slots);
+                cache_guard.add_layer(&h, d.n_expert, slots);
                 Routed::Host(h)
             }
         };
@@ -3503,7 +3507,7 @@ impl Backend for CudaBackend {
                     |sl| {
                         slots_ref[sl as usize]
                             .as_ref()
-                            .is_none_or(|x| x.done || x.ready.is_complete().unwrap_or(false))
+                            .is_none_or(|x| x.is_idle_ref())
                     },
                 ) {
                     match c.try_start_upload(&self.device, &self.pool, &self.stream, h, e, a.slot) {
@@ -4392,7 +4396,7 @@ impl Backend for CudaBackend {
                     |sl| {
                         slots_ref[sl as usize]
                             .as_ref()
-                            .is_none_or(|x| x.done || x.ready.is_complete().unwrap_or(false))
+                            .is_none_or(|x| x.is_idle_ref())
                     },
                 ) {
                     match c.try_start_upload(&self.device, &self.pool, s, h, e, a.slot) {

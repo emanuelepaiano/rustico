@@ -10,8 +10,9 @@
 //!   now scores above the weakest resident is copied into a pinned staging buffer and uploaded
 //!   on a dedicated stream, and used once the upload has completed.
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -157,6 +158,17 @@ pub struct HostExperts<'m> {
     pub(crate) gate: HostTensor<'m>,
     pub(crate) up: HostTensor<'m>,
     pub(crate) down: HostTensor<'m>,
+    /// Fence tied to `ExpertCache`'s background upload worker: dropping `HostExperts` drains any
+    /// in-flight host→pinned copies before the underlying mmap/RAM can be unmapped.
+    pub(crate) upload_fence: Option<Arc<UploadFence>>,
+}
+
+impl Drop for HostExperts<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = &self.upload_fence {
+            f.drain();
+        }
+    }
 }
 
 impl HostExperts<'_> {
@@ -178,16 +190,207 @@ impl HostExperts<'_> {
 pub(crate) struct Slot {
     pub buf: Arc<DeviceBuf>,
     pub mats: [QMatrix; 3],
-    /// Recorded on the upload stream after the copy; the slot is used once it completed.
-    pub ready: Event,
+    /// Recorded on the upload stream after the copy; the slot is used once `submitted && ready`.
+    pub ready: Arc<Event>,
+    pub submitted: Arc<AtomicBool>,
     pub done: bool,
 }
 
-/// A pinned staging buffer and the reusable event of its last upload.
+impl Slot {
+    /// Non-mutating idle check for `CachePolicy::admit_where`.
+    pub fn is_idle_ref(&self) -> bool {
+        if self.done {
+            return true;
+        }
+        self.submitted.load(Ordering::Acquire) && self.ready.is_complete().unwrap_or(false)
+    }
+
+    /// Idle check that caches completion in `self.done`.
+    pub fn is_idle(&mut self) -> Result<bool> {
+        if self.done {
+            return Ok(true);
+        }
+        if !self.submitted.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if self.ready.is_complete()? {
+            self.done = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// A pinned staging buffer and the reusable events of its last upload.
 struct Staging {
     buf: PinnedBuf<u8>,
-    ev: Event,
+    sync_ev: Arc<Event>,
+    ev: Arc<Event>,
+    submitted: Arc<AtomicBool>,
     in_flight: bool,
+}
+
+impl Staging {
+    fn is_free(&mut self) -> Result<bool> {
+        if !self.in_flight {
+            return Ok(true);
+        }
+        if !self.submitted.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if self.ev.is_complete()? {
+            self.in_flight = false;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// One background decode-admission task (`K3.4`): copies 3 expert matrices from host mmap/RAM
+/// into a pinned staging buffer and submits the async H2D on `upload_stream`.
+struct UploadTask {
+    src: [*const u8; 3],
+    sizes: [usize; 3],
+    padded: [usize; 3],
+    per: usize,
+    dst_host: *mut u8,
+    dst_dptr: u64,
+    sync_ev: Arc<Event>,
+    ready_ev: Arc<Event>,
+    staging_ev: Arc<Event>,
+    slot_submitted: Arc<AtomicBool>,
+    staging_submitted: Arc<AtomicBool>,
+}
+
+// SAFETY: `src` pointers stay valid until `UploadFence::drain()` completes in `HostExperts::drop`;
+// `dst_host` is exclusively owned by a pinned `Staging` slot marked `in_flight` until `staging_ev`
+// completes (and drained in `ExpertCache::drop`); `dst_dptr` stays alive in `Slot::buf` until
+// drained before eviction or drop.
+unsafe impl Send for UploadTask {}
+
+/// Shared queue + completion fence for `UploadWorker`.
+pub(crate) struct UploadFence {
+    state: Mutex<(VecDeque<UploadTask>, bool)>,
+    cv: Condvar,
+    in_flight: AtomicUsize,
+    drain_mu: Mutex<()>,
+    drain_cv: Condvar,
+}
+
+impl UploadFence {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+            in_flight: AtomicUsize::new(0),
+            drain_mu: Mutex::new(()),
+            drain_cv: Condvar::new(),
+        }
+    }
+
+    /// Blocks until every queued background host→pinned copy and H2D submission has finished.
+    pub fn drain(&self) {
+        if self.in_flight.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+        while self.in_flight.load(Ordering::Acquire) != 0 {
+            g = self.drain_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn push(&self, task: UploadTask) {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0.push_back(task);
+        self.cv.notify_one();
+    }
+}
+
+/// Background thread performing RAM→pinned copies and async H2D submissions for decode cache
+/// admissions so the decode hot thread never stalls on `memcpy` (`K3.4`).
+struct UploadWorker {
+    fence: Arc<UploadFence>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl UploadWorker {
+    fn new(device: &Device, upload_stream: Stream) -> Self {
+        let fence = Arc::new(UploadFence::new());
+        let f = fence.clone();
+        let dev = device.clone();
+        let handle = std::thread::Builder::new()
+            .name("rustico-upload".into())
+            .spawn(move || {
+                let _ = dev.ctx().bind_to_thread();
+                loop {
+                    let task = {
+                        let mut st = f.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.0.is_empty() && !st.1 {
+                            st = f.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(t) = st.0.pop_front() {
+                            t
+                        } else {
+                            return;
+                        }
+                    };
+                    // 1. Copy 3 matrices from mmap/RAM into the pinned staging buffer.
+                    // SAFETY: `src` and `dst_host` are valid and disjoint while `in_flight > 0`.
+                    unsafe {
+                        let mut off = 0usize;
+                        for z in 0..3 {
+                            std::ptr::copy_nonoverlapping(
+                                task.src[z],
+                                task.dst_host.add(off),
+                                task.sizes[z],
+                            );
+                            off += task.padded[z];
+                        }
+                    }
+                    // 2. Submit async H2D on `upload_stream`, ordered after `sync_ev`.
+                    let _ = upload_stream.wait(&task.sync_ev);
+                    // SAFETY: `dst_host` is page-locked (`per` bytes) and kept untouched until
+                    // `staging_ev` completes; `dst_dptr` holds `per` bytes and prior `main` reads
+                    // precede `sync_ev`.
+                    unsafe {
+                        let host_slice = std::slice::from_raw_parts(task.dst_host, task.per);
+                        let _ = cudarc::driver::result::memcpy_htod_async(
+                            task.dst_dptr,
+                            host_slice,
+                            upload_stream.inner.cu_stream(),
+                        );
+                    }
+                    let _ = upload_stream.record(&task.ready_ev);
+                    let _ = upload_stream.record(&task.staging_ev);
+                    task.slot_submitted.store(true, Ordering::Release);
+                    task.staging_submitted.store(true, Ordering::Release);
+                    if f.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let _g = f.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        f.drain_cv.notify_all();
+                    }
+                }
+            })
+            .expect("spawn rustico-upload thread");
+        Self {
+            fence,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for UploadWorker {
+    fn drop(&mut self) {
+        self.fence.drain();
+        {
+            let mut st = self.fence.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = true;
+            self.fence.cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Pinned staging slot for the prefill expert ring: paired with per-slot `upload_done` and
@@ -366,6 +569,9 @@ impl Drop for StagerPool {
 
 pub(crate) struct ExpertCache {
     pub policy: CachePolicy,
+    /// Background RAM→pinned copy + H2D worker for decode admissions (`K3.4`).
+    /// Declared FIRST so it drops and drains before `staging`, `slots`, and `upload_stream`.
+    uploader: UploadWorker,
     /// Per layer, per slot.
     pub slots: Vec<Vec<Option<Slot>>>,
     staging: Vec<Staging>,
@@ -419,8 +625,11 @@ fn slot_matrices(
 
 impl ExpertCache {
     pub fn new(device: &Device, half_life: f32) -> Result<Self> {
+        let upload_stream = device.new_stream()?;
+        let uploader = UploadWorker::new(device, upload_stream.clone());
         Ok(Self {
             policy: CachePolicy::new(0, &[], &[], half_life),
+            uploader,
             slots: Vec::new(),
             staging: Vec::new(),
             next: 0,
@@ -428,8 +637,17 @@ impl ExpertCache {
             ring_staging: Vec::new(),
             stager: StagerPool::new(COPY_THREADS),
             sync_ev: device.new_event(false)?,
-            upload_stream: device.new_stream()?,
+            upload_stream,
         })
+    }
+
+    pub fn upload_fence(&self) -> Arc<UploadFence> {
+        self.uploader.fence.clone()
+    }
+
+    /// Waits for any background decode cache copies to finish submitting on `upload_stream`.
+    pub fn drain_uploads(&self) {
+        self.uploader.fence.drain();
     }
 
     /// Registers a layer of `n_expert` experts with `slots` VRAM slots.
@@ -447,7 +665,7 @@ impl ExpertCache {
         let s = self.policy.lookup(layer, expert)?;
         let slot = self.slots[layer][s as usize].as_mut()?;
         if !slot.done {
-            slot.done = slot.ready.is_complete().unwrap_or(false);
+            slot.done = slot.is_idle().unwrap_or(false);
         }
         slot.done.then_some(s)
     }
@@ -458,19 +676,15 @@ impl ExpertCache {
             return true;
         }
         for st in &mut self.staging {
-            if !st.in_flight {
-                return true;
-            }
-            if st.ev.is_complete().unwrap_or(false) {
-                st.in_flight = false;
+            if st.is_free().unwrap_or(false) {
                 return true;
             }
         }
         false
     }
 
-    /// Non-blocking upload of `expert` of `h` into `slot` on the decode hot path: returns
-    /// `Ok(false)` immediately if the slot or every staging buffer is still in flight.
+    /// Non-blocking upload of `expert` of `h` into `slot` on the decode hot path (`K3.4`):
+    /// offloads the RAM→pinned copy and `cuMemcpyHtoDAsync` to `UploadWorker` (~2 µs on host).
     #[allow(clippy::too_many_arguments)]
     pub fn try_start_upload(
         &mut self,
@@ -481,7 +695,86 @@ impl ExpertCache {
         expert: usize,
         slot: u32,
     ) -> Result<bool> {
-        self.start_upload_inner(device, pool, main, h, expert, slot, false)
+        if let Some(old) = self.slots[h.layer][slot as usize].as_mut()
+            && !old.is_idle()?
+        {
+            return Ok(false);
+        }
+        let (sizes, padded, per) = expert_layout(h);
+        let mut chosen = None;
+        let len = self.staging.len();
+        for k in 0..len {
+            let idx = (self.next + k) % len;
+            if self.staging[idx].is_free()? {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        let i = match chosen {
+            Some(idx) => idx,
+            None if self.staging.len() < STAGING => {
+                self.staging.push(Staging {
+                    buf: device.alloc_pinned::<u8>(per.max(1))?,
+                    sync_ev: Arc::new(device.new_event(false)?),
+                    ev: Arc::new(device.new_event(false)?),
+                    submitted: Arc::new(AtomicBool::new(true)),
+                    in_flight: false,
+                });
+                self.staging.len() - 1
+            }
+            None => return Ok(false),
+        };
+        self.next = (i + 1) % STAGING;
+        let st = &mut self.staging[i];
+        if st.buf.len() < per {
+            st.buf = device.alloc_pinned::<u8>(per)?;
+        }
+        let dst_host = st.buf.as_mut_slice()?.as_mut_ptr();
+        let need_alloc = self.slots[h.layer][slot as usize]
+            .as_ref()
+            .is_none_or(|old| old.buf.bytes() < per);
+        if need_alloc {
+            let b = pool.alloc(per.max(1), main)?;
+            let buf = Arc::new(b);
+            let mats = slot_matrices(h, &buf, padded)?;
+            let ready = Arc::new(device.new_event(false)?);
+            self.slots[h.layer][slot as usize] = Some(Slot {
+                buf,
+                mats,
+                ready,
+                submitted: Arc::new(AtomicBool::new(false)),
+                done: false,
+            });
+        }
+        let slot_entry = self.slots[h.layer][slot as usize]
+            .as_mut()
+            .expect("slot present");
+        let dst_dptr = slot_entry.buf.dptr(&self.upload_stream);
+        main.record(&st.sync_ev)?;
+        slot_entry.done = false;
+        slot_entry.submitted.store(false, Ordering::Release);
+        st.in_flight = true;
+        st.submitted.store(false, Ordering::Release);
+        let tensors = h.tensors();
+        let task = UploadTask {
+            src: [
+                tensors[0].expert(expert).as_ptr(),
+                tensors[1].expert(expert).as_ptr(),
+                tensors[2].expert(expert).as_ptr(),
+            ],
+            sizes,
+            padded,
+            per,
+            dst_host,
+            dst_dptr,
+            sync_ev: st.sync_ev.clone(),
+            ready_ev: slot_entry.ready.clone(),
+            staging_ev: st.ev.clone(),
+            slot_submitted: slot_entry.submitted.clone(),
+            staging_submitted: st.submitted.clone(),
+        };
+        self.uploader.fence.push(task);
+        Ok(true)
     }
 
     /// Blocking variant used for offline cache warm-up (`warm_up_experts`).
@@ -495,50 +788,19 @@ impl ExpertCache {
         expert: usize,
         slot: u32,
     ) -> Result<()> {
-        let ok = self.start_upload_inner(device, pool, main, h, expert, slot, true)?;
-        debug_assert!(ok);
-        Ok(())
-    }
-
-    /// Uploads `expert` of `h` into `slot` asynchronously (single contiguous pinned-to-VRAM copy,
-    /// reusing the slot's VRAM buffer in-place when already allocated).
-    ///
-    /// Ordering (the backend runs without cudarc's per-use events): `upload_stream` first waits
-    /// for the work queued on `main`, which may still read the slot being replaced (or a recycled
-    /// pool buffer) through raw pointers; `main` uses a slot only after its `ready` event has
-    /// completed (see `ready`).
-    #[allow(clippy::too_many_arguments)]
-    fn start_upload_inner(
-        &mut self,
-        device: &Device,
-        pool: &MemPool,
-        main: &Stream,
-        h: &HostExperts<'_>,
-        expert: usize,
-        slot: u32,
-        blocking: bool,
-    ) -> Result<bool> {
+        self.drain_uploads();
         if let Some(old) = self.slots[h.layer][slot as usize].as_mut()
             && !old.done
         {
-            if old.ready.is_complete()? {
-                old.done = true;
-            } else if blocking {
-                old.ready.synchronize()?;
-                old.done = true;
-            } else {
-                return Ok(false);
-            }
+            old.ready.synchronize()?;
+            old.done = true;
         }
         let (sizes, padded, per) = expert_layout(h);
-        // Pick a completed staging slot (or grow up to STAGING).
         let mut chosen = None;
         let len = self.staging.len();
         for k in 0..len {
             let idx = (self.next + k) % len;
-            let st = &mut self.staging[idx];
-            if !st.in_flight || st.ev.is_complete()? {
-                st.in_flight = false;
+            if self.staging[idx].is_free()? {
                 chosen = Some(idx);
                 break;
             }
@@ -548,18 +810,19 @@ impl ExpertCache {
             None if self.staging.len() < STAGING => {
                 self.staging.push(Staging {
                     buf: device.alloc_pinned::<u8>(per.max(1))?,
-                    ev: device.new_event(false)?,
+                    sync_ev: Arc::new(device.new_event(false)?),
+                    ev: Arc::new(device.new_event(false)?),
+                    submitted: Arc::new(AtomicBool::new(true)),
                     in_flight: false,
                 });
                 self.staging.len() - 1
             }
-            None if blocking => {
+            None => {
                 let idx = self.next % self.staging.len();
                 self.staging[idx].ev.synchronize()?;
                 self.staging[idx].in_flight = false;
                 idx
             }
-            None => return Ok(false),
         };
         self.next = (i + 1) % STAGING;
         let st = &mut self.staging[i];
@@ -579,9 +842,7 @@ impl ExpertCache {
         if let Some(old) = self.slots[h.layer][slot as usize].as_mut()
             && old.buf.bytes() >= per
         {
-            // SAFETY: `old.buf` holds ≥ `per` bytes and is idle (`old.done` checked above;
-            // `upload_stream` waits on `sync_ev` so any earlier kernel on `main` finishes first);
-            // `host` is page-locked and kept untouched until `st.ev` completes.
+            // SAFETY: `old.buf` holds ≥ `per` bytes and is idle; `host` is page-locked.
             unsafe {
                 cudarc::driver::result::memcpy_htod_async(
                     old.buf.dptr(s),
@@ -590,25 +851,28 @@ impl ExpertCache {
                 )?;
             }
             s.record(&old.ready)?;
+            old.submitted.store(true, Ordering::Release);
             old.done = false;
         } else {
             let mut b = pool.alloc(per.max(1), s)?;
-            // SAFETY: `host` is page-locked and is not written again before `st.ev` completes.
+            // SAFETY: `host` is page-locked and kept untouched until `st.ev` completes.
             unsafe { b.upload_async_raw(&host[..per], s)? };
             let buf = Arc::new(b);
             let mats = slot_matrices(h, &buf, padded)?;
-            let ready = device.new_event(false)?;
+            let ready = Arc::new(device.new_event(false)?);
             s.record(&ready)?;
             self.slots[h.layer][slot as usize] = Some(Slot {
                 buf,
                 mats,
                 ready,
+                submitted: Arc::new(AtomicBool::new(true)),
                 done: false,
             });
         }
         s.record(&st.ev)?;
+        st.submitted.store(true, Ordering::Release);
         st.in_flight = true;
-        Ok(true)
+        Ok(())
     }
 
     /// Admits an expert that is already in VRAM (from a prefill `stream_group` buffer) into
@@ -625,6 +889,7 @@ impl ExpertCache {
         src_off: usize,
         slot: u32,
     ) -> Result<()> {
+        self.drain_uploads();
         let (_, padded, per) = expert_layout(h);
         let src_ptr = src_buf.dptr(main) + src_off as u64;
         if let Some(old) = self.slots[h.layer][slot as usize].as_mut()
@@ -634,6 +899,7 @@ impl ExpertCache {
                 main.wait(&old.ready)?;
                 old.done = true;
             }
+            old.submitted.store(true, Ordering::Release);
             // SAFETY: `src_ptr` addresses `per` bytes inside `src_buf` (alive on `main`),
             // `old.buf` holds ≥ `per` bytes, and any prior `main` reads of `old.buf` precede
             // this copy in stream order.
@@ -664,11 +930,12 @@ impl ExpertCache {
             }
             let buf = Arc::new(b);
             let mats = slot_matrices(h, &buf, padded)?;
-            let ready = device.new_event(false)?;
+            let ready = Arc::new(device.new_event(false)?);
             self.slots[h.layer][slot as usize] = Some(Slot {
                 buf,
                 mats,
                 ready,
+                submitted: Arc::new(AtomicBool::new(true)),
                 done: true,
             });
         }
@@ -688,12 +955,15 @@ impl ExpertCache {
         es: &[usize],
         which: usize,
     ) -> Result<(Arc<DeviceBuf>, Vec<[QMatrix; 3]>, usize)> {
+        self.drain_uploads();
         let (sizes, padded, per) = expert_layout(h);
         let total = per * es.len();
         while self.stream_staging.len() <= which {
             self.stream_staging.push(Staging {
                 buf: device.alloc_pinned::<u8>(total.max(1))?,
-                ev: device.new_event(false)?,
+                sync_ev: Arc::new(device.new_event(false)?),
+                ev: Arc::new(device.new_event(false)?),
+                submitted: Arc::new(AtomicBool::new(true)),
                 in_flight: false,
             });
         }
@@ -755,6 +1025,7 @@ impl ExpertCache {
         max_group: usize,
         n_slots: usize,
     ) -> Result<(Vec<Arc<DeviceBuf>>, [usize; 3], usize)> {
+        self.drain_uploads();
         let (_, padded, per) = expert_layout(h);
         let slot_bytes = (per * max_group).max(1);
         while self.ring_staging.len() < n_slots {

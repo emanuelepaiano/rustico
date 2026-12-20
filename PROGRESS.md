@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K2 completata** (`docs/bench/2026-12-20-cuda-k2.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: prompt 7,4K **253,7 → 977,7 tok/s (3,85×)**, `pp4096` cold **873,1 tok/s** / `pp7400` cold **953,3 tok/s** a 100% saturazione PCIe, `pp512@4096` **487,5 tok/s**, `stream_bench` **46,2–47,5 tok/s** con `essay3` **51,4** e TTFT 0,45 s); prossima voce: **K3** (CPU Experts AVX-512 multi-token + 1-barrier + host thread su core 0 + L3 prefetch + thread copia cache asincrono) |
+| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, branch `feature/cuda-strata-perf`)**: **K3 completata** (`docs/bench/2026-12-20-cuda-k3.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`: `stream_bench` **31,0 → 51,5 tok/s (+66,1%)**, `essay3` **53,9**, `tg128@4096` **55,03 tok/s**, `pp512@4096` **726,9–731,0 tok/s (2,07×)**, `verify k=1..4` **24,8 / 32,0 / 44,0 / 50,5 ms** — metà rispetto ai 100,6 ms di K0!); prossima voce: **K4** (GPU verify multi-token `mmvq_expert_multi` + `mmvq_il` dense + fusioni GPU decode + `matvec_f32/bf16` veloce) |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -33,6 +33,17 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 8) — Piano CUDA v2: K3 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k3.md`)
+- **K3.1 (`crates/rustico-cpu/src/kernels/{avx512.rs,mod.rs,tests.rs}`, `THIRD_PARTY*.md`)**: port da Strata (`iq_avx512.cpp`, MIT): `avx512vpopcntdq` per le maschere di segno IQ a 7 bit (`IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`), `IQ3_S` `mask_add`, e kernel multi-token decode-once `dot_multi_fn` (`NT = 1..=8`) per tutti e 6 i formati IQ — verificati **bit-identici allo scalare** (`avx512_multi_token_is_bit_identical_to_scalar`).
+- **K3.2 (`crates/rustico-cpu/src/{threads.rs,kernels/experts.rs}`)**: `ThreadPool` host-partecipante (`n − 1` worker pinnati su `cpus[1..n]`, chiamante esegue `tid = 0`, sblocca tutti gli 8 core fisici su i7-11800H), spin portato `200 → 1500 µs` (zero `futex` park/unpark tra layer GPU), `CpuExperts::run` fuso in **una singola `pool.run`** con work-stealing atomico (`GU_TILE=16`, `DN_TILE=32`), `gate+up+SwiGLU` fusi, `quantize_q8k` parallelo per blocco e dispatch multi-token AVX-512.
+- **K3.4 (`crates/rustico-cuda/src/{experts.rs,backend.rs}`)**: thread dedicato `UploadWorker` (`rustico-upload`) che esegue RAM→pinned `memcpy` e `cuMemcpyHtoDAsync` fuori dal thread caldo di decode (~2 µs su host invece di ~70–100 µs/esperto), con `UploadFence::drain()` su `HostExperts::drop`, `ExpertCache::drop`, `prepare_rows`, `admit_from_device`, `stream_group`, `begin_prefill_ring`.
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k3.md`)**:
+  - `calibration` CPU: **81–90 → 57,8–64,3 µs/pair (−28..33%)**.
+  - `bench --depth 4096 --pp 512 --tg 128 --verify 1,2,3,4`: `pp512` **726,9–731,0 tok/s (2,07× vs K0)**, `depth fill` **5,9 s**, `tg128` **55,03 tok/s (+14,4% vs K0)**, `verify k=1..4` **24,82 / 32,04 (1,29×) / 44,03 (1,77×) / 50,49 ms (2,03×)** (**−49,8%** su `k=4` vs 100,6 ms di K0!).
+  - `stream_bench.py --runs 2 --max-tokens 256`: **31,0 → 51,5 tok/s mediana (+66,1% vs K0)** (`code` 48,7, `essay1` 50,5, `essay2` 52,8, `essay3` **53,5 / max 53,9**), TTFT **0,40–0,43 s** a caldo.
+- **Test**: `fmt`, `clippy -D warnings`, `rustico-cpu` **42/42**, golden CUDA `golden_full` + `golden_gpu` **6/6** — tutti verdi.
+- **Prossimo passo**: avviare **K4** (GPU decode fusions, `matvec_f32/bf16` veloce, `mmvq_expert_multi` e `mmvq_il` multi-token verify).
 
 ### 2026-12-20 (parte 7) — Piano CUDA v2: K2 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k2.md`)
 - **Prefill `layer-major` (`crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-engine/src/{model.rs,scheduler.rs}`, `crates/rustico-cli/src/serve.rs`)**:

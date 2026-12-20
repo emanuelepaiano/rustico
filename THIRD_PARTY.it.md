@@ -59,6 +59,14 @@ Niluthon, Copyright 2026 Niluthon), Apache License 2.0. Riferimento: il checkout
 
 Il testo della Apache License 2.0 è nel `LICENSE` di B-Line; il suo `NOTICE` vale per le parti sopra.
 
+## Strata — Licenza MIT
+
+Strata (checkout locale `../Strata`), licenza MIT.
+
+| Dove in rustico | Cosa deriva da Strata |
+|-----------------|-----------------------|
+| `crates/rustico-cpu/src/kernels/avx512.rs` | calcolo delle maschere di segno IQ a 7 bit con `avx512vpopcntdq` (`sign_mask_from_idx`), decodifica indici `IQ3_S` con `mask_add`, e schema AVX-512 multi-token decode-once (`engine/src/kernels/cpu/iq_avx512.cpp`) |
+
 ## Drafter DFlash 2 per Qwen4-35B-A3B (RadixArk) — Apache License 2.0
 
 rustico non distribuisce pesi di `RadixArk/Qwen4-35B-A3B-Dflash2` (revisione

@@ -61,6 +61,14 @@ Xenithium, Copyright 2026 Niluthon), Apache License 2.0. Reference: the local ch
 
 The text of the Apache License 2.0 is in B-Line's `LICENSE`; its `NOTICE` applies to the parts above.
 
+## Strata — MIT License
+
+Strata (local checkout `../Strata`), MIT License.
+
+| Where in rustico | What derives from Strata |
+|------------------|--------------------------|
+| `crates/rustico-cpu/src/kernels/avx512.rs` | `avx512vpopcntdq` 7-bit IQ sign-mask computation (`sign_mask_from_idx`), `IQ3_S` mask-add index decoding, and decode-once multi-token AVX-512 dot structure (`engine/src/kernels/cpu/iq_avx512.cpp`) |
+
 ## DFlash 2 drafter for Qwen4-35B-A3B (RadixArk) — Apache License 2.0
 
 rustico ships no weights of `RadixArk/Qwen4-35B-A3B-Dflash2` (revision
