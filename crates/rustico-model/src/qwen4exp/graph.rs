@@ -97,6 +97,9 @@ pub struct MtpState<B: Backend> {
     /// True once at least one token has run so `h_prev` holds a real residual (no garbage
     /// `(x_0, zeros)` entry is written to MTP's attention cache at position 0).
     has_prev: bool,
+    /// When `mtp_draft` keeps step 0's KV row at `attn_len` (computed from `(last, h_prev)`),
+    /// remembers `last` so the following `mtp_advance(&[last, ...])` can skip re-running row 0.
+    cached_last: Option<u32>,
 }
 
 /// Buffers of the MTP block (at most [`MTP_BATCH`] tokens).
@@ -460,6 +463,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     h_prev,
                     attn_len: 0,
                     has_prev: false,
+                    cached_last: None,
                 })
             }
             None => None,
@@ -869,6 +873,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let zeros = vec![0.0; self.dims.hc.width()];
         ms.attn_len = 0;
         ms.has_prev = false;
+        ms.cached_last = None;
         b.upload(&zeros, &mut ms.h_prev)
             .map_err(GraphError::Backend)
     }
@@ -962,8 +967,21 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let chunk = MTP_BATCH.min(ws.max_batch);
         // Qwen4 MTP pairs `(token[j], h[j - 1])` at MTP position `j - 1` (no `(token[0], 0)` row):
         // on the very first pass (`!ms.has_prev`), skip `tokens[0]` and start at `tokens[1..]`
-        // paired with `ws.res[0..n - 1]`.
-        let mut start = if ms.has_prev { 0 } else { 1 };
+        // paired with `ws.res[0..n - 1]`. If `mtp_draft` already kept row `ms.attn_len` for
+        // `tokens[0]` with the same `ms.h_prev`, reuse it directly (0 launches on `m == 0`).
+        let mut start = if let Some(cached) = ms.cached_last.take() {
+            if ms.has_prev && tokens[0] == cached {
+                ms.attn_len += 1;
+                1
+            } else {
+                let _ = b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len);
+                if ms.has_prev { 0 } else { 1 }
+            }
+        } else if ms.has_prev {
+            0
+        } else {
+            1
+        };
         while start < n {
             let k = (n - start).min(chunk);
             if start == 0 {
@@ -1016,6 +1034,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         let w = mtp.as_mut().expect("made above");
         // Prefer O(1) `truncate_attention` (0 D2H/H2D on SYCL); fall back to `mark/rewind` on
         // backends that do not implement `truncate_attention`.
+        ms.cached_last = None;
         let mark = if b
             .truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
             .map_err(be)?
@@ -1081,8 +1100,10 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         match mark {
             Some(mk) => b.rewind_attention(&m.dims, &mut ms.attn, &mk).map_err(be)?,
             None => {
-                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+                // Keep step 0's exact KV row `(last, h_prev)` at `attn_len` for `mtp_advance`.
+                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len + 1)
                     .map_err(be)?;
+                ms.cached_last = Some(last);
             }
         }
         Ok(())
@@ -1114,6 +1135,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
         let Workspace { logits, mtp, .. } = ws;
         let w = mtp.as_mut().expect("made above");
+        ms.cached_last = None;
         let mark = if b
             .truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
             .map_err(be)?
@@ -1153,8 +1175,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         match mark {
             Some(mk) => b.rewind_attention(&m.dims, &mut ms.attn, &mk).map_err(be)?,
             None => {
-                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len + 1)
                     .map_err(be)?;
+                ms.cached_last = Some(last);
             }
         }
         Ok(())

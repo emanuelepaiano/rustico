@@ -75,6 +75,12 @@ pub enum SyclMatrix<'m> {
         cols: usize,
         stream_l2: bool,
     },
+    /// Load-time repacked bf16 in `[128 k × 16 n]` VNNI tiles for F32 routers (`cpp/dpas.cpp`).
+    DpasBf16 {
+        w: DeviceBuf,
+        rows: usize,
+        cols: usize,
+    },
     /// Two-stage vocabulary head (S2.4): keeps the exact GGUF buffer for full-logits `matmul` and
     /// candidate rescoring plus a W4G128 VNNI shortlist for `matmul_argmax` (`cpp/lm_head.cpp`).
     LmHead2Stage(Box<LmHead2Stage>),
@@ -492,7 +498,10 @@ impl SyclBackend {
         let router = self.prepare_matrix(&v.router)?;
         if !matches!(
             router,
-            SyclMatrix::Device { .. } | SyclMatrix::DpasI8 { .. } | SyclMatrix::LmHead2Stage(_)
+            SyclMatrix::Device { .. }
+                | SyclMatrix::DpasI8 { .. }
+                | SyclMatrix::DpasBf16 { .. }
+                | SyclMatrix::LmHead2Stage(_)
         ) {
             return Ok(None);
         }
@@ -722,6 +731,9 @@ impl SyclBackend {
                         .dev
                         .dpas_i8(w, scale, x, y, *rows, *cols, n, *stream_l2)?)
                 }
+            }
+            SyclMatrix::DpasBf16 { w, rows, cols } => {
+                Ok(self.dev.dpas_bf16(w, x, y, *rows, *cols, n)?)
             }
             SyclMatrix::LmHead2Stage(h) => {
                 if n >= GEMM_MIN_TOKENS && crate::kernels::gemm_ok(h.ty, h.cols) {
@@ -1088,6 +1100,20 @@ impl Backend for SyclBackend {
                     | QuantType::Bf16
             ) || (ty == QuantType::Q6K
                 && std::env::var_os("RUSTICO_SYCL_DPAS_Q6K").is_some());
+            let bf16_router_on =
+                dpas_on && std::env::var_os("RUSTICO_SYCL_NO_BF16_ROUTER").is_none();
+            if bf16_router_on && ty == QuantType::F32 && t.cols % 16 == 0 && t.rows >= 64 {
+                let n_pad = t.rows.div_ceil(16) * 16;
+                if let Ok(w) = self.dev.alloc(2 * n_pad * t.cols) {
+                    self.dev
+                        .repack_bf16(ty, &buf, &w, t.rows, t.cols, Some(&self.tables))?;
+                    return Ok(SyclMatrix::DpasBf16 {
+                        w,
+                        rows: t.rows,
+                        cols: t.cols,
+                    });
+                }
+            }
             if dpas_on && dpas_ty && t.cols % 16 == 0 && t.rows >= 64 {
                 let n_pad = t.rows.div_ceil(16) * 16;
                 if let (Ok(w), Ok(scale)) =
@@ -1256,6 +1282,7 @@ impl Backend for SyclBackend {
                         m,
                         SyclMatrix::Device { .. }
                             | SyclMatrix::DpasI8 { .. }
+                            | SyclMatrix::DpasBf16 { .. }
                             | SyclMatrix::LmHead2Stage(_)
                     )
                 };
@@ -1345,7 +1372,9 @@ impl Backend for SyclBackend {
 
     fn matmul(&self, w: &SyclMatrix<'_>, x: &SyclBuf, y: &mut SyclBuf, n: usize) -> Result<()> {
         match w {
-            SyclMatrix::Device { rows, cols, .. } | SyclMatrix::DpasI8 { rows, cols, .. } => {
+            SyclMatrix::Device { rows, cols, .. }
+            | SyclMatrix::DpasI8 { rows, cols, .. }
+            | SyclMatrix::DpasBf16 { rows, cols, .. } => {
                 if x.len < n * cols || y.len < n * rows {
                     return Err(other(format!(
                         "matmul {n} × {cols} → {rows}: buffers of {} and {}",
@@ -2674,7 +2703,9 @@ impl Backend for SyclBackend {
             unreachable!()
         };
         let (ne, nu) = match &g.router {
-            SyclMatrix::Device { cols, .. } | SyclMatrix::DpasI8 { cols, .. } => (*cols, d.n_used),
+            SyclMatrix::Device { cols, .. }
+            | SyclMatrix::DpasI8 { cols, .. }
+            | SyclMatrix::DpasBf16 { cols, .. } => (*cols, d.n_used),
             SyclMatrix::LmHead2Stage(h) => (h.cols, d.n_used),
             SyclMatrix::Host(_) => unreachable!("checked in prepare_moe"),
         };
@@ -2760,7 +2791,9 @@ impl Backend for SyclBackend {
         let (sh, gl) = (b(7, n * ne)?, b(8, n)?);
         if let Some(s) = &g.shared {
             let sffn = match &s.up {
-                SyclMatrix::Device { rows, .. } | SyclMatrix::DpasI8 { rows, .. } => *rows,
+                SyclMatrix::Device { rows, .. }
+                | SyclMatrix::DpasI8 { rows, .. }
+                | SyclMatrix::DpasBf16 { rows, .. } => *rows,
                 SyclMatrix::LmHead2Stage(h) => h.rows,
                 SyclMatrix::Host(m) => m.rows,
             };

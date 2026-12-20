@@ -196,6 +196,10 @@ int rsycl_repack_i8(rsycl_ctx*, int type, const void* w_src, int8_t* w_dst, floa
 // Bit-identical per row across tokens = 1..8 (fixed K-split per shape).
 int rsycl_dpas_i8(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* x, float* y, int rows, int cols,
                   int tokens, int stream_l2);
+// Repacks a GGUF matrix (`rows x cols`, e.g. F32 MoE router) into bf16 VNNI [128 k x 16 n] tiles.
+int rsycl_repack_bf16(rsycl_ctx*, int type, const void* w_src, void* w_dst, int rows, int cols, const uint32_t* tables);
+// ESIMD xmx::dpas<8, M> bf16 matmul on repacked bf16 weights (zero conversion, zero scale, bit-identical M=1..8).
+int rsycl_dpas_bf16(rsycl_ctx*, const void* w_vnni, const float* x, float* y, int rows, int cols, int tokens);
 // Fused HC down projection + `/count` + SiLU (`[0..low_rank)`) + direct `inject` store (`[low_rank..rows)`).
 int rsycl_hc_down_dpas(rsycl_ctx*, const int8_t* w_vnni, const float* scale, const float* xn, float* lo2,
                        float* inj_out, int rows, int cols, int low_rank, int count, int tokens);

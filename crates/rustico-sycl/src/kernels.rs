@@ -105,6 +105,24 @@ unsafe extern "C" {
         count: c_int,
         tokens: c_int,
     ) -> c_int;
+    fn rsycl_repack_bf16(
+        c: *mut RawCtx,
+        ty: c_int,
+        w_src: *const c_void,
+        w_dst: *mut c_void,
+        rows: c_int,
+        cols: c_int,
+        tables: *const u32,
+    ) -> c_int;
+    fn rsycl_dpas_bf16(
+        c: *mut RawCtx,
+        w_vnni: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        tokens: c_int,
+    ) -> c_int;
     fn rsycl_hc_up_mix_dpas(
         c: *mut RawCtx,
         w_vnni: *const i8,
@@ -2018,6 +2036,66 @@ impl SyclDevice {
                 ci(cols),
                 ci(tokens),
                 c_int::from(stream_l2),
+            )
+        })
+    }
+
+    /// Repacks a GGUF matrix (`rows × cols`, e.g. F32 router) into bf16 VNNI `[128 k × 16 n]` tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repack_bf16(
+        &self,
+        ty: crate::QuantType,
+        w_src: &DeviceBuf,
+        w_dst: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tables: Option<&DeviceBuf>,
+    ) -> Result<()> {
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_dst.bytes < 2 * n_pad * cols {
+            return Err(SyclError::Shape("repack_bf16 dst too small".into()));
+        }
+        let tp = tables.map_or(std::ptr::null(), |t| t.ptr as *const u32);
+        // SAFETY: sizes checked above.
+        chk("repack_bf16", unsafe {
+            rsycl_repack_bf16(
+                self.c(),
+                ty as c_int,
+                w_src.ptr,
+                w_dst.ptr,
+                ci(rows),
+                ci(cols),
+                tp,
+            )
+        })
+    }
+
+    /// ESIMD `xmx::dpas<8, M>` bf16 matmul on VNNI bf16 weights (bit-identical across M = 1..8).
+    pub fn dpas_bf16(
+        &self,
+        w_vnni: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        let n_pad = rows.div_ceil(16) * 16;
+        if w_vnni.bytes < 2 * n_pad * cols {
+            return Err(SyclError::Shape("dpas_bf16 w_vnni too small".into()));
+        }
+        need(x, tokens * cols, "dpas_bf16 x")?;
+        need(y, tokens * rows, "dpas_bf16 y")?;
+        // SAFETY: sizes checked above.
+        chk("dpas_bf16", unsafe {
+            rsycl_dpas_bf16(
+                self.c(),
+                w_vnni.ptr,
+                f(x),
+                fm(y),
+                ci(rows),
+                ci(cols),
+                ci(tokens),
             )
         })
     }

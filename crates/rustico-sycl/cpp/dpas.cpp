@@ -17,6 +17,8 @@
 
 int rsycl_repack_i8(rsycl_ctx*, int, const void*, int8_t*, float*, int, int, const uint32_t*) { return 3; }
 int rsycl_dpas_i8(rsycl_ctx*, const int8_t*, const float*, const float*, float*, int, int, int, int) { return 3; }
+int rsycl_repack_bf16(rsycl_ctx*, int, const void*, void*, int, int, const uint32_t*) { return 3; }
+int rsycl_dpas_bf16(rsycl_ctx*, const void*, const float*, float*, int, int, int) { return 3; }
 int rsycl_hc_down_dpas(rsycl_ctx*, const int8_t*, const float*, const float*, float*, float*, int, int, int, int,
                        int) {
     return 3;
@@ -594,6 +596,204 @@ int rsycl_hc_up_mix_dpas(rsycl_ctx* c, const int8_t* w_vnni, const float* scale,
             case 3: rc = launch_hc_up_mix_dpas<3>(c, w_vnni, scale, lc, xc, yc, ne, count, low_rank, 3); break;
             case 4: rc = launch_hc_up_mix_dpas<4>(c, w_vnni, scale, lc, xc, yc, ne, count, low_rank, 4); break;
             default: rc = launch_hc_up_mix_dpas<8>(c, w_vnni, scale, lc, xc, yc, ne, count, low_rank, mc); break;
+        }
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+namespace {
+
+template <int T>
+int launch_repack_bf16(rsycl_ctx* c, const void* w_src, bf16* w_dst, int rows, int cols, const uint32_t* tables) {
+    constexpr int WG = 256;
+    const int n_pad = ((rows + kW - 1) / kW) * kW;
+    const int bvals = rd::block_vals(T);
+    const int bbytes = rd::block_bytes(T);
+    const size_t row_bytes = (size_t)(cols / bvals) * (size_t)bbytes;
+    const uint8_t* wb = static_cast<const uint8_t*>(w_src);
+    try {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)n_pad * WG), sycl::range<1>(WG)),
+                           [=](sycl::nd_item<1> it) {
+                               const int r = (int)it.get_group(0);
+                               const int lane = (int)it.get_local_id(0);
+                               if (r >= rows) {
+                                   for (int col = lane; col < cols; col += WG) {
+                                       w_dst[dense_i8_offset(n_pad, cols, r, col)] = bf16(0.f);
+                                   }
+                                   return;
+                               }
+                               const uint8_t* rb = wb + (size_t)r * row_bytes;
+                               for (int col = lane; col < cols; col += WG) {
+                                   const int blk = col / bvals;
+                                   const uint32_t off = (uint32_t)(col - blk * bvals);
+                                   const float v = rd::val<T>(rb + (size_t)blk * bbytes, tables, off);
+                                   w_dst[dense_i8_offset(n_pad, cols, r, col)] = bf16(v);
+                               }
+                           });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+template <int M, int KS>
+class DpasBf16Kernel;
+
+template <int M, int KS>
+int launch_dpas_bf16(rsycl_ctx* c, const bf16* w, const float* x, float* y, int rows, int cols, int mc) {
+    const int n_pad = ((rows + kW - 1) / kW) * kW;
+    const int tiles = n_pad / kW;
+    const int groups = cols / kGroup;
+    const int tail_calls = (cols % kGroup) / kKCall;
+    constexpr int kAcc = M * kW;
+    try {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for<DpasBf16Kernel<M, KS>>(
+                sycl::nd_range<1>((size_t)tiles * KS, KS),
+                [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                    if constexpr (KS > 1) esimd::slm_init<KS * kAcc * sizeof(float)>();
+                    const int t = (int)it.get_group(0);
+                    const int part = (int)it.get_local_id(0);
+                    const int g0 = part * groups / KS;
+                    const int g1 = (part + 1) * groups / KS;
+
+                    esimd::simd<float, kAcc> acc(0.f);
+                    for (int g = g0; g < g1; ++g) {
+                        if (g + 1 < g1) {
+                            const uint8_t* nb =
+                                reinterpret_cast<const uint8_t*>(w + ((size_t)(g + 1) * tiles + t) * kGroupElems);
+#pragma unroll
+                            for (int p = 0; p < (kGroupElems * 2) / 256; ++p) {
+                                esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t*>(nb + p * 256),
+                                                              kThroughL2);
+                            }
+                        }
+                        esimd::simd<bf16, M * kGroup> a;
+#pragma unroll
+                        for (int r = 0; r < M; ++r) {
+                            const int rr = (r < mc) ? r : (mc - 1);
+                            const float* xp = x + (size_t)rr * cols + (size_t)g * kGroup;
+                            a.template select<64, 1>(r * kGroup) = esimd::block_load<float, 64>(xp);
+                            a.template select<64, 1>(r * kGroup + 64) = esimd::block_load<float, 64>(xp + 64);
+                        }
+                        const size_t base = ((size_t)g * tiles + t) * kGroupElems;
+#pragma unroll
+                        for (int j = 0; j < kCallsPerGroup; ++j) {
+                            const esimd::simd<bf16, kCallElems> b =
+                                esimd::block_load<bf16, kCallElems>(w + base + j * kCallElems);
+                            esimd::simd<bf16, M * kKCall> at;
+#pragma unroll
+                            for (int r = 0; r < M; ++r) {
+                                at.template select<kKCall, 1>(r * kKCall) =
+                                    a.template select<kKCall, 1>(r * kGroup + j * kKCall);
+                            }
+                            acc = xmx::dpas<8, M, float, float, bf16, bf16>(acc, b, at);
+                        }
+                    }
+                    if (tail_calls > 0 && part == KS - 1) {
+                        const size_t tail_base =
+                            (size_t)groups * tiles * kGroupElems + (size_t)t * tail_calls * kCallElems;
+                        for (int j = 0; j < tail_calls; ++j) {
+                            const esimd::simd<bf16, kCallElems> b =
+                                esimd::block_load<bf16, kCallElems>(w + tail_base + j * kCallElems);
+                            esimd::simd<bf16, M * kKCall> at;
+#pragma unroll
+                            for (int r = 0; r < M; ++r) {
+                                const int rr = (r < mc) ? r : (mc - 1);
+                                const float* xp = x + (size_t)rr * cols + (size_t)groups * kGroup + j * kKCall;
+                                at.template select<kKCall, 1>(r * kKCall) = esimd::block_load<float, kKCall>(xp);
+                            }
+                            acc = xmx::dpas<8, M, float, float, bf16, bf16>(acc, b, at);
+                        }
+                    }
+                    const int col0 = t * kW;
+                    const bool full_tile = (col0 + kW <= rows);
+                    if constexpr (KS == 1) {
+#pragma unroll
+                        for (int r = 0; r < M; ++r) {
+                            if (r >= mc) break;
+                            const esimd::simd<float, kW> out = acc.template select<kW, 1>(r * kW);
+                            float* yp = y + (size_t)r * rows + col0;
+                            if (full_tile) out.copy_to(yp);
+                            else {
+                                for (int l = 0; l < rows - col0; ++l) yp[l] = out[l];
+                            }
+                        }
+                    } else {
+                        esimd::slm_block_store<float, kAcc>((uint32_t)(part * kAcc * sizeof(float)), acc);
+                        esimd::barrier();
+                        if (part < mc) {
+                            for (int r = part; r < mc; r += KS) {
+                                esimd::simd<float, kW> sum(0.f);
+#pragma unroll
+                                for (int p = 0; p < KS; ++p) {
+                                    sum += esimd::slm_block_load<float, kW>(
+                                        (uint32_t)((p * kAcc + r * kW) * sizeof(float)));
+                                }
+                                float* yp = y + (size_t)r * rows + col0;
+                                if (full_tile) sum.copy_to(yp);
+                                else {
+                                    for (int l = 0; l < rows - col0; ++l) yp[l] = sum[l];
+                                }
+                            }
+                        }
+                    }
+                });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+template <int M>
+int dispatch_bf16_ks(rsycl_ctx* c, const bf16* w, const float* x, float* y, int rows, int cols, int mc, int ks) {
+    switch (ks) {
+        case 1: return launch_dpas_bf16<M, 1>(c, w, x, y, rows, cols, mc);
+        case 2: return launch_dpas_bf16<M, 2>(c, w, x, y, rows, cols, mc);
+        case 4: return launch_dpas_bf16<M, 4>(c, w, x, y, rows, cols, mc);
+        case 8: return launch_dpas_bf16<M, 8>(c, w, x, y, rows, cols, mc);
+        default: return launch_dpas_bf16<M, 16>(c, w, x, y, rows, cols, mc);
+    }
+}
+
+}  // namespace
+
+int rsycl_repack_bf16(rsycl_ctx* c, int type, const void* w_src, void* w_dst, int rows, int cols,
+                      const uint32_t* tables) {
+    if (rows <= 0 || cols <= 0 || (cols % kKCall) != 0) return 2;
+    if (type < 0 || type >= rd::N_TYPES || (cols % rd::block_vals(type)) != 0) return 2;
+    auto* dst = static_cast<bf16*>(w_dst);
+    switch (type) {
+        case rd::F32: return launch_repack_bf16<rd::F32>(c, w_src, dst, rows, cols, tables);
+        case rd::F16: return launch_repack_bf16<rd::F16>(c, w_src, dst, rows, cols, tables);
+        case rd::BF16: return launch_repack_bf16<rd::BF16>(c, w_src, dst, rows, cols, tables);
+        default: return 2;
+    }
+}
+
+int rsycl_dpas_bf16(rsycl_ctx* c, const void* w_vnni, const float* x, float* y, int rows, int cols, int tokens) {
+    if (rows <= 0 || cols <= 0 || tokens <= 0 || (cols % kKCall) != 0) return 2;
+    const int n_pad = ((rows + kW - 1) / kW) * kW;
+    const int tiles = n_pad / kW;
+    const int groups = cols / kGroup;
+    int ks = 1;
+    while (ks < 16 && tiles * ks < 512 && groups >= ks * 2) ks *= 2;
+    const auto* w = static_cast<const bf16*>(w_vnni);
+    for (int r0 = 0; r0 < tokens; r0 += 8) {
+        const int mc = std::min(8, tokens - r0);
+        const float* xc = x + (size_t)r0 * cols;
+        float* yc = y + (size_t)r0 * rows;
+        int rc = 0;
+        switch (mc) {
+            case 1: rc = dispatch_bf16_ks<1>(c, w, xc, yc, rows, cols, 1, ks); break;
+            case 2: rc = dispatch_bf16_ks<2>(c, w, xc, yc, rows, cols, 2, ks); break;
+            case 3: rc = dispatch_bf16_ks<3>(c, w, xc, yc, rows, cols, 3, ks); break;
+            case 4: rc = dispatch_bf16_ks<4>(c, w, xc, yc, rows, cols, 4, ks); break;
+            default: rc = dispatch_bf16_ks<8>(c, w, xc, yc, rows, cols, mc, ks); break;
         }
         if (rc != 0) return rc;
     }
