@@ -67,6 +67,17 @@ pub trait Forward {
     ) -> Result<Option<u32>, Self::Error> {
         Ok(None)
     }
+    /// Like [`Self::forward`] for one token, returning only the top-`k` `(token_id, exact_logit)`
+    /// candidates selected on device (no full-vocabulary logits download). `Ok(None)`: not
+    /// supported (nothing was run), use [`Self::forward`].
+    fn forward_top_k(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _k: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>, Self::Error> {
+        Ok(None)
+    }
     /// Size of the vectors [`Self::forward_embed`] writes (0: the model cannot embed).
     fn embed_dim(&self) -> usize {
         0
@@ -129,6 +140,18 @@ pub trait Forward {
         Ok(false)
     }
 
+    /// Like [`Self::verify`] returning only the top-`k` `(token_id, exact_logit)` candidates of
+    /// every position in `out[0..tokens.len()]`. `Ok(false)`: not supported, use [`Self::verify`].
+    fn verify_top_k(
+        &mut self,
+        _st: &mut Self::State,
+        _tokens: &[u32],
+        _k: usize,
+        _out: &mut [Vec<(u32, f32)>],
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Whether [`Self::mtp_draft`] works (the model has an MTP block and states made now have
     /// its cache).
     fn mtp_supported(&self) -> bool {
@@ -144,6 +167,22 @@ pub trait Forward {
         _out: &mut Vec<u32>,
     ) -> Result<(), Self::Error> {
         unreachable!("mtp_supported is false")
+    }
+    /// Like [`Self::mtp_draft`] for sampled (`temperature > 0`) speculative decoding: drafts up
+    /// to `k` tokens by sampling each step from the draft head's top-`top_k` distribution `q`,
+    /// recording both `out` and per-step `dists`. `Ok(false)`: fall back to [`Self::mtp_draft`].
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_draft_sampled(
+        &mut self,
+        _st: &mut Self::State,
+        _last: u32,
+        _k: usize,
+        _top_k: usize,
+        _sampler: &mut Sampler,
+        _out: &mut Vec<u32>,
+        _dists: &mut Vec<Vec<(u32, f32)>>,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
     }
     /// Whether [`Self::block_draft`] works (a block drafter such as DFlash 2 is attached).
     fn block_draft_supported(&self) -> bool {
@@ -1479,13 +1518,28 @@ impl<F: Forward> Scheduler<F> {
             [Work::Prefill { slot, end, .. }] => end == self.prompt_len(slot),
             _ => true,
         };
-        // One plain-greedy decode token: the device picks it, the logits stay there.
+        // One plain-greedy or fast-top-k decode token: the device picks/shortlists it without
+        // downloading the full vocabulary.
         let mut picked: Option<u32> = None;
-        let argmax_ok = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+        let mut top_cands: Option<Vec<(u32, f32)>> = None;
+        let allow_fast = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none();
+        let argmax_ok = allow_fast
             && matches!(*batch, [Work::Decode { slot, .. }]
             if self.slots[slot].active.as_ref().is_some_and(|a| {
                 a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0
             }));
+        let fast_k = if !argmax_ok && allow_fast {
+            match *batch {
+                [Work::Decode { slot, .. }] => self.slots[slot]
+                    .active
+                    .as_ref()
+                    .filter(|a| a.job.req.top_logprobs == 0)
+                    .and_then(|a| a.sampler.fast_top_k()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let t_pass = Instant::now();
         let r = {
             let mut states: Vec<Option<&mut F::State>> =
@@ -1501,21 +1555,33 @@ impl<F: Forward> Scheduler<F> {
             match (&mut items[..], batch) {
                 // One sequence: logits only where they are used.
                 ([(st, t)], [_]) => {
-                    let first = if argmax_ok {
-                        self.model.forward_argmax(st, t)
+                    if argmax_ok {
+                        match self.model.forward_argmax(st, t) {
+                            Ok(Some(id)) => {
+                                picked = Some(id);
+                                Ok(())
+                            }
+                            Ok(None) => {
+                                let out = want.then_some(&mut self.batch_logits[..v]);
+                                self.model.forward(st, t, out)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else if let Some(fk) = fast_k {
+                        match self.model.forward_top_k(st, t, fk) {
+                            Ok(Some(cands)) => {
+                                top_cands = Some(cands);
+                                Ok(())
+                            }
+                            Ok(None) => {
+                                let out = want.then_some(&mut self.batch_logits[..v]);
+                                self.model.forward(st, t, out)
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else {
-                        Ok(None)
-                    };
-                    match first {
-                        Ok(Some(id)) => {
-                            picked = Some(id);
-                            Ok(())
-                        }
-                        Ok(None) => {
-                            let out = want.then_some(&mut self.batch_logits[..v]);
-                            self.model.forward(st, t, out)
-                        }
-                        Err(e) => Err(e),
+                        let out = want.then_some(&mut self.batch_logits[..v]);
+                        self.model.forward(st, t, out)
                     }
                 }
                 (items, _) => self.model.forward_batch(items, &mut self.batch_logits),
@@ -1547,6 +1613,10 @@ impl<F: Forward> Scheduler<F> {
                 Work::Decode { slot, last } => {
                     self.slots[slot].tokens.push(last);
                     if let Some(t) = picked {
+                        self.emit(slot, t);
+                    } else if let Some(cands) = top_cands.take() {
+                        let a = self.slots[slot].active.as_mut().expect("busy slot");
+                        let t = a.sampler.sample_candidates(&cands);
                         self.emit(slot, t);
                     } else {
                         self.logits.copy_from_slice(out);
@@ -2179,7 +2249,8 @@ impl<F: Forward> Scheduler<F> {
         let Phase::Decode { last } = a.phase else {
             return false;
         };
-        if a.job.req.sampler.temperature != 0.0 {
+        let temp = a.job.req.sampler.temperature;
+        if temp < 0.0 || (temp > 0.0 && a.job.req.top_logprobs > 0) {
             return false;
         }
         if a.spec_skip > 0 {
@@ -2190,12 +2261,13 @@ impl<F: Forward> Scheduler<F> {
         let room = self.cfg.n_ctx.saturating_sub(slot.tokens.len() + 1);
         let want = a.job.req.max_tokens.saturating_sub(a.generated + 1);
         let cap = room.min(want).min(self.model.max_batch() - 1);
-        let block = cfg.block && self.model.block_draft_supported();
+        let block = cfg.block && self.model.block_draft_supported() && temp == 0.0;
         let k = if block { cfg.max_draft } else { a.spec_k }.min(cap);
         if k == 0 {
             return false;
         }
         let mut draft = Vec::new();
+        let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
         let src = if block {
             let kk = if cfg.force {
                 k
@@ -2225,7 +2297,8 @@ impl<F: Forward> Scheduler<F> {
             draft.truncate(kk);
             Some(DraftSource::Block)
         } else {
-            let src = self.ngram_or_mtp_draft(i, last, k, cap, &mut draft);
+            let src =
+                self.ngram_or_mtp_draft(i, last, k, cap, temp > 0.0, &mut draft, &mut draft_dists);
             if self.slots[i].active.is_none() {
                 return true;
             }
@@ -2237,18 +2310,21 @@ impl<F: Forward> Scheduler<F> {
         if draft.is_empty() {
             return false;
         }
-        self.verify_draft(i, last, draft, src)
+        self.verify_draft(i, last, draft, draft_dists, src)
     }
 
     /// The n-gram caches' draft for slot `i`, or the MTP block's when they have none (the slot
     /// fails on an MTP error).
+    #[allow(clippy::too_many_arguments)]
     fn ngram_or_mtp_draft(
         &mut self,
         i: usize,
         last: u32,
         k: usize,
         cap: usize,
+        sampled: bool,
         draft: &mut Vec<u32>,
+        draft_dists: &mut Vec<Vec<(u32, f32)>>,
     ) -> Option<DraftSource> {
         let cfg = self.spec?;
         let slot = &mut self.slots[i];
@@ -2286,6 +2362,7 @@ impl<F: Forward> Scheduler<F> {
             };
             if kk > 0 {
                 draft.truncate(kk);
+                draft_dists.clear();
                 return Some(DraftSource::Ngram);
             }
         }
@@ -2304,7 +2381,31 @@ impl<F: Forward> Scheduler<F> {
             };
             let st = slot.state.as_mut().expect("busy slot has a state");
             let t_draft = Instant::now();
-            if let Err(e) = self.model.mtp_draft(st, last, kk, cfg.mtp_min_p, draft) {
+            if sampled {
+                let top_k = a.sampler.fast_top_k().unwrap_or(64);
+                match self.model.mtp_draft_sampled(
+                    st,
+                    last,
+                    kk,
+                    top_k,
+                    &mut a.sampler,
+                    draft,
+                    draft_dists,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        draft_dists.clear();
+                        if let Err(e) = self.model.mtp_draft(st, last, kk, cfg.mtp_min_p, draft) {
+                            self.fail(i, format!("mtp draft: {e}"));
+                            return None;
+                        }
+                    }
+                    Err(e) => {
+                        self.fail(i, format!("mtp draft: {e}"));
+                        return None;
+                    }
+                }
+            } else if let Err(e) = self.model.mtp_draft(st, last, kk, cfg.mtp_min_p, draft) {
                 self.fail(i, format!("mtp draft: {e}"));
                 return None;
             }
@@ -2320,24 +2421,44 @@ impl<F: Forward> Scheduler<F> {
     }
 
     /// Runs `[last, draft…]` for slot `i` in one pass and keeps what the model agrees with.
-    fn verify_draft(&mut self, i: usize, last: u32, draft: Vec<u32>, src: DraftSource) -> bool {
+    fn verify_draft(
+        &mut self,
+        i: usize,
+        last: u32,
+        draft: Vec<u32>,
+        draft_dists: Vec<Vec<(u32, f32)>>,
+        src: DraftSource,
+    ) -> bool {
         let Some(cfg) = self.spec else { return false };
         let slot = &mut self.slots[i];
         let k = draft.len();
         let tokens: Vec<u32> = std::iter::once(last).chain(draft).collect();
         let v = self.logits.len();
         let mut lg = std::mem::take(&mut self.spec_logits);
-        lg.resize(tokens.len() * v, 0.0);
         let st = slot.state.as_mut().expect("busy slot has a state");
-        // A plain greedy request needs only the index of each position's largest logit: the
-        // device selects it and the logits are not downloaded.
-        // (`RUSTICO_VERIFY_LOGITS=1` forces the logits path, for A/B runs)
-        let greedy = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none()
+        let allow_fast = std::env::var_os("RUSTICO_VERIFY_LOGITS").is_none();
+        let sampled = slot
+            .active
+            .as_ref()
+            .is_some_and(|a| a.job.req.sampler.temperature > 0.0);
+        // A plain greedy request needs only the index of each position's largest logit; a
+        // bounded top-k sampled request needs only the top-k exact candidates per position.
+        let greedy = allow_fast
+            && !sampled
             && slot
                 .active
                 .as_ref()
                 .is_some_and(|a| a.sampler.is_plain_greedy() && a.job.req.top_logprobs == 0);
+        let fast_k = if allow_fast && sampled {
+            slot.active
+                .as_ref()
+                .filter(|a| a.job.req.top_logprobs == 0)
+                .and_then(|a| a.sampler.fast_top_k())
+        } else {
+            None
+        };
         let mut picked: Option<Vec<u32>> = None;
+        let mut top_cands: Option<Vec<Vec<(u32, f32)>>> = None;
         let t_verify = Instant::now();
         let r = self.model.spec_begin(st).and_then(|()| {
             if greedy {
@@ -2346,7 +2467,14 @@ impl<F: Forward> Scheduler<F> {
                     picked = Some(ids);
                     return Ok(());
                 }
+            } else if let Some(fk) = fast_k {
+                let mut cands = vec![Vec::new(); tokens.len()];
+                if self.model.verify_top_k(st, &tokens, fk, &mut cands)? {
+                    top_cands = Some(cands);
+                    return Ok(());
+                }
             }
+            lg.resize(tokens.len() * v, 0.0);
             self.model.verify(st, &tokens, &mut lg)
         });
         let took = t_verify.elapsed();
@@ -2370,19 +2498,61 @@ impl<F: Forward> Scheduler<F> {
         }
         // Walk the positions: position j's logits say what follows tokens[j].
         let mut m = 0;
-        for j in 0..=k {
-            self.slots[i].tokens.push(tokens[j]);
-            let t = if let Some(ids) = &picked {
-                ids[j]
-            } else {
-                self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
-                let a = self.slots[i].active.as_mut().expect("busy slot");
-                a.sampler.sample(&self.logits)
-            };
-            let finished = self.emit(i, t);
-            m = j;
-            if finished || j == k || t != tokens[j + 1] {
-                break;
+        if sampled {
+            for j in 0..=k {
+                self.slots[i].tokens.push(tokens[j]);
+                let p_j = if let Some(cands) = &top_cands {
+                    let a = self.slots[i].active.as_mut().expect("busy slot");
+                    a.sampler.distribution_candidates(&cands[j])
+                } else {
+                    self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
+                    let a = self.slots[i].active.as_mut().expect("busy slot");
+                    a.sampler.distribution(&self.logits)
+                };
+                if j < k {
+                    let q_j = draft_dists.get(j).map(|v| v.as_slice());
+                    let corr = {
+                        let a = self.slots[i].active.as_mut().expect("busy slot");
+                        a.sampler.speculative_accept(&p_j, q_j, tokens[j + 1])
+                    };
+                    match corr {
+                        None => {
+                            let finished = self.emit(i, tokens[j + 1]);
+                            m = j;
+                            if finished {
+                                break;
+                            }
+                        }
+                        Some(t) => {
+                            let _ = self.emit(i, t);
+                            m = j;
+                            break;
+                        }
+                    }
+                } else {
+                    let bonus = {
+                        let a = self.slots[i].active.as_mut().expect("busy slot");
+                        a.sampler.draw_probs(&p_j)
+                    };
+                    let _ = self.emit(i, bonus);
+                    m = k;
+                }
+            }
+        } else {
+            for j in 0..=k {
+                self.slots[i].tokens.push(tokens[j]);
+                let t = if let Some(ids) = &picked {
+                    ids[j]
+                } else {
+                    self.logits.copy_from_slice(&lg[j * v..(j + 1) * v]);
+                    let a = self.slots[i].active.as_mut().expect("busy slot");
+                    a.sampler.sample(&self.logits)
+                };
+                let finished = self.emit(i, t);
+                m = j;
+                if finished || j == k || t != tokens[j + 1] {
+                    break;
+                }
             }
         }
         self.spec_logits = lg;

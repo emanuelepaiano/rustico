@@ -20,6 +20,10 @@ int rsycl_lm_head_rescore_argmax(rsycl_ctx*, int, const void*, const float*, con
                                  uint32_t*, int, int, int, int, const uint32_t*) {
     return 3;
 }
+int rsycl_lm_head_rescore_cands(rsycl_ctx*, int, const void*, const float*, const uint32_t*, uint32_t*, int, int, int,
+                                int, const uint32_t*) {
+    return 3;
+}
 
 #else
 
@@ -303,6 +307,54 @@ int launch_rescore_argmax(rsycl_ctx* c, const void* w_raw, const float* x, const
     }
 }
 
+template <int T>
+int launch_rescore_cands(rsycl_ctx* c, const void* w_raw, const float* x, const uint32_t* top_tiles,
+                         uint32_t* out_pairs, int rows, int cols, int top_t, int tokens, const uint32_t* tables) {
+    const int bvals = rd::block_vals(T);
+    const int bbytes = rd::block_bytes(T);
+    const size_t row_bytes = (size_t)(cols / bvals) * (size_t)bbytes;
+    const uint8_t* wb = static_cast<const uint8_t*>(w_raw);
+    constexpr int SG = 16;
+    constexpr int WG = kW * SG;  // 256: 16 sub-groups of 16 lanes, one sub-group per candidate row
+    try {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>((size_t)tokens * (size_t)top_t * WG, WG),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    const size_t g = it.get_group(0);
+                    const int r = (int)(g / (size_t)top_t);
+                    const int tt = (int)(g % (size_t)top_t);
+                    const int lid = (int)it.get_local_id(0);
+                    const int row_in_tile = lid / SG;
+                    const int lane = lid % SG;
+                    auto sg = it.get_sub_group();
+                    const uint32_t tile = top_tiles[(size_t)r * top_t + tt];
+                    const uint32_t row = tile * (uint32_t)kW + (uint32_t)row_in_tile;
+                    float val = -3.4e38f;
+                    if ((int)row < rows) {
+                        const uint8_t* rb = wb + (size_t)row * row_bytes;
+                        const float* xr = x + (size_t)r * cols;
+                        float acc = 0.f;
+                        for (int col = lane; col < cols; col += SG) {
+                            const int blk = col / bvals;
+                            const uint32_t off = (uint32_t)(col - blk * bvals);
+                            acc += rd::val<T>(rb + (size_t)blk * bbytes, tables, off) * xr[col];
+                        }
+                        val = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                    }
+                    if (lane == 0) {
+                        const size_t idx = ((size_t)r * (size_t)top_t + (size_t)tt) * (size_t)kW + (size_t)row_in_tile;
+                        out_pairs[2 * idx] = ((int)row < rows) ? row : 0xFFFFFFFFu;
+                        out_pairs[2 * idx + 1] = sycl::bit_cast<uint32_t>(val);
+                    }
+                });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
 }  // namespace
 
 int rsycl_repack_lm_head_w4(rsycl_ctx* c, int type, const void* w_src, void* codes_dst, void* scales_dst, int rows,
@@ -460,6 +512,32 @@ int rsycl_lm_head_rescore_argmax(rsycl_ctx* c, int type, const void* w_raw, cons
         case rd::Q4_0:
             return launch_rescore_argmax<rd::Q4_0>(c, w_raw, x, top_tiles, part_vals, part_ids, out_pairs, rows, cols,
                                                    top_t, tokens, tables);
+        default: return 2;
+    }
+}
+
+int rsycl_lm_head_rescore_cands(rsycl_ctx* c, int type, const void* w_raw, const float* x, const uint32_t* top_tiles,
+                                uint32_t* out_pairs, int rows, int cols, int top_t, int tokens,
+                                const uint32_t* tables) {
+    if (rows <= 0 || cols <= 0 || tokens <= 0 || top_t <= 0 || top_t > 64) return 2;
+    if (type < 0 || type >= rd::N_TYPES || (cols % rd::block_vals(type)) != 0) return 2;
+    switch (type) {
+        case rd::F32:
+            return launch_rescore_cands<rd::F32>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
+        case rd::F16:
+            return launch_rescore_cands<rd::F16>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
+        case rd::BF16:
+            return launch_rescore_cands<rd::BF16>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
+        case rd::Q8_0:
+            return launch_rescore_cands<rd::Q8_0>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
+        case rd::Q4_K:
+            return launch_rescore_cands<rd::Q4_K>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
+        case rd::Q5_K:
+            return launch_rescore_cands<rd::Q5_K>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
+        case rd::Q6_K:
+            return launch_rescore_cands<rd::Q6_K>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
+        case rd::Q4_0:
+            return launch_rescore_cands<rd::Q4_0>(c, w_raw, x, top_tiles, out_pairs, rows, cols, top_t, tokens, tables);
         default: return 2;
     }
 }

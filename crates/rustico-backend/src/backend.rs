@@ -232,6 +232,27 @@ pub trait Backend {
         self.top_k_rows(logits, rows, cols, 1, out)
     }
 
+    /// `y = W x` followed by per-row top-`k` (`(token_id, exact_logit)` in descending order).
+    /// Backends with a two-stage shortlist (`W4` tile-max + exact rescore) override this to avoid
+    /// materializing and downloading full vocabulary logits on `top_k` sampling steps.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_top_k(
+        &self,
+        w: &Self::Matrix<'_>,
+        x: &Self::Buffer,
+        logits: &mut Self::Buffer,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), Self::Error> {
+        if k == 1 {
+            return self.matmul_argmax(w, x, logits, rows, cols, out);
+        }
+        self.matmul(w, x, logits, rows)?;
+        self.top_k_rows(logits, rows, cols, k, out)
+    }
+
     /// RMS norm with scale `w` of each `w.len()`-wide row of `x` (`n` tokens × `rows` rows each).
     fn rms_norm(
         &self,

@@ -1497,6 +1497,81 @@ impl Backend for SyclBackend {
         self.top_k_rows(logits, rows, cols, 1, out)
     }
 
+    fn matmul_top_k(
+        &self,
+        w: &SyclMatrix<'_>,
+        x: &SyclBuf,
+        logits: &mut SyclBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        if k == 1 {
+            return self.matmul_argmax(w, x, logits, rows, cols, out);
+        }
+        if k <= 256
+            && let SyclMatrix::LmHead2Stage(h) = w
+            && h.rows == cols
+            && x.len >= rows * h.cols
+        {
+            let tiles = h.rows.div_ceil(16);
+            // At least 24 tiles (384 exact rescored candidates) for k <= 128, scaling up to 64 tiles (1024).
+            let top_t = (k * 3).div_ceil(16).clamp(24, 64).min(tiles);
+            let n_cands = top_t * 16;
+            let tile_max = self.scratch(123, rows * tiles)?;
+            let top_tiles = self.scratch(124, rows * top_t)?;
+            let pairs = self.scratch(122, rows * n_cands * 2)?;
+            self.dev.lm_head_w4_tilemax(
+                &h.w4_codes,
+                &h.w4_scales,
+                &x.buf,
+                &tile_max,
+                h.rows,
+                h.cols,
+                rows,
+            )?;
+            self.dev
+                .lm_head_top_tiles(&tile_max, &top_tiles, tiles, top_t, rows)?;
+            self.dev.lm_head_rescore_cands(
+                h.ty,
+                &h.raw,
+                &x.buf,
+                &top_tiles,
+                &pairs,
+                h.rows,
+                h.cols,
+                top_t,
+                rows,
+                Some(&self.tables),
+            )?;
+            let mut raw = vec![0u8; 8 * rows * n_cands];
+            pairs.read(&mut raw)?;
+            for (r, o) in out.iter_mut().enumerate().take(rows) {
+                o.clear();
+                o.reserve(n_cands);
+                let base = r * n_cands;
+                for c in 0..n_cands {
+                    let off = 8 * (base + c);
+                    let id = u32::from_le_bytes(raw[off..off + 4].try_into().expect("4 bytes"));
+                    if id == u32::MAX {
+                        continue;
+                    }
+                    let val =
+                        f32::from_le_bytes(raw[off + 4..off + 8].try_into().expect("4 bytes"));
+                    o.push((id, val));
+                }
+                rustico_backend::host::merge_top_k(o, k);
+            }
+            return Ok(());
+        }
+        self.matmul(w, x, logits, rows)?;
+        self.top_k_rows(logits, rows, cols, k, out)
+    }
+
     fn rms_norm(
         &self,
         w: &SyclVector,

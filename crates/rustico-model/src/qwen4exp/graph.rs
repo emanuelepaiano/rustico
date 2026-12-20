@@ -1055,6 +1055,68 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         Ok(())
     }
 
+    /// Like [`Self::mtp_draft`] for sampled (`temperature > 0`) speculative decoding: at each step
+    /// fetches the top-`top_k` exact head candidates on device via `matmul_top_k` (two-stage W4 +
+    /// exact rescore on SYCL) and lets `pick` sample the next draft token and record its draft
+    /// distribution `q`. Returning `None` from `pick` stops drafting early.
+    pub fn mtp_draft_sampled(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        last: u32,
+        k: usize,
+        top_k: usize,
+        mut pick: impl FnMut(&[(u32, f32)]) -> Option<u32>,
+    ) -> Result<(), GraphError<B::Error>> {
+        let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
+            return Ok(());
+        };
+        if k == 0 || top_k == 0 || !ms.has_prev {
+            return Ok(());
+        }
+        let (b, d, be) = (&self.backend, &self.dims, GraphError::Backend);
+        let wd = d.hc.width();
+        if ws.mtp.is_none() {
+            ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
+        }
+        let Workspace { logits, mtp, .. } = ws;
+        let w = mtp.as_mut().expect("made above");
+        let mark = if b
+            .truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+            .map_err(be)?
+        {
+            None
+        } else {
+            Some(b.mark_attention(&m.dims, &ms.attn).map_err(be)?)
+        };
+        b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
+            .map_err(be)?;
+        let mut tok = last;
+        let mut cands = [Vec::new()];
+        for step in 0..k {
+            self.mtp_block(m, &mut ms.attn, w, &[tok])?;
+            b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
+                .map_err(be)?;
+            b.matmul_top_k(&self.output, &w.x, logits, 1, d.n_vocab, top_k, &mut cands)
+                .map_err(be)?;
+            let Some(next) = pick(&cands[0]) else {
+                break;
+            };
+            tok = next;
+            if step + 1 < k {
+                b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
+            }
+        }
+        match mark {
+            Some(mk) => b.rewind_attention(&m.dims, &mut ms.attn, &mk).map_err(be)?,
+            None => {
+                b.truncate_attention(&m.dims, &mut ms.attn, ms.attn_len)
+                    .map_err(be)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Buffers for batches of up to `max_batch` tokens; logits for at most [`LOGIT_ROWS`] rows
     /// at a time (the vocabulary is large: 512 rows would take 0.5 GB).
     pub fn workspace(&self, max_batch: usize) -> Result<Workspace<B>, GraphError<B::Error>> {
@@ -1659,6 +1721,56 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                         .map_err(be)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Runs `tokens` and returns the top-`k` `(token_id, exact_logit)` candidates for every
+    /// position in `out[0..tokens.len()]`, avoiding full-vocabulary downloads via `matmul_top_k`.
+    pub fn forward_top_k(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        tokens: &[u32],
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<(), GraphError<B::Error>> {
+        let n = tokens.len();
+        if out.len() < n {
+            return Err(GraphError::Usage(format!(
+                "{} output slots for forward_top_k of {n} tokens",
+                out.len()
+            )));
+        }
+        self.forward(st, ws, tokens, Logits::None, &mut [])?;
+        let (b, d, hc, be) = (
+            &self.backend,
+            &self.dims,
+            &self.dims.hc,
+            GraphError::Backend,
+        );
+        b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, n)
+            .map_err(be)?;
+        let v = d.n_vocab;
+        for r0 in (0..n).step_by(LOGIT_ROWS) {
+            let rows = LOGIT_ROWS.min(n - r0);
+            let src = if r0 == 0 {
+                &ws.x
+            } else {
+                b.copy_rows(&ws.x, r0, &mut ws.y, 0, rows, d.n_embd)
+                    .map_err(be)?;
+                &ws.y
+            };
+            b.matmul_top_k(
+                &self.output,
+                src,
+                &mut ws.logits,
+                rows,
+                v,
+                k,
+                &mut out[r0..r0 + rows],
+            )
+            .map_err(be)?;
         }
         Ok(())
     }
