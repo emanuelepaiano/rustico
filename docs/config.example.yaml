@@ -27,12 +27,18 @@ groups:
     backend: cpu
 
 models:
-  # Modello principale Qwen4-35B-A3B sulla RTX 3060 6 GB
+  # Modello principale Qwen4-35B-A3B sulla RTX 3060 6 GB (con vision mmproj abilitato)
   qwen4-35b-a3b:
     group: rtx3060
     model: "~/Modelli/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
-    # mmproj: "~/Modelli/Qwen4-35b-a3b/mmproj-qwen4.gguf"
-    aliases: ["qwen4", "claude-sonnet-4-20250514"]   # alias comodo per Claude Code
+    # Vision encoder (abilita immagini via image_url / Anthropic image block)
+    mmproj: "~/Modelli/Qwen4-35b-a3b/mmproj-qwen4-35b-a3b-f16.gguf"
+    vision_cache_mb: 128             # cache RAM embedding immagini (opzionale)
+    # Alias diretti (anche con prefissi stile route `categoria/modello`, zero swap tra alias)
+    aliases:
+      - "qwen4"
+      - "vision/qwen4-35b-a3b"
+      - "claude-sonnet-4-20250514"   # alias comodo per Claude Code
     ctx: 64000
     cache_type_k: q4_0
     cache_type_v: q4_0
@@ -49,7 +55,7 @@ models:
   qwen3-coder-30b:
     group: rtx3060
     model: "~/Modelli/Qwen3-Coder-30B-A3B-IQ4_XS.gguf"
-    aliases: ["coder", "qwen3-coder"]
+    aliases: ["coding/qwen3-coder-30b", "qwen3-coder"]
     ctx: 65536
     cache_type_k: q8_0
     cache_type_v: q4_0
@@ -62,7 +68,7 @@ models:
   deepseek-moe:
     group: arc-b60
     model: "~/Modelli/DeepSeek-V2-Lite-Chat-Q4_K_M.gguf"
-    aliases: ["deepseek", "dsh-default"]
+    aliases: ["reasoning/deepseek-moe", "dsh-default"]
     ctx: 32768
     tool_parser: deepseek
     reasoning_format: deepseek
@@ -71,8 +77,32 @@ models:
   # bge-m3:
   #   group: cpu-aux
   #   model: "~/Modelli/bge-m3-Q8_0.gguf"
+  #   aliases: ["embeddings/bge-m3"]
   #   pinned: true
   #   ttl_s: 0
+
+# Route / alias virtuali con override di default per caso d'uso:
+# puntano allo stesso modello già carico (ZERO swap VRAM!), cambiando solo i parametri di richiesta
+# (es. coding con temperatura bassa + thinking, chat veloce senza thinking, ecc.).
+routes:
+  "coding/qwen4-35b-a3b":
+    target: qwen4-35b-a3b
+    defaults:
+      temperature: 0.2
+      top_p: 0.95
+      enable_thinking: true
+      tool_parser: qwen4
+  "chat/qwen4-35b-a3b":
+    target: qwen4-35b-a3b
+    defaults:
+      temperature: 0.7
+      top_p: 0.95
+      enable_thinking: false
+  "fast/qwen4-35b-a3b":
+    target: qwen4-35b-a3b
+    defaults:
+      temperature: 0.0
+      enable_thinking: false
 
 # Opzionale: fallback/upstream esterni (unifica il vecchio router.toml)
 upstreams: []

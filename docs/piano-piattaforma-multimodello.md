@@ -105,7 +105,8 @@ Obiettivo: mantenere al 100% l'uso singolo attuale (`rustico serve --model …`)
     - `server`: `host`, `port`, `api_key`, `cors_origin`, `cache_dir`, `default_ttl_s`;
     - `groups`: definisce pool di risorse con `swap: true|false` (es. `rtx3060`: `swap: true`, massimo 1 modello alla volta in 6 GB; `arc-b60`: `swap: true`, 1 modello grande in 24 GB; `cpu-aux`: `swap: false`, embedding/reranker sempre residente);
     - `models`: per ogni `model_id` (es. `qwen4-35b-a3b`, `qwen3-coder-30b`, `deepseek-v3-lite`, `bge-m3`):
-      - `model` (path GGUF), `splits` (opzionale), `mmproj` (opzionale), `group`, `aliases: [...]`;
+      - `model` (path GGUF), `splits` (opzionale), `mmproj` + `vision_cache_mb` (opzionale, abilita vision multimodale sul modello), `group`, `aliases: [...]` (supporta nomi con `/` come `"vision/qwen4-35b-a3b"`);
+      - `routes`: alias virtuali con prefisso/rotta (es. `"coding/qwen4-35b-a3b"`, `"chat/qwen4-35b-a3b"`) che puntano allo **stesso modello già carico** (**zero swap VRAM**) applicando default di richiesta dedicati (`temperature`, `top_p`, `enable_thinking`, `tool_parser`, `system_prompt` opzionale);
       - `backend: cuda|sycl|vulkan|cpu`, `device: 0`, `ctx`, `parallel`, `cache_type_k/v`, `kv_offload`;
       - `spec`, `spec_force`, `spec_min_p`, `pre_fault`, `expert_stats`, `engram_stats`;
       - `chat_template_file`, `reasoning_format`, `tool_parser`, `default_thinking`;
@@ -125,7 +126,7 @@ Obiettivo: mantenere al 100% l'uso singolo attuale (`rustico serve --model …`)
 
 - **P3.3 — API Gestione & Dashboard Multi-Modello (`web/`, `rustico-server/src/lib.rs`)**:
   - `/v1/models` espone tutti i modelli configurati (+ alias) con stato live (`loaded`, `loading`, `unloaded`);
-  - `/api/models` (stato dettagliato, gruppo, VRAM usata, ultimo utilizzo, TTL residuo), `POST /api/models/{id}/load`, `POST /api/models/{id}/unload`, `POST /api/config/reload` (hot-reload di `models.yaml` senza riavviare il server);
+  - `/api/models` (stato dettagliato, gruppo, VRAM usata, ultimo utilizzo, TTL residuo), `POST /api/models/load` e `POST /api/models/unload` con body JSON `{"model": "coding/qwen4-35b-a3b"}` (così i nomi con `/` non richiedono percent-encoding), `POST /api/config/reload` (hot-reload di `models.yaml` senza riavviare il server);
   - **Dashboard + Playground**: menu a tendina per selezionare qualsiasi modello configurato (triggerando lo swap automatico), badge `loaded/unloaded`, barre VRAM per gruppo/GPU, tasti Load/Unload.
 
 - **Accettazione P3**: swap automatico A → B → A su RTX 3060 6 GB senza leak di VRAM (verifica picco VRAM identico dopo 10 swap consecutivi!), salvataggio/ripristino stats automatico, richieste parallele durante lo swap, hot-reload YAML, compatibilità 100% CLI esistente.
