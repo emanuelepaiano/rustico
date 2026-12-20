@@ -4,113 +4,126 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tutorial: rustico su Intel Arc Pro B60 — rustico</title>
-<meta name="description" content="Passo passo: driver, build SYCL, un modello Q4_K fatto con rustico quantize e il server su una Intel Arc Pro B60 (24 GB).">
+<meta name="description" content="Passo passo: driver, build SYCL AOT (Xe2/Battlemage), modello AutoRound Q4_0 o Q4_K con rustico quantize e server con MTP speculativo fino a 166 tok/s su Intel Arc Pro B60 (24 GB).">
 <link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
   tailwind.config = { theme: { extend: {
     colors: {
-      lecce: { 50:'#faf6ec', 100:'#f4ecd8', 200:'#e8dbbb', 300:'#d9c595' },
-      rust:  { 50:'#fdf1e8', 100:'#fbe0cb', 500:'#d2601f', 600:'#b4440f', 700:'#913408', 800:'#6e2707' }
-    },
-    fontFamily: { sans: ['ui-sans-serif','system-ui','-apple-system','Segoe UI','Roboto','Helvetica Neue','Arial','sans-serif'] }
+      lecce:  { 50:'#fdf9f0', 100:'#f6eedc', 200:'#e9dbb9', 300:'#d8c190' },
+      crosta: { 400:'#eab054', 500:'#d98c2b' },
+      rust:   { 50:'#fff4eb', 100:'#fde2ce', 500:'#dc5b22', 600:'#bf4311', 700:'#96320a', 800:'#6f2306' }
+    }
   } } }
 </script>
 <link rel="stylesheet" href="../assets/site.css">
 </head>
-<body class="bg-lecce-50 text-stone-800 font-sans antialiased" data-page="tutorial-b60" data-lang="it" data-assets="../">
+<body class="bg-lecce-50 text-stone-800 antialiased" data-page="tutorial-b60" data-lang="it" data-assets="../">
 <div id="site-header"></div>
 
 <div class="max-w-6xl mx-auto px-4 pt-12 grid lg:grid-cols-[14rem_1fr] gap-10">
   <aside class="hidden lg:block">
     <nav class="toc sticky top-24">
       <a href="#bios">BIOS e driver</a>
-      <a href="#build">Compilazione</a>
+      <a href="#build">Compilazione AOT</a>
       <a href="#modello">Il modello</a>
       <a href="#avvio">Avvia il server</a>
-      <a href="#affinare">Opzioni</a>
+      <a href="#affinare">Opzioni &amp; MTP</a>
       <a href="#problemi">Problemi</a>
     </nav>
   </aside>
 
   <article class="prose-r min-w-0">
+    <span class="pill-warm mb-4">Intel Arc Pro B60 · 24 GB · SYCL Xe2 + ESIMD</span>
     <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Tutorial: rustico sulla Intel Arc Pro B60</h1>
-    <p class="text-lg">Tutto il modello Qwen4-35B-A3B su una scheda Intel da 24&nbsp;GB, tramite SYCL. Misurato su una Arc Pro B60: circa <strong>66&nbsp;tok/s</strong> in decode e 510&nbsp;tok/s in prefill con il file IQ3_XXS, circa <strong>71&nbsp;tok/s</strong> in decode con un file a esperti Q4_K che ti fai da solo.</p>
+    <p class="text-lg">Tutto il modello <strong>Qwen4-35B-A3B</strong> in VRAM su una scheda Intel da 24&nbsp;GB, tramite SYCL con kernel ESIMD e XMX compilati AOT per Battlemage. Misurato su una Arc Pro B60 con modello AutoRound&nbsp;<code class="i">Q4_0</code>: <strong>98&nbsp;tok/s</strong> in decode plain, <strong>122–133&nbsp;tok/s</strong> in Playground con MTP (<code class="i">temp=0.7</code>), fino a <strong>166&nbsp;tok/s</strong> su codice e <strong>2.233&nbsp;tok/s</strong> in prefill XMX.</p>
 
     <h2 id="bios">1. BIOS e driver</h2>
     <div class="note warn"><strong>Resizable BAR e Above 4G Decoding devono essere attivi nel BIOS.</strong> Senza, il runtime Level Zero va in abort e <code class="i">sycl-ls</code> si blocca. Verifica: <code class="i">lspci -vv -s &lt;bus&gt; | grep 'Region 2'</code> deve mostrare una dimensione vicina alla VRAM (32G), non 256M.</div>
-    <pre class="code"><span class="c"># runtime per Battlemage: i pacchetti di Ubuntu sono troppo vecchi, usa il PPA di Intel</span>
+    <pre class="code"><span class="c"># runtime Battlemage + ocloc per compilazione AOT (usa il PPA Intel, i pacchetti Ubuntu sono troppo vecchi)</span>
 sudo add-apt-repository ppa:kobuk-team/intel-graphics
-sudo apt install libze-intel-gpu1 libze1 intel-opencl-icd
-<span class="c"># compilatore (repository oneAPI, vedi la pagina di download di Intel: Linux → APT)</span>
+sudo apt install libze-intel-gpu1 libze1 intel-opencl-icd intel-ocloc
+<span class="c"># compilatore DPC++ (repository oneAPI, vedi la pagina di download di Intel: Linux → APT)</span>
 sudo apt install intel-oneapi-compiler-dpcpp-cpp
 sudo usermod -aG render,video $USER           <span class="c"># poi rientra nella sessione</span>
 source /opt/intel/oneapi/setvars.sh
-sycl-ls                                       <span class="c"># deve elencare la B60</span></pre>
-    <p>Altro su versioni, oneMKL e compilazione AOT: <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/sycl-setup.it.md">docs/sycl-setup.it.md</a>.</p>
+sycl-ls                                       <span class="c"># deve elencare la B60 su level_zero:gpu</span></pre>
+    <p>Altro su versioni, oneMKL e toolchain: <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/sycl-setup.it.md">docs/sycl-setup.it.md</a>.</p>
 
-    <h2 id="build">2. Compilazione</h2>
+    <h2 id="build">2. Compilazione AOT per Battlemage</h2>
+    <p>Impostare <code class="i">RUSTICO_SYCL_AOT=bmg</code> compila i kernel SYCL, ESIMD e DPAS/XMX direttamente in codice macchina Xe2 (<code class="i">intel_gpu_bmg_g21</code>): elimina i 10–15&nbsp;s di JIT al primo avvio e produce codice più stretto.</p>
     <pre class="code">sudo apt install build-essential git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   <span class="c"># poi riapri la shell</span>
 git clone https://github.com/emanuelepaiano/rustico.git &amp;&amp; cd rustico
 source /opt/intel/oneapi/setvars.sh
-cargo build --release --features sycl -p rustico-cli
-./target/release/rustico hw</pre>
-    <p><code class="i">rustico hw</code> elenca i dispositivi SYCL. <strong>La stessa scheda compare una volta per runtime</strong> (OpenCL e Level Zero) e l'ordine dipende dal runtime caricato: leggi sempre l'elenco nell'ambiente in cui lanci:</p>
-    <pre class="code">- [0] Intel(R) Arc(TM) Pro B60 Graphics — OpenCL, 23.4 GiB
-- [1] Intel(R) UHD Graphics — OpenCL, 36.1 GiB
-- [2] Intel(R) Arc(TM) Pro B60 Graphics — Level Zero, 23.9 GiB</pre>
-    <p>Sulla B60 OpenCL fa decode circa il 5% più veloce e Level Zero prefill circa il 2% più veloce; il testo è lo stesso. Negli esempi usa l'indice della tua B60 (<code class="i">--sycl 2</code> è quello che abbiamo usato noi).</p>
+RUSTICO_SYCL_AOT=bmg cargo build --release --bin rustico --features sycl --target-dir target/sycl
+./target/sycl/release/rustico hw</pre>
+    <p><code class="i">rustico hw</code> elenca i dispositivi SYCL. <strong>La stessa scheda può comparire una volta per runtime</strong> (Level Zero e OpenCL): verifica sempre l'indice nella shell in cui lanci:</p>
+    <pre class="code">- [0] Intel(R) Arc(TM) Pro B60 Graphics — Level Zero, 23.9 GiB
+- [1] Intel(R) Arc(TM) Pro B60 Graphics — OpenCL, 23.4 GiB</pre>
+    <p><strong>Usa Level Zero</strong> (qui <code class="i">--sycl 0</code>): rustico abilita automaticamente le <em>immediate command lists</em> di Level Zero, riducendo l'overhead di dispatch per token e rendendolo il runtime più veloce sia in decode che in prefill.</p>
 
     <h2 id="modello">3. Il modello</h2>
-    <p>Hai due strade.</p>
-    <h3 class="text-xl font-semibold mt-6">A. Un GGUF già pronto (IQ3_XXS o UD-Q4_K_XL)</h3>
-    <p>Scarica i file come nella <a href="install.html#modello">guida all'installazione</a> e avvia con <code class="i">--sycl N --model PRIMO_FILE</code>. Funziona subito: circa 66&nbsp;tok/s. I tipi IQ su questa scheda si leggono più lentamente dei k-quant: per questo la strada seguente è più veloce.</p>
-    <h3 class="text-xl font-semibold mt-6">B. Fai il file Q4_K con <code class="i">rustico quantize</code> (il più veloce)</h3>
-    <p>Sulla B60 i k-quant (Q4_K, Q5_K, Q6_K, Q8_0) si leggono a 330–400&nbsp;GB/s, i tipi IQ a 160–210. Nessun file pubblicato ha esperti Q4_K, quindi rustico lo costruisce dal checkpoint BF16 di <code class="i">Qwen/Qwen4-35B-A3B</code> (circa 114&nbsp;GB di safetensors; ~22 minuti su 12 thread, pochi GB di RAM):</p>
+    <p>Hai tre strade, in ordine di velocità su B60.</p>
+
+    <h3 class="text-xl font-semibold mt-6">A. AutoRound W4A16 → GGUF <code class="i">Q4_0</code> (consigliato, il più veloce)</h3>
+    <p>I pesi esperti quantizzati con Intel AutoRound (<code class="i">W4G128</code> simmetrico) si convertono in GGUF <code class="i">Q4_0</code> standard <strong>senza alcuna perdita</strong>: ogni scala fp16 su gruppo da 128 viene replicata sui 4 blocchi da 32 elementi, e al caricamento il backend SYCL la riconosce e la reimpacchetta in <code class="i">W4G128</code> (4,125&nbsp;bpw) per i kernel ESIMD. Il flag <code class="i">--mtp checkpoint</code> include anche il layer <code class="i">blk.40</code> per lo speculative decoding MTP nativo (~20&nbsp;GiB lo shard 1 in VRAM + ~21&nbsp;GiB lo shard 2 n-gram in RAM):</p>
+    <pre class="code">./target/sycl/release/rustico quantize \
+    --src ~/models/Qwen4-35B-A3B-W4A16-AutoRound \
+    --template $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+    --experts autoround \
+    --mtp checkpoint \
+    --out ~/models/Qwen4-35B-A3B-AutoRound-Q4_0/Qwen4-35B-A3B-AutoRound-Q4_0-00001-of-00002.gguf
+<span class="c"># il secondo file (tabella Engram n-gram) resta invariato: collegalo accanto al nuovo</span>
+ln -s $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf \
+      ~/models/Qwen4-35B-A3B-AutoRound-Q4_0/Qwen4-35B-A3B-AutoRound-Q4_0-00002-of-00002.gguf</pre>
+    <p>Con questo file la B60 raggiunge <strong>98&nbsp;tok/s</strong> in decode plain, <strong>122–133&nbsp;tok/s</strong> con MTP in chat/prosa e fino a <strong>166&nbsp;tok/s</strong> su codice (perplexity WikiText-2: 7,301).</p>
+
+    <h3 class="text-xl font-semibold mt-6">B. Dal checkpoint BF16 a <code class="i">Q4_K</code> (<code class="i">--preset b60</code>)</h3>
+    <p>Se parti dal checkpoint BF16 ufficiale di <code class="i">Qwen/Qwen4-35B-A3B</code> (~114&nbsp;GB di safetensors; ~22 minuti su 12 thread, pochi GB di RAM), <code class="i">--preset b60</code> genera esperti <code class="i">Q4_K</code>, trunk <code class="i">Q5_K</code> e <code class="i">output.weight</code> in <code class="i">Q6_K</code> (21,4&nbsp;GB su disco, 20,2&nbsp;GB VRAM, WikiText-2: 7,189):</p>
     <pre class="code">huggingface-cli download Qwen/Qwen4-35B-A3B --local-dir ~/models/Qwen4-35B-A3B-safetensors
-./target/release/rustico quantize \
+./target/sycl/release/rustico quantize \
     --src ~/models/Qwen4-35B-A3B-safetensors \
     --template $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
     --preset b60 \
-    --out ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf
-<span class="c"># il secondo file (tabella n-gram) non si tocca: collegalo o copialo accanto al nuovo</span>
-ln -s $RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf \
-      ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00002-of-00002.gguf</pre>
-    <p><code class="i">--template</code> è il primo file di una quantizzazione già esistente dello stesso modello: dà nomi, forme e metadati. <code class="i">--preset b60</code>: esperti Q4_K, Q5_K per le altre matrici, Q6_K per l'output. Aggiungi <code class="i">--verify</code> per controllare una ricetta contro il modello senza scrivere nulla. Risultato: 21,4&nbsp;GB, 20,2&nbsp;GB di memoria del dispositivo. <em>La qualità rispetto a IQ3_XXS non è ancora stata misurata.</em></p>
+    --out ~/models/Qwen4-35B-A3B-B60-Q4_K/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf</pre>
 
-    <h2 id="avvio">4. Avvia il server</h2>
-    <pre class="code">N=$HOME/models/Qwen4-35B-A3B-B60-Q4_K
+    <h3 class="text-xl font-semibold mt-6">C. Un GGUF già pronto (<code class="i">IQ3_XXS</code> o <code class="i">UD-Q4_K_XL</code>)</h3>
+    <p>Scarica i file come nella <a href="install.html#modello">guida all'installazione</a> e avvia direttamente con <code class="i">--sycl 0 --model PRIMO_FILE</code>. Funziona subito, ma su Xe2 i tipi IQ hanno banda effettiva più bassa rispetto a <code class="i">Q4_0</code> (W4G128) e <code class="i">Q4_K</code>.</p>
+
+    <h2 id="avvio">4. Avvia il server al massimo</h2>
+    <pre class="code">N=$HOME/models/Qwen4-35B-A3B-AutoRound-Q4_0
 source /opt/intel/oneapi/setvars.sh
-./target/release/rustico serve --sycl 2 --port 8080 \
-    --model $N/Qwen4-35B-A3B-B60-Q4_K-00001-of-00002.gguf \
-    --split $N/Qwen4-35B-A3B-B60-Q4_K-00002-of-00002.gguf \
-    --ctx 32768 --cache-type-k q8_0 --cache-type-v q4_0 --prefix-cache-ram 2G</pre>
-    <p>Si carica in 9–22 secondi, occupa circa 20&nbsp;GiB dei 24 e stampa <code class="i">listening on http://127.0.0.1:8080</code>. Apri <a href="http://127.0.0.1:8080/">http://127.0.0.1:8080/</a> per dashboard e playground, oppure chiama l'API OpenAI:</p>
-    <pre class="code">curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Ciao!"}],"max_tokens":64,"stream":true}'</pre>
-    <div class="note"><strong>Il primo avvio dopo una build o un aggiornamento del driver</strong> richiede ~11&nbsp;s in più: il driver compila i kernel (SPIR-V) e conserva il risultato in <code class="i">~/.cache/neo_compiler_cache</code>. Per una build di rilascio, <code class="i">RUSTICO_SYCL_TARGETS=intel_gpu_bmg_g21,spir64</code> (serve <code class="i">intel-ocloc</code>) li compila in anticipo. Quando fai benchmark, butta la prima esecuzione.</div>
+./target/sycl/release/rustico serve \
+    --model $N/Qwen4-35B-A3B-AutoRound-Q4_0-00001-of-00002.gguf \
+    --sycl 0 --ctx 8192 --port 8013 \
+    --spec mtp --spec-force</pre>
+    <p>Lo shard 2 (<code class="i">-00002-of-00002.gguf</code>) viene rilevato automaticamente se è nella stessa cartella. Il server carica il modello in pochi secondi, occupa ~20&nbsp;GiB di VRAM e stampa <code class="i">listening on http://127.0.0.1:8013</code>. Apri <a href="http://127.0.0.1:8013/">http://127.0.0.1:8013/</a> per dashboard e playground (con metriche live di tok/s e accettazione MTP), oppure chiama l'API OpenAI:</p>
+    <pre class="code">curl http://127.0.0.1:8013/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Ciao! Scrivimi una funzione Rust per il crivello di Eratostene."}],"max_tokens":256,"stream":true}'</pre>
+    <div class="note"><strong>Contesti lunghi (32k+):</strong> aggiungi <code class="i">--ctx 32768 --cache-type-k q8_0 --cache-type-v q4_0 --prefix-cache-ram 2G</code> per comprimere la KV cache e riusare i prefissi di sistema dalla RAM.</div>
 
-    <h2 id="affinare">5. Opzioni utili</h2>
+    <h2 id="affinare">5. Opzioni utili &amp; tuning MTP</h2>
     <table>
-      <tr><th>Cosa</th><th>Flag</th></tr>
-      <tr><td>KV cache in meno memoria (contesti lunghi)</td><td><code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code>, come sopra; <code class="i">--ctx</code> ne fissa la dimensione.</td></tr>
-      <tr><td>Riusare prompt ripetuti</td><td><code class="i">--prefix-cache-ram 2G</code>, <code class="i">--kv-disk-cache DIR</code></td></tr>
-      <tr><td>Liberare la scheda quando è ferma</td><td><code class="i">--idle-unload 300</code>: dopo 5&nbsp;minuti senza lavoro il modello viene scaricato (RAM e VRAM liberate); la richiesta successiva lo ricarica, in circa 20&nbsp;s. La dashboard ha il tasto <em>Unload model / Load model</em>.</td></tr>
-      <tr><td>Generazione di codice</td><td><code class="i">--spec dflash2 --drafter FILE</code> (GGUF da <code class="i">rustico convert-dflash</code>): circa ×1,9 sul codice con <code class="i">--spec-force</code>, <strong>più lento</strong> su chat e prosa. Lascialo spento per l'uso generale.</td></tr>
-      <tr><td>Altri utenti in rete</td><td><code class="i">--host 0.0.0.0 --api-key &lt;chiave&gt;</code>. Mai senza chiave.</td></tr>
+      <tr><th>Cosa</th><th>Flag / variabile</th></tr>
+      <tr><td>Speculative decoding MTP nativo</td><td><code class="i">--spec mtp --spec-force</code>: usa il layer <code class="i">blk.40</code> integrato nel modello + prompt-lookup + draft in batch. In greedy (<code class="i">temp=0</code>) è <strong>bit-identico</strong> al decode plain; con <code class="i">temp &gt; 0</code> usa Leviathan rejection sampling <strong>esatto</strong>. Speedup misurato: 122–133&nbsp;tok/s in chat/prosa, fino a 166&nbsp;tok/s su codice.</td></tr>
+      <tr><td>Short-list vocabolario draft MTP</td><td><code class="i">RUSTICO_MTP_DRAFT_VOCAB=8192</code> (default): limita la head del draft ai token più probabili per accelerare i passi speculativi senza intaccare la verifica esatta del modello target. Imposta <code class="i">0</code> per vocabolario pieno.</td></tr>
+      <tr><td>Soglia adattiva stop su <code class="i">temp &gt; 0</code></td><td><code class="i">RUSTICO_MTP_SAMPLED_STOP_P</code> (default <code class="i">0.45</code>): interrompe in anticipo la catena speculativa quando la confidenza del draft scende sotto soglia, evitando passi sprecati su prosa creativa.</td></tr>
+      <tr><td>KV cache compressa</td><td><code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code> insieme a <code class="i">--ctx 32768</code>.</td></tr>
+      <tr><td>Prefix cache in RAM / disco</td><td><code class="i">--prefix-cache-ram 2G</code>, <code class="i">--kv-disk-cache DIR</code> per evitare di ricalcolare prompt ripetuti.</td></tr>
+      <tr><td>Liberare la scheda quando è ferma</td><td><code class="i">--idle-unload 300</code>: dopo 5&nbsp;minuti senza richieste libera RAM e VRAM; alla richiesta successiva ricarica automaticamente. Disponibile anche il tasto <em>Unload / Load model</em> in dashboard.</td></tr>
+      <tr><td>Accesso in rete locale</td><td><code class="i">--host 0.0.0.0 --api-key &lt;chiave&gt;</code>. Non esporre mai il server senza API key.</td></tr>
     </table>
-    <p>Il file IQ3_XXS con gli stessi flag fa circa 66&nbsp;tok/s in decode e 511&nbsp;tok/s in prefill; il file Q4_K 70,9 e 463. I tensori Q3_K e Q2_K non sono ancora supportati, quindi i file che li contengono non si caricano.</p>
 
     <h2 id="problemi">6. Se qualcosa va storto</h2>
     <table>
       <tr><th>Sintomo</th><th>Cosa fare</th></tr>
       <tr><td><code class="i">sycl-ls</code> si blocca, o <em>Resizable BAR not detected</em></td><td>attiva Resizable BAR e Above 4G Decoding nel BIOS (sezione 1).</td></tr>
-      <tr><td><code class="i">rustico hw</code> dice <em>host stub</em></td><td>la build non ha trovato <code class="i">icpx</code>: esegui <code class="i">source /opt/intel/oneapi/setvars.sh</code> prima di <code class="i">cargo build</code>. Installare oneMKL può spostare <code class="i">compiler/latest</code> su un runtime senza <code class="i">icpx</code>; vedi sycl-setup.</td></tr>
-      <tr><td>La scheda non compare</td><td>aggiungi il tuo utente a <code class="i">render</code> e <code class="i">video</code>; usa il runtime del PPA, non quello di Ubuntu.</td></tr>
-      <tr><td>Scheda sbagliata</td><td><code class="i">--sycl N</code>: leggi l'indice da <code class="i">rustico hw</code> nella stessa shell.</td></tr>
-      <tr><td>Memoria esaurita all'avvio</td><td>riduci <code class="i">--ctx</code> o <code class="i">--prefix-cache-ram</code>; il messaggio stampa il fabbisogno rispetto alla memoria libera.</td></tr>
-      <tr><td>Un file con Q3_K / Q2_K non si carica</td><td>non ancora supportati: usa IQ3_XXS o fai un file Q4_K.</td></tr>
+      <tr><td>Errore <code class="i">ocloc: not found</code> con <code class="i">RUSTICO_SYCL_AOT=bmg</code></td><td>installa <code class="i">intel-ocloc</code> dal PPA <code class="i">kobuk-team/intel-graphics</code>, oppure compila senza la variabile (compilazione JIT SPIR-V al primo avvio).</td></tr>
+      <tr><td><code class="i">rustico hw</code> dice <em>host stub</em></td><td>la build non ha trovato <code class="i">icpx</code>: esegui <code class="i">source /opt/intel/oneapi/setvars.sh</code> prima di <code class="i">cargo build</code>.</td></tr>
+      <tr><td>La scheda non compare</td><td>aggiungi il tuo utente a <code class="i">render</code> e <code class="i">video</code>; usa il runtime del PPA Intel, non quello di default di Ubuntu.</td></tr>
+      <tr><td>Scheda o runtime sbagliato</td><td><code class="i">--sycl N</code>: leggi l'indice della voce <em>Level Zero</em> da <code class="i">rustico hw</code> nella stessa shell.</td></tr>
+      <tr><td>Memoria esaurita all'avvio</td><td>riduci <code class="i">--ctx</code> o aggiungi <code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code>; il messaggio stampa il fabbisogno rispetto alla memoria libera.</td></tr>
     </table>
     <p>Poi: <a href="docs.html">documentazione</a> · <a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/GUIDA.it.md">guida completa, §7.5–7.7</a> · <a href="tutorial-nvidia.html">tutorial per NVIDIA</a>.</p>
   </article>

@@ -1,53 +1,241 @@
-/* Stili condivisi del sito rustico (Tailwind arriva dal CDN; qui solo ciò che non conviene esprimere a classi). */
-html { scroll-behavior: smooth; scroll-padding-top: 5rem; }
-body { font-feature-settings: "cv02","cv03","cv04","cv11"; }
+/* Stili condivisi del sito rustico — palette "Rustico Leccese"
+   (besciamella crema, sfoglia dorata, pomodoro arrostito, forno a legna). */
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
-pre.code {
-  position: relative; background: #1c1917; color: #e7e0d2; border-radius: .75rem;
-  padding: 1rem 1.1rem; overflow-x: auto; font-size: .84rem; line-height: 1.6;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin: 1rem 0;
-  border: 1px solid #292524;
+:root {
+  --lecce-50: #fdf9f0;
+  --lecce-100: #f6eedc;
+  --lecce-200: #e9dbb9;
+  --lecce-300: #d8c190;
+  --crosta-400: #eab054;
+  --crosta-500: #d98c2b;
+  --rust-50: #fff4eb;
+  --rust-100: #fde2ce;
+  --rust-500: #dc5b22;
+  --rust-600: #bf4311;
+  --rust-700: #96320a;
+  --rust-800: #6f2306;
+  --forno-900: #1a1410;
+  --forno-800: #261e19;
+  --olivo-600: #4c7c3e;
 }
-pre.code .c { color: #8c8577; }          /* commento */
-pre.code .p { color: #e8915a; }          /* prompt / comando */
-pre.code .f { color: #e6c07b; }          /* flag */
+
+html { scroll-behavior: smooth; scroll-padding-top: 5.5rem; }
+body {
+  font-family: 'Plus Jakarta Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  background-color: var(--lecce-50);
+  color: #29221d;
+}
+
+/* Sfondo caldo a grana pietra leccese + bagliore dorato del forno */
+.grain {
+  position: relative;
+  background-color: var(--lecce-50);
+  background-image:
+    radial-gradient(ellipse 70% 55% at 15% 10%, rgba(234, 176, 84, 0.22), transparent 65%),
+    radial-gradient(ellipse 60% 50% at 88% 20%, rgba(220, 91, 34, 0.14), transparent 60%),
+    radial-gradient(#e4d3b0 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 24px 24px;
+}
+
+/* Blocchi di codice stile terminale caldo "forno" */
+pre.code {
+  position: relative;
+  background: linear-gradient(180deg, #1f1915 0%, #16110e 100%);
+  color: #efe7d6;
+  border-radius: .9rem;
+  padding: 1.1rem 1.25rem;
+  overflow-x: auto;
+  font-size: .83rem;
+  line-height: 1.65;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  margin: 1rem 0;
+  border: 1px solid rgba(234, 176, 84, 0.2);
+  box-shadow: 0 14px 36px -14px rgba(26, 20, 16, 0.45);
+}
+pre.code .c { color: #9c8f7b; }          /* commento */
+pre.code .p { color: #f19953; font-weight: 600; } /* prompt / comando */
+pre.code .f { color: #f0c975; }          /* flag */
+pre.code .s { color: #a7d18c; }          /* stringa / ok */
+
 .copy-btn {
-  position: absolute; top: .5rem; right: .5rem; font: 600 .7rem/1 system-ui, sans-serif;
-  color: #d6cfc0; background: #3a3531; border: 0; border-radius: .4rem; padding: .35rem .55rem;
-  cursor: pointer; opacity: 0; transition: opacity .15s;
+  position: absolute; top: .6rem; right: .6rem;
+  font: 600 .7rem/1 'Plus Jakarta Sans', system-ui, sans-serif;
+  color: #e8decb; background: rgba(255, 244, 224, 0.11);
+  border: 1px solid rgba(234, 176, 84, 0.22);
+  border-radius: .45rem; padding: .38rem .65rem;
+  cursor: pointer; opacity: 0; transition: opacity .15s, background .15s, color .15s;
+  backdrop-filter: blur(6px);
 }
 pre.code:hover .copy-btn, .copy-btn:focus { opacity: 1; }
-.copy-btn:hover { background: #57504a; }
+.copy-btn:hover { background: var(--rust-600); color: #fff; border-color: var(--rust-500); }
 
 code.i {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .86em;
-  background: #efe6d3; color: #7c2d0a; padding: .08rem .35rem; border-radius: .3rem;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .84em;
+  background: #f3e6cb;
+  color: #872c08;
+  padding: .1rem .38rem;
+  border-radius: .35rem;
+  border: 1px solid rgba(191, 67, 17, 0.12);
 }
 
-/* Prosa della documentazione */
-.prose-r h2 { font-size: 1.6rem; font-weight: 700; margin: 3rem 0 .75rem; color: #1c1917; letter-spacing: -.01em; }
-.prose-r h3 { font-size: 1.15rem; font-weight: 650; margin: 2rem 0 .5rem; color: #292524; }
-.prose-r p, .prose-r li { color: #44403c; line-height: 1.75; }
-.prose-r p { margin: .75rem 0; }
-.prose-r ul { list-style: disc; padding-left: 1.4rem; margin: .75rem 0; }
-.prose-r ol { list-style: decimal; padding-left: 1.4rem; margin: .75rem 0; }
-.prose-r li { margin: .3rem 0; }
-.prose-r a { color: #b4440f; text-decoration: underline; text-underline-offset: 2px; }
-.prose-r table { width: 100%; border-collapse: collapse; font-size: .9rem; margin: 1rem 0; display: block; overflow-x: auto; }
-.prose-r th { text-align: left; background: #f1e9d6; color: #44403c; padding: .55rem .75rem; border-bottom: 2px solid #e2d6bb; white-space: nowrap; }
-.prose-r td { padding: .55rem .75rem; border-bottom: 1px solid #ece3cd; vertical-align: top; color: #44403c; }
+/* Finestra terminale hero con header "forno" */
+.term-shell {
+  background: linear-gradient(180deg, #211a16 0%, #15100d 100%);
+  border-radius: 1.1rem;
+  border: 1px solid rgba(234, 176, 84, 0.26);
+  box-shadow: 0 28px 60px -22px rgba(45, 22, 8, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  overflow: hidden;
+}
+.term-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+  padding: .65rem 1rem;
+  background: rgba(255, 245, 226, 0.04);
+  border-bottom: 1px solid rgba(234, 176, 84, 0.14);
+}
+.term-dots { display: flex; gap: .42rem; }
+.term-dots span { width: .68rem; height: .68rem; border-radius: 999px; display: block; }
+.term-shell pre.code {
+  margin: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent;
+  padding: 1.15rem 1.25rem;
+}
+
+/* Card con sollevamento caldo */
+.r-card {
+  background: rgba(255, 253, 248, 0.94);
+  border: 1px solid var(--lecce-200);
+  border-radius: 1.1rem;
+  transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
+}
+.r-card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(220, 91, 34, 0.42);
+  box-shadow: 0 18px 36px -18px rgba(150, 50, 10, 0.22);
+}
+
+.icon-badge {
+  width: 2.65rem; height: 2.65rem; border-radius: .8rem;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, #fff1df 0%, #f9d9b4 100%);
+  color: var(--rust-700);
+  border: 1px solid rgba(217, 140, 43, 0.35);
+}
+
+/* Barre benchmark animate */
+.bar-track {
+  height: .72rem; border-radius: 999px;
+  background: #f1e5cc; overflow: hidden;
+}
+.bar-fill {
+  height: 100%; border-radius: 999px;
+  width: var(--w, 0%);
+  transition: width 900ms cubic-bezier(.22, 1, .36, 1);
+}
+.bar-fill.rust-grad {
+  background: linear-gradient(90deg, #e5a343 0%, #dc5b22 55%, #b4380c 100%);
+}
+.bar-fill.gold-grad {
+  background: linear-gradient(90deg, #edc16e 0%, #d88326 100%);
+}
+.bar-fill.muted-grad {
+  background: linear-gradient(90deg, #c6bba7 0%, #a39782 100%);
+}
+
+/* Badge pasticceria / pillole */
+.pill-warm {
+  display: inline-flex; align-items: center; gap: .45rem;
+  padding: .3rem .8rem; border-radius: 999px;
+  background: linear-gradient(135deg, #fff2e0 0%, #fde0c3 100%);
+  color: var(--rust-700);
+  border: 1px solid rgba(217, 140, 43, 0.4);
+  font-size: .75rem; font-weight: 700; letter-spacing: .01em;
+}
+.pulse-dot {
+  width: .5rem; height: .5rem; border-radius: 999px;
+  background: var(--rust-500);
+  box-shadow: 0 0 0 4px rgba(220, 91, 34, 0.2);
+}
+
+/* Strati del rustico (architettura) */
+.layer-card {
+  position: relative;
+  border-radius: 1.1rem;
+  padding: 1.5rem;
+  overflow: hidden;
+}
+.layer-card::before {
+  content: ""; position: absolute; inset: 0 0 auto 0; height: 4px;
+}
+.layer-vram::before { background: linear-gradient(90deg, #e5a343, #c84412); }
+.layer-ram::before { background: linear-gradient(90deg, #d8c190, #a88753); }
+.layer-disk::before { background: linear-gradient(90deg, #8b7b66, #4b4137); }
+
+/* Prosa della documentazione (retrocompatibile con tutte le pagine) */
+.prose-r h2 { font-size: 1.65rem; font-weight: 800; margin: 3rem 0 .85rem; color: #1a1410; letter-spacing: -.015em; }
+.prose-r h3 { font-size: 1.15rem; font-weight: 700; margin: 2rem 0 .5rem; color: #2b221c; }
+.prose-r p, .prose-r li { color: #463c35; line-height: 1.76; }
+.prose-r p { margin: .8rem 0; }
+.prose-r ul { list-style: disc; padding-left: 1.4rem; margin: .8rem 0; }
+.prose-r ol { list-style: decimal; padding-left: 1.4rem; margin: .8rem 0; }
+.prose-r li { margin: .35rem 0; }
+.prose-r a { color: var(--rust-600); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgba(191, 67, 17, 0.35); }
+.prose-r a:hover { color: var(--rust-700); text-decoration-color: var(--rust-700); }
+.prose-r table {
+  width: 100%; border-collapse: separate; border-spacing: 0; font-size: .9rem;
+  margin: 1.25rem 0; display: block; overflow-x: auto;
+  border: 1px solid var(--lecce-200); border-radius: .75rem; background: #fffdf8;
+}
+.prose-r th {
+  text-align: left; background: var(--lecce-100); color: #362c24; font-weight: 700;
+  padding: .65rem .85rem; border-bottom: 1px solid var(--lecce-200); white-space: nowrap;
+}
+.prose-r td { padding: .6rem .85rem; border-bottom: 1px solid #f2e8d4; vertical-align: top; color: #463c35; }
+.prose-r tr:last-child td { border-bottom: 0; }
 .prose-r td:first-child { white-space: nowrap; }
 
-.note { border-left: 4px solid #d98a3d; background: #fbf1dc; border-radius: 0 .6rem .6rem 0; padding: .8rem 1rem; margin: 1.2rem 0; color: #5a3a12; font-size: .93rem; line-height: 1.65; }
-.note.warn { border-color: #b4440f; background: #fbe9df; color: #6b2a0b; }
-.note.ok { border-color: #5b8a4b; background: #eef4e6; color: #2f4a25; }
+.note {
+  border-left: 4px solid var(--crosta-500);
+  background: linear-gradient(90deg, #fcf2dc 0%, #fdf8ec 100%);
+  border-radius: 0 .75rem .75rem 0;
+  padding: .9rem 1.15rem; margin: 1.3rem 0;
+  color: #5b3a10; font-size: .92rem; line-height: 1.65;
+}
+.note.warn { border-color: var(--rust-600); background: linear-gradient(90deg, #fce8dc 0%, #fdf3ec 100%); color: #6e2609; }
+.note.ok { border-color: var(--olivo-600); background: linear-gradient(90deg, #ecf5e4 0%, #f5faf0 100%); color: #2b4a22; }
 
-.tab-btn[aria-selected="true"] { background: #b4440f; color: #fff; border-color: #b4440f; }
+.tab-btn { transition: background .15s, color .15s, border-color .15s; }
+.tab-btn[aria-selected="true"] {
+  background: var(--rust-600); color: #fff; border-color: var(--rust-600);
+  box-shadow: 0 6px 16px -6px rgba(191, 67, 17, 0.55);
+}
 .tab-panel[hidden] { display: none; }
 
-.toc a { display: block; padding: .28rem .75rem; border-left: 2px solid transparent; color: #57534e; font-size: .88rem; }
-.toc a:hover { color: #b4440f; }
-.toc a.active { color: #b4440f; border-left-color: #b4440f; font-weight: 600; }
+/* Mini-tab scuri dentro la finestra terminale hero */
+.hero-tab {
+  font-size: .74rem; font-weight: 600; padding: .28rem .68rem; border-radius: .45rem;
+  color: #bfb3a1; background: transparent; border: 1px solid transparent; cursor: pointer;
+  transition: all .15s ease;
+}
+.hero-tab:hover { color: #fff4e0; }
+.hero-tab[aria-selected="true"] {
+  background: rgba(220, 91, 34, 0.26); color: #ffd9b3;
+  border-color: rgba(234, 176, 84, 0.45);
+}
 
-/* sfondo con una grana leggera, come la pietra leccese */
-.grain { background-image: radial-gradient(#e6d9bd 1px, transparent 1px); background-size: 22px 22px; }
+.toc a {
+  display: block; padding: .34rem .8rem; border-left: 2px solid var(--lecce-200);
+  color: #6b5e52; font-size: .86rem; transition: color .15s, border-color .15s;
+}
+.toc a:hover { color: var(--rust-600); }
+.toc a.active { color: var(--rust-600); border-left-color: var(--rust-600); font-weight: 700; }
+
+/* Sezione scura "Forno / Perché rustico" */
+.oven-panel {
+  background:
+    radial-gradient(ellipse 65% 80% at 85% 20%, rgba(220, 91, 34, 0.24), transparent 60%),
+    radial-gradient(ellipse 50% 60% at 10% 90%, rgba(234, 176, 84, 0.16), transparent 60%),
+    linear-gradient(135deg, #211914 0%, #15100d 100%);
+  border: 1px solid rgba(234, 176, 84, 0.24);
+}
