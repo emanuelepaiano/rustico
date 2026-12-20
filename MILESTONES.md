@@ -286,6 +286,13 @@ Dopo M12 (condivide `plan.rs` parametrizzato, golden test e riferimento CPU). Ri
     - [x] F5 Grafo del passo su Level Zero (`S2.5`, rivalutato 2026-12-20 a 709 comandi/passo): eager 10,52 vs graph + 8 B D2H 10,28 ms/tok (+2,3% teorico), confermata D-045
     - [x] F6 Prefill con XMX (`S3.1`, `librsycl_xl.so` `-doubleGRF`, `docs/bench/2026-12-20-sycl-fase3.md`): `pp 512 --batch 256` 391,9 → **1.926,1 tok/s (4,91×)**, `pp 512 --batch 512` → **2.167,7 tok/s (5,53×)**, `pp 1024 --batch 1024` → **2.233,4 tok/s (5,70×)** (dense `load_2d` 42 TFLOPS, MoE zero-SLM, QSA Flash XMX, DeltaNet Chunked WY XMX; l'ulteriore salto a 3,5–4,5k richiederebbe oneDNN W4A8/W8A8 e attivazioni/KV `bf16`/`int8`)
     - [ ] F7 Throughput con più utenti (≥ 300 tok/s a 4 utenti)
+  - Piano SYCL Speculazione & Throughput v3 (`docs/piano-sycl-spec-v3.md`, branch `feature/sycl-spec-150`):
+    - [x] V0 Profilo `verify k=1..4` e baseline su B60 (`docs/bench/2026-12-20-sycl-spec-v3-baseline.md`)
+    - [ ] V1 Fast MTP Draft Head (`W4G128` 1-stage / sub-vocab 0 MB extra) + riduzione overhead `mtp_draft`
+    - [ ] V2 Ottimizzazione `verify` e `plain`: `moe_route_pack` 1-SG (zero barriere), router `256×2048` ESIMD, `qsa_attend_dense` multi-riga
+    - [ ] V3 Scheduler ibrido Prompt-Lookup (suffissi 2..6) + MTP + `k*` adattivo fluido senza oscillazione
+    - [ ] V4 Mini-Tree MTP speculative sampling per `temperature > 0`
+    - [ ] V5 Validazione finale, benchmark comparativo e merge in `develop`
 
 **Uscita (raggiunta il 2026-12-16 con `serve --sycl 0`, 39.7 tok/s):** `rustico serve --sycl <i>` produce lo stesso output greedy del riferimento CPU sulla B60 e il confronto con Vulkan è registrato.
 
