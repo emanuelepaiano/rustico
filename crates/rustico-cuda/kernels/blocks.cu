@@ -82,6 +82,60 @@ extern "C" __global__ void hc_combine(float *res, const float *out, const float 
     }
 }
 
+// Fused hc_combine + rms_norm_f32 (K4.3): updates `res` in place and writes RMS-normalized `xn`
+// in a single pass over `res` using float4 loads/stores when aligned (1 block per (stream, token)).
+extern "C" __global__ void hc_combine_rms_norm(float *xn, float *res, const float *out,
+                                               const float *inject, const float *norm_w,
+                                               unsigned int n_embd, unsigned int count,
+                                               float eps) {
+    __shared__ float scratch[32];
+    const unsigned int stream = blockIdx.x;
+    const unsigned int tok = blockIdx.y;
+    const unsigned long long ts = (unsigned long long)tok * count + stream;
+    const float g = 2.0f * sigmoidf_(inject[ts]);
+    float *rr = res + ts * n_embd;
+    float *yr = xn + ts * n_embd;
+    const float *orow = out + (unsigned long long)tok * n_embd;
+    const float *wr = norm_w + (unsigned long long)stream * n_embd;
+    float s = 0.0f;
+    if ((n_embd & 3) == 0) {
+        const unsigned int n4 = n_embd >> 2;
+        float4 *rr4 = (float4 *)rr;
+        const float4 *o4 = (const float4 *)orow;
+        for (unsigned int c = threadIdx.x; c < n4; c += blockDim.x) {
+            float4 rv = rr4[c];
+            const float4 ov = o4[c];
+            rv.x += ov.x * g;
+            rv.y += ov.y * g;
+            rv.z += ov.z * g;
+            rv.w += ov.w * g;
+            rr4[c] = rv;
+            s += rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+        }
+        s = block_sum(s, scratch);
+        const float scale = 1.0f / sqrtf(s / n_embd + eps);
+        float4 *yr4 = (float4 *)yr;
+        const float4 *w4 = (const float4 *)wr;
+        for (unsigned int c = threadIdx.x; c < n4; c += blockDim.x) {
+            const float4 rv = rr4[c];
+            const float4 wv = w4[c];
+            yr4[c] = make_float4(rv.x * scale * wv.x, rv.y * scale * wv.y, rv.z * scale * wv.z,
+                                 rv.w * scale * wv.w);
+        }
+    } else {
+        for (unsigned int c = threadIdx.x; c < n_embd; c += blockDim.x) {
+            const float v = rr[c] + orow[c] * g;
+            rr[c] = v;
+            s += v * v;
+        }
+        s = block_sum(s, scratch);
+        const float scale = 1.0f / sqrtf(s / n_embd + eps);
+        for (unsigned int c = threadIdx.x; c < n_embd; c += blockDim.x) {
+            yr[c] = rr[c] * scale * wr[c];
+        }
+    }
+}
+
 // ---- Gated DeltaNet (reference/deltanet.rs) ----------------------------------------------------
 
 #define DN_MAX_KERNEL 8
@@ -89,9 +143,9 @@ extern "C" __global__ void hc_combine(float *res, const float *out, const float 
 // Causal depthwise conv + SiLU over n consecutive tokens (deltanet::conv_step): one thread per
 // channel; `qkv` rows have `stride` values (the q|k|v channels first), `state` holds the last
 // kernel − 1 inputs per channel, oldest first, and is advanced.
-extern "C" __global__ void dn_conv(float *out, float *state, const float *qkv, const float *w,
-                                   unsigned int ch, unsigned int stride, unsigned int kernel,
-                                   unsigned int n) {
+extern "C" __global__ void dn_conv(float *out, float *state, float *conv_snap, const float *qkv,
+                                   const float *w, unsigned int ch, unsigned int stride,
+                                   unsigned int kernel, unsigned int n) {
     RUSTICO_FOR_EACH(c, ch) {
         const unsigned int k1 = kernel - 1;
         float st[DN_MAX_KERNEL];
@@ -106,6 +160,10 @@ extern "C" __global__ void dn_conv(float *out, float *state, const float *qkv, c
             out[(unsigned long long)t * ch + c] = siluf_(sum);
             for (unsigned int i = 0; i + 1 < k1; ++i) st[i] = st[i + 1];
             if (k1 > 0) st[k1 - 1] = x;
+            if (conv_snap && k1 > 0) {
+                float *dst = conv_snap + ((unsigned long long)t * ch + c) * k1;
+                for (unsigned int i = 0; i < k1; ++i) dst[i] = st[i];
+            }
         }
         for (unsigned int i = 0; i < k1; ++i) state[c * k1 + i] = st[i];
     }
@@ -191,6 +249,89 @@ extern "C" __global__ void dn_delta(float *out, float *ssm, const float *conv, c
 #pragma unroll
     for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
         if (e < per) row[lane + 32 * e] = m[e];
+}
+
+// Lazy-snapshot variant of `dn_delta`: replays `n_prev` committed tokens from (`prev_conv`,
+// `prev_g`, `prev_beta`) into `m[e]`, writes `m[e]` back to `ssm` when committing without writing
+// the current pass (`n_prev > 0 && write_ssm == 0`), runs `n` new tokens producing `out`, and
+// writes final `ssm` only when `write_ssm != 0`. Supports `n == 0` (flush-only, `out` may be
+// null).
+extern "C" __global__ void dn_delta_replay(float *out, float *ssm, const float *conv,
+                                           const float *g, const float *beta,
+                                           const float *prev_conv, const float *prev_g,
+                                           const float *prev_beta, unsigned int nk,
+                                           unsigned int nv, unsigned int hd, unsigned int ch,
+                                           unsigned int n_prev, unsigned int n,
+                                           unsigned int write_ssm) {
+    const unsigned int h = blockIdx.x;
+    const unsigned int j = blockIdx.y * DN_ROWS + threadIdx.y;
+    if (j >= hd) return;
+    const unsigned int lane = threadIdx.x, per = hd / 32;
+    const unsigned int kh = h % nk, qk = nk * hd;
+    float *row = ssm + (unsigned long long)h * hd * hd + (unsigned long long)j * hd;
+    float m[DN_MAX_PER_LANE];
+#pragma unroll
+    for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+        if (e < per) m[e] = row[lane + 32 * e];
+    for (unsigned int t = 0; t < n_prev; ++t) {
+        const float *ct = prev_conv + (unsigned long long)t * ch;
+        const float *k = ct + qk + kh * hd;
+        const float v = ct[2 * qk + h * hd + j];
+        const float decay = expf(prev_g[(unsigned long long)t * nv + h]);
+        const float b = prev_beta[(unsigned long long)t * nv + h];
+        float kv[DN_MAX_PER_LANE];
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) {
+                m[e] *= decay;
+                kv[e] = k[lane + 32 * e];
+                s += m[e] * kv[e];
+            }
+        s = warp_sum(s);
+        const float delta = (v - s) * b;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) m[e] += kv[e] * delta;
+    }
+    if (n_prev > 0 && write_ssm == 0) {
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) row[lane + 32 * e] = m[e];
+    }
+    const float scale = 1.0f / sqrtf((float)hd);
+    for (unsigned int t = 0; t < n; ++t) {
+        const float *ct = conv + (unsigned long long)t * ch;
+        const float *q = ct + kh * hd, *k = ct + qk + kh * hd;
+        const float v = ct[2 * qk + h * hd + j];
+        const float decay = expf(g[(unsigned long long)t * nv + h]);
+        const float b = beta[(unsigned long long)t * nv + h];
+        float kv[DN_MAX_PER_LANE];
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) {
+                m[e] *= decay;
+                kv[e] = k[lane + 32 * e];
+                s += m[e] * kv[e];
+            }
+        s = warp_sum(s);
+        const float delta = (v - s) * b;
+        float o = 0.0f;
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) {
+                m[e] += kv[e] * delta;
+                o += m[e] * q[lane + 32 * e];
+            }
+        o = warp_sum(o);
+        if (lane == 0) out[(unsigned long long)t * nv * hd + h * hd + j] = o * scale;
+    }
+    if (write_ssm != 0) {
+#pragma unroll
+        for (unsigned int e = 0; e < DN_MAX_PER_LANE; ++e)
+            if (e < per) row[lane + 32 * e] = m[e];
+    }
 }
 
 // The delta rule in chunks of C tokens (WY form of the gated delta rule, as in the chunked
@@ -1233,6 +1374,27 @@ extern "C" __global__ void moe_combine(float *y, const float *eo, const unsigned
     }
 }
 
+// Direct-indexed prefill MoE scatter-add (K2.1): y[toks[r]][c] += eo[r][c] * wts[r].
+// Avoids allocating n × n_used × width gather/output buffers on large prefill batches.
+extern "C" __global__ void moe_scatter_add(float *y, const float *eo, const unsigned int *toks,
+                                           const float *wts, unsigned int width,
+                                           unsigned long long total) {
+    RUSTICO_FOR_EACH(i, total) {
+        const unsigned long long r = i / width;
+        const unsigned int c = i % width;
+        atomicAdd(&y[(unsigned long long)toks[r] * width + c], eo[i] * wts[r]);
+    }
+}
+
+// Adds the shared expert output in-place: y[t][c] += so[t][c] * sigmoid(sg[t]).
+extern "C" __global__ void moe_add_shared(float *y, const float *so, const float *sg,
+                                          unsigned int width, unsigned long long total) {
+    RUSTICO_FOR_EACH(i, total) {
+        const unsigned long long t = i / width;
+        y[i] += so[i] * sigmoidf_(sg[t]);
+    }
+}
+
 // ---- Engram (reference/engram.rs) --------------------------------------------------------------
 
 // Per-stream gate (engram::gates): x = (norm(key_s)·norm(res_s)) / √n_embd,
@@ -1279,10 +1441,10 @@ extern "C" __global__ void engram_gated(float *gated, const float *value, const 
 // Dilated causal conv + SiLU (engram::conv_step) over n consecutive tokens, then
 // res += gated + conv. One thread per channel; `hist` holds `hlen` inputs per channel, oldest
 // first, and is advanced. Tap j reads the input (kernel − 1 − j)·dil steps back.
-extern "C" __global__ void engram_conv(float *res, float *hist, const float *normed,
-                                       const float *gated, const float *w, unsigned int width,
-                                       unsigned int kernel, unsigned int dil, unsigned int hlen,
-                                       unsigned int n) {
+extern "C" __global__ void engram_conv(float *res, float *hist, float *hist_snap,
+                                       const float *normed, const float *gated, const float *w,
+                                       unsigned int width, unsigned int kernel, unsigned int dil,
+                                       unsigned int hlen, unsigned int n) {
     RUSTICO_FOR_EACH(c, width) {
         float hc[ENGRAM_MAX_HIST];
         for (unsigned int i = 0; i < hlen; ++i) hc[i] = hist[c * hlen + i];
@@ -1299,6 +1461,10 @@ extern "C" __global__ void engram_conv(float *res, float *hist, const float *nor
             if (hlen > 0) {
                 for (unsigned int k = 0; k + 1 < hlen; ++k) hc[k] = hc[k + 1];
                 hc[hlen - 1] = x;
+                if (hist_snap) {
+                    float *dst = hist_snap + ((unsigned long long)t * width + c) * hlen;
+                    for (unsigned int k = 0; k < hlen; ++k) dst[k] = hc[k];
+                }
             }
         }
         for (unsigned int i = 0; i < hlen; ++i) hist[c * hlen + i] = hc[i];
@@ -1439,4 +1605,115 @@ extern "C" __global__ void signal_flag(volatile unsigned int *flag, unsigned int
     __threadfence_system();
     *flag = v;
     __threadfence_system();
+}
+
+// MoE routing on GPU (K2): softmax with f64 sum (matching host::softmax), iterative top-`nu`
+// selection with lower-index tie-break, and weight renormalization with WEIGHT_SUM_MIN = 1/16384
+// floor (matching host::route). One block of 256 threads per token; requires ne <= 256, nu <= 32.
+// Writes `out_idx` (n * nu u32) at `out_packed[0 .. n*nu]` and `out_wts` (n * nu f32 bits) at
+// `out_packed[n*nu .. 2*n*nu]` so the host downloads both in a single small D2H copy.
+extern "C" __global__ void moe_route_f32(unsigned int *out_packed, const float *logits,
+                                         unsigned int n, unsigned int ne, unsigned int nu) {
+    const unsigned int t = blockIdx.x;
+    if (t >= n) return;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const float *row = logits + (unsigned long long)t * ne;
+
+    __shared__ float s_max[8];
+    __shared__ double s_sum[8];
+    __shared__ float s_val[8];
+    __shared__ unsigned int s_idx[8];
+    __shared__ float s_sel[32];
+    __shared__ unsigned int s_pick;
+
+    float x = (tid < ne) ? row[tid] : NEG_INF;
+    float mx = x;
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    }
+    if (lane == 0) s_max[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        mx = (lane < 8) ? s_max[lane] : NEG_INF;
+        for (int off = 4; off > 0; off >>= 1) {
+            mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        }
+        if (lane == 0) s_max[0] = mx;
+    }
+    __syncthreads();
+    const float row_max = s_max[0];
+
+    float ex = (tid < ne) ? expf(x - row_max) : 0.0f;
+    double sm = (double)ex;
+    for (int off = 16; off > 0; off >>= 1) {
+        sm += __shfl_down_sync(0xffffffffu, sm, off);
+    }
+    if (lane == 0) s_sum[warp] = sm;
+    __syncthreads();
+    if (warp == 0) {
+        sm = (lane < 8) ? s_sum[lane] : 0.0;
+        for (int off = 4; off > 0; off >>= 1) {
+            sm += __shfl_down_sync(0xffffffffu, sm, off);
+        }
+        if (lane == 0) s_sum[0] = sm;
+    }
+    __syncthreads();
+    const float inv = (float)(1.0 / s_sum[0]);
+    float val = (tid < ne) ? (ex * inv) : NEG_INF;
+
+    unsigned int *out_idx = out_packed + (unsigned long long)t * nu;
+    float *out_wts =
+        (float *)(out_packed + (unsigned long long)n * nu) + (unsigned long long)t * nu;
+
+    for (unsigned int r = 0; r < nu; ++r) {
+        float bv = val;
+        unsigned int bi = tid;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            unsigned int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_val[warp] = bv;
+            s_idx[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            bv = (lane < 8) ? s_val[lane] : NEG_INF;
+            bi = (lane < 8) ? s_idx[lane] : 0xffffffffu;
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, bv, off);
+                unsigned int oi = __shfl_down_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_pick = bi;
+                s_sel[r] = bv;
+                out_idx[r] = bi;
+            }
+        }
+        __syncthreads();
+        if (tid == s_pick) {
+            val = NEG_INF;
+        }
+    }
+
+    if (tid == 0) {
+        double sel_sum = 0.0;
+        for (unsigned int r = 0; r < nu; ++r) {
+            sel_sum += (double)s_sel[r];
+        }
+        const float denom = fmaxf((float)sel_sum, 1.0f / 16384.0f);
+        for (unsigned int r = 0; r < nu; ++r) {
+            out_wts[r] = s_sel[r] / denom;
+        }
+    }
 }

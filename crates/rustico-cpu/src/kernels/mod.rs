@@ -68,6 +68,10 @@ pub fn quantize_q8k(x: &[f32], out: &mut [BlockQ8K]) {
 /// Dot product of one weight row (GGUF blocks) with Q8_K activations.
 pub type DotFn = fn(row: &[u8], y: &[BlockQ8K]) -> f32;
 
+/// Multi-token dot product of one weight row with `ys.len()` Q8_K activation vectors, writing
+/// `out[t] = row · ys[t]` (decodes quantized weights once per row, bit-identical to `DotFn`).
+pub type DotMultiFn = fn(row: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]);
+
 /// Types with a Q8_K dot product.
 pub fn supported(ty: GgmlType) -> bool {
     scalar::dot_fn(ty).is_some()
@@ -84,6 +88,11 @@ pub fn dot_fn(ty: GgmlType) -> Option<DotFn> {
         return Some(f);
     }
     scalar::dot_fn(ty)
+}
+
+/// The fastest decode-once multi-token dot product of `ty` on this CPU, if available.
+pub fn dot_multi_fn(ty: GgmlType) -> Option<DotMultiFn> {
+    avx512::dot_multi_fn(ty)
 }
 
 /// Which implementation [`dot_fn`] picks for `ty`.

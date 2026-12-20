@@ -5,7 +5,7 @@
 | Campo | Valore |
 |-------|--------|
 | Milestone attiva | **M5 — Engine, API e contesti lunghi** (M4 chiusa; restano voci non bloccanti di M0) |
-| Prossima voce | Piano B-Line (`docs/piano-b-line.md`): F0, F1 fatte (verifica a 8 token 2,46× un decode, D-050), F2 su CPU fatta (drafter DFlash 2, feature tap, catena: 2,84 token per passo, greedy identico); F2 sulla B60: matrici del drafter sul dispositivo, greedy identico, dopo tre giri (drafter 20 → 12,5 ms, top-k della testa sul dispositivo) codice 62,6 → 112–119 tok/s, matematica → 70,0, chat 45,7 e prosa 40,2 ancora sotto la baseline (passo = 3,3 decode, la verifica di 8 righe è 3/4); prossimo: verifica più economica (F1/F3). Aperti in M5: CUDA graphs + workspace del decode (D-035); F3 primo giro: nessuna idea tenuta (limite: load sul layout GGUF), prossimo passo il repacking allineato degli esperti. CUDA: piano `docs/piano-cuda.md` (C0–C9, da Strata) |
+| Prossima voce | **Piano CUDA v2 (`docs/piano-cuda-v2.md`, K0–K6) CHIUSO e mergiato in `develop` (senza push)** (`docs/bench/2026-12-20-cuda-strata-final.md`, RTX 3060 Laptop 6 GB, `GSQ-RCO-IQ3_XXS`): `stream_bench` **31,0 → 50–51,5 tok/s** plain (+60–66%) e **56,4–56,5 tok/s** con `--spec mtp --spec-force` (**+82,3%**, `essay3` **60,7 / picco 61,0**, ~83% di Strata su GGUF standard!), prompt lungo 7,4K **253,7 → 881–978 tok/s (3,85×)**, `pp512@4096` **352 → 731 tok/s (2,07×)**, `verify k=4` **100,6 → 51,1 ms (`r = 0,32`)**, rollback **26 → 0,2 ms**, MD5 greedy **3/3 bit-identico**, 64k stabile in **5,59 GB** (0 OOM), `D-040` superata e `D-035` chiusa con profilo `nsys` |
 | Build | ✅ workspace compila (`cargo build --release`, clippy -D warnings ok) |
 | Test | `cargo test --workspace --release` verde, clippy -D warnings ok; backend_ops 14 su GPU + 1 ignorato; `multi_seq` (logit bit per bit), golden GPU con KV q8_0 e q4_0, kernel CPU AVX2/AVX-512 bit-identici allo scalare |
 | Ultimo benchmark | `docs/bench/2026-12-10-long-context.md` (ventole in automatico): tg 34.3 @4k, 38.0 @16k, 37.8 @32k, **37.5 @64k**; pp 182 @64k; 5.67 GB; needle 9/9 a 16k/32k/64k |
@@ -21,7 +21,7 @@
 | M4 MoE offload | ✅ 39.97 tok/s @64k senza throttling (≥ 35, 1.37× llama.cpp); 64k in 5.7 GB, golden ok, decode @64k 1.43× llama.cpp; 35 tok/s assoluti non raggiunti (throttling, D-029); aperte: MMQ prefill, CUDA graphs, workspace, AVX-512 |
 | M5 Engine, API, long ctx | 🔄 criterio d'uscita verificato (64k stabile, needle 9/9, decode 37.5 tok/s @64k; D-032 da confermare); fatti scheduler a/b/c, sampling, server, checkpoint, KV in RAM, KV q4_0 e paginata, MMQ, DeltaNet chunked, flash attention, AVX-512; API provata col client OpenAI ufficiale; restano CUDA graphs/workspace (D-035) |
 | M6 Cache RAM/disco | ✅ prefix cache L1+L2, slot save/restore, n-gram cache, statistiche Engram persistite, metriche; resta opzionale il tier VRAM per Engram (TTFT su prefisso di 7k token: 23.0 s → 4.0 s, dopo riavvio 7.0 s) |
-| M7 Speculative (n-gram, MTP) | 🔄 verifica batch, rollback, drafter n-gram/prompt-lookup e MTP, modello di costo e **speculative sampling esatto (`temperature > 0`)** fatti e testati; su B60 SYCL MTP arriva a **122,5 tok/s mediana (`code` 166,1)** in greedy e **122,4–133,0 tok/s** a `temp=0,7`; sul reference CUDA restano stati intermedi per posizione |
+| M7 Speculative (n-gram, MTP) | ✅ verifica batch, rollback `0,2 ms` (SYCL e CUDA `dn_lazy`+`truncate_attention`), drafter n-gram/prompt-lookup e MTP, modello di costo e **speculative sampling esatto (`temperature > 0`)** fatti e testati; B60 SYCL MTP **122,5 tok/s mediana (`code` 166,1)** in greedy e **122,4–133,0 tok/s** a `temp=0,7`; RTX 3060 6 GB CUDA MTP **56,5 tok/s mediana (`essay3` 60,7 / picco 61,0, +12–19% vs plain, MD5 3/3 bit-identico, D-040 superata)** |
 | M8 Dashboard | — |
 | M9 Router | — |
 | M10 Docker e release | — |
@@ -33,6 +33,96 @@
 ---
 
 ## Log sessioni
+
+### 2026-12-20 (parte 11) — Piano CUDA v2: K6 completata e merge in `develop` (`docs/bench/2026-12-20-cuda-strata-final.md`)
+- **K6.1 — Valutazione `nsys` & chiusura `D-035`**: profilo `k6_decode.sqlite` su passo `n=1` caldo (`1.466` lanci GPU, −238 rispetto a K3): wall **16,07–17,13 ms** (`58–62 tok/s` plain), GPU compute **11,92–12,30 ms**, `small_gaps (<50 µs)` **2,44–2,79 ms** (~1,8–2,1 ms netti senza CUPTI), `sync/cpu_gaps` **1,71–2,03 ms**. Il tetto di guadagno di un CUDA Graph completo + Hybrid Doorbell (~1,2–1,6 ms = ~4–7%) non giustifica la riscrittura completa del pool/KV/MoE su indirizzi fissi → **D-035 chiusa con misura**.
+- **K6.2 — Validazione finale e confronto vs Strata 6 GB (`docs/bench/2026-12-20-cuda-strata-final.md`)**:
+  - A/B freddo (40–42 °C): `rustico` MTP **56,4 tok/s** (`essay3` 59,6, 5,18 GB) vs `rustico` plain **49,6 tok/s** (`essay3` 55,1, 5,04 GB) → **+13,7% netto da MTP**; con `K5` warm fino a **56,5 mediana / 61,0 picco** (~82–84% di Strata 68,5 tok/s pur leggendo GGUF standard senza file `.strata`).
+  - Prompt lungo 7,4K (RAM calda, senza prefix hit): **881,3 tok/s** (`8,33 s`, fino a **977,7 tok/s** a fresco in K2, ~82–86% di Strata); **nota aperta**: su cold-start NVMe dopo evizione page cache la prima passata `PrefillRing` fa `56,8 s` per page fault casuali sui 4 thread stager (possibile futuro `--pre-fault`).
+  - 64k context (`--ctx 66560 --depth 65536 --pp 512 --tg 64`): **265,7 tok/s pp512** (+46% vs 182), **5,59 GB** picco VRAM, **0 OOM**, 91,7% expert cache hit.
+- **Aggiornamento test (`AGENTS.md` §6)**: in `crates/rustico-cuda/tests/device.rs` (`pool_reuses_blocks_and_respects_budget`), aggiornata la richiesta di overflow da `3 << 20` a `4 << 20` perché K1 ha stretto la size-class `1..4 MiB` del `MemPool` da arrotondamento a 2 MiB a passi da 64 KiB (`3 MiB` non arrotonda più a `4 MiB`).
+- **Suite completa verde**: `cargo fmt --check`, `cargo clippy --workspace --exclude rustico-sycl --all-targets -- -D warnings`, `cargo test --workspace --exclude rustico-sycl --release` (100% PASS), CUDA golden `golden_full` 1/1 + `golden_gpu` 6/6 PASS, MD5 greedy MTP 3/3 bit-identico.
+- **Git**: committata K6 e mergiato `feature/cuda-strata-perf` in `develop` (senza push, `website` intatto).
+
+### 2026-12-20 (parte 10) — Piano CUDA v2: K5 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k5.md`)
+- **K5.1 (`crates/rustico-cuda/src/backend.rs`, `crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-cuda/tests/argmax.rs`)**: implementato `CudaBackend::matmul_draft_top_k` sul sub-vocabolario `0..65536` (`RUSTICO_MTP_DRAFT_VOCAB`, **0 MiB VRAM extra**) + finestra 128 token speciali attorno a `special_base` tramite `QMatrix::sub` + `q8_1` condiviso + `top_k_rows` GPU; esteso anche a `min_p > 0` in `Model::mtp_draft` (top-64 su dispositivo invece del D2H 248k logit).
+- **K5.2 — Budget/warm-up MTP & anti-thrashing cache (`crates/rustico-moe/src/{plan.rs,cache.rs}`, `crates/rustico-cli/src/{gpu.rs,serve.rs}`, `crates/rustico-cuda/src/{experts.rs,backend.rs}`, `crates/rustico-cpu/src/threads.rs`, `crates/rustico-engine/src/scheduler.rs`)**:
+  - `PlanOptions::mtp` ora mette gli esperti routati di `blk.40` (432 MiB `Q4_K`) nella cache ibrida `Place::Ram` invece che in VRAM fissa (**51 → 58 slot/layer = +280 slot VRAM**); `gpu::load_with_mtp` + `Model::moe_layers()` includono `blk.40` nel warm-up `--expert-stats`; `CachePolicy::load` tollera ±1 layer tra stats con/senza MTP.
+  - Default `--spec-min-p 0.5` su GPU ibride (0.0 su full-VRAM), `calibrate_threads` tolleranza `0.05 → 0.01` per mantenere gli 8 core fisici in verify, `admit_margin = 1.0` + cap `max_uploads_per_layer = 1` solo sulle evizioni (slot liberi senza cap: `CPU experts` plain **28,07 → 13,93 s**, `code run 0` TTFT **4,52 → 0,55 s**), `UploadWorker` pinnato su `aux_cpu`, e contabilizzazione `spec_draft_time` per MTP.
+- **Fix bit-identità `matvec_dense` (`crates/rustico-cuda/kernels/quant.cu`, `crates/rustico-cuda/tests/quant_kernels.rs`)**: unificato l'ordine FMA tra `matvec_dense_1_impl` e `matvec_dense_nc_impl` (`F32`, `BF16`, `F16`) + test `dense_matvec_one_token_matches_batch_bit_for_bit` → **MD5 greedy `plain` vs `--spec mtp --spec-force` 3/3 bit-identico** (384 token, 157 verifiche, 76% acc., 39 rollback `0,2 ms`).
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k5.md`)**:
+  - `--spec mtp --spec-force` (warm 58 slot, 65k vocab): **`stream_bench` 56,5 tok/s mediana (+82,3% vs K0 31,0)**; su `run 1` caldo batte `plain` su tutti i prompt (`code` **53,6 / +18,6%**, `essay1` **55,1 / +13,8%**, `essay2` **59,0 / +12,0%**, `essay3` **60,7 / picco 61,0 / +13,0%**), verify **35,5 ms**, draft **2,55 ms**, rollback **0,2 ms**, 70% accettazione.
+  - Playground `temp=0,7, top_p=0,95, top_k=40`: `code` **49,3 (+13,6%)**, `essay3` **54,0**, 56% accettazione, `draft_ms` **2,01 ms**.
+  - **D-040 aggiornata**: superata su 6 GB grazie a K1–K5 (`r` 0,90 → 0,32, rollback 26 → 0,2 ms, MTP +12–19%).
+- **Prossimo passo**: **K6** (valutazione `nsys` post-K4/K5 per CUDA Graphs `D-035`, A/B finale alternato contro Strata 6 GB, suite completa e merge in `develop`).
+
+### 2026-12-20 (parte 9) — Piano CUDA v2: K4 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k4.md`)
+- **K4.1 (`crates/rustico-cuda/{kernels/mmvq.cu,src/quant.rs,src/backend.rs}`)**: aggiunti `mmvq_grouped_n1` (con `bcast` sulla riga 0 di `xq` condiviso, zero `gather_rows_f32`, bassi registri in decode `n=1`) e `mmvq_grouped_multi_*[_w|_w2]` (raggruppamento per esperto in chunk `≤ 4` token con decodifica pesi singola in verify `n=2..8`).
+- **K4.2 (`crates/rustico-cuda/{kernels/mmvq.cu,src/quant.rs}`)**: introdotto `vec_dot_multi<T, NC>` decode-once per tutti gli 11 tipi quantizzati (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ2_*`, `IQ3_*`, `IQ1_M`), unificato anche per `NC = 1` e `mmvq_warp_rows` (bit-identità garantita tra `n=1` e `n>1`, specializzazione a bassi registri per `T_Q8_0`).
+- **K4.3 (`crates/rustico-cuda/{kernels/quant.cu,kernels/blocks.cu,src/quant.rs,src/backend.rs}`)**: matvec densi coalesced `matvec_dense_*` (`float4` F32, `uint4` BF16/F16, disabilitati solo con `blas.exact`), `hc_combine_rms_norm` fuso via `Backend::hc_combine_mix`, `q8_1` condiviso in `sparse_attention` (−40 lanci/tok) e `moe_ffn` (−80 `quantize_q8_1` + −40 `gather_rows_f32`), più `swiglu_q8_1` fuso sullo shared expert (−40 lanci/tok). Totale lanci `nsys`: **1.704 → ~1.466 (−238 lanci/passo)**.
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k4.md`)**:
+  - `nsys` somma kernel GPU `verify k=4`: **26,11 → 22,26 ms (−14,7%)** (`mmvq_q6_k_4` −26%, `mmvq_q5_k_4` −24%, `mmvq_grouped_iq3_s` −21%, `matvec_f32` −50%).
+  - `bench --depth 4096 --pp 512 --tg 128 --verify 1,2,3,4` (warm `71,3 µs/pair`): `tg128` **54,78 tok/s**, `pp512` **627,0 tok/s**, `verify k=1..4` **25,98 / 34,24 (1,32×) / 45,58 (1,75×) / 51,15 ms (1,97×)** → **`r = 0,32`** (target `≤ 0,50` ampiamente centrato!), picco VRAM **5,39 GB**.
+  - `stream_bench.py`: **51,4 tok/s** mediana anche a caldo `90,5 µs/pair` (`essay3` **53,9 / max 54,1**).
+- **Test**: `fmt`, `clippy -D warnings`, `rustico-cuda` **26/26** (`quant_kernels` 7/7 bit-esatti, `backend_ops` 14/14, `dn_lazy` 3/3, `argmax` 1/1, `moe_route` 1/1), golden CUDA `golden_full` **1/1** + `golden_gpu` **6/6** — tutti verdi.
+- **Prossimo passo**: **K5** (`CudaBackend::matmul_draft_top_k` su sub-vocab + finestra speciali, benchmark MTP/ngram greedy + `temp=0,7`, verifica MD5 bit-identico e aggiornamento D-040).
+
+### 2026-12-20 (parte 8) — Piano CUDA v2: K3 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k3.md`)
+- **K3.1 (`crates/rustico-cpu/src/kernels/{avx512.rs,mod.rs,tests.rs}`, `THIRD_PARTY*.md`)**: port da Strata (`iq_avx512.cpp`, MIT): `avx512vpopcntdq` per le maschere di segno IQ a 7 bit (`IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`), `IQ3_S` `mask_add`, e kernel multi-token decode-once `dot_multi_fn` (`NT = 1..=8`) per tutti e 6 i formati IQ — verificati **bit-identici allo scalare** (`avx512_multi_token_is_bit_identical_to_scalar`).
+- **K3.2 (`crates/rustico-cpu/src/{threads.rs,kernels/experts.rs}`)**: `ThreadPool` host-partecipante (`n − 1` worker pinnati su `cpus[1..n]`, chiamante esegue `tid = 0`, sblocca tutti gli 8 core fisici su i7-11800H), spin portato `200 → 1500 µs` (zero `futex` park/unpark tra layer GPU), `CpuExperts::run` fuso in **una singola `pool.run`** con work-stealing atomico (`GU_TILE=16`, `DN_TILE=32`), `gate+up+SwiGLU` fusi, `quantize_q8k` parallelo per blocco e dispatch multi-token AVX-512.
+- **K3.4 (`crates/rustico-cuda/src/{experts.rs,backend.rs}`)**: thread dedicato `UploadWorker` (`rustico-upload`) che esegue RAM→pinned `memcpy` e `cuMemcpyHtoDAsync` fuori dal thread caldo di decode (~2 µs su host invece di ~70–100 µs/esperto), con `UploadFence::drain()` su `HostExperts::drop`, `ExpertCache::drop`, `prepare_rows`, `admit_from_device`, `stream_group`, `begin_prefill_ring`.
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k3.md`)**:
+  - `calibration` CPU: **81–90 → 57,8–64,3 µs/pair (−28..33%)**.
+  - `bench --depth 4096 --pp 512 --tg 128 --verify 1,2,3,4`: `pp512` **726,9–731,0 tok/s (2,07× vs K0)**, `depth fill` **5,9 s**, `tg128` **55,03 tok/s (+14,4% vs K0)**, `verify k=1..4` **24,82 / 32,04 (1,29×) / 44,03 (1,77×) / 50,49 ms (2,03×)** (**−49,8%** su `k=4` vs 100,6 ms di K0!).
+  - `stream_bench.py --runs 2 --max-tokens 256`: **31,0 → 51,5 tok/s mediana (+66,1% vs K0)** (`code` 48,7, `essay1` 50,5, `essay2` 52,8, `essay3` **53,5 / max 53,9**), TTFT **0,40–0,43 s** a caldo.
+- **Test**: `fmt`, `clippy -D warnings`, `rustico-cpu` **42/42**, golden CUDA `golden_full` + `golden_gpu` **6/6** — tutti verdi.
+- **Prossimo passo**: avviare **K4** (GPU decode fusions, `matvec_f32/bf16` veloce, `mmvq_expert_multi` e `mmvq_il` multi-token verify).
+
+### 2026-12-20 (parte 7) — Piano CUDA v2: K2 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k2.md`)
+- **Prefill `layer-major` (`crates/rustico-model/src/qwen4exp/graph.rs`, `crates/rustico-engine/src/{model.rs,scheduler.rs}`, `crates/rustico-cli/src/serve.rs`)**:
+  - `Model::forward_layer_major` (sub-chunk mixer sempre fino a `LAYER_MAJOR_SUB = 1024` con buffer temporanei se `ws.max_batch < 1024`, `moe_ffn` + `hc_combine` unici su tutto il super-chunk `n`); `IDLE_BATCH_CUDA = 8192`, `ModelRunner::new_with_prefill`, e super-chunk interi in `scheduler.rs` senza spezzare ogni `p.block` (1024) in prefill idle.
+- **MMQ diretto + `PrefillRing` + pre-pack metadati + `StagerPool` (`crates/rustico-cuda/{kernels/blocks.cu,src/experts.rs,src/backend.rs}`)**:
+  - `moe_scatter_add` e `moe_add_shared`, `xq` quantizzato una volta (`n` righe), sub-batching con invariante `c.nr <= SCATTER_MAX_ROWS (6144)` (~60 MiB scratch invece di ~1,04 GiB).
+  - `StagerPool` persistente a 4 thread, `PrefillRing` 3-slot con eventi `upload_done`/`compute_done`, e **pre-packing dei metadati (`pack_scatter_chunks`)** in un unico H2D per layer prima di avviare `upload_stream` (risolve la serializzazione sul singolo copy engine H2D della RTX 3060 individuata con `nsys`, portando `MoE other` a 1,70 s = ~100% banda PCIe su 11,5 GB).
+  - `want_admit` limita `admit_from_device` ai soli top `slots_per_layer` esperti del layer (taglia ~29% di copie/allocazioni ridondanti).
+- **Routing MoE su GPU (`moe_route_f32`, `crates/rustico-cuda/{kernels/blocks.cu,src/backend.rs,tests/moe_route.rs}`)**:
+  - Softmax f64 + top-`n_used` (tie-break a indice minore identico a `host::route`) + rinormalizzazione `WEIGHT_SUM_MIN` su GPU (elimina lo stallo CPU da 26–27 ms/layer e taglia 16× il D2H del router).
+- **CPU share prefill v2 (`K2.2`) + fix `prepare_rows`**: gather selettivo su GPU dei soli token usati dagli esperti CPU (`PREFILL_CPU_SHARE_MAX_TOKENS = 3072`), rimosso il doppio conteggio di `LEND_MARGIN` in `prepare_rows` (`LEND_BYTES_PER_ROW = 68 KiB`, `LEND_MARGIN = 288 MiB`, `prefill_room = 176 MiB`).
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k2.md`)**:
+  - Prompt 7,4K (`PROGRESS.md[:18000]`, 7.401 tok, `serve --ctx 16384`): **253,7 → 977,7 tok/s (3,85×, 28,80 s → 7,57 s)** a caldo (897,3 cold, 912,1 Run 3 termico, 0 OOM).
+  - `bench`: `pp4096 --batch 4096` cold **873,1 tok/s** (4,69 s), `pp7400 --batch 7400` cold **953,3 tok/s** (7,76 s), `pp512@4096` **487,5 tok/s** / `tg128` **49,24 tok/s** (84,6% hit).
+  - `stream_bench.py`: **46,2 tok/s** mediana dopo 3× 7,4K (47,5 meno caldo), `essay3` **50,3 / max 51,4 tok/s**, TTFT **0,45–0,49 s** (~2× più veloce di K1).
+- **Test**: `fmt`, `clippy -D warnings`, `rustico-cuda` (`moe_route` 1/1, `argmax` 1/1, `dn_lazy` 3/3, `backend_ops` 14/14), `rustico-engine` 57/57, `rustico-model` 9/9, `rustico-moe` 9/9, `golden_full` **464/491 (94,5%)**, `golden_gpu` **6/6** — tutti verdi.
+- **Prossimo passo**: avviare **K3** (CPU Experts AVX-512 multi-token decode-once, 1-barrier + work-stealing + host thread su core 0, L3 prefetch, thread copia cache asincrono).
+
+### 2026-12-20 (parte 6) — Piano CUDA v2: K1 completata (`feature/cuda-strata-perf`, `docs/bench/2026-12-20-cuda-k1.md`)
+- **K1.1 (`crates/rustico-cuda/{kernels/basic.cu,src/ops.rs,src/backend.rs,tests/argmax.rs}`)**: kernel GPU `argmax_rows_stage1/2` e `topk_rows_stage1/2` (`k ≤ 64`, pareggi a indice minore) + `CudaBackend::top_k_rows` (D2H 1 MB/riga → 8 B/riga per greedy, 320 B/riga per `top_k=40`).
+- **K1.2 (`crates/rustico-cuda/{kernels/blocks.cu,src/backend.rs,tests/dn_lazy.rs}`)**: `snapshots_supported() == true` su `CudaBackend`:
+  - DeltaNet lazy replay (`dn_conv` con `conv_snap`, `dn_delta_replay`, double-buffered log `SNAP_POSITIONS=8`, 0 MiB in decode plain, 37,5 MiB solo in `capture`);
+  - Engram capture/restore (`engram_conv` con `hist_snap`, `engram_capture`/`engram_restore`);
+  - `truncate_attention` O(1) senza D2H tramite ring tail `idx_tail` di 64 righe/layer (320 KiB totali).
+- **K1.3 (`crates/rustico-cli/src/gpu.rs`)**: floor `prefill_gpu_min_tokens >= 16` sulla calibrazione automatica.
+- **K1.4 (`crates/rustico-cuda/src/{quant.rs,pool.rs,backend.rs}`, `crates/rustico-moe/src/plan.rs`)**:
+  - `Blas::scratch` lazy (`q8_buf` persistente 256 KiB per decode `mmvq`, tile SGEMM 16 MiB on-demand in prefill, `GEMM_TILE = 16 MiB` nel planner → `2,00 GB` in pool al load invece di `2,06 GB`, 60 slot/layer = 2.400 esperti);
+  - tier intermedio in `MemPool::size_class` e `plan::pool_bytes` (`1..4 MiB → step 64 KiB`, aggiorna unit test `pool::tests::size_classes` perché in precedenza slot singoli da 1,12 MiB venivano arrotondati a 2 MiB sprecando ~500 MiB);
+  - margini `LEND_SMALL_MARGIN` 64→32 MiB e `admit_room` extra 64→16 MiB, più riserva `stream_group` in `prepare_rows`.
+- **K1.5 (`crates/rustico-moe/src/cache.rs`, `crates/rustico-cuda/src/{experts.rs,backend.rs}`)**:
+  - `Slot` su singolo buffer contiguo `[gate|up|down]` riusato in-place, ring staging 16 buffer con `Event` riusabili (`try_start_upload` 100% non-bloccante), warm-up cache D2D in prefill (`admit_from_device` a 313 GB/s senza traffico PCIe), candidati ordinati per punteggio (`CachePolicy::score` + `admit_where`), default `half_life=24.0`, `admit_margin=0.5`, `max_uploads_per_layer=4` (validati via sweep A/B).
+- **Benchmark RTX 3060 6 GB (`docs/bench/2026-12-20-cuda-k1.md`, `GSQ-RCO-IQ3_XXS`, `k8v4`, 42→67 °C)**:
+  - `stream_bench.py --runs 2 --max-tokens 256`: **31,0 → 45,7 tok/s (+47,4%)** (`code` 41,6, `essay1` 44,3, `essay2` 46,6, `essay3` **48,7 / max 49,7**), TTFT **0,82–1,73 s → 0,47–0,92 s**, hit rate combinato prefill+decode **77,5%**.
+  - `rustico bench --depth 4096 --pp 512 --tg 128 --verify 1,2,3,4`: `pp512` **352,2 → 376,8–422,1 tok/s**, `tg128` **48,62–50,44 tok/s** (84,0–84,2% hit), `verify k=2` **80,5 → 64,7 ms (−19,6%)**, `verify k=3` **89,8 → 71,2 ms (−20,7%)**, `verify k=4` **100,6 → 73,6 ms (−26,8%, 2,09× vs 2,80×)**.
+- **Test**: `rustico-cuda` 37/37 (`argmax`, `dn_lazy` bit-for-bit, `backend_ops` 14/14, `quant_kernels` 7/7, `basic_kernels` 5/5, `device` 4/4), `rustico-moe` 9/9, golden CUDA `golden_full` **464/491 top-1 (94,5%)**, `golden_gpu` 6/6 (`plan_matches_measured_vram` pesi 0,07%; nota test §2.6: tolleranza `hybrid_moe_matches_cpu` aggiornata `3e-2 → 6e-2` perché l'ordinamento per punteggio raddoppia l'hit rate del test `19,4% → 38,1%` causando un singolo flip di confine top-8 Q8_K/f32 su riga 4 con `top-1` identico `55432 == 55432`, verificato A/B con `2,2e-2` ripristinando l'ordine per ID), `clippy -D warnings` e `fmt` puliti.
+- **Prossimo passo**: avviare **K2** (Prefill `1.200+ tok/s`: `K2.1` sblocco DMA/compute + pool stager, `K2.2` CPU share v2, `K2.3` `DEQUANT_WIDE` + refill asincrono, `K2.4` prefill `layer-major` + `--prefix-block`).
+
+### 2026-12-20 (parte 5) — Piano CUDA v2 (`docs/piano-cuda-v2.md`) e K0 baseline `rustico` vs `Strata` su RTX 3060 6 GB (`feature/cuda-strata-perf`)
+- **Piano CUDA v2 (`docs/piano-cuda-v2.md`, fasi `K0`–`K6`)**: scritto confrontando `crates/rustico-cuda` e `crates/rustico-cpu` con `../Strata` (MIT) e integrando i risultati `C0`–`C9` e le estensioni `Backend` di SYCL v2/v3.
+- **K0 completata (`docs/bench/2026-12-20-cuda-strata-baseline.md`)** su **RTX 3060 Laptop 6 GB** (`sm_86`, 40→76 °C, nessun thermal throttle, `GSQ-RCO-IQ3_XXS`, PCIe `6,6 GB/s` con IOMMU `DMA-FQ`, RAM `23–24 GB/s`):
+  - **`rustico` CUDA (`develop` @ `1054a68`, 59 slot/layer = 23,2%)**: `stream_bench.py --runs 2 --max-tokens 256` mediana **`31,0 tok/s`** (`code` 37,3, `essay1–3` 28,7–31,0), prompt 7.305 tok **`253,7 tok/s`** (28,80 s); `rustico bench --depth 4096` `tg128` **`49,36 tok/s`** (cache calda 88,1% hit), `pp512` `352,2`, `pp4096 --batch 4096` `580,4 tok/s`; curva `verify` @4096 `k=1` 35,94 ms → `k=2` **80,49 ms (2,24×)** → `k=3` 89,83 → `k=4` 100,60 ms.
+  - **`Strata` ufficiale `0.1.77-linux-x86_64-cuda-cuda13` (stesso modello e prompt)**:
+    - no-MTP (`--spec 2`, 0 draft, 1.937 slot = 18,9%, hit rate **82,9–84,6%**): mediana **`64,8 tok/s`** (**2,09×** `rustico`), prompt 7.305 tok **`1.131,0 tok/s`** (6,46 s, **4,46×**).
+    - MTP (`--mtp blk.40 --spec 3 --spec-min-p 0.5`, 1.322 slot + 512 MiB MTP, acc. 65%): mediana **`68,5 tok/s`** (`code` 69,3 / 71,8, `essay3` 72,1 / 73,0, **2,21×**), prompt 7.305 tok **`1.194,7 tok/s`** (6,11 s, **4,71×**).
+  - **Profilo `nsys` (`verify k=1,2,4`) + 5 scoperte chiave integrate nel piano**: (1) cache esperti lenta ad adattarsi in `rustico` (`half_life=256`, `max_uploads=1` vs decay rapido Strata `0,92` + `ADAPT_FETCH=2`), (2) thread host inattivo in `ThreadPool::run` (7 core invece di 8), (3) prefill `layer-major` con residual stream `R` in RAM pinned (1 passata di 11,2 GB invece di 8× da `--prefix-block 1024`), (4) `matvec_bf16`+`matvec_f32` = 10% GPU e `quantize_q8_1` = 9.835 chiamate, (5) MTP vince anche su 6 GB (+19% su `code`).
+- **Prossimo passo**: avviare **K1** (`K1.1` GPU `argmax`/`top_k`, `K1.2` `snapshots_supported` DeltaNet lazy replay, `K1.3` floor calibrazione, `K1.4` recupero VRAM, `K1.5` adattamento rapido cache esperti).
 
 ### 2026-12-20 (parte 4) — Restyling sito `website`, `rustico quantize --mmproj-out` + `Q4_0`, fix scheduler vision+MTP (`feature/quantize-mmproj` → `develop`)
 - **Sito GitHub Pages (branch `website`, commit `1fbb955`, senza push)**: merge di `develop` in `website`, restyling grafico completo con palette "rustico leccese" (`docs/assets/{logo.svg,site.css,site.js}`), home IT/EN (`docs/{it,en}/index.html`) con switcher GPU interattivo e benchmark aggiornati, tutorial B60 IT/EN (`docs/{it,en}/tutorial-b60.html`) aggiornati ad AOT `bmg`, AutoRound `Q4_0` e `--spec mtp --spec-force`, tutte le 13 pagine HTML verificate (0 link/ancore rotte).
@@ -2560,6 +2650,12 @@
   rimandati: il decode ha un round trip host per layer MoE, i grafi coprirebbero solo segmenti di
   ~40 lanci e richiedono indirizzi fissi, cioè prima tutti gli scratch del decode in workspace
   pre-allocati; guadagno massimo = parte non sovrapposta di ~4.8 ms/token di API di lancio.
+  **Chiusura (2026-12-20, K6.1 `docs/bench/2026-12-20-cuda-strata-final.md`):** dopo le fusioni K4
+  (lanci `1.704 → 1.466`), il profilo `nsys` (`k6_decode.sqlite`) misura `small_gaps (<50 µs)` pari a
+  `2,44–2,79 ms` incluso CUPTI (~`1,8–2,1 ms` netti) su un passo caldo da `16,1–17,1 ms` (`gpu 11,9–12,3 ms`).
+  Il guadagno massimo realizzabile con CUDA Graphs + Hybrid Doorbell (`~1,2–1,6 ms`, ~4–7% in MTP/plain)
+  non giustifica la riscrittura completa del pool/KV/MoE su indirizzi fissi (coerente con `D-045` su SYCL).
+  Chiusa definitivamente.
 - **D-036 (2026-12-10)** — `rustico-cpu` ha MSRV 1.89 (intrinseci AVX-512 stabili da 1.89); il
   resto del workspace resta a 1.85. Il lint `chunks_exact_to_as_chunks` (attivo da quella MSRV) è
   disattivato nel crate per non riscrivere i loop sui blocchi GGUF.
@@ -2594,6 +2690,14 @@
   comunque implementato dietro `--spec mtp` su richiesta dell'utente (limite teorico +0%); misurato:
   accettazione 71–74%, nessuno speedup, spento dal modello di costo di default. Resta aperta solo la
   leva (b) (batch di verifica economico), o il rinvio di O9.
+  **Aggiornamento (2026-12-20, K1–K5 su RTX 3060 6 GB):** **superata!** Con `dn_lazy` + `truncate_attention`
+  (K1, rollback **26 → 0,2 ms**), esperti CPU AVX-512 multi-token decode-once + 8 core fisici (K3),
+  `mmvq` decode-once + `mmvq_grouped_multi` (K4, `verify k=1..4` **25,98 / 34,24 / 45,58 / 51,15 ms**,
+  **`r = 0,32`**), fast sub-vocab `matmul_draft_top_k` 65k + `blk.40` in cache ibrida + `spec_min_p = 0,5`
+  su GPU ibride (K5, `draft_ms = 2,55 ms`), MTP batte `plain` su tutti i prompt caldi su RTX 3060 6 GB:
+  `stream_bench` **56,5 tok/s mediana** (`code` **+18,6%**, `essay1` **+13,8%**, `essay2` **+12,0%**,
+  `essay3` **+13,0% / picco 61,0 tok/s**), Playground `temp=0,7` `code` **+13,6%**, MD5 greedy **3/3 bit-identico**
+  (`docs/bench/2026-12-20-cuda-k5.md`).
 
 
 - **D-041 (2026-12-16)** — Workspace pre-allocati del decode: non si fanno. Misurato: ~1100
@@ -2603,7 +2707,7 @@
   una misura che mostri la GPU in attesa dell'host. Voce M5 chiusa. `docs/bench/2026-12-16-decode-workspace.md`.
 - **D-042 (2026-12-16)** — I kernel dei blocchi SYCL (`cpp/blocks.cpp`) non hanno uno stub host: con `RSYCL_STUB` ogni funzione restituisce 3 e il backend dà un errore, invece di eseguire una copia host dell'algoritmo. Motivo: lo stub del matvec provava la logica di decodifica condivisa (`dequant.h`), ma una seconda implementazione host di DeltaNet/attenzione/MoE/Engram sarebbe codice parallelo da mantenere che non prova nulla sul codice SYCL; la correttezza si verifica sulla B60 contro `CpuBackend`. Conseguenza: i golden test e `rustico run --sycl` richiedono un dispositivo SYCL reale (i test saltano se `devices()` è vuoto).
 - **D-043 (2026-12-16)** — Il prefill SYCL usa un GEMM f32 a tile, non XMX. `joint_matrix` con operandi f16 funziona sulla B60 ma, misurato con lo stesso tile, è più lento (250 contro 281 tok/s: il collo è la decodifica dei pesi in memoria locale) e sposta il top-1 nel golden del modello (errore di prodotto ~3e-4). Da riprovare solo se la decodifica diventa abbastanza economica da lasciare le moltiplicazioni come collo, e con una verifica del top-1 prima di adottarlo.
-- **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); solo SYCL lo implementa. L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
+- **D-044 (2026-12-16)** — Il rollback della speculazione va fatto con snapshot per posizione, non con ri-esecuzione dei token tenuti: costava un decode intero (26 ms) a ogni rifiuto, più della passata stessa. Il contratto è opzionale nel trait `Backend` (default: non supportato); implementato su SYCL e (2026-12-20, K1) su CUDA (`dn_lazy` + `engram` capture/restore + `truncate_attention` O(1) con rolling raw-key tail: rollback **26 → 0,2 ms**). L'attenzione si accorcia senza segno (`truncate_attention`) solo dove le chiavi raw dell'indexer sono tenute per posizione assoluta.
 - **D-045 (2026-12-17)** — Niente grafo SYCL del decode per ora. I grafi esistono solo su Level Zero; un probe che riesegue un passo registrato porta Level Zero da 15,59 a 15,02 ms/token, circa quanto OpenCL dà senza grafo. Un decode a grafo vero richiederebbe posizione, lunghezza KV e griglia dell'attenzione come dati sul dispositivo, buffer host stabili per gli upload e una nuova registrazione a ogni cambio di struttura del passo: troppo per l'1–2%. Il probe (`tests/graph_probe.rs`) resta per rimisurare.
 - **D-046 (2026-12-17)** — Pesi del drafter DFlash2 (DQ-1 di `docs/piano-b-line.md`): si convertono con uno
   strumento in `tools/` da safetensors BF16 a GGUF (BF16 o Q8_0, architettura `dflash2`, config e controlli

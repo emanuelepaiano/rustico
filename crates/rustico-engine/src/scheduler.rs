@@ -1524,8 +1524,21 @@ impl<F: Forward> Scheduler<F> {
                 }
                 let mut end = (next + budget).min(len);
                 if let Some(p) = &self.prefix {
-                    // Stop on block boundaries: that is where blocks are captured.
-                    end = end.min((next / p.block + 1) * p.block);
+                    if decoding.is_empty() && self.cfg.idle_chunk > p.block && len - next > p.block
+                    {
+                        // Layer-major idle prefill (K2.4): keep super-chunks intact (up to
+                        // `idle_chunk`) so routed experts stream over PCIe once instead of every
+                        // `p.block` tokens; align intermediate super-chunk ends to `p.block`.
+                        if end < len {
+                            let aligned = (end / p.block) * p.block;
+                            if aligned > next {
+                                end = aligned;
+                            }
+                        }
+                    } else {
+                        // Stop on block boundaries: that is where blocks are captured.
+                        end = end.min((next / p.block + 1) * p.block);
+                    }
                 }
                 budget -= end - next;
                 last.push(Work::Prefill { slot, next, end });
@@ -2471,10 +2484,12 @@ impl<F: Forward> Scheduler<F> {
                 self.fail(i, format!("mtp draft: {e}"));
                 return None;
             }
+            let elapsed = t_draft.elapsed();
+            self.stats.spec_draft_time += elapsed;
             if !draft.is_empty() {
                 SpecCosts::ema(
                     &mut self.spec_costs.draft_ms,
-                    t_draft.elapsed().as_secs_f64() * 1e3 / draft.len() as f64,
+                    elapsed.as_secs_f64() * 1e3 / draft.len() as f64,
                 );
                 return Some(DraftSource::Mtp);
             }

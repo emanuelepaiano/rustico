@@ -379,6 +379,402 @@ template <> __device__ __forceinline__ float vec_dot<T_IQ4_XS>(const u8 *b, cons
     return half_at(b) * q8_d(q, iqs / 4) * sumi;
 }
 
+// Decode-once multi-token dot products (K4.2): unpacks weight block `b` ONCE in registers and
+// accumulates into `acc[0..nt]` for up to `NC` q8_1 activation pointers `qp[j]`. Bit-identical
+// to calling `vec_dot<T>(b, qp[j], iqs)` per token.
+template <int T, int NC>
+__device__ __forceinline__ void vec_dot_multi(const u8 *b, const u8 *const *qp, unsigned int nt,
+                                              int iqs, float *acc);
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_q8_0(const u8 *b, const u8 *const *qp,
+                                                   unsigned int nt, int iqs, float *acc) {
+    const int w0 = get_int_b2(b + 2, iqs);
+    const int w1 = get_int_b2(b + 2, iqs + 1);
+    const float dw = half_at(b);
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], 0);
+            int sumi = dp4a(w0, u[iqs], 0);
+            sumi = dp4a(w1, u[iqs + 1], sumi);
+            acc[t] += dw * q8_d(qp[t], 0) * (float)sumi;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_q4_k(const u8 *b, const u8 *const *qp,
+                                                   unsigned int nt, int iqs, float *acc) {
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int qoff = (iqs / 2) % 4;
+    const int *q4 = (const int *)(b + 16 + 16 * bq8_offset + 4 * qoff);
+    const int v0 = q4[0], v1 = q4[4];
+    u8 sc[2], m[2];
+    k_scales(b, bq8_offset, sc, m);
+    const int v0_0 = v0 & 0x0F0F0F0F, v1_0 = v1 & 0x0F0F0F0F;
+    const int v0_1 = (v0 >> 4) & 0x0F0F0F0F, v1_1 = (v1 >> 4) & 0x0F0F0F0F;
+    const float dm0 = half_at(b), dm1 = half_at(b + 2);
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *q8_0 = q8_qs(qp[t], bq8_offset) + qoff;
+            const float d8_0 = q8_d(qp[t], bq8_offset);
+            const int dot1_0 = dp4a(v1_0, q8_0[4], dp4a(v0_0, q8_0[0], 0));
+            const int dot2_0 = dp4a(0x01010101, q8_0[4], dp4a(0x01010101, q8_0[0], 0));
+            const int *q8_1 = q8_qs(qp[t], bq8_offset + 1) + qoff;
+            const float d8_1 = q8_d(qp[t], bq8_offset + 1);
+            const int dot1_1 = dp4a(v1_1, q8_1[4], dp4a(v0_1, q8_1[0], 0));
+            const int dot2_1 = dp4a(0x01010101, q8_1[4], dp4a(0x01010101, q8_1[0], 0));
+            const float sumf_d = d8_0 * (dot1_0 * sc[0]) + d8_1 * (dot1_1 * sc[1]);
+            const float sumf_m = d8_0 * (dot2_0 * m[0]) + d8_1 * (dot2_1 * m[1]);
+            acc[t] += dm0 * sumf_d - dm1 * sumf_m;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_q5_k(const u8 *b, const u8 *const *qp,
+                                                   unsigned int nt, int iqs, float *acc) {
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int qoff = (iqs / 2) % 4;
+    const int *ql = (const int *)(b + 48 + 16 * bq8_offset + 4 * qoff);
+    const int *qh = (const int *)(b + 16 + 4 * qoff);
+    const int vl0 = ql[0], vl1 = ql[4];
+    const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+    u8 sc[2], m[2];
+    k_scales(b, bq8_offset, sc, m);
+    const int v0_0 = (vl0 & 0x0F0F0F0F) | ((vh0 << 4) & 0x10101010);
+    const int v1_0 = (vl1 & 0x0F0F0F0F) | ((vh1 << 4) & 0x10101010);
+    const int v0_1 = ((vl0 >> 4) & 0x0F0F0F0F) | (((vh0 >> 1) << 4) & 0x10101010);
+    const int v1_1 = ((vl1 >> 4) & 0x0F0F0F0F) | (((vh1 >> 1) << 4) & 0x10101010);
+    const float dm0 = half_at(b), dm1 = half_at(b + 2);
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *q8_0 = q8_qs(qp[t], bq8_offset) + qoff;
+            const float d8_0 = q8_d(qp[t], bq8_offset);
+            const int dot1_0 = dp4a(v0_0, q8_0[0], dp4a(v1_0, q8_0[4], 0));
+            const int dot2_0 = dp4a(0x01010101, q8_0[0], dp4a(0x01010101, q8_0[4], 0));
+            const int *q8_1 = q8_qs(qp[t], bq8_offset + 1) + qoff;
+            const float d8_1 = q8_d(qp[t], bq8_offset + 1);
+            const int dot1_1 = dp4a(v0_1, q8_1[0], dp4a(v1_1, q8_1[4], 0));
+            const int dot2_1 = dp4a(0x01010101, q8_1[0], dp4a(0x01010101, q8_1[4], 0));
+            const float sumf_d = d8_0 * (dot1_0 * sc[0]) + d8_1 * (dot1_1 * sc[1]);
+            const float sumf_m = d8_0 * (dot2_0 * m[0]) + d8_1 * (dot2_1 * m[1]);
+            acc[t] += dm0 * sumf_d - dm1 * sumf_m;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_q6_k(const u8 *b, const u8 *const *qp,
+                                                   unsigned int nt, int iqs, float *acc) {
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    int vl[2], vh[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        vl[j] = get_int_b2(b, iqs + j);
+        vh[j] = get_int_b2(b + 128, 8 * (iqs / 16) + iqs % 8 + j) >> vh_shift;
+    }
+    const int w00 = (vl[0] & 0x0F0F0F0F) | ((vh[0] << 4) & 0x30303030);
+    const int w01 = (vl[1] & 0x0F0F0F0F) | ((vh[1] << 4) & 0x30303030);
+    const int w10 = ((vl[0] >> 4) & 0x0F0F0F0F) | (((vh[0] >> 4) << 4) & 0x30303030);
+    const int w11 = ((vl[1] >> 4) & 0x0F0F0F0F) | (((vh[1] >> 4) << 4) & 0x30303030);
+    const signed char *scales = (const signed char *)(b + 192) + scale_offset;
+    const int sc0 = scales[0], sc1 = scales[4];
+    const float dw = half_at(b + 208);
+    const int q8i = iqs % 8;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *q8_0 = q8_qs(qp[t], bq8_offset);
+            int u0 = q8_0[q8i], u1 = q8_0[q8i + 1];
+            int s0 = dp4a(0xE0E0E0E0, u0, dp4a(w00, u0, 0));
+            s0 = dp4a(0xE0E0E0E0, u1, dp4a(w01, u1, s0));
+            const int *q8_1 = q8_qs(qp[t], bq8_offset + 2);
+            int u2 = q8_1[q8i], u3 = q8_1[q8i + 1];
+            int s1 = dp4a(0xE0E0E0E0, u2, dp4a(w10, u2, 0));
+            s1 = dp4a(0xE0E0E0E0, u3, dp4a(w11, u3, s1));
+            const float sumf =
+                q8_d(qp[t], bq8_offset) * (s0 * sc0) + q8_d(qp[t], bq8_offset + 2) * (s1 * sc1);
+            acc[t] += dw * sumf;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_iq4_xs(const u8 *b, const u8 *const *qp,
+                                                     unsigned int nt, int iqs, float *acc) {
+    int2 v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = get_int_from_table_16(get_int_b4(b + 8, iqs + j), kvalues_iq4nl_a);
+    }
+    const unsigned short scales_h = *(const unsigned short *)(b + 2);
+    const int ls_m32 =
+        (((b[4 + iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((scales_h >> (iqs / 2)) & 0x03) << 4)) - 32;
+    const float dw = half_at(b);
+    const int qb = iqs / 4;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], qb);
+            int sumi = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sumi = dp4a(v[j].x, u[j], sumi);
+                sumi = dp4a(v[j].y, u[j + 4], sumi);
+            }
+            sumi *= ls_m32;
+            acc[t] += dw * q8_d(qp[t], qb) * sumi;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_iq2_xxs(const u8 *b, const u8 *const *qp,
+                                                      unsigned int nt, int iqs, float *acc) {
+    const u8 *qs = b + 2;
+    const int q2 = get_int_b2(qs, iqs);
+    const u8 *aux8 = (const u8 *)&q2;
+    const unsigned int aux32 = get_int_b2(qs, iqs + 1);
+    int grid[8];
+#pragma unroll
+    for (int k0 = 0; k0 < 8; k0 += 2) {
+        const unsigned long long g = iq2xxs_grid[aux8[k0 / 2]];
+        const unsigned int signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        grid[k0] = __vsub4((unsigned int)g ^ signs0, signs0);
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        grid[k0 + 1] = __vsub4((unsigned int)(g >> 32) ^ signs1, signs1);
+    }
+    const int ls = aux32 >> 27 | 1;
+    const float dw = half_at(b);
+    const int qb = iqs / 2;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], qb);
+            int sumi = 0;
+#pragma unroll
+            for (int k0 = 0; k0 < 8; ++k0) sumi = dp4a(grid[k0], u[k0], sumi);
+            sumi = sumi * ls / 8;
+            acc[t] += dw * q8_d(qp[t], qb) * sumi;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_iq2_xs(const u8 *b, const u8 *const *qp,
+                                                     unsigned int nt, int iqs, float *acc) {
+    const u8 *qs = b + 2;
+    const int2 packed = make_int2(get_int_b2(qs, iqs), get_int_b2(qs, iqs + 1));
+    const unsigned short *q2 = (const unsigned short *)&packed;
+    const u8 scale = b[66 + iqs / 2];
+    const int ls0 = scale & 0x0F, ls1 = scale >> 4;
+    int grid[8];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const unsigned long long g = iq2xs_grid[q2[l0 / 2] & 0x1FF];
+        const unsigned int signs = unpack_ksigns(q2[l0 / 2] >> 9);
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        grid[l0] = __vsub4((unsigned int)g ^ signs0, signs0);
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        grid[l0 + 1] = __vsub4((unsigned int)(g >> 32) ^ signs1, signs1);
+    }
+    const float dw = half_at(b);
+    const int qb = iqs / 2;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], qb);
+            int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 4; ++l0) sumi0 = dp4a(grid[l0], u[l0], sumi0);
+#pragma unroll
+            for (int l0 = 4; l0 < 8; ++l0) sumi1 = dp4a(grid[l0], u[l0], sumi1);
+            const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+            acc[t] += dw * q8_d(qp[t], qb) * sumi;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_iq2_s(const u8 *b, const u8 *const *qp,
+                                                    unsigned int nt, int iqs, float *acc) {
+    const u8 *qs = b + 2;
+    const int qs_packed = get_int_b2(qs, iqs / 2);
+    const u8 *qsb = (const u8 *)&qs_packed;
+    const int qh = b[66 + iqs / 2];
+    const int signs_packed_32 = get_int_b2(qs, 8 + iqs / 2);
+    const u8 *s8 = (const u8 *)&signs_packed_32;
+    const u8 scale = b[74 + iqs / 2];
+    const int ls0 = scale & 0x0F, ls1 = scale >> 4;
+    int grid[8];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const unsigned long long g = iq2s_grid[qsb[l0 / 2] | ((qh << (8 - l0)) & 0x300)];
+        const int signs0 = __vcmpne4(((s8[l0 / 2] & 0x03) << 7) | ((s8[l0 / 2] & 0x0C) << 21), 0);
+        const int signs1 = __vcmpne4(((s8[l0 / 2] & 0x30) << 3) | ((s8[l0 / 2] & 0xC0) << 17), 0);
+        grid[l0] = __vsub4((unsigned int)g ^ signs0, signs0);
+        grid[l0 + 1] = __vsub4((unsigned int)(g >> 32) ^ signs1, signs1);
+    }
+    const float dw = half_at(b);
+    const int qb = iqs / 2;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], qb);
+            int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 4; ++l0) sumi0 = dp4a(grid[l0], u[l0], sumi0);
+#pragma unroll
+            for (int l0 = 4; l0 < 8; ++l0) sumi1 = dp4a(grid[l0], u[l0], sumi1);
+            const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+            acc[t] += dw * q8_d(qp[t], qb) * sumi;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_iq3_xxs(const u8 *b, const u8 *const *qp,
+                                                      unsigned int nt, int iqs, float *acc) {
+    const u8 *qs = b + 2;
+    const int2 packed = make_int2(get_int_b2(qs, iqs), get_int_b2(qs, iqs + 1));
+    const u8 *q3 = (const u8 *)&packed;
+    const unsigned int aux32 = get_int_b2(qs, 16 + iqs / 2);
+    int grid[8];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const unsigned int signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        grid[l0] = __vsub4(iq3xxs_grid[q3[l0]] ^ signs0, signs0);
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        grid[l0 + 1] = __vsub4(iq3xxs_grid[q3[l0 + 1]] ^ signs1, signs1);
+    }
+    const int ls = aux32 >> 28;
+    const float dw = half_at(b);
+    const int qb = iqs / 2;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], qb);
+            int sumi = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; ++l0) sumi = dp4a(grid[l0], u[l0], sumi);
+            sumi = (ls * sumi + sumi / 2) / 2;
+            acc[t] += dw * q8_d(qp[t], qb) * sumi;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_iq3_s(const u8 *b, const u8 *const *qp,
+                                                    unsigned int nt, int iqs, float *acc) {
+    const u8 *qs = b + 2;
+    const int2 packed = make_int2(get_int_b2(qs, iqs), get_int_b2(qs, iqs + 1));
+    const u8 *qsb = (const u8 *)&packed;
+    const int qh = b[66 + iqs / 2];
+    const int signs_packed_32 = get_int_b2(b + 74, iqs / 2);
+    const u8 *s8 = (const u8 *)&signs_packed_32;
+    int grid[8];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const unsigned int g0 = iq3s_grid[qsb[l0] | ((qh << (8 - l0)) & 0x100)];
+        const unsigned int g1 = iq3s_grid[qsb[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+        const int signs0 = __vcmpne4(((s8[l0 / 2] & 0x03) << 7) | ((s8[l0 / 2] & 0x0C) << 21), 0);
+        const int signs1 = __vcmpne4(((s8[l0 / 2] & 0x30) << 3) | ((s8[l0 / 2] & 0xC0) << 17), 0);
+        grid[l0] = __vsub4(g0 ^ signs0, signs0);
+        grid[l0 + 1] = __vsub4(g1 ^ signs1, signs1);
+    }
+    const int ls_s = 1 + 2 * ((b[106 + iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    const float dw = half_at(b);
+    const int qb = iqs / 2;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], qb);
+            int sumi = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; ++l0) sumi = dp4a(grid[l0], u[l0], sumi);
+            sumi *= ls_s;
+            acc[t] += dw * q8_d(qp[t], qb) * sumi;
+        }
+    }
+}
+
+template <int NC>
+__device__ __forceinline__ void vec_dot_multi_iq1_m(const u8 *b, const u8 *const *qp,
+                                                    unsigned int nt, int iqs, float *acc) {
+    const int qs_packed = get_int_b4(b, iqs);
+    const u8 *qs = (const u8 *)&qs_packed;
+    int gl[4], gh[4];
+    float dl[4];
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int qhl = b[32 + 2 * iqs + l0 / 4] >> (4 * ((l0 / 2) % 2));
+        const unsigned long long g = iq1s_grid[qs[l0 / 2] | ((qhl & 0x07) << 8)];
+        gl[l0 / 2] = (int)(unsigned int)g;
+        gh[l0 / 2] = (int)(unsigned int)(g >> 32);
+        dl[l0 / 2] = (qhl & 0x08) ? -IQ1M_DELTA : IQ1M_DELTA;
+    }
+    const unsigned short *sc = (const unsigned short *)(b + 48);
+    const unsigned short scale =
+        (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    const float dw = h2f(scale);
+    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+    const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+    const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        if (t < nt) {
+            const int *u = q8_qs(qp[t], iqs);
+            int sumi[2] = {0, 0};
+            float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                sumi[l0 / 4] = dp4a(gl[l0 / 2], u[l0], sumi[l0 / 4]);
+                sumi[l0 / 4] = dp4a(gh[l0 / 2], u[l0 + 1], sumi[l0 / 4]);
+                const int sumy = dp4a(u[l0 + 1], 0x01010101, dp4a(u[l0], 0x01010101, 0));
+                sumf[l0 / 4] += dl[l0 / 2] * sumy;
+            }
+            const float d = dw * q8_d(qp[t], iqs);
+            acc[t] += d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
+        }
+    }
+}
+
+template <int T, int NC>
+__device__ __forceinline__ void vec_dot_multi(const u8 *b, const u8 *const *qp, unsigned int nt,
+                                              int iqs, float *acc) {
+    if constexpr (T == T_Q8_0) {
+        vec_dot_multi_q8_0<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_Q4_K) {
+        vec_dot_multi_q4_k<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_Q5_K) {
+        vec_dot_multi_q5_k<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_Q6_K) {
+        vec_dot_multi_q6_k<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_IQ4_XS) {
+        vec_dot_multi_iq4_xs<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_IQ2_XXS) {
+        vec_dot_multi_iq2_xxs<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_IQ2_XS) {
+        vec_dot_multi_iq2_xs<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_IQ2_S) {
+        vec_dot_multi_iq2_s<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_IQ3_XXS) {
+        vec_dot_multi_iq3_xxs<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_IQ3_S) {
+        vec_dot_multi_iq3_s<NC>(b, qp, nt, iqs, acc);
+    } else if constexpr (T == T_IQ1_M) {
+        vec_dot_multi_iq1_m<NC>(b, qp, nt, iqs, acc);
+    }
+}
+
 // y[t0 + j][row] = W[row] · x[t0 + j] for j < min(NC, n - t0), t0 = blockIdx.y · NC.
 // xq: n token rows of cols / 32 q8_1 blocks.
 template <int T, int NC>
@@ -403,22 +799,42 @@ __device__ void mmvq_impl(float *y, const u8 *w, const u8 *xq, unsigned int rows
     for (int i = 0; i < rpb; ++i)
         wr[i] = w + (unsigned long long)min(row0 + i, rows - 1) * row_bytes;
 
-    float tmp[NC][rpb];
+    float tmp[rpb][NC];
 #pragma unroll
-    for (int j = 0; j < NC; ++j)
+    for (int i = 0; i < rpb; ++i)
 #pragma unroll
-        for (int i = 0; i < rpb; ++i) tmp[j][i] = 0.0f;
+        for (int j = 0; j < NC; ++j) tmp[i][j] = 0.0f;
 
     const int kqs = vdr * (tid % (qi / vdr));
     for (int kbx = tid / (qi / vdr); kbx < bpr; kbx += bpi) {
         const int kby = kbx * (qk / QK8_1);
+        if constexpr (T == T_Q8_0 && NC > 1) {
+            const u8 *q0 = xb + kby * Q8_1_BYTES;
 #pragma unroll
-        for (int j = 0; j < NC; ++j) {
-            if (j < nt) {
+            for (int i = 0; i < rpb; ++i) {
+                const u8 *b = wr[i] + kbx * ts;
+                const int w0 = get_int_b2(b + 2, kqs);
+                const int w1 = get_int_b2(b + 2, kqs + 1);
+                const float dw = half_at(b);
 #pragma unroll
-                for (int i = 0; i < rpb; ++i)
-                    tmp[j][i] += vec_dot<T>(wr[i] + kbx * ts, xb + j * xstride + kby * Q8_1_BYTES, kqs);
+                for (int j = 0; j < NC; ++j) {
+                    if (j < nt) {
+                        const u8 *qj = q0 + (unsigned long long)j * xstride;
+                        const int *u = q8_qs(qj, 0);
+                        int sumi = dp4a(w0, u[kqs], 0);
+                        sumi = dp4a(w1, u[kqs + 1], sumi);
+                        tmp[i][j] += dw * q8_d(qj, 0) * (float)sumi;
+                    }
+                }
             }
+        } else {
+            const u8 *qp[NC];
+#pragma unroll
+            for (int j = 0; j < NC; ++j)
+                qp[j] = xb + (unsigned long long)j * xstride + kby * Q8_1_BYTES;
+#pragma unroll
+            for (int i = 0; i < rpb; ++i)
+                vec_dot_multi<T, NC>(wr[i] + kbx * ts, qp, nt, kqs, tmp[i]);
         }
     }
 
@@ -427,7 +843,7 @@ __device__ void mmvq_impl(float *y, const u8 *w, const u8 *xq, unsigned int rows
 #pragma unroll
         for (int j = 0; j < NC; ++j)
 #pragma unroll
-            for (int i = 0; i < rpb; ++i) part[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+            for (int i = 0; i < rpb; ++i) part[threadIdx.y - 1][j][i][threadIdx.x] = tmp[i][j];
     }
     __syncthreads();
     if (threadIdx.y > 0) return;
@@ -436,19 +852,120 @@ __device__ void mmvq_impl(float *y, const u8 *w, const u8 *xq, unsigned int rows
 #pragma unroll
         for (int i = 0; i < rpb; ++i) {
 #pragma unroll
-            for (int l = 0; l < nwarps - 1; ++l) tmp[j][i] += part[l][j][i][threadIdx.x];
-            tmp[j][i] = warp_sum(tmp[j][i]);
+            for (int l = 0; l < nwarps - 1; ++l) tmp[i][j] += part[l][j][i][threadIdx.x];
+            tmp[i][j] = warp_sum(tmp[i][j]);
         }
     }
     if (threadIdx.x < rpb) {
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
-            float v = tmp[j][0];
+            float v = tmp[0][j];
 #pragma unroll
             for (int i = 1; i < rpb; ++i)
-                if (threadIdx.x == i) v = tmp[j][i];
+                if (threadIdx.x == i) v = tmp[i][j];
             const unsigned int row = row0 + threadIdx.x;
             if (j < nt && row < rows) y[(unsigned long long)(t0 + j) * rows + row] = v;
+        }
+    }
+}
+
+// Per-expert multi-token grouped MMVQ (K4.2): blockIdx.y selects expert group `g`, decoding each
+// weight block ONCE across `cnt = off[g+1] - off[g]` (<= 4) tokens indexed by `tok[p0..p0+cnt]`,
+// writing outputs to `y[(z * np + out_row[p0 + j]) * rows + row]`. Bit-identical to n = 1.
+template <int T, int WPR>
+__device__ void mmvq_warp_rows_multi(float *y, const u8 *w, const u8 *xq,
+                                     const unsigned int *tok_idx, const unsigned int *out_idx,
+                                     unsigned int cnt, unsigned int rows, unsigned int cols,
+                                     unsigned int row_bytes, unsigned long long y_base) {
+    constexpr int qk = MV<T>::qk, qi = MV<T>::qi, vdr = MV<T>::vdr, ts = MV<T>::ts;
+    constexpr int bpi = vdr * 4 * 32 / qi;
+    constexpr int rpb = 4 / WPR;
+    const int wi = threadIdx.y % WPR, ri = threadIdx.y / WPR;
+    const unsigned int row = rpb * blockIdx.x + ri;
+    const int tid = 32 * wi + threadIdx.x;
+    const int bpr = cols / qk;
+    const unsigned int xstride = (cols / QK8_1) * Q8_1_BYTES;
+    const u8 *xbase[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        xbase[j] = xq + (unsigned long long)(j < cnt ? tok_idx[j] : 0) * xstride;
+    float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (row < rows) {
+        const u8 *wr = w + (unsigned long long)row * row_bytes;
+        const int kqs = vdr * (tid % (qi / vdr));
+        for (int kbx = tid / (qi / vdr); kbx < bpr; kbx += bpi) {
+            const int kby = kbx * (qk / QK8_1);
+            const u8 *qp[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) qp[j] = xbase[j] + kby * Q8_1_BYTES;
+            vec_dot_multi<T, 4>(wr + kbx * ts, qp, cnt, kqs, tmp);
+        }
+    }
+    if constexpr (WPR == 2) {
+        __shared__ float part[2][4][32];
+        if (wi == 1) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) part[ri][j][threadIdx.x] = tmp[j];
+        }
+        __syncthreads();
+        if (wi == 1) return;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tmp[j] += part[ri][j][threadIdx.x];
+            tmp[j] += 0.0f;
+            tmp[j] += 0.0f;
+        }
+    }
+    if (row >= rows) return;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j < cnt) {
+            const float s = warp_sum(tmp[j]);
+            if (threadIdx.x == 0) y[(y_base + out_idx[j]) * rows + row] = s;
+        }
+    }
+}
+
+template <int T>
+__device__ void mmvq_full_multi(float *y, const u8 *w, const u8 *xq, const unsigned int *tok_idx,
+                                const unsigned int *out_idx, unsigned int cnt, unsigned int rows,
+                                unsigned int cols, unsigned int row_bytes,
+                                unsigned long long y_base) {
+    constexpr int qk = MV<T>::qk, qi = MV<T>::qi, vdr = MV<T>::vdr, ts = MV<T>::ts;
+    constexpr int nwarps = 4;
+    constexpr int bpi = vdr * nwarps * 32 / qi;
+    const int tid = 32 * threadIdx.y + threadIdx.x;
+    const unsigned int row = blockIdx.x;
+    const int bpr = cols / qk;
+    const unsigned int xstride = (cols / QK8_1) * Q8_1_BYTES;
+    const u8 *wr = w + (unsigned long long)min(row, rows - 1) * row_bytes;
+    const u8 *xbase[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        xbase[j] = xq + (unsigned long long)(j < cnt ? tok_idx[j] : 0) * xstride;
+    float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int kqs = vdr * (tid % (qi / vdr));
+    for (int kbx = tid / (qi / vdr); kbx < bpr; kbx += bpi) {
+        const int kby = kbx * (qk / QK8_1);
+        const u8 *qp[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) qp[j] = xbase[j] + kby * Q8_1_BYTES;
+        vec_dot_multi<T, 4>(wr + kbx * ts, qp, cnt, kqs, tmp);
+    }
+    __shared__ float part[nwarps - 1][4][32];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) part[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0 || row >= rows) return;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j < cnt) {
+#pragma unroll
+            for (int l = 0; l < nwarps - 1; ++l) tmp[j] += part[l][j][threadIdx.x];
+            const float s = warp_sum(tmp[j]);
+            if (threadIdx.x == 0) y[(y_base + out_idx[j]) * rows + row] = s;
         }
     }
 }
@@ -475,7 +992,8 @@ __device__ void mmvq_warp_rows(float *y, const u8 *w, const u8 *xq, unsigned int
         const int kqs = vdr * (tid % (qi / vdr));
         for (int kbx = tid / (qi / vdr); kbx < bpr; kbx += bpi) {
             const int kby = kbx * (qk / QK8_1);
-            tmp += vec_dot<T>(wr + kbx * ts, xq + kby * Q8_1_BYTES, kqs);
+            const u8 *qp[1] = {xq + kby * Q8_1_BYTES};
+            vec_dot_multi<T, 1>(wr + kbx * ts, qp, 1, kqs, &tmp);
         }
     }
     if constexpr (WPR == 2) {
@@ -534,17 +1052,16 @@ extern "C" __global__ void swiglu_q8_1(u8 *y, const float *gu, unsigned long lon
                            unsigned int cols, unsigned int row_bytes, unsigned int n) {           \
         mmvq_impl<T, NC>(y, w, xq, rows, cols, row_bytes, n, blockIdx.y);                         \
     }
-// One matrix per (expert, token) pair: pair p = blockIdx.y of table z = blockIdx.z multiplies the
-// matrix at wptr[z · np + p] by q8_1 row p and writes y row z · np + p (the gate and up products
-// of all the experts of a layer in one launch, then the down ones).
+// Single-token grouped MMVQ (K4.2): minimal register footprint for n = 1 decode.
+// When `bcast != 0`, every pair reads the single shared `xq` row 0 (eliminates gather_rows_f32).
 #define MMVQ_GROUPED(NAME, T)                                                                   \
     extern "C" __global__ void __launch_bounds__(4 * 32, 1)                                       \
         mmvq_grouped_##NAME(float *y, const unsigned long long *wptr, const u8 *xq,              \
                             unsigned int rows, unsigned int cols, unsigned int row_bytes,         \
-                            unsigned int np) {                                                    \
+                            unsigned int np, unsigned int bcast) {                                \
         const unsigned int p = blockIdx.y, z = blockIdx.z;                                        \
         const u8 *w = (const u8 *)wptr[z * np + p];                                               \
-        const unsigned long long xs = (unsigned long long)(cols / QK8_1) * Q8_1_BYTES;            \
+        const unsigned long long xs = bcast ? 0ULL : (unsigned long long)(cols / QK8_1) * Q8_1_BYTES; \
         mmvq_impl<T, 1>(y + ((unsigned long long)z * np + p) * rows, w, xq + p * xs, rows, cols,  \
                         row_bytes, 1, 0);                                                         \
     }
@@ -558,19 +1075,68 @@ extern "C" __global__ void swiglu_q8_1(u8 *y, const float *gu, unsigned long lon
     extern "C" __global__ void __launch_bounds__(4 * 32, 1)                                       \
         mmvq_grouped_##NAME##_##SFX(float *y, const unsigned long long *wptr, const u8 *xq,      \
                                     unsigned int rows, unsigned int cols, unsigned int row_bytes, \
-                                    unsigned int np) {                                            \
+                                    unsigned int np, unsigned int bcast) {                        \
         const unsigned int p = blockIdx.y, z = blockIdx.z;                                        \
         const u8 *w = (const u8 *)wptr[z * np + p];                                               \
-        const unsigned long long xs = (unsigned long long)(cols / QK8_1) * Q8_1_BYTES;            \
+        const unsigned long long xs = bcast ? 0ULL : (unsigned long long)(cols / QK8_1) * Q8_1_BYTES; \
         mmvq_warp_rows<T, WPR>(y + ((unsigned long long)z * np + p) * rows, w, xq + p * xs,      \
                                rows, cols, row_bytes);                                            \
     }
+// Per-expert multi-token grouped MMVQ (K4.2): blockIdx.y selects expert group g < ng (1..=4
+// tokens from off[g]..off[g+1]), blockIdx.z selects table z (0=gate, 1=up, or 0=down). Reads
+// activations directly from xq[tok[p]] (no gather) and writes y[(z*np + out_row[p])*rows + row].
+#define MMVQ_GROUPED_MULTI(NAME, T)                                                              \
+    extern "C" __global__ void __launch_bounds__(4 * 32, 1)                                      \
+        mmvq_grouped_multi_##NAME(float *y, const unsigned long long *wptr, const u8 *xq,        \
+                                  const unsigned int *off, const unsigned int *tok,              \
+                                  const unsigned int *out_row, unsigned int rows,                \
+                                  unsigned int cols, unsigned int row_bytes, unsigned int np,    \
+                                  unsigned int ng) {                                             \
+        const unsigned int g = blockIdx.y, z = blockIdx.z;                                       \
+        const u8 *w = (const u8 *)wptr[z * ng + g];                                              \
+        const unsigned int p0 = off[g], cnt = off[g + 1] - p0;                                   \
+        unsigned int ti[4] = {0, 0, 0, 0}, oi[4] = {0, 0, 0, 0};                                 \
+        for (unsigned int j = 0; j < cnt; ++j) {                                                 \
+            ti[j] = tok[p0 + j];                                                                 \
+            oi[j] = out_row[p0 + j];                                                             \
+        }                                                                                        \
+        mmvq_full_multi<T>(y, w, xq, ti, oi, cnt, rows, cols, row_bytes,                         \
+                           (unsigned long long)z * np);                                          \
+    }
+#define MMVQ_GROUPED_MULTI_W(NAME, T, WPR, SFX)                                                  \
+    extern "C" __global__ void __launch_bounds__(4 * 32, 1)                                      \
+        mmvq_grouped_multi_##NAME##_##SFX(float *y, const unsigned long long *wptr,              \
+                                          const u8 *xq, const unsigned int *off,                 \
+                                          const unsigned int *tok, const unsigned int *out_row,  \
+                                          unsigned int rows, unsigned int cols,                  \
+                                          unsigned int row_bytes, unsigned int np,               \
+                                          unsigned int ng) {                                     \
+        const unsigned int g = blockIdx.y, z = blockIdx.z;                                       \
+        const u8 *w = (const u8 *)wptr[z * ng + g];                                              \
+        const unsigned int p0 = off[g], cnt = off[g + 1] - p0;                                   \
+        if (cnt == 1) {                                                                          \
+            const unsigned long long xs = (unsigned long long)(cols / QK8_1) * Q8_1_BYTES;       \
+            mmvq_warp_rows<T, WPR>(y + ((unsigned long long)z * np + out_row[p0]) * rows, w,     \
+                                   xq + (unsigned long long)tok[p0] * xs, rows, cols,            \
+                                   row_bytes);                                                   \
+            return;                                                                              \
+        }                                                                                        \
+        unsigned int ti[4] = {0, 0, 0, 0}, oi[4] = {0, 0, 0, 0};                                 \
+        for (unsigned int j = 0; j < cnt; ++j) {                                                 \
+            ti[j] = tok[p0 + j];                                                                 \
+            oi[j] = out_row[p0 + j];                                                             \
+        }                                                                                        \
+        mmvq_warp_rows_multi<T, WPR>(y, w, xq, ti, oi, cnt, rows, cols, row_bytes,               \
+                                     (unsigned long long)z * np);                                \
+    }
 // The short-row forms (see mmvq_warp_rows): one token (`_1w`, `_1w2`), and one matrix per
 // (expert, token) pair (`grouped_*_w`, `grouped_*_w2`).
-#define MMVQ_WARP(NAME, T) MMVQ_WARP_W(NAME, T, 1, w) MMVQ_WARP_W(NAME, T, 2, w2)
-#define MMVQ(NAME, T)                                                                           \
-    MMVQ_NC(NAME, T, 1) MMVQ_NC(NAME, T, 2) MMVQ_NC(NAME, T, 4) MMVQ_NC(NAME, T, 8)               \
-    MMVQ_GROUPED(NAME, T) MMVQ_WARP(NAME, T)
+#define MMVQ_WARP(NAME, T)                                                                       \
+    MMVQ_WARP_W(NAME, T, 1, w) MMVQ_WARP_W(NAME, T, 2, w2)                                       \
+    MMVQ_GROUPED_MULTI_W(NAME, T, 1, w) MMVQ_GROUPED_MULTI_W(NAME, T, 2, w2)
+#define MMVQ(NAME, T)                                                                            \
+    MMVQ_NC(NAME, T, 1) MMVQ_NC(NAME, T, 2) MMVQ_NC(NAME, T, 4) MMVQ_NC(NAME, T, 8)              \
+    MMVQ_GROUPED(NAME, T) MMVQ_GROUPED_MULTI(NAME, T) MMVQ_WARP(NAME, T)
 
 MMVQ(q8_0, T_Q8_0)
 MMVQ(q4_k, T_Q4_K)

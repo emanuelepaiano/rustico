@@ -41,32 +41,36 @@ pub struct ThreadPool {
 }
 
 impl ThreadPool {
-    /// `n` worker threads, pinned to `cpus` (worker `i` to `cpus[i]`) when given. The caller of
-    /// [`ThreadPool::run`] only waits (spinning), so no worker shares a core with it when the
-    /// workers sit on distinct physical cores. `n = 1` runs jobs on the caller.
+    /// `n` threads in total: `n − 1` background workers pinned to `cpus[1..n]` (when given), plus
+    /// the calling host thread running part `0` directly (leaving `cpus[0]` free for the caller
+    /// so all physical cores contribute with zero core contention, K3.2). `n = 1` runs on the
+    /// caller with no background threads.
     pub fn new(n: usize, cpus: Option<&[usize]>) -> Self {
         let n = n.max(1);
+        let n_workers = n - 1;
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             job: UnsafeCell::new(None),
             stop: AtomicBool::new(false),
-            parked: (0..n).map(|_| AtomicBool::new(false)).collect(),
-            spin: Duration::from_micros(200),
+            parked: (0..n_workers).map(|_| AtomicBool::new(false)).collect(),
+            // Keep workers spinning across GPU mixer gaps (~300–500 µs between layers) so decode
+            // avoids per-layer futex park/unpark latency.
+            spin: Duration::from_micros(1500),
         });
         let cpus = cpus.map(<[usize]>::to_vec).unwrap_or_default();
-        let spawn = if n == 1 { 0 } else { n };
-        let workers = (0..spawn)
-            .map(|i| {
+        let workers = (0..n_workers)
+            .map(|w_idx| {
                 let sh = shared.clone();
-                let cpu = cpus.get(i).copied();
+                let tid = w_idx + 1;
+                let cpu = cpus.get(tid).copied();
                 std::thread::Builder::new()
-                    .name(format!("rustico-cpu-{i}"))
+                    .name(format!("rustico-cpu-{tid}"))
                     .spawn(move || {
                         if let Some(c) = cpu {
                             pin_to(c);
                         }
-                        worker(&sh, i, n)
+                        worker(&sh, w_idx, tid, n)
                     })
                     .expect("spawn worker thread")
             })
@@ -79,22 +83,24 @@ impl ThreadPool {
         }
     }
 
-    /// Threads that run each job.
+    /// Threads that run each job (background workers plus the participating host caller).
     pub fn threads(&self) -> usize {
-        self.workers.len().max(1)
+        self.workers.len() + 1
     }
 
     pub fn cpus(&self) -> &[usize] {
         &self.cpus
     }
 
-    /// Runs `f(i, n)` on every worker and returns when all are done.
+    /// Runs `f(i, n)` on the calling thread (`i = 0`) and every background worker (`i = 1..n`)
+    /// in parallel, returning when all are done.
     pub fn run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
         let n = self.threads();
         if n == 1 {
             f(0, 1);
             return;
         }
+        let n_workers = self.workers.len();
         let _g = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: no worker is running a job (the previous `run` waited for pending == 0) and the
         // lifetime is erased only for the duration of this call, which waits for every worker to
@@ -105,20 +111,22 @@ impl ThreadPool {
             );
             *self.shared.job.get() = Some(p);
         }
-        self.shared.pending.store(n, Ordering::Relaxed);
+        self.shared.pending.store(n_workers, Ordering::Relaxed);
         self.shared.generation.fetch_add(1, Ordering::Release);
-        for (i, p) in self.shared.parked.iter().enumerate() {
+        for (w_idx, p) in self.shared.parked.iter().enumerate() {
             if p.load(Ordering::Acquire) {
-                self.workers[i].thread().unpark();
+                self.workers[w_idx].thread().unpark();
             }
         }
+        // Host caller executes worker 0 directly instead of spinning idle on a core.
+        f(0, n);
         while self.shared.pending.load(Ordering::Acquire) != 0 {
             std::hint::spin_loop();
         }
     }
 }
 
-fn worker(sh: &Shared, i: usize, n: usize) {
+fn worker(sh: &Shared, w_idx: usize, tid: usize, n: usize) {
     let mut seen = 0u64;
     loop {
         let start = Instant::now();
@@ -129,14 +137,14 @@ fn worker(sh: &Shared, i: usize, n: usize) {
                 break g;
             }
             spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(1024) && start.elapsed() > sh.spin {
-                sh.parked[i].store(true, Ordering::Release);
+            if (spins & 1023) == 0 && start.elapsed() > sh.spin {
+                sh.parked[w_idx].store(true, Ordering::Release);
                 // Re-check after announcing: `run` unparks only threads marked parked.
                 if sh.generation.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Relaxed)
                 {
                     std::thread::park_timeout(Duration::from_millis(50));
                 }
-                sh.parked[i].store(false, Ordering::Release);
+                sh.parked[w_idx].store(false, Ordering::Release);
             } else {
                 std::hint::spin_loop();
             }
@@ -149,7 +157,7 @@ fn worker(sh: &Shared, i: usize, n: usize) {
         // `pending` decrement before invalidating it.
         let job = unsafe { (*sh.job.get()).expect("published job") };
         // SAFETY: as above, the closure outlives this call.
-        unsafe { (*job)(i, n) };
+        unsafe { (*job)(tid, n) };
         sh.pending.fetch_sub(1, Ordering::Release);
     }
 }
@@ -179,6 +187,18 @@ pub fn pin_to(cpu: usize) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cpu;
+}
+
+/// Pins the calling thread to `cpu` on Linux (no-op elsewhere).
+pub fn pin_to_cpu(cpu: usize) {
+    pin_to(cpu);
+}
+
+/// Picks an auxiliary logical CPU outside `primary` (e.g. an SMT sibling of core 0) so
+/// background I/O or PCIe upload threads do not preempt spinning worker cores.
+pub fn aux_cpu(primary: &[usize]) -> Option<usize> {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (0..n).find(|c| !primary.contains(c))
 }
 
 /// One logical CPU per physical core (the first sibling of each), in order.

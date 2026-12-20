@@ -173,6 +173,40 @@ fn avx512_is_bit_identical_to_scalar() {
 }
 
 #[test]
+fn avx512_multi_token_is_bit_identical_to_scalar() {
+    if !avx512::available() {
+        eprintln!("no AVX-512 VNNI: skipped");
+        return;
+    }
+    for ty in TYPES {
+        let Some(fm) = avx512::dot_multi_fn(ty) else {
+            continue;
+        };
+        let fs = scalar::dot_fn(ty).unwrap();
+        for &nt in &[1usize, 2, 3, 4, 5, 6, 7, 8, 11] {
+            let nb = 1 + (nt % 8);
+            let row = rand_row(ty, nb, nt as u64 * 17 + ty as u64);
+            let ys_owned: Vec<Vec<BlockQ8K>> = (0..nt)
+                .map(|t| q8(&rand_x(nb * QK_K, 1000 + t as u64 * 13 + ty as u64)))
+                .collect();
+            let ys: Vec<&[BlockQ8K]> = ys_owned.iter().map(|v| v.as_slice()).collect();
+            let mut got = vec![0f32; nt];
+            fm(&row, &ys, &mut got);
+            for t in 0..nt {
+                let want = fs(&row, ys[t]);
+                assert_eq!(
+                    got[t].to_bits(),
+                    want.to_bits(),
+                    "{ty:?} nt={nt} t={t}: got={} want={}",
+                    got[t],
+                    want
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn matvec_rows_and_unsupported() {
     let ty = GgmlType::IQ3_S;
     let rb = block_bytes(ty) * 2;

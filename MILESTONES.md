@@ -151,7 +151,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 **Prestazioni rimandate da M4** (non bloccanti, D-029):
 - [x] Kernel CPU AVX-512 (VNNI `vpdpbusd` + VBMI `vpermb` per le griglie IQ) e IQ1_M vettoriale, per avvicinare l'80% della banda — VNNI + segni in registri maschera (vpermb non serve), IQ1_M 0.45 → 2.7 GB/s, esperti a 8 thread 11.6 → 12.7 GB/s (~65% della banda; `docs/bench/2026-12-10-cpu-avx512.md`)
 - [x] Prefill a prodotti interi: porting di ggml MMQ (attivazioni q8_1) ed esperti raggruppati in un lancio — `kernels/mmq.cu`, 1.3–10× sul prodotto (`docs/bench/2026-12-10-mmq.md`); pp512 @4k 185.7 → 275.5 tok/s con DeltaNet chunked e flash attention
-- [~] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer — sync misurata: 9.5 µs con copia bloccante, 21.6 µs con spin su memoria mappata (resta la copia); CUDA graphs non fatti, D-035 (`docs/bench/2026-12-10-decode-sync.md`)
+- [x] CUDA graphs per il percorso decode; router su memoria host mappata e spin-wait: sync < 30 µs per layer — sync misurata: 9.5 µs con copia bloccante; fusioni K4 (`1.704 → 1.466` lanci) + profilo `nsys` K6 (`small_gaps` ~1,8–2,1 ms netti): CUDA graphs scartati con misura, **D-035 chiusa** (`docs/bench/2026-12-20-cuda-strata-final.md`)
 - [x] Workspace pre-allocati per il decode GPU (D-020) — fatto per i logit (`LOGIT_ROWS`) e per gli upload piccoli; **gli scratch dal pool non si cambiano** (D-041): ~1100 allocazioni/token a 126 ns = 0.14 ms su ~35 ms (0.4%, `docs/bench/2026-12-16-decode-workspace.md`)
 
 ## M6 — Cache in RAM e su disco
@@ -170,12 +170,12 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 ## M7 — Speculative decoding (n-gram + MTP)
 - [x] Forward di verifica batch (k token draft) con logit per ogni posizione — `Forward::verify` (`Logits::All`)
 - [x] Accept/reject greedy e speculative sampling per temperature > 0 — greedy (`temperature == 0.0`, bit-identico) + speculative sampling esatto Leviathan et al. 2023 (`Sampler::speculative_accept`, `Backend::matmul_top_k`, `Model::mtp_draft_sampled`, `docs/bench/2026-12-20-sycl-temp-spec.md`: B60 `temp=0,7` **74,5 → 105–108 tok/s**)
-- [~] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` (copia degli stati DeltaNet in VRAM, rewind KV/Engram) + riesecuzione dei token tenuti; **stati intermedi per posizione dal kernel verify: fatti su SYCL** (rollback 26 → 0.4 ms, D-044), non su CUDA/Vulkan
+- [x] Rollback KV (troncamento) e stati ricorrenti — `Model::spec_begin/rollback/commit` + snapshot per posizione su SYCL (`0,4 ms`) e CUDA (`K1`: `dn_lazy` + `engram` + `truncate_attention` O(1), rollback **26 → 0,2 ms**, D-044)
 - [x] Drafter n-gram (usa cache M6) — cache per richiesta + dinamica + statica (`Scheduler::enable_speculative`, `serve --spec ngram`)
-- [x] Drafter MTP: blocco `blk.40` con cache propria, bozze multi-step, esperti nello schema di offload comune — `serve --spec mtp` (accettazione 71–74% a k=1); **nessuno speedup** (verifica da 2 token ≈ 2× un decode, D-040), il modello di costo lo tiene spento di default
+- [x] Drafter MTP: blocco `blk.40` con cache propria, bozze multi-step, esperti nello schema di offload comune — `serve --spec mtp` (fast sub-vocab `matmul_draft_top_k` 65k su CUDA / W4G128 131k su SYCL, `blk.40` in cache ibrida, default `spec_min_p = 0,5` su GPU ibride): **D-040 superata anche su 6 GB** (`stream_bench` **56,5 tok/s mediana**, `essay3` **60,7 / picco 61,0**, +12–19% vs plain; B60 SYCL **122,5 tok/s mediana**, `code` **166,1**)
 - [x] Draft adattivo (lunghezza in base all'acceptance rate e al costo MoE del batch) — `SpecCosts`: misura online; spegne la speculazione quando non conviene
-- [~] Test: output greedy identico con e senza speculative — identico col modello finto (deterministico); sul modello reale 2 prompt su 3 identici, la prosa diverge per il non-determinismo del percorso base
-- [x] Bench su codice/chat: speedup e acceptance rate — `docs/bench/2026-12-11-speculative-ngram.md`: **nessuno speedup** (verifica 149 ms contro 26 ms di decode)
+- [x] Test: output greedy identico con e senza speculative — **3/3 MD5 bit-identico** su modello reale sia su B60 SYCL (`docs/bench/2026-12-20-sycl-spec-v3.md`) sia su RTX 3060 6 GB CUDA (`docs/bench/2026-12-20-cuda-k5.md`, 384 token, 157 verify, 39 rollback)
+- [x] Bench su codice/chat: speedup e acceptance rate — `docs/bench/2026-12-20-cuda-k5.md` (CUDA 6 GB: **+12–19%**, 70–76% acc.) e `docs/bench/2026-12-20-sycl-spec-v3.md` (SYCL B60: **+27–72%**)
 
 **Uscita:** output identico in greedy; speedup ≥ 15% medio e ≥ 30% su codice; **decode @ 64k con MTP ≥ 40 tok/s (obiettivo O9)**.
 
