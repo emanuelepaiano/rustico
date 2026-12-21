@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustico — technical documentation</title>
+<style>
+:root{--bg:#fff;--fg:#1c1f24;--mut:#5b6572;--line:#d9dee5;--acc:#0b6bcb;--card:#f5f7fa;--code:#eef1f5;--warn:#a15c00}
+@media(prefers-color-scheme:dark){:root{--bg:#14171b;--fg:#e4e8ee;--mut:#9aa5b3;--line:#2c333c;--acc:#6db3ff;--card:#1b2026;--code:#222932;--warn:#e0a24a}}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}
+.wrap{display:grid;grid-template-columns:260px 1fr;max-width:1200px;margin:0 auto}
+nav{position:sticky;top:0;align-self:start;height:100vh;overflow:auto;padding:24px 16px;border-right:1px solid var(--line);font-size:14px}
+nav b{display:block;margin-bottom:8px}
+nav a{display:block;color:var(--mut);text-decoration:none;padding:3px 0}
+nav a:hover{color:var(--acc)}
+nav a.sub{padding-left:14px;font-size:13px}
+nav .top-links{margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--line);font-size:13px}
+nav .top-links a{display:inline-block;margin-right:10px;color:var(--acc);font-weight:600}
+main{padding:32px 40px;min-width:0}
+h1{font-size:30px;margin:0 0 4px}h2{margin-top:44px;padding-top:12px;border-top:1px solid var(--line);font-size:22px}h3{margin-top:26px;font-size:17px}
+.lead{color:var(--mut);margin-top:0}
+code,pre{font:13.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:5px}
+code{padding:1px 5px}pre{padding:12px 14px;overflow:auto}pre code{padding:0;background:none}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14.5px;display:block;overflow:auto}
+th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}th{background:var(--card)}
+.note{background:var(--card);border-left:3px solid var(--acc);padding:10px 14px;margin:14px 0;border-radius:0 6px 6px 0}
+.warn{border-left-color:var(--warn)}
+svg{max-width:100%;height:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}
+svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .m{fill:var(--mut)}svg rect.b{fill:var(--bg);stroke:var(--acc);stroke-width:1.4}svg rect.c{fill:var(--bg);stroke:var(--mut);stroke-width:1.2}svg path,svg line{stroke:var(--mut);stroke-width:1.4;fill:none}svg .a{stroke:var(--acc)}
+@media(max-width:800px){.wrap{grid-template-columns:1fr}nav{position:static;height:auto;border:0;border-bottom:1px solid var(--line)}main{padding:20px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+<div class="top-links">
+<a href="docs.html">← Documentation</a>
+<a href="index.html">Home</a>
+<a href="../it/tecnica.html">Italiano</a>
+</div>
+<b>rustico — technical</b>
+<a href="#overview">1. Overview</a>
+<a href="#workspace">2. Workspace</a>
+<a href="#model">3. The Model</a>
+<a href="#memory">4. Memory &amp; Placement</a>
+<a href="#decode">5. Decode</a><a class="sub" href="#prefill">Prefill</a>
+<a href="#kv">6. KV &amp; Long Context</a>
+<a href="#cache">7. Tiered Caching</a>
+<a href="#scheduler">8. Scheduler</a>
+<a href="#spec">9. Speculative Decoding</a>
+<a href="#api">10. HTTP API</a>
+<a href="#observability">11. Observability</a>
+<a href="#router">12. Router</a>
+<a href="#backend">13. Backend Trait</a>
+<a href="#kernels">14. Kernels</a>
+<a href="#config">15. Configuration</a>
+<a href="#validation">16. Validation &amp; Tests</a>
+<a href="#performance">17. Performance</a>
+<a href="#limits">18. Known Limits</a>
+<a href="#extending">19. Extending</a>
+</nav>
+<main>
+<h1>rustico — technical documentation</h1>
+<p class="lead">Standalone Rust inference engine for Qwen4-35B-A3B (MoE) on consumer GPUs (NVIDIA CUDA 6&nbsp;GB+ and Intel Arc/Xe2 SYCL 24&nbsp;GB).
+This document explains how it is built and why; for installation and usage see the <a href="docs.html">user documentation</a> or
+<a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/GUIDA.md">GUIDA.md</a>. Project specifications live in
+<a href="https://github.com/emanuelepaiano/rustico/blob/main/APP.md"><code>APP.md</code></a>, architectural decisions in
+<a href="https://github.com/emanuelepaiano/rustico/tree/main/docs/adr"><code>docs/adr/</code></a> and
+<a href="https://github.com/emanuelepaiano/rustico/blob/main/PROGRESS.md"><code>PROGRESS.md</code></a>.</p>
+
+<h2 id="overview">1. Overview</h2>
+<p>Qwen4-35B-A3B has 35 billion total parameters but activates ~3 billion per token (mixture of experts, 40 layers,
+256 experts per layer). On a 6&nbsp;GB NVIDIA GPU the full model does not fit in VRAM: rustico keeps everything needed on every
+token in VRAM (attention, DeltaNet, router, shared expert, KV cache) plus a <b>hot expert cache</b>; the remaining experts
+stay in RAM and, whenever selected by the router, <b>execute on the CPU</b> directly over quantized GGUF blocks in parallel
+with the GPU computing cached experts. On a 24&nbsp;GB Intel Arc Pro B60 (SYCL backend), the entire model runs resident in
+VRAM using ESIMD XMX/DPAS kernels.</p>
+
+<svg viewBox="0 0 760 330" role="img" aria-label="Architecture">
+<rect class="b" x="20" y="20" width="150" height="50" rx="6"/><text x="95" y="50" text-anchor="middle">OpenAI Client / Dashboard</text>
+<rect class="b" x="220" y="20" width="170" height="50" rx="6"/><text x="305" y="42" text-anchor="middle">rustico-server (axum)</text><text class="m" x="305" y="58" text-anchor="middle">API, SSE, metrics, router</text>
+<rect class="b" x="440" y="20" width="150" height="50" rx="6"/><text x="515" y="42" text-anchor="middle">Scheduler</text><text class="m" x="515" y="58" text-anchor="middle">slots, chunked prefill</text>
+<rect class="b" x="620" y="20" width="120" height="50" rx="6"/><text x="680" y="50" text-anchor="middle">Other engines</text>
+<path d="M170 45H220M390 45H440"/><path class="a" d="M390 55L620 55" stroke-dasharray="4 3"/>
+<rect class="c" x="300" y="110" width="290" height="44" rx="6"/><text x="445" y="136" text-anchor="middle">rustico-model: Qwen4 graph generic over Backend</text>
+<path d="M515 70V110"/>
+<rect class="b" x="40" y="200" width="200" height="110" rx="6"/><text x="140" y="220" text-anchor="middle">GPU (CUDA / SYCL)</text>
+<text class="m" x="52" y="244">sparse attention, DeltaNet,</text><text class="m" x="52" y="260">router, shared expert, lm_head,</text><text class="m" x="52" y="276">KV, expert cache (or full VRAM),</text><text class="m" x="52" y="292">cached experts / ESIMD DPAS</text>
+<rect class="b" x="280" y="200" width="200" height="110" rx="6"/><text x="380" y="220" text-anchor="middle">CPU (AVX2 / AVX-512)</text>
+<text class="m" x="292" y="244">uncached experts,</text><text class="m" x="292" y="260">matvec over GGUF blocks,</text><text class="m" x="292" y="276">runtime SIMD dispatch,</text><text class="m" x="292" y="292">1-barrier thread pool</text>
+<rect class="b" x="520" y="200" width="220" height="110" rx="6"/><text x="630" y="220" text-anchor="middle">RAM &amp; Disk</text>
+<text class="m" x="532" y="244">routed experts (RAM, mmap/hugepages)</text><text class="m" x="532" y="260">Engram table (disk, LRU cache)</text><text class="m" x="532" y="276">L1 (RAM) &amp; L2 (disk) prefix cache</text><text class="m" x="532" y="292">optional pinned-RAM KV</text>
+<path d="M445 154L140 200M445 154L380 200"/><path class="a" d="M240 255H280M480 255H520"/>
+</svg>
+
+<h2 id="workspace">2. Workspace</h2>
+<table>
+<tr><th>Crate</th><th>Role</th></tr>
+<tr><td><code>rustico-gguf</code></td><td>GGUF v2/v3 parser, mmap, split files, typed metadata, streaming GGUF writer</td></tr>
+<tr><td><code>rustico-quant</code></td><td>Quantized block layouts (identical to GGUF), reference dequantization, and quantizers</td></tr>
+<tr><td><code>rustico-tokenizer</code></td><td>Byte-level BPE, Qwen pre-tokenizer, special tokens, Jinja chat templates (minijinja)</td></tr>
+<tr><td><code>rustico-backend</code></td><td><code>Backend</code> trait and block contracts (shapes, weight views); zero compute</td></tr>
+<tr><td><code>rustico-cpu</code></td><td>f32 reference and CPU kernels (AVX2/AVX-512, scalar fallback); also implements <code>Backend</code></td></tr>
+<tr><td><code>rustico-cuda</code></td><td>CUDA backend: <code>.cu</code> kernels (nvcc or NVRTC), cuBLAS, memory pool, paged KV. <b>Only crate with CUDA types</b></td></tr>
+<tr><td><code>rustico-sycl</code></td><td>SYCL backend (Intel Arc / Xe2): oneAPI / ESIMD XMX/DPAS kernels, GPU vision encoder. <b>Only crate with SYCL types</b></td></tr>
+<tr><td><code>rustico-vulkan</code></td><td>Vulkan backend (in development, M12)</td></tr>
+<tr><td><code>rustico-moe</code></td><td>Memory planner, expert cache (decaying LFU), statistics, placement</td></tr>
+<tr><td><code>rustico-kv</code></td><td>Two-tier prefix cache (RAM, disk, content-keyed for images), persisted Engram stats</td></tr>
+<tr><td><code>rustico-model</code></td><td>Weight loading by name, shape checks, production <code>qwen4exp</code> graph</td></tr>
+<tr><td><code>rustico-spec</code></td><td>Speculative decoding: MTP, n-gram / Prompt-Lookup, DFlash 2, online cost model</td></tr>
+<tr><td><code>rustico-vision</code></td><td>Multimodal projector: <code>mmproj</code> config, Pillow-exact preprocessing, reference CPU encoder; GPU encoders in CUDA and SYCL</td></tr>
+<tr><td><code>rustico-engine</code></td><td>Slot scheduler, sampler (including exact Leviathan speculative sampling and GBNF grammars), perplexity, telemetry</td></tr>
+<tr><td><code>rustico-server</code></td><td>HTTP API, embedded dashboard &amp; playground, Prometheus metrics, multi-upstream router</td></tr>
+<tr><td><code>rustico-cli</code></td><td><code>rustico</code> binary: <code>serve run describe bench inspect hw profiles tune tokenize perplexity ngram-build router quantize convert-dflash</code></td></tr>
+</table>
+
+<h2 id="model">3. The Model</h2>
+<p>GGUF architecture <code>qwen4exp</code>. Nothing is hardcoded: every hyperparameter comes from GGUF metadata
+(<code>ModelConfig</code>). Per-layer blocks composed by the graph:</p>
+<ul>
+<li><b>Hyper-connections</b>: multiple residual streams (<code>hc</code> × <code>n_embd</code>) mixed via a low-rank projection before and after each block (fused combine+norm+q8_1).</li>
+<li><b>DeltaNet</b> (recurrent linear attention) with per-sequence state (~65&nbsp;MB in f32) and chunked prefill.</li>
+<li><b>Sparse attention</b> with an indexer selecting KV blocks, quantizable KV (f32/f16/q8_0/q4_0).</li>
+<li><b>MoE</b>: softmax top-k router over 256 experts + shared expert.</li>
+<li><b>Engram</b>: hashed n-gram embeddings, ~20&nbsp;GB (Q8_0) table kept on disk with an LRU RAM row cache.</li>
+<li><b>MTP</b> (<code>blk.40</code>): multi-token prediction block used by speculative decoding.</li>
+</ul>
+<p>Reference quants: <code>GSQ-RCO-IQ3_XXS</code> on 6&nbsp;GB (PPL +1.85% vs UD-Q8_K_XL, 85% top-1 agreement) and <code>AutoRound-Q4_0</code> on Intel Arc Pro B60 24&nbsp;GB.</p>
+
+<h2 id="memory">4. Memory &amp; Placement</h2>
+<table>
+<tr><th>Component</th><th>Location</th><th>Size (GSQ-RCO, ctx 64k)</th></tr>
+<tr><td>Routed experts</td><td>RAM (mmap or hugepages copy)</td><td>~11.3 GiB (+0.45 MTP)</td></tr>
+<tr><td>Engram table</td><td>Disk (mmap) + RAM row cache</td><td>20.3 GiB on disk, default 256 MiB cache</td></tr>
+<tr><td>Token embeddings</td><td>RAM (CPU lookup)</td><td>~0.95 GiB (BF16)</td></tr>
+<tr><td>Resident weights (attention, DeltaNet, router, shared, lm_head)</td><td>VRAM</td><td>~1.9 GB</td></tr>
+<tr><td>KV q8_0 / q4_0</td><td>VRAM (or pinned RAM)</td><td>~0.65 GB (q8_0) / ~0.35 GB (q4_0) at 64k</td></tr>
+<tr><td>Expert cache</td><td>VRAM</td><td>remaining VRAM budget: ~2.1–2.9 GB on 6&nbsp;GB (~20–25% of expert bytes)</td></tr>
+</table>
+<p>The <b>planner</b> (<code>rustico-moe/plan.rs</code>, <code>rustico inspect --vram-budget</code>) computes all allocations upfront:
+never allocating VRAM "by eye". Everything left after resident weights, KV, workspace, and GPU context reserve becomes fixed-size
+expert cache slots (including hybrid <code>blk.40</code> budgeting when MTP is enabled: +280 slots on 6&nbsp;GB).
+The <b>eviction policy</b> is decaying LFU with anti-thrashing admission; frequencies persist via <code>--expert-stats</code> so restarts begin warm.</p>
+
+<h2 id="decode">5. Decode</h2>
+<p>For every MoE layer in hybrid CUDA + CPU mode:</p>
+<ol>
+<li>The GPU runs the router and returns top-k expert IDs and weights to the host (a few dozen bytes).</li>
+<li><b>VRAM-cached</b> experts run on the GPU (grouped <code>mmvq_grouped</code> and decode-once <code>vec_dot_multi</code> kernels).</li>
+<li><b>Uncached</b> experts run on the CPU directly from RAM in parallel with the GPU via a host-participating 1-barrier thread pool.</li>
+<li>Weighted sum; the CPU's single output vector is sent back to the GPU.</li>
+<li>Hot experts are promoted asynchronously by a dedicated aux-stream <code>UploadWorker</code>.</li>
+</ol>
+<p>With <code>--pre-fault</code>, <code>mmap</code> pages for the experts are faulted in at startup (<code>MADV_WILLNEED</code> + sequential page touch), cutting cold TTFT from 4.94&nbsp;s to 0.72&nbsp;s.</p>
+<h3 id="prefill">Prefill</h3>
+<p>With large batches nearly all experts activate: layer-major MoE prefill (up to 8192 tokens), <code>PrefillRing</code>, GPU <code>moe_route_f32</code>, and <code>StagerPool</code> stage and compute experts on the GPU (int8 <code>mma</code> MMQ kernels on CUDA; ESIMD XMX/DPAS on SYCL) in chunks (<code>--batch</code>, default 512) to keep activation memory bounded.</p>
+
+<h2 id="kv">6. KV &amp; Long Context</h2>
+<ul>
+<li>Paged KV: virtual address space reserved for the context, 2&nbsp;MiB pages mapped on demand (<code>--no-paged-kv</code> for legacy copy-on-grow).</li>
+<li>K/V types: f32, f16, <code>q8_0</code> (default), <code>q4_0</code>; flash attention inside the kernel.</li>
+<li><code>--kv-offload ram</code>: KV rows live in pinned RAM and decode reads only the blocks selected by the indexer, backed by a VRAM block cache (<code>--kv-cache-blocks</code>).</li>
+<li>Verified on RTX 3060 6&nbsp;GB: 64k context in 5.59&nbsp;GB (0 OOM), 9/9 needle-in-a-haystack at 16k/32k/64k, sustained decode at 50.9&nbsp;tok/s with <code>--cache-type-k q4_0 --spec mtp --spec-force</code>.</li>
+</ul>
+
+<h2 id="cache">7. Tiered Caching</h2>
+<table>
+<tr><th>Tier</th><th>Contents</th><th>Flags</th></tr>
+<tr><td>Expert cache (VRAM)</td><td>hot MoE experts</td><td><code>--expert-cache</code>, <code>--expert-stats</code></td></tr>
+<tr><td>L1 prefix cache (RAM)</td><td>prompt blocks (including content-keyed image blocks): KV rows + recurrent states (~63&nbsp;MB/block)</td><td><code>--prefix-cache-ram</code>, <code>--prefix-block</code></td></tr>
+<tr><td>L2 prefix cache (disk)</td><td>same blocks, write-through, optional zstd compression</td><td><code>--kv-disk-cache</code>, <code>--kv-disk-max</code>, <code>--kv-disk-zstd</code></td></tr>
+<tr><td>Vision cache (RAM)</td><td>content-addressed image embeddings (default 256M)</td><td><code>--vision-cache-ram</code></td></tr>
+<tr><td>Engram cache (RAM)</td><td>table rows read from disk, persisted stats</td><td><code>--engram-cache</code>, <code>--engram-stats</code></td></tr>
+<tr><td>Slot save/restore</td><td>sequence state on file (llama.cpp style)</td><td><code>--slot-save-path</code>, <code>POST /slots/{id}?action=…</code></td></tr>
+</table>
+
+<h2 id="scheduler">8. Scheduler</h2>
+<p>A dedicated thread owns the model. The HTTP server communicates over channels (<code>Client</code>): each request acquires a slot
+(<code>--parallel</code>); prompts are evaluated in chunks, interleaving decode steps between chunks. Active sequences share batched
+forward passes. Full queue returns HTTP 429 (<code>--max-queue</code>). Telemetry snapshots are published every step to feed the
+dashboard and Prometheus. Sampling (top-k, top-p, min-p, temperature, seed, GBNF grammars / JSON schema) matches llama.cpp's default pipeline.</p>
+
+<h2 id="spec">9. Speculative Decoding</h2>
+<p>Supports <b>MTP</b> (<code>--spec mtp</code>), <b>n-gram / Prompt-Lookup</b> (<code>--spec ngram</code>), and <b>DFlash 2</b> (<code>--spec dflash2 --drafter FILE</code>), both in <b>greedy</b> mode (3/3 bit-identical MD5 output) and with <b>exact Leviathan speculative sampling</b> at <code>temp &gt; 0</code> (zero distribution bias).</p>
+<ul>
+<li><b>Decode-once multi-token verification:</b> on CUDA, <code>vec_dot_multi</code> + <code>mmvq_grouped_multi</code> + AVX-512 multi-token cut verification ratio to <code>r = 0.32</code> (<code>verify k=1..4</code>: 51.1&nbsp;ms).</li>
+<li><b>O(1) rollback:</b> lazy DeltaNet + <code>truncate_attention</code> drop rollback overhead from 26&nbsp;ms to 0.2&nbsp;ms (−99.2%).</li>
+<li><b>Fast draft head:</b> 65k sub-vocab on CUDA (0&nbsp;MiB extra VRAM) and 1-stage W4G128 draft head on SYCL (0.94&nbsp;ms), with automatic <code>--spec-min-p 0.5</code> on hybrid GPUs.</li>
+</ul>
+
+<h2 id="api">10. HTTP API</h2>
+<table>
+<tr><th>Endpoint</th><th>Notes</th></tr>
+<tr><td><code>POST /v1/chat/completions</code>, <code>/v1/completions</code></td><td>OpenAI-compatible; <code>stream</code> (SSE), <code>tool_calls</code>, <code>response_format</code> (<code>json_schema</code> / <code>json_object</code>), <code>grammar</code> (GBNF), <code>logprobs</code>/<code>top_logprobs</code>, <code>image_url</code> / <code>video</code> (with <code>--mmproj</code> and <code>--allow-remote-media</code>), reasoning (<code>reasoning_effort</code>, <code>reasoning_budget</code>, <code>reasoning_content</code>)</td></tr>
+<tr><td><code>POST /v1/embeddings</code>, <code>/v1/rerank</code></td><td>Last-token hidden-state embeddings and pointwise reranking</td></tr>
+<tr><td><code>GET /v1/models</code></td><td>local model (with <code>n_ctx</code>) and, with the router enabled, upstream models and aliases</td></tr>
+<tr><td><code>/health</code>, <code>/props</code>, <code>/tokenize</code>, <code>/detokenize</code></td><td>health, server properties, and tokenizer (llama.cpp compatible)</td></tr>
+<tr><td><code>/slots</code>, <code>/cache/stats</code></td><td>slot state, save/restore, and cache metrics</td></tr>
+<tr><td><code>/metrics</code>, <code>/api/stats</code>, <code>/api/model</code>, <code>/api/requests</code></td><td>Prometheus, JSON/SSE telemetry, manual load/unload, live request streaming</td></tr>
+<tr><td><code>/</code></td><td>embedded dashboard &amp; playground (file/image attachments, live Thinking indicator, expert heatmap)</td></tr>
+</table>
+<p>Authentication: <code>--api-key</code> or <code>RUSTICO_API_KEY</code> via <code>Authorization: Bearer</code> on all routes except <code>/health</code>.</p>
+
+<h2 id="observability">11. Observability</h2>
+<ul>
+<li><b>Prometheus</b> (<code>/metrics</code>): requests, prompt/generated/cached tokens, prefill/decode seconds, slots, speculation, prefix cache, n-gram, host memory, device gauges, and <code>rustico_router_*</code> metrics.</li>
+<li><b>JSON</b> (<code>/api/stats</code>) and <b>SSE</b> (<code>/api/stats/stream</code>): live full telemetry snapshot.</li>
+<li><b>Online advice</b> (<code>/api/advice</code>): evidence-based tuning suggestions from real request traffic.</li>
+<li><b>Dashboard</b>: time-series charts, 40×256 expert cache heatmap, memory breakdown, live requests, and interactive playground.</li>
+</ul>
+
+<h2 id="router">12. Router</h2>
+<p>Routes by <code>model</code> field: aliases resolve to ordered target lists; otherwise matching upstreams (and the local model) are selected
+by ascending <code>priority</code> with weighted tie-breaking. Fails over on connection refused, pre-header timeout, and 429/502/503/504 with
+transparent SSE passthrough. Periodic <code>GET /v1/models</code> health checks and circuit breaker. <code>http://</code> upstreams only. See
+<a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/router.example.toml"><code>docs/router.example.toml</code></a>.</p>
+
+<h2 id="backend">13. Backend Trait</h2>
+<p>Defined in <code>rustico-backend</code> (<a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/adr/ADR-002-backend-trait.it.md">ADR-002</a>):
+associated types for buffers, prepared weights, and states; block-level operations
+(<code>embed</code>, <code>matmul</code>, <code>rms_norm</code>, <code>hc_*</code>, <code>delta_net</code>, <code>sparse_attention</code>, <code>moe_ffn</code>, <code>engram</code>)
+over batches of <code>n</code> tokens, plus state save/restore/truncate and <code>report()</code> for gauges. The graph in
+<code>rustico-model</code> is generic over <code>B: Backend</code> and runs identically on CPU, CUDA, and SYCL. See also
+<a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/adr/ADR-004-second-backend.it.md">ADR-004</a> and
+<a href="https://github.com/emanuelepaiano/rustico/blob/main/docs/adr/ADR-005-intel-stack.it.md">ADR-005</a>.</p>
+
+<h2 id="kernels">14. Kernels</h2>
+<ul>
+<li><b>CUDA</b>: <code>kernels/*.cu</code> compiled by <code>build.rs</code> into fatbins for each arch in <code>CUDA_ARCHS</code> plus PTX; without nvcc (or with <code>RUSTICO_NVRTC=1</code>), runtime NVRTC compilation. Decode-once quantized matvecs (<code>mmvq</code> / <code>vec_dot_multi</code>, 11 types) and int8 <code>mma</code> GEMM (<code>mmq</code>).</li>
+<li><b>SYCL (Intel Xe2)</b>: oneAPI dp4a and <b>ESIMD XMX/DPAS</b> kernels for prefill and MoE (<code>moe_dpas</code>: 2.10&nbsp;ms / 40 layers), 1-stage W4G128 draft head, and GPU vision encoder.</li>
+<li><b>CPU</b>: matvec directly on GGUF blocks with runtime-dispatched AVX2 and AVX-512 (multi-token decode-once, VNNI) and a bit-identical scalar fallback.</li>
+<li>Every kernel has an f32 CPU reference and a tolerance-documented correctness test.</li>
+</ul>
+
+<h2 id="config">15. Configuration</h2>
+<p>No mandatory config file for the engine: everything is configured via CLI flags (<code>rustico serve --help</code>) and environment variables.</p>
+<table>
+<tr><th>Variable</th><th>Purpose</th></tr>
+<tr><td><code>RUSTICO_MODELS</code></td><td>directory containing GGUF models (used by scripts and tests)</td></tr>
+<tr><td><code>RUSTICO_API_KEY</code></td><td>Bearer authentication key</td></tr>
+<tr><td><code>RUSTICO_CPU_SPIN_US</code></td><td>CPU thread-pool spin-wait in microseconds (default <code>0</code> for laptop thermal stability)</td></tr>
+<tr><td><code>CUDA_ARCHS</code>, <code>NVCC</code>, <code>CUDA_PATH</code>, <code>RUSTICO_NVRTC</code></td><td>CUDA kernel compilation settings</td></tr>
+<tr><td><code>RUSTICO_LLAMACPP</code></td><td>reference llama.cpp build used by golden tests</td></tr>
+</table>
+<p>The router uses a TOML file (<code>--router</code>, <code>docs/router.example.toml</code>).</p>
+
+<h2 id="validation">16. Validation &amp; Tests</h2>
+<ul>
+<li>Unit tests live alongside code; <code>cargo test --workspace</code> passes even without a GPU (<code>--no-default-features</code>).</li>
+<li><b>Golden tests</b> vs llama.cpp (<code>--features golden -- --ignored</code>): tokenizer, chat template, dequantization, sampler, top-1/KL logits, perplexity (−0.34% vs llama.cpp).</li>
+<li>Equivalence tests: bit-identical multi-sequence batching, KV q8_0/q4_0 vs reference, greedy speculative decoding 3/3 MD5 identical to non-speculative.</li>
+<li>Server and router tested with mock models and local HTTP servers.</li>
+</ul>
+
+<h2 id="performance">17. Reference Performance (v0.3.7)</h2>
+<table>
+<tr><th>Hardware / Model</th><th>Metric</th><th>Measured</th><th>Source</th></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Plain decode (<code>stream_bench</code>)</td><td>50.0–55.1 tok/s</td><td><code>docs/bench/2026-12-20-cuda-strata-final.md</code></td></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Greedy MTP decode (<code>--spec mtp --spec-force</code>)</td><td>56.5 median / 61.0 peak</td><td>same</td></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Playground 1,500 tok (<code>temp=0.7</code>, ctx 8k / 64k)</td><td>54.5 (63.2 peak) / 50.9 tok/s (1.94× llama.cpp)</td><td><code>docs/bench/2026-12-20-cuda-playground-thermal.md</code></td></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Long prefill (7.4k tok) / <code>pp512@4k</code></td><td>881–978 tok/s / 731 tok/s</td><td><code>docs/bench/2026-12-20-cuda-strata-final.md</code></td></tr>
+<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>AutoRound-Q4_0</code></td><td>Warm plain decode / ESIMD prefill (<code>pp1024</code>)</td><td>96.2–98.0 tok/s / 2,233 tok/s</td><td><code>docs/bench/2026-12-20-sycl-spec-v3.md</code></td></tr>
+<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>AutoRound-Q4_0</code></td><td>Greedy MTP decode / Playground <code>temp=0.7</code></td><td>122.5 (166.1 code peak) / 122.4–133.0 tok/s</td><td>same</td></tr>
+</table>
+
+<h2 id="limits">18. Known Limits</h2>
+<ul>
+<li>Single model architecture (<code>qwen4exp</code>); multi-MoE and <code>llama-swap</code>-style multi-model orchestration are planned on the future roadmap.</li>
+<li>Vulkan backend still in development (M12); CPU-only mode is a slow reference path.</li>
+<li>Logprobs supported in streaming mode only. Router supports <code>http://</code> upstreams only.</li>
+<li>Single GPU (multi-GPU / tensor parallelism not yet implemented).</li>
+</ul>
+
+<h2 id="extending">19. Extending</h2>
+<h3>Adding a kernel</h3>
+<p>Write the f32 CPU reference first, then the device kernel (<code>kernels/*.cu</code> or SYCL), a tolerance-documented correctness test, and a micro-benchmark saved in <code>docs/bench/</code>. If porting code from ggml/llama.cpp (MIT), preserve the provenance header and update <code>THIRD_PARTY.md</code>.</p>
+<h3>Adding a backend</h3>
+<ol>
+<li>Create a new crate (<code>rustico-vulkan</code>, <code>rustico-rocm</code>…): keep all SDK types confined inside that crate.</li>
+<li>Implement <code>Backend</code> (~40 methods) and pass the same golden tests against the CPU reference.</li>
+<li>Parameterize the memory planner for the new backend's allocator.</li>
+<li>Select device-dependent parameters (subgroup/warp size, cooperative matrices) at runtime.</li>
+<li>Under <code>--no-default-features</code> the rest of the workspace must still build and pass tests without your SDK.</li>
+</ol>
+<h3>Project rules</h3>
+<p>Correct before fast; no performance claim without a saved benchmark; no hardcoded model hyperparameters; <code>thiserror</code> in libraries and <code>anyhow</code> only in CLI/server; every <code>unsafe</code> block documented with <code>// SAFETY:</code>. See <a href="https://github.com/emanuelepaiano/rustico/blob/main/AGENTS.md"><code>AGENTS.md</code></a>.</p>
+</main>
+</div>
+</body>
+</html>
