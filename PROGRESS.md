@@ -34,6 +34,11 @@
 
 ## Log sessioni
 
+### 2026-12-21 (parte 11) — M19 (P3.2): 10 swap sulla 3060, chiusa (`feature/platform-multimodel-roadmap`)
+- Con la GPU libera (hai fermato il tuo `serve`): `docs/bench/2026-12-21-model-swap-3060.md`. 20 swap tra `GSQ-RCO-IQ3_XXS` e `B60-Q4_K` con `serve --config` sulla 3060: richiesta con swap 11,5–12 s (iq3) e ~20 s (q4k); **memoria dopo lo scarico 121 MiB in tutti i 20 punti**, picco con modello caricato identico dal sesto ciclo (iq3 5035 MiB, q4k 4939–4971 MiB), controllo VRAM mai scattato; `expert_stats` salvate e rilette; 5 richieste concorrenti su due modelli tutte 200, con un solo load per modello.
+- Il Q4_0 non è caricabile sul percorso ibrido CUDA (nessun dot product Q4_0 per gli esperti sulla CPU): errore chiaro al load, il gettone del gruppo viene rilasciato e il modello successivo parte.
+- **Prossimo passo**: P3.3 (dashboard con selettore e barre VRAM, `POST /api/models/load|unload`, `POST /api/config/reload`).
+
 ### 2026-12-21 (parte 10) — M19 (P3.2): `ModelManager` e `serve --config` implementati (`feature/platform-multimodel-roadmap`)
 - **Cosa**: `rustico-server/src/manager.rs` (registro dei nomi, smistamento per `model`, default delle route, arbitro dei gruppi `swap`, `/v1/models` e `/api/models` con stato) e in `rustico-cli/src/serve.rs` `serve --config models.yaml` (`run_config`, un supervisore per modello, `supervise`). Ho aggiunto `--config` a `serve` e reso `--model` obbligatorio solo senza `--config`. In `lib.rs` solo estrazioni di funzioni (`cors_with`, `model_card` e `unix_now` visibili al crate).
 - **Percorso a modello singolo**: il blocco che costruiva `AppState` è diventato `build_state()`, con le stesse istruzioni nello stesso ordine; `serve --model` parte e risponde come prima (provato su `--cpu`). Nessuna modifica a `rustico-engine`, `rustico-model`, kernel, backend, scheduler.
