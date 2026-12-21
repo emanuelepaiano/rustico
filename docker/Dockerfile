@@ -30,13 +30,15 @@ FROM chef AS builder
 ARG CUDA_ARCHS=86
 ENV CUDA_ARCHS=${CUDA_ARCHS}
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json \
+    -p rustico-cli --no-default-features --features "zstd cuda"
 COPY . .
-RUN cargo build --release -p rustico-cli && strip target/release/rustico
+RUN cargo build --release --locked -p rustico-cli --no-default-features --features "zstd cuda" \
+    && strip target/release/rustico
 
 # ---- runtime ----
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-${UBUNTU} AS runtime
-# L'immagine runtime di NVIDIA contiene già cuBLAS (pacchetto "held": reinstallarlo fa fallire apt).
+# L'immagine runtime di NVIDIA contiene già cuBLAS e NVRTC (pacchetti "held": reinstallarli fa fallire apt).
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 # Utente non root; /models (GGUF, sola lettura) e /cache (KV su disco, statistiche, n-gram).
@@ -44,8 +46,10 @@ RUN useradd --system --uid 10001 --home-dir /cache --shell /usr/sbin/nologin rus
     && mkdir -p /models /cache && chown rustico /cache
 COPY --from=builder /src/target/release/rustico /usr/local/bin/rustico
 USER rustico
-ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
-    RUSTICO_MODELS=/models
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    RUSTICO_MODELS=/models \
+    RUSTICO_CPU_SPIN_US=0
 VOLUME ["/models", "/cache"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
