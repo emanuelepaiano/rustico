@@ -466,6 +466,36 @@ fn reuses_the_slot_whose_tokens_prefix_the_prompt() {
 }
 
 #[test]
+fn an_unrelated_request_takes_the_slot_with_the_least_to_lose() {
+    let mut s = sched(2, 256, 16);
+    let c = s.client();
+    // Slot 0 ends up with a long conversation, slot 1 with a short one.
+    let long: Vec<u32> = (0..40).collect();
+    let h1 = c.submit(req(long, 3)).unwrap();
+    drain(&mut s);
+    collect(&h1).unwrap();
+    let h2 = c.submit(req(vec![41, 42], 2)).unwrap();
+    drain(&mut s);
+    collect(&h2).unwrap();
+    // A request that shares nothing (a title generation) replaces the short one, not the long.
+    let h3 = c.submit(req(vec![45, 46, 47], 2)).unwrap();
+    drain(&mut s);
+    assert!(matches!(
+        h3.events.recv().unwrap(),
+        Event::Started { slot: 1, cached: 0 }
+    ));
+    collect(&h3).unwrap();
+    // The long conversation is still there to be continued.
+    let again: Vec<u32> = (0..40).chain([44]).collect();
+    let h4 = c.submit(req(again, 2)).unwrap();
+    drain(&mut s);
+    assert!(matches!(
+        h4.events.recv().unwrap(),
+        Event::Started { slot: 0, cached } if cached >= 40
+    ));
+}
+
+#[test]
 fn cancel_queued_running_and_dropped() {
     let mut s = sched(1, 256, 4);
     let c = s.client();

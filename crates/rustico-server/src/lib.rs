@@ -100,6 +100,8 @@ pub struct AppState {
     /// Name of the compute device the engine runs on (e.g. `cuda`, `sycl:Intel(R) Arc(TM) …`),
     /// so the dashboard can mark that GPU.
     pub device: String,
+    /// Origins allowed to call the API from a browser (`--cors-origin`); empty: no CORS headers.
+    cors: Vec<String>,
 }
 
 impl AppState {
@@ -156,7 +158,14 @@ impl AppState {
             requests: Arc::new(inflight::Registry::new(0)),
             ui_dir: None,
             device: String::new(),
+            cors: Vec::new(),
         }
+    }
+
+    /// Allows browsers to call the API from these origins (`*` for any); empty turns CORS off.
+    pub fn with_cors_origins(mut self, origins: Vec<String>) -> Self {
+        self.cors = origins;
+        self
     }
 
     /// Keeps the prompt, parameters and answer of the last `n` finished requests, for the
@@ -305,7 +314,71 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ui/", get(ui::index))
         .route("/ui/{*file}", get(ui::file))
         .merge(api)
+        .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
+}
+
+/// CORS for browser clients (`--cors-origin`): answers preflight requests before the key check
+/// and adds the allow headers to every other answer, errors included. The origin is echoed when
+/// it is in the list (`*` allows any); without the option nothing is added.
+async fn cors(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> Response {
+    if st.cors.is_empty() {
+        return next.run(req).await;
+    }
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let any = st.cors.iter().any(|o| o == "*");
+    let allowed = match &origin {
+        Some(o) if st.cors.iter().any(|c| c == o) => Some(o.clone()),
+        Some(_) if any => Some("*".to_owned()),
+        None if any => Some("*".to_owned()),
+        _ => None,
+    };
+    let preflight = req.method() == axum::http::Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let asked = req
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .cloned();
+    let mut res = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let Some(allow) = allowed else {
+        return res;
+    };
+    let h = res.headers_mut();
+    if let Ok(v) = allow.parse() {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    if allow != "*" {
+        h.append(header::VARY, header::HeaderValue::from_static("Origin"));
+    }
+    if preflight {
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            asked.unwrap_or_else(|| {
+                header::HeaderValue::from_static(
+                    "authorization, content-type, x-api-key, anthropic-version",
+                )
+            }),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            header::HeaderValue::from_static("600"),
+        );
+    }
+    res
 }
 
 /// Serves on `addr` until Ctrl-C, then asks the scheduler to stop. Blocks.
@@ -396,10 +469,12 @@ async fn auth(
     next: Next,
 ) -> Result<Response, ApiError> {
     if let Some(key) = &st.cfg.api_key {
+        // `Authorization: Bearer <key>`, or `x-api-key: <key>` (Anthropic clients).
         let given = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
         if given != Some(key.as_str()) {
             return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into()));
         }
@@ -465,6 +540,32 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
+/// What the model offers, for the clients that read it from `/v1/models` (OpenWebUI shows the
+/// context and the abilities; llama-swap style UIs the state).
+fn model_card(st: &AppState) -> Value {
+    let src = st.chat.as_ref().map_or("", |c| c.source());
+    let reasoning = ["enable_thinking", "reasoning_effort", "<think>"]
+        .iter()
+        .any(|k| src.contains(k));
+    json!({
+        "id": st.cfg.model_name,
+        "name": st.cfg.model_name,
+        "object": "model",
+        "created": st.created,
+        "owned_by": "rustico",
+        "status": st.model.state().name(),
+        "context_length": st.cfg.n_ctx,
+        "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
+        "capabilities": {
+            "chat": st.chat.is_some(),
+            "tools": st.chat.is_some(),
+            "reasoning": reasoning,
+            "vision": st.vision.is_some(),
+            "embeddings": true,
+        },
+    })
+}
+
 async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
     if let Some(r) = &st.router {
         let mut data = r.models(st.created);
@@ -472,20 +573,16 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
             .iter_mut()
             .find(|m| m["id"] == st.cfg.model_name.as_str())
         {
-            m["meta"] = json!({"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()});
+            let card = model_card(&st);
+            for (k, v) in card.as_object().into_iter().flatten() {
+                if k != "owned_by" {
+                    m[k] = v.clone();
+                }
+            }
         }
         return Json(json!({"object": "list", "data": data}));
     }
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": st.cfg.model_name,
-            "object": "model",
-            "created": st.created,
-            "owned_by": "rustico",
-            "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
-        }],
-    }))
+    Json(json!({"object": "list", "data": [model_card(&st)]}))
 }
 
 #[derive(serde::Deserialize)]

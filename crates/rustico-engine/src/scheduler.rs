@@ -2093,12 +2093,15 @@ impl<F: Forward> Scheduler<F> {
     fn admit(&mut self) {
         while let Some(job) = self.queue.front() {
             let free = (0..self.slots.len()).filter(|&i| self.slots[i].active.is_none());
-            // Most reusable tokens; among equals, an empty slot, then the lowest index.
+            // Most reusable tokens; among equals, an empty slot, then the slot with the fewest
+            // cached tokens (a short side request, such as a chat title, must not wipe the long
+            // conversation that sits in another slot), then the lowest index.
             let best = free.max_by_key(|&i| {
                 let s = &self.slots[i];
                 (
                     Self::reusable(s, &job.req.prompt).tokens(),
                     s.state.is_none(),
+                    std::cmp::Reverse(s.tokens.len()),
                     std::cmp::Reverse(i),
                 )
             });

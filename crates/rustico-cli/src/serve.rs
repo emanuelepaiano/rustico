@@ -69,6 +69,10 @@ pub struct Args {
     /// Required as `Authorization: Bearer <key>` (default: none; also RUSTICO_API_KEY).
     #[arg(long, env = "RUSTICO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
+    /// Origins a browser may call the API from, comma separated (`*` for any); default: none, no
+    /// CORS headers. Needed for a web UI that talks to the server from the browser.
+    #[arg(long, value_name = "ORIGINS", env = "RUSTICO_CORS_ORIGIN")]
+    cors_origin: Option<String>,
     /// Model name reported by the API (default: the file name).
     #[arg(long)]
     alias: Option<String>,
@@ -626,6 +630,14 @@ where
             .with_model_control(sup.ctl.clone())
             .with_chat_defaults(chat_defaults)
             .with_capture(a.capture_requests)
+            .with_cors_origins(
+                a.cors_origin
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )
             .with_device(model.backend().name());
         let state = match &a.ui_dir {
             Some(d) => state.with_ui_dir(d.clone()),
