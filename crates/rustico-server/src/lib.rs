@@ -16,6 +16,7 @@ mod hw;
 mod inflight;
 pub mod lifecycle;
 pub mod logs;
+mod messages;
 mod monitor;
 pub mod reasoning;
 pub mod router;
@@ -1269,6 +1270,7 @@ async fn chat_completions(
     let Some(ct) = &st.chat else {
         return Err(ApiError::bad("the model has no chat template"));
     };
+    messages::normalize(&mut messages, ct.source());
     let d = &st.chat_defaults;
     let format = match r.reasoning_format.as_deref() {
         Some(f) => f.parse().map_err(ApiError::bad)?,

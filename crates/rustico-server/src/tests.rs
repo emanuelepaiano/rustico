@@ -1073,3 +1073,92 @@ fn tool_choice_is_validated_before_the_request_runs() {
         },
     );
 }
+
+/// A template that refuses what an agentic client sends unless the server adapts it first.
+fn strict_template() -> rustico_tokenizer::ChatTemplate {
+    rustico_tokenizer::ChatTemplate::new(
+        "{% for m in messages %}\
+         {% if m.role not in ('system', 'user', 'assistant', 'tool') %}{{ raise_exception('role ' ~ m.role) }}{% endif %}\
+         {% if m.role != 'user' and m.content is not string %}{{ raise_exception('content of ' ~ m.role) }}{% endif %}\
+         {% if m['reasoning' ~ '_content'] is defined %}{{ raise_exception('thoughts') }}{% endif %}\
+         {{ m.content }}{% endfor %}",
+        "",
+        "",
+    )
+    .unwrap()
+}
+
+#[test]
+fn agentic_messages_reach_a_strict_template_in_a_shape_it_accepts() {
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    with_server_chat(
+        None,
+        None,
+        Some(strict_template()),
+        Default::default(),
+        async |app| {
+            let body = json!({
+                "messages": [
+                    {"role": "developer", "content": "be brief"},
+                    {"role": "user", "content": [{"type": "text", "text": "weather?"}]},
+                    {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+                     "reasoning_content": "I should call f",
+                     "tool_calls": [{"id": "call_1", "type": "function",
+                                     "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "sunny"}]},
+                ],
+                "tools": tools, "max_completion_tokens": 8, "temperature": 0,
+            });
+            let (st, resp) = call(&app, "POST", "/v1/chat/completions", body).await;
+            assert_eq!(st, StatusCode::OK, "{resp}");
+        },
+    );
+}
+
+#[test]
+fn usage_chunk_closes_a_stream_after_the_finish_chunk() {
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        Default::default(),
+        async |app| {
+            let (st, body) = call(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                chat_body(
+                    json!({"stream": true, "stream_options": {"include_usage": true},
+                             "tools": tools, "reasoning_format": "deepseek"}),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let chunks: Vec<Value> = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|d| *d != "[DONE]")
+                .map(|d| serde_json::from_str(d).unwrap())
+                .collect();
+            let n = chunks.len();
+            assert!(n >= 3, "{body}");
+            let last = &chunks[n - 1];
+            assert_eq!(last["choices"], json!([]), "usage chunk has no choices");
+            assert!(
+                last["usage"]["total_tokens"].as_u64().unwrap() > 0,
+                "{last}"
+            );
+            let finish = &chunks[n - 2];
+            assert!(
+                finish["choices"][0]["finish_reason"].is_string(),
+                "{finish}"
+            );
+            assert!(
+                chunks[..n - 1]
+                    .iter()
+                    .all(|c| c.get("usage").is_none_or(|u| u.is_null()))
+            );
+        },
+    );
+}
