@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-21 — M17 (P1.1): parser di tool call multi-dialetto (`feature/platform-multimodel-roadmap`)
+- **Fatto** (`crates/rustico-server/src/toolcalls.rs`, `reasoning.rs`, `lib.rs`; `rustico-tokenizer/src/chat.rs`; `rustico-cli/src/{chatopts,serve,main}.rs`): `ToolDialect { Qwen4, HermesJson, DeepSeek, Mistral, Auto }` con `FromStr` e `detect(template, arch)` (prima i marcatori del template: `<function=` → Qwen4, `tool▁calls▁begin` → DeepSeek, `[TOOL_CALLS]` → Mistral, `<tool_call>` → Hermes; poi l'architettura). `Parser::with_dialect`; Qwen4 invariato (`Qwen4Parser`), gli altri tre su un `BlockParser` unico (blocco aperto/chiuso da tag, oppure fino alla fine del valore JSON per Mistral, con scansione che ignora le parentesi nelle stringhe). DeepSeek legge sia la forma V3/R1 (`function<sep>nome` + fence ```json) sia quella V3.1 (`nome<sep>{…}`). Un blocco il cui corpo non è una chiamata valida resta `content` letterale; nessun byte perso.
+- `ChatTemplate::source()`, `ChatDefaults.tool_dialect`, flag `--tool-parser auto|qwen4|hermes_json|deepseek|mistral` (`RUSTICO_TOOL_PARSER`), risolto all'avvio con architettura del GGUF e stampato; id delle chiamate ora unici (`call_` + 24 hex, non più `call_0`) per non ripetersi tra i turni.
+- `Cmd::Run` in `main.rs` ora `Box<run::Args>` (il nuovo flag ha spinto `ChatArgs` oltre la soglia di `clippy::large_enum_variant`).
+- **Test**: 7 nuovi in `toolcalls` (Hermes, DeepSeek V3/R1 e V3.1, Mistral con `]`/`}` dentro stringhe, testo non valido o non chiuso, nomi e rilevamento), tutti con chunking da 1 carattere a intero; `rustico-server` 91, `rustico-tokenizer`, `rustico-cli` 40 verdi, `fmt` e `clippy -D warnings` (workspace senza `rustico-sycl`) ok. **Non provato** con un modello reale che scriva Hermes/DeepSeek/Mistral (nessun modello di quelle famiglie in locale): i formati sono ricavati dai template ufficiali, da verificare con P4.
+- **Aperto**: `arguments` incrementale in streaming, `parallel_tool_calls` come campo di richiesta, `tool_choice` (P1.2), ADR-007 da aggiornare con i dialetti. **Prossimo passo**: P1.2 (`tool_choice` + GBNF per dialetto).
+
 ### 2026-12-20 (parte 12) — Tuning Playground `temp=0,7`, `--pre-fault` e tenuta termica CPU (`docs/bench/2026-12-20-cuda-playground-thermal.md`)
 - Diagnosticato dal server live (`/api/stats`) il calo progressivo su generazioni lunghe da Playground: `ThreadPool::spin = 1500 µs` bruciava 400–700% CPU continui durante i gap GPU spingendo il laptop a `90 °C / 1,6 GHz` (`15,5 tok/s`); inoltre `mtp_draft_sampled` usava `cum_q < 0,25` (69% rollback su 6 GB) e `SpecCosts::decode_ms` restava congelato sul picco cold-start (`41 ms`).
 - **Fix applicati**:

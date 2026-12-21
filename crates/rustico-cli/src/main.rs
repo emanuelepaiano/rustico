@@ -86,7 +86,7 @@ enum Cmd {
         text: String,
     },
     /// Generate text from one or more prompts (GPU with the hybrid MoE; --cpu: reference).
-    Run(run::Args),
+    Run(Box<run::Args>),
     /// Describe an image with the vision tower and the model (M15, experimental).
     Describe(describe::Args),
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
@@ -213,7 +213,7 @@ fn main() -> Result<()> {
             chat,
             &chat_opts,
         ),
-        Cmd::Run(a) => run::run(a, matches.subcommand_matches("run").expect("run matches")),
+        Cmd::Run(a) => run::run(*a, matches.subcommand_matches("run").expect("run matches")),
         Cmd::Describe(a) => describe::run(&a),
         Cmd::Serve(a) => serve::run(
             *a,

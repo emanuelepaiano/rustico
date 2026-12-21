@@ -23,6 +23,7 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos_token: String,
     eos_token: String,
+    source: String,
 }
 
 const NAME: &str = "chat";
@@ -41,6 +42,7 @@ impl ChatTemplate {
             env,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
+            source: source.into(),
         })
     }
 
@@ -70,6 +72,11 @@ impl ChatTemplate {
                 .to_owned()
         };
         Self::new(src, &text(tok.bos), &text(tok.eos))
+    }
+
+    /// The Jinja source of the template (for detecting the tool-call syntax it documents).
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// Renders with the given variables: `messages`, `tools`, `add_generation_prompt` and any

@@ -460,7 +460,12 @@ where
         .unwrap_or(if cuda { IDLE_BATCH_CUDA } else { 0 });
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
-    let chat_defaults = a.chat_opts.defaults()?;
+    let mut chat_defaults = a.chat_opts.defaults()?;
+    chat_defaults.tool_dialect = chat_defaults.tool_dialect.resolve(
+        chat.as_ref().map_or("", |c| c.source()),
+        m.header().architecture().unwrap_or(""),
+    );
+    eprintln!("tool-call syntax: {:?}", chat_defaults.tool_dialect);
     let cfg = SchedulerConfig {
         n_slots: a.gpu.parallel.max(1),
         n_ctx: a.gpu.slot_ctx(),

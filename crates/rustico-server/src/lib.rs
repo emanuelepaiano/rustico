@@ -1358,7 +1358,13 @@ async fn respond(
     let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
     let mut splitter =
         (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
-    let mut tool_parser = (tools && kind == Kind::Chat).then(toolcalls::Parser::new);
+    let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
+        let d = st
+            .chat_defaults
+            .tool_dialect
+            .resolve(st.chat.as_ref().map_or("", |c| c.source()), "");
+        toolcalls::Parser::with_dialect(d)
+    });
     let mut calls: Vec<(String, String)> = Vec::new();
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();

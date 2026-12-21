@@ -368,8 +368,8 @@ Invarianti: `rustico serve --model …` resta identico; niente tipi CUDA/SYCL fu
 Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
 
 ### M17 (P1) — Compatibilità agentic OpenAI (OpenCode, Goose, `dsh`, OpenWebUI)
-- [ ] P1.1 Parser tool-call multi-dialetto in `rustico-server/src/toolcalls.rs`: `ToolDialect { Qwen4, HermesJson, DeepSeek, Mistral, Auto }`, rilevamento da chat template e architettura, override `tool_parser`
-- [ ] P1.1 Streaming SSE OpenAI rigoroso: `delta.tool_calls` con `index`, `id`, `type`, `function` incrementale; `finish_reason: "tool_calls"` quando ci sono chiamate; `parallel_tool_calls`
+- [x] P1.1 Parser tool-call multi-dialetto in `rustico-server/src/toolcalls.rs`: `ToolDialect { Qwen4, HermesJson, DeepSeek, Mistral, Auto }`, rilevamento da chat template e architettura, override `--tool-parser` (`RUSTICO_TOOL_PARSER`); chunking arbitrario testato (1 char… intero); blocco non parsabile resta testo letterale
+- [~] P1.1 Streaming SSE OpenAI rigoroso: fatti `index` per chiamata (parallele), `id` unico `call_<24 hex>`, `type`, `finish_reason: "tool_calls"`; **manca** `function.arguments` incrementale (oggi ogni chiamata esce intera appena chiusa) e il campo di richiesta `parallel_tool_calls`
 - [ ] P1.2 `tool_choice` (`none`/`auto`/`required`/funzione forzata) con vincolo GBNF dal dialetto attivo; `strict: true` sullo schema dei parametri
 - [ ] P1.3 `max_completion_tokens`, ruolo `developer` → `system`, messaggi `role: "tool"` (`tool_call_id`, `name`, contenuto stringa o blocchi), `assistant` con `tool_calls` + `reasoning_content` nei turni successivi, `stream_options.include_usage` con tool call e thinking
 - [ ] P1.4 OpenWebUI: metadati ricchi in `/v1/models` (`context_length`, `capabilities`, `status`), `--cors-origin`, protezione dello slot caldo dalle richieste ausiliarie (titolo/tag), prefix cache con immagini su L2 disco e ripiego se MTP è attivo sul turno con immagine

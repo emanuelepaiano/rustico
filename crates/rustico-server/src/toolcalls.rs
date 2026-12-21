@@ -15,6 +15,11 @@
 //! Arguments the model already wrote as JSON pass through (re-serialised compactly); argument
 //! text that is neither is kept as it stands.
 //!
+//! Other dialects (`ToolDialect`): Hermes JSON (`<tool_call>{…}</tool_call>`), DeepSeek
+//! (`<｜tool▁calls▁begin｜>…`) and Mistral (`[TOOL_CALLS][{…}]`) go through one block parser;
+//! `ToolDialect::Auto` picks from the chat template and the architecture. A block whose body
+//! does not parse stays in the content as literal text.
+//!
 //! Known limitations: the first </function> closes a call (a nested one inside the arguments stays
 //! in the argument text); `tool_choice` is not honoured — calls are parsed whenever the request
 //! carries `tools`.
@@ -46,35 +51,27 @@ enum State {
     Args { name: String },
 }
 
-/// Incremental parser of native tool-call syntax. See the module docs.
+/// The Qwen4 machine: `<function=NAME>` … `</function>`.
 #[derive(Debug)]
-pub struct Parser {
+struct Qwen4Parser {
     state: State,
     held: String,
 }
 
-impl Default for Parser {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Parser {
-    pub fn new() -> Self {
+impl Qwen4Parser {
+    fn new() -> Self {
         Self {
             state: State::Scan,
             held: String::new(),
         }
     }
 
-    /// Parses `text`; the events come in order and are never empty.
-    pub fn push(&mut self, text: &str) -> Vec<Event> {
+    fn push(&mut self, text: &str) -> Vec<Event> {
         self.held.push_str(text);
         self.drain(false)
     }
 
-    /// End of the stream: releases what was held; an unclosed call becomes literal text.
-    pub fn finish(&mut self) -> Vec<Event> {
+    fn finish(&mut self) -> Vec<Event> {
         self.drain(true)
     }
 
@@ -142,6 +139,358 @@ impl Parser {
             }
         }
         merge(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dialects
+// ---------------------------------------------------------------------------------------------
+
+/// The syntax a model writes its tool calls in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolDialect {
+    /// `<function=NAME><parameter=K>V</parameter></function>` (Qwen4, Qwen3-Coder).
+    Qwen4,
+    /// `<tool_call>{"name": …, "arguments": {…}}</tool_call>` (Hermes, Qwen2.5/3, many fine-tunes).
+    HermesJson,
+    /// DeepSeek-V3/R1: `<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME` +
+    /// a ```json fence + `<｜tool▁call▁end｜><｜tool▁calls▁end｜>`.
+    DeepSeek,
+    /// Mistral/Llama-style: `[TOOL_CALLS][{"name": …, "arguments": {…}}]`.
+    Mistral,
+    /// Decide from the chat template and the architecture (see [`ToolDialect::detect`]).
+    #[default]
+    Auto,
+}
+
+impl std::str::FromStr for ToolDialect {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "qwen4" | "qwen" | "qwen3_coder" | "xml" => Ok(Self::Qwen4),
+            "hermes" | "hermes_json" | "json" | "qwen3" | "qwen2" => Ok(Self::HermesJson),
+            "deepseek" | "deepseek_v3" | "deepseek_r1" => Ok(Self::DeepSeek),
+            "mistral" | "llama" => Ok(Self::Mistral),
+            "auto" | "" => Ok(Self::Auto),
+            other => Err(format!(
+                "unknown tool parser `{other}` (qwen4, hermes_json, deepseek, mistral, auto)"
+            )),
+        }
+    }
+}
+
+impl ToolDialect {
+    /// The concrete dialect for a model: the template's own markers first (the most specific
+    /// evidence), then the architecture name; Qwen4 when nothing says otherwise.
+    pub fn detect(template: &str, arch: &str) -> Self {
+        if template.contains("<function=") {
+            return Self::Qwen4;
+        }
+        if template.contains(DS_CALLS_BEGIN) || template.contains("tool_calls_begin") {
+            return Self::DeepSeek;
+        }
+        if template.contains("[TOOL_CALLS]") {
+            return Self::Mistral;
+        }
+        if template.contains("<tool_call>") {
+            return Self::HermesJson;
+        }
+        let a = arch.to_ascii_lowercase();
+        if a.starts_with("deepseek") {
+            Self::DeepSeek
+        } else if a.starts_with("mistral") || a.starts_with("mixtral") {
+            Self::Mistral
+        } else if a.starts_with("qwen2") || a.starts_with("qwen3") {
+            Self::HermesJson
+        } else {
+            Self::Qwen4
+        }
+    }
+
+    /// `Auto` resolved against a model; any other value is returned as it is.
+    pub fn resolve(self, template: &str, arch: &str) -> Self {
+        if self == Self::Auto {
+            Self::detect(template, arch)
+        } else {
+            self
+        }
+    }
+}
+
+const DS_CALLS_BEGIN: &str = "<｜tool▁calls▁begin｜>";
+const DS_CALLS_END: &str = "<｜tool▁calls▁end｜>";
+const DS_CALL_BEGIN: &str = "<｜tool▁call▁begin｜>";
+const DS_CALL_END: &str = "<｜tool▁call▁end｜>";
+const DS_SEP: &str = "<｜tool▁sep｜>";
+
+/// How a block ends.
+#[derive(Clone, Copy, Debug)]
+enum Close {
+    /// A closing tag.
+    Tag(&'static str),
+    /// The end of the JSON value that starts right after the opening marker.
+    Json,
+}
+
+type Calls = Vec<(String, String)>;
+
+/// A call syntax made of one block: `open` … end, the body turned into calls by `body`.
+#[derive(Debug)]
+struct BlockParser {
+    open: &'static str,
+    close: Close,
+    body: fn(&str) -> Option<Calls>,
+    inside: bool,
+    held: String,
+}
+
+impl BlockParser {
+    fn new(open: &'static str, close: Close, body: fn(&str) -> Option<Calls>) -> Self {
+        Self {
+            open,
+            close,
+            body,
+            inside: false,
+            held: String::new(),
+        }
+    }
+
+    fn push(&mut self, text: &str) -> Vec<Event> {
+        self.held.push_str(text);
+        self.drain(false)
+    }
+
+    fn finish(&mut self) -> Vec<Event> {
+        self.drain(true)
+    }
+
+    /// Byte length of the body (up to the end) and of the end marker, when the block is complete.
+    fn end_of(&self) -> Option<(usize, usize)> {
+        match self.close {
+            Close::Tag(t) => self.held.find(t).map(|i| (i, t.len())),
+            Close::Json => json_end(&self.held).map(|e| (e, 0)),
+        }
+    }
+
+    fn drain(&mut self, end: bool) -> Vec<Event> {
+        let mut out: Vec<Event> = Vec::new();
+        loop {
+            if !self.inside {
+                if let Some(i) = self.held.find(self.open) {
+                    if i > 0 {
+                        out.push(Event::Content(self.held[..i].to_owned()));
+                    }
+                    self.held.drain(..i + self.open.len());
+                    self.inside = true;
+                    continue;
+                }
+                let keep = if end {
+                    0
+                } else {
+                    crate::reasoning::partial_suffix(&self.held, self.open)
+                };
+                let n = self.held.len() - keep;
+                if n > 0 {
+                    out.push(Event::Content(self.held[..n].to_owned()));
+                    self.held.drain(..n);
+                }
+                break;
+            }
+            if matches!(self.close, Close::Json) {
+                // The value must start right here; anything else is not a call.
+                let t = self.held.trim_start();
+                if !t.is_empty() && !t.starts_with('[') && !t.starts_with('{') {
+                    out.push(Event::Content(self.open.to_owned()));
+                    self.inside = false;
+                    continue;
+                }
+            }
+            if let Some((n, m)) = self.end_of() {
+                let body: String = self.held[..n].to_owned();
+                let raw: String = self.held[..n + m].to_owned();
+                self.held.drain(..n + m);
+                self.inside = false;
+                match (self.body)(&body) {
+                    Some(calls) if !calls.is_empty() => {
+                        out.extend(
+                            calls
+                                .into_iter()
+                                .map(|(name, arguments)| Event::Call { name, arguments }),
+                        );
+                    }
+                    _ => out.push(Event::Content(format!("{}{raw}", self.open))),
+                }
+                continue;
+            }
+            if end {
+                out.push(Event::Content(format!("{}{}", self.open, self.held)));
+                self.held.clear();
+                self.inside = false;
+            }
+            break;
+        }
+        merge(out)
+    }
+}
+
+/// Byte offset just past the JSON object or array that starts the text (after whitespace), or
+/// `None` while it is not complete. String-aware: brackets inside strings do not count.
+fn json_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut started = false;
+    for (i, c) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' if started => in_str = true,
+            '[' | '{' => {
+                started = true;
+                depth += 1;
+            }
+            ']' | '}' if started => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + c.len_utf8());
+                }
+            }
+            c if !started && c.is_whitespace() => {}
+            _ if !started => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `arguments` as the OpenAI string: an object is serialised compactly, a string that holds a JSON
+/// object is re-serialised, anything else is kept as text.
+fn args_string(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::String(s)) => arguments_to_json(s),
+        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_owned()),
+    }
+}
+
+/// One `{"name": …, "arguments"|"parameters": …}` object (also the OpenAI wrapper
+/// `{"function": {...}}`) as a call.
+fn json_call(v: &Value) -> Option<(String, String)> {
+    let f = v.get("function").filter(|f| f.is_object()).unwrap_or(v);
+    let name = f.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = f.get("arguments").or_else(|| f.get("parameters"));
+    Some((name.to_owned(), args_string(args)))
+}
+
+/// A JSON object or an array of them as calls; `None` when any element is not a call.
+fn json_calls(body: &str) -> Option<Calls> {
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    match v {
+        Value::Array(a) => a.iter().map(json_call).collect(),
+        o => json_call(&o).map(|c| vec![c]),
+    }
+}
+
+/// DeepSeek: the text between `calls▁begin` and `calls▁end`, one `call▁begin` … `call▁end` each.
+/// Handles both `function<sep>NAME\n```json\n{…}\n```` (V3/R1) and `NAME<sep>{…}` (V3.1).
+fn deepseek_calls(body: &str) -> Option<Calls> {
+    let mut out = Vec::new();
+    for seg in body.split(DS_CALL_BEGIN).skip(1) {
+        let seg = seg.split(DS_CALL_END).next().unwrap_or(seg).trim();
+        let (head, rest) = seg.split_once(DS_SEP)?;
+        let (name, args) = if head.trim() == "function" {
+            let (name, args) = rest.split_once('\n').unwrap_or((rest, ""));
+            (name.trim(), args)
+        } else {
+            (head.trim(), rest)
+        };
+        if name.is_empty() {
+            return None;
+        }
+        let args = args.trim();
+        let args = match args.strip_prefix("```") {
+            Some(f) => {
+                let f = f.strip_prefix("json").unwrap_or(f);
+                f.rsplit_once("```").map_or(f, |(a, _)| a)
+            }
+            None => args,
+        };
+        out.push((name.to_owned(), arguments_to_json(args)));
+    }
+    Some(out)
+}
+
+/// Incremental parser of the model's native tool-call syntax. See the module docs.
+#[derive(Debug)]
+pub struct Parser {
+    inner: Inner,
+}
+
+#[derive(Debug)]
+enum Inner {
+    Qwen4(Qwen4Parser),
+    Block(BlockParser),
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Parser {
+    /// The Qwen4 syntax.
+    pub fn new() -> Self {
+        Self::with_dialect(ToolDialect::Qwen4)
+    }
+
+    /// A parser for `dialect`; `Auto` is not resolved here (resolve it against the model with
+    /// [`ToolDialect::resolve`] first) and falls back to Qwen4.
+    pub fn with_dialect(dialect: ToolDialect) -> Self {
+        let inner = match dialect {
+            ToolDialect::Qwen4 | ToolDialect::Auto => Inner::Qwen4(Qwen4Parser::new()),
+            ToolDialect::HermesJson => Inner::Block(BlockParser::new(
+                "<tool_call>",
+                Close::Tag("</tool_call>"),
+                json_calls,
+            )),
+            ToolDialect::DeepSeek => Inner::Block(BlockParser::new(
+                DS_CALLS_BEGIN,
+                Close::Tag(DS_CALLS_END),
+                deepseek_calls,
+            )),
+            ToolDialect::Mistral => {
+                Inner::Block(BlockParser::new("[TOOL_CALLS]", Close::Json, json_calls))
+            }
+        };
+        Self { inner }
+    }
+
+    /// Parses `text`; the events come in order and are never empty.
+    pub fn push(&mut self, text: &str) -> Vec<Event> {
+        match &mut self.inner {
+            Inner::Qwen4(p) => p.push(text),
+            Inner::Block(p) => p.push(text),
+        }
+    }
+
+    /// End of the stream: releases what was held; an unclosed call becomes literal text.
+    pub fn finish(&mut self) -> Vec<Event> {
+        match &mut self.inner {
+            Inner::Qwen4(p) => p.finish(),
+            Inner::Block(p) => p.finish(),
+        }
     }
 }
 
@@ -226,13 +575,32 @@ fn merge(events: Vec<Event>) -> Vec<Event> {
     out
 }
 
+/// A fresh tool-call id (`call_` + 24 hex digits): unique across requests, so a conversation that
+/// carries several turns of calls never sees an id twice (the native syntax carries none).
+pub fn new_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x5eed, |d| d.as_nanos() as u64)
+    });
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mix = |x: u64| {
+        let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    format!("call_{:016x}{:08x}", mix(seed ^ n), mix(n) as u32)
+}
+
 /// One entry of the OpenAI `tool_calls` array, shared by the full response and the stream deltas:
-/// sequential `call_0…` ids (the native syntax carries none), the arguments as a JSON object
-/// string (empty becomes `{}`).
+/// a fresh id, the arguments as a JSON object string (empty becomes `{}`).
 pub fn delta_call(index: usize, name: &str, arguments: &str) -> Value {
     json!({
         "index": index,
-        "id": format!("call_{index}"),
+        "id": new_call_id(),
         "type": "function",
         "function": { "name": name, "arguments": if arguments.is_empty() { "{}" } else { arguments } },
     })
@@ -469,7 +837,8 @@ trailing text
         ]);
         assert_eq!(v.len(), 2);
         assert_eq!(v[0]["index"], 0);
-        assert_eq!(v[0]["id"], "call_0");
+        let (a, b) = (v[0]["id"].as_str().unwrap(), v[1]["id"].as_str().unwrap());
+        assert!(a.starts_with("call_") && a.len() == 29 && a != b);
         assert_eq!(v[0]["type"], "function");
         assert_eq!(v[0]["function"]["name"], "a");
         assert_eq!(v[0]["function"]["arguments"], "{}");
@@ -541,5 +910,132 @@ trailing text
             }]
         );
         assert!(p.finish().is_empty());
+    }
+
+    // ----- dialects -----
+
+    /// Feeds `text` in pieces of `n` chars, then finishes; returns (content, calls).
+    fn run(d: ToolDialect, text: &str, n: usize) -> (String, Vec<(String, String)>) {
+        let mut p = Parser::with_dialect(d);
+        let chars: Vec<char> = text.chars().collect();
+        let mut evs = Vec::new();
+        for c in chars.chunks(n) {
+            evs.extend(p.push(&c.iter().collect::<String>()));
+        }
+        evs.extend(p.finish());
+        let (mut t, mut calls) = (String::new(), Vec::new());
+        for e in evs {
+            match e {
+                Event::Content(c) => t.push_str(&c),
+                Event::Call { name, arguments } => calls.push((name, arguments)),
+            }
+        }
+        (t, calls)
+    }
+
+    #[test]
+    fn hermes_json_calls_at_any_chunking() {
+        let text = "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}\n</tool_call>\n<tool_call>{\"name\":\"b\",\"arguments\":\"{\\\"x\\\": 1}\"}</tool_call>";
+        for n in [1, 2, 3, 7, 1000] {
+            let (t, c) = run(ToolDialect::HermesJson, text, n);
+            assert_eq!(t, "Let me check.\n\n", "chunk {n}");
+            assert_eq!(
+                c,
+                vec![
+                    ("get_weather".into(), r#"{"city":"Rome"}"#.into()),
+                    ("b".into(), r#"{"x":1}"#.into())
+                ],
+                "chunk {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn hermes_bad_json_or_unclosed_stays_literal() {
+        let bad = "a <tool_call>not json</tool_call> b";
+        assert_eq!(
+            run(ToolDialect::HermesJson, bad, 4),
+            (bad.to_owned(), vec![])
+        );
+        let open = "x <tool_call>{\"name\": \"f\"";
+        assert_eq!(
+            run(ToolDialect::HermesJson, open, 5),
+            (open.to_owned(), vec![])
+        );
+    }
+
+    const DS: &str = "I will look.<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Rome\"}\n```<｜tool▁call▁end｜>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>time\n```json\n{}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+
+    #[test]
+    fn deepseek_calls_at_any_chunking() {
+        for n in [1, 3, 5, 1000] {
+            let (t, c) = run(ToolDialect::DeepSeek, DS, n);
+            assert_eq!(t, "I will look.", "chunk {n}");
+            assert_eq!(
+                c,
+                vec![
+                    ("get_weather".into(), r#"{"city":"Rome"}"#.into()),
+                    ("time".into(), "{}".into())
+                ],
+                "chunk {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_v31_form_without_fence() {
+        let t = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Rome\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+        let (text, c) = run(ToolDialect::DeepSeek, t, 6);
+        assert_eq!(text, "");
+        assert_eq!(c, vec![("get_weather".into(), r#"{"city":"Rome"}"#.into())]);
+    }
+
+    #[test]
+    fn mistral_array_with_brackets_inside_strings() {
+        let text = "ok [TOOL_CALLS][{\"name\": \"f\", \"arguments\": {\"s\": \"a]b}\"}}, {\"name\": \"g\", \"arguments\": {}}] bye";
+        for n in [1, 4, 1000] {
+            let (t, c) = run(ToolDialect::Mistral, text, n);
+            assert_eq!(t, "ok  bye", "chunk {n}");
+            assert_eq!(
+                c,
+                vec![
+                    ("f".into(), r#"{"s":"a]b}"}"#.into()),
+                    ("g".into(), "{}".into())
+                ],
+                "chunk {n}"
+            );
+        }
+        // The marker without JSON after it is plain text.
+        let plain = "see [TOOL_CALLS] docs";
+        assert_eq!(
+            run(ToolDialect::Mistral, plain, 3),
+            (plain.to_owned(), vec![])
+        );
+    }
+
+    #[test]
+    fn dialect_names_and_detection() {
+        assert_eq!("hermes_json".parse(), Ok(ToolDialect::HermesJson));
+        assert_eq!("DeepSeek".parse(), Ok(ToolDialect::DeepSeek));
+        assert_eq!("auto".parse(), Ok(ToolDialect::Auto));
+        assert!("nope".parse::<ToolDialect>().is_err());
+        assert_eq!(
+            ToolDialect::detect("<function=x>", "qwen3moe"),
+            ToolDialect::Qwen4
+        );
+        assert_eq!(
+            ToolDialect::detect("<tool_call>", "qwen3moe"),
+            ToolDialect::HermesJson
+        );
+        assert_eq!(ToolDialect::detect("", "deepseek2"), ToolDialect::DeepSeek);
+        assert_eq!(
+            ToolDialect::detect("x [TOOL_CALLS] y", "llama"),
+            ToolDialect::Mistral
+        );
+        assert_eq!(ToolDialect::detect("", "qwen4exp"), ToolDialect::Qwen4);
+        assert_eq!(
+            ToolDialect::Qwen4.resolve("<tool_call>", ""),
+            ToolDialect::Qwen4
+        );
     }
 }

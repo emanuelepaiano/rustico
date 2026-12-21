@@ -39,6 +39,8 @@ pub struct ChatDefaults {
     pub budget: Option<usize>,
     /// Text put before the closing tag when the budget runs out.
     pub budget_message: String,
+    /// Syntax of the model's tool calls; `Auto` is resolved against the model at startup.
+    pub tool_dialect: crate::toolcalls::ToolDialect,
 }
 
 impl Default for ChatDefaults {
@@ -48,6 +50,7 @@ impl Default for ChatDefaults {
             format: ReasoningFormat::default(),
             budget: None,
             budget_message: DEFAULT_BUDGET_MESSAGE.into(),
+            tool_dialect: Default::default(),
         }
     }
 }
