@@ -178,6 +178,7 @@ pub trait Forward {
         _last: u32,
         _k: usize,
         _top_k: usize,
+        _min_p: f32,
         _sampler: &mut Sampler,
         _out: &mut Vec<u32>,
         _dists: &mut Vec<Vec<(u32, f32)>>,
@@ -486,6 +487,8 @@ pub struct SpecCosts {
     accept_mtp: Option<f64>,
     /// Opportunities skipped since the last probe.
     skipped: u32,
+    /// Verification passes run since `decode_ms` was last updated by a plain decode step.
+    verifies_since_decode: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1524,8 +1527,21 @@ impl<F: Forward> Scheduler<F> {
                 }
                 let mut end = (next + budget).min(len);
                 if let Some(p) = &self.prefix {
-                    // Stop on block boundaries: that is where blocks are captured.
-                    end = end.min((next / p.block + 1) * p.block);
+                    if decoding.is_empty() && self.cfg.idle_chunk > p.block && len - next > p.block
+                    {
+                        // Layer-major idle prefill (K2.4): keep super-chunks intact (up to
+                        // `idle_chunk`) so routed experts stream over PCIe once instead of every
+                        // `p.block` tokens; align intermediate super-chunk ends to `p.block`.
+                        if end < len {
+                            let aligned = (end / p.block) * p.block;
+                            if aligned > next {
+                                end = aligned;
+                            }
+                        }
+                    } else {
+                        // Stop on block boundaries: that is where blocks are captured.
+                        end = end.min((next / p.block + 1) * p.block);
+                    }
                 }
                 budget -= end - next;
                 last.push(Work::Prefill { slot, next, end });
@@ -1631,6 +1647,7 @@ impl<F: Forward> Scheduler<F> {
                 &mut self.spec_costs.decode_ms,
                 t_pass.elapsed().as_secs_f64() * 1e3,
             );
+            self.spec_costs.verifies_since_decode = 0;
         }
         if let Err(e) = r {
             // The states of the batch may be inconsistent: each request fails.
@@ -2296,6 +2313,13 @@ impl<F: Forward> Scheduler<F> {
             a.spec_skip -= 1;
             return false;
         }
+        // Keep `decode_ms` calibrated to warm/thermal reality: if a cold-start spike froze
+        // `decode_ms` high (e.g. 40 ms during initial NVMe page faults), running 1 plain decode
+        // every 64 verifies refreshes the baseline so `best_draft_with` does not over-draft.
+        if !cfg.force && self.spec_costs.verifies_since_decode >= 64 {
+            self.spec_costs.verifies_since_decode = 0;
+            return false;
+        }
         // Positions left, and tokens still wanted: a pass writes `1 + k` positions.
         let room = self.cfg.n_ctx.saturating_sub(slot.tokens.len() + 1);
         let want = a.job.req.max_tokens.saturating_sub(a.generated + 1);
@@ -2450,6 +2474,7 @@ impl<F: Forward> Scheduler<F> {
                     last,
                     kk,
                     top_k,
+                    cfg.mtp_min_p,
                     &mut a.sampler,
                     draft,
                     draft_dists,
@@ -2471,10 +2496,12 @@ impl<F: Forward> Scheduler<F> {
                 self.fail(i, format!("mtp draft: {e}"));
                 return None;
             }
+            let elapsed = t_draft.elapsed();
+            self.stats.spec_draft_time += elapsed;
             if !draft.is_empty() {
                 SpecCosts::ema(
                     &mut self.spec_costs.draft_ms,
-                    t_draft.elapsed().as_secs_f64() * 1e3 / draft.len() as f64,
+                    elapsed.as_secs_f64() * 1e3 / draft.len() as f64,
                 );
                 return Some(DraftSource::Mtp);
             }
@@ -2541,6 +2568,8 @@ impl<F: Forward> Scheduler<F> {
         });
         let took = t_verify.elapsed();
         self.stats.spec_verify_time += took;
+        self.spec_costs.verifies_since_decode =
+            self.spec_costs.verifies_since_decode.saturating_add(1);
         SpecCosts::ema(
             &mut self.spec_costs.verify_ms_per_token,
             took.as_secs_f64() * 1e3 / tokens.len() as f64,
@@ -2624,40 +2653,43 @@ impl<F: Forward> Scheduler<F> {
         self.stats.spec_kept[m.min(SPEC_KEPT_BUCKETS - 1)] += 1;
         self.spec_costs.record_accept(src, m, k);
         let slot = &mut self.slots[i];
-        if m < k {
-            self.stats.spec_rollbacks += 1;
-            let t_back = Instant::now();
-            // The pass advanced past the kept tokens: back, then re-run the kept ones.
-            let st = slot.state.as_mut().expect("busy slot has a state");
-            let fixed = match self.model.spec_restore(st, &tokens, m) {
-                Ok(true) => Ok(()),
-                Ok(false) => self
-                    .model
-                    .spec_rollback(st)
-                    .and_then(|()| self.model.forward(st, &tokens[..=m], None)),
-                Err(e) => Err(e),
-            };
-            self.stats.spec_rollback_time += t_back.elapsed();
-            SpecCosts::ema(
-                &mut self.spec_costs.rollback_ms,
-                t_back.elapsed().as_secs_f64() * 1e3,
-            );
-            if let Err(e) = fixed {
-                slot.reset();
-                if slot.active.is_some() {
-                    self.fail(i, format!("rollback: {e}"));
+        // `emit` may have finished a multimodal request and called `slot.reset()` (dropping
+        // `slot.state` so image KV rows cannot leak into a subsequent prompt). Nothing to roll
+        // back or advance once the slot has already been reset.
+        if let Some(st) = slot.state.as_mut() {
+            if m < k {
+                self.stats.spec_rollbacks += 1;
+                let t_back = Instant::now();
+                // The pass advanced past the kept tokens: back, then re-run the kept ones.
+                let fixed = match self.model.spec_restore(st, &tokens, m) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self
+                        .model
+                        .spec_rollback(st)
+                        .and_then(|()| self.model.forward(st, &tokens[..=m], None)),
+                    Err(e) => Err(e),
+                };
+                self.stats.spec_rollback_time += t_back.elapsed();
+                SpecCosts::ema(
+                    &mut self.spec_costs.rollback_ms,
+                    t_back.elapsed().as_secs_f64() * 1e3,
+                );
+                if let Err(e) = fixed {
+                    slot.reset();
+                    if slot.active.is_some() {
+                        self.fail(i, format!("rollback: {e}"));
+                    }
+                    return true;
                 }
-                return true;
-            }
-        } else {
-            let st = slot.state.as_mut().expect("busy slot has a state");
-            self.model.spec_commit(st);
-            if let Err(e) = self.model.spec_advance(st, &tokens) {
-                slot.reset();
-                if slot.active.is_some() {
-                    self.fail(i, format!("mtp advance: {e}"));
+            } else {
+                self.model.spec_commit(st);
+                if let Err(e) = self.model.spec_advance(st, &tokens) {
+                    slot.reset();
+                    if slot.active.is_some() {
+                        self.fail(i, format!("mtp advance: {e}"));
+                    }
+                    return true;
                 }
-                return true;
             }
         }
         if let Some(a) = self.slots[i].active.as_mut() {

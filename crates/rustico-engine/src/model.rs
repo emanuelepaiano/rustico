@@ -12,6 +12,10 @@ use crate::scheduler::Forward;
 pub struct ModelRunner<'a, 'm, B: Backend + 'm> {
     model: &'a Model<'m, B>,
     ws: Workspace<B>,
+    /// Maximum single-sequence prefill super-chunk (`>= ws.max_batch()`): passes exceeding
+    /// `ws.max_batch()` use [`Model::forward_layer_major`] without bloating the permanent decode
+    /// workspace (`K2.4`).
+    prefill_max: usize,
     /// A block drafter fed by the model's feature taps ([`Self::with_drafter`]).
     drafter: Option<&'a dyn BlockDrafter>,
     /// The last pass's features (host rows).
@@ -56,8 +60,19 @@ impl<'m, B: Backend + 'm> DraftTarget for Target<'_, 'm, B> {
 impl<'a, 'm, B: Backend + 'm> ModelRunner<'a, 'm, B> {
     /// A workspace for forward passes of up to `max_batch` tokens.
     pub fn new(model: &'a Model<'m, B>, max_batch: usize) -> Result<Self, GraphError<B::Error>> {
+        Self::new_with_prefill(model, max_batch, max_batch)
+    }
+
+    /// Keeps the permanent workspace at `ws_batch` tokens while allowing single-sequence idle
+    /// prefills up to `prefill_max` tokens via [`Model::forward_layer_major`] (`K2.4`).
+    pub fn new_with_prefill(
+        model: &'a Model<'m, B>,
+        ws_batch: usize,
+        prefill_max: usize,
+    ) -> Result<Self, GraphError<B::Error>> {
         Ok(Self {
-            ws: model.workspace(max_batch)?,
+            ws: model.workspace(ws_batch)?,
+            prefill_max: prefill_max.max(ws_batch),
             model,
             drafter: None,
             feat: Vec::new(),
@@ -104,7 +119,7 @@ where
     }
 
     fn max_batch(&self) -> usize {
-        self.ws.max_batch()
+        self.prefill_max
     }
 
     fn new_state(&mut self) -> Result<State<B>, Self::Error> {
@@ -117,11 +132,20 @@ where
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error> {
-        match logits {
-            Some(out) => self
+        let use_lm = tokens.len() > self.ws.max_batch();
+        match (use_lm, logits) {
+            (true, Some(out)) => {
+                self.model
+                    .forward_layer_major(st, &mut self.ws, tokens, Logits::Last, out)
+            }
+            (true, None) => {
+                self.model
+                    .forward_layer_major(st, &mut self.ws, tokens, Logits::None, &mut [])
+            }
+            (false, Some(out)) => self
                 .model
                 .forward(st, &mut self.ws, tokens, Logits::Last, out),
-            None => self
+            (false, None) => self
                 .model
                 .forward(st, &mut self.ws, tokens, Logits::None, &mut []),
         }?;
@@ -255,20 +279,26 @@ where
         last: u32,
         k: usize,
         top_k: usize,
+        min_p: f32,
         sampler: &mut crate::Sampler,
         out: &mut Vec<u32>,
         dists: &mut Vec<Vec<(u32, f32)>>,
     ) -> Result<bool, Self::Error> {
-        // Early-exit threshold on the drawn draft token's probability `q(tok)`: if the draft head
-        // is uncertain (`q(tok) < stop_p`), keep `tok` in the batch (exact Leviathan sampling) but
-        // stop drafting further steps that are unlikely to be reached. `0` disables early exit.
+        // Early-exit thresholds for sampled (`temperature > 0`) MTP drafting:
+        // 1. Before drawing `tok`: `max_p = max_x q(x)` depends ONLY on the prefix (deterministic
+        //    given `q`), so stopping before drawing when `min_p > 0 && max_p < min_p` is a
+        //    prefix-measurable stopping rule that preserves exact Leviathan target sampling while
+        //    skipping uncertain drafts on hybrid GPUs where each extra verify token is costly.
+        // 2. After pushing `tok`: stop extending the chain once cumulative draft confidence
+        //    `cum_q < stop_p` (`max(min_p, RUSTICO_MTP_SAMPLED_STOP_P)`, default `0.25`).
         static STOP_P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let stop_p = *STOP_P.get_or_init(|| {
+        let env_stop_p = *STOP_P.get_or_init(|| {
             std::env::var("RUSTICO_MTP_SAMPLED_STOP_P")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(0.25)
         });
+        let stop_p = env_stop_p.max(min_p);
         out.clear();
         dists.clear();
         let mut cum_q = 1.0f32;
@@ -280,6 +310,12 @@ where
                 let q = sampler.distribution_candidates(cands);
                 if q.is_empty() {
                     return None;
+                }
+                if min_p > 0.0 {
+                    let max_p = q.iter().map(|&(_, pr)| pr).fold(0.0f32, f32::max);
+                    if max_p < min_p {
+                        return None;
+                    }
                 }
                 let tok = sampler.draw_probs(&q);
                 let p_tok = q

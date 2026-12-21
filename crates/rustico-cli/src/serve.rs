@@ -170,9 +170,10 @@ pub struct Args {
     #[arg(long)]
     spec_force: bool,
     /// MTP: keep a drafted token only if the head gives it at least this probability (the chain
-    /// stops before the first one below; 0: off).
-    #[arg(long, default_value_t = 0.0)]
-    spec_min_p: f32,
+    /// stops before the first one below; 0: off). Default: 0.5 on hybrid offload GPUs, 0.0 when
+    /// all experts fit in VRAM.
+    #[arg(long)]
+    spec_min_p: Option<f32>,
     /// Requests waiting for a slot at most; more are refused with 429 (0: no limit).
     #[arg(long, default_value_t = 64)]
     max_queue: usize,
@@ -378,7 +379,7 @@ fn session(
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        serve(a, &m, &model, t_load, a.gpu.ram_bytes()?, sup)?;
+        serve(a, &m, &model, t_load, a.gpu.ram_bytes()?, false, sup)?;
         return Ok(files);
     }
     if let Some(idx) = a.vulkan {
@@ -391,7 +392,7 @@ fn session(
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, sup)?;
+            serve(a, &m, &model, t_load, ram_left, false, sup)?;
             return Ok(files);
         }
         #[cfg(not(feature = "vulkan"))]
@@ -407,7 +408,7 @@ fn session(
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, sup)?;
+            serve(a, &m, &model, t_load, ram_left, false, sup)?;
             return Ok(files);
         }
         #[cfg(not(feature = "sycl"))]
@@ -415,16 +416,15 @@ fn session(
     }
     #[cfg(feature = "cuda")]
     {
-        let (mut model, plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
-        if a.spec.iter().any(|s| s == "mtp") {
-            model.load_mtp(&m)?;
-        }
+        let mtp = a.spec.iter().any(|s| s == "mtp");
+        let (model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp)?;
         // What the plan keeps in RAM (experts, embedding, K/V, Engram rows) comes off the budget.
         let ram_left = a
             .gpu
             .ram_bytes()?
             .map(|b| b.saturating_sub(plan.bytes_in(rustico_moe::Place::Ram)));
-        let r = serve(a, &m, &model, t_load, ram_left, sup);
+        let hybrid = plan.slots_per_layer() < cfg.moe.n_expert as usize;
+        let r = serve(a, &m, &model, t_load, ram_left, hybrid, sup);
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r?;
         Ok(files)
@@ -433,8 +433,8 @@ fn session(
     bail!("built without CUDA: use --cpu")
 }
 
-/// Prompt tokens per pass on CUDA while nothing is generating (`docs/bench/2026-12-18-c1-prefill-chunk.md`).
-const IDLE_BATCH_CUDA: usize = 4096;
+/// Prompt tokens per layer-major super-chunk on CUDA while nothing is generating (`K2.4`).
+const IDLE_BATCH_CUDA: usize = 8192;
 
 fn serve<B: Backend>(
     a: &Args,
@@ -442,6 +442,7 @@ fn serve<B: Backend>(
     model: &Model<'_, B>,
     t_load: Instant,
     ram_left: Option<u64>,
+    hybrid: bool,
     sup: &Supervisor,
 ) -> Result<()>
 where
@@ -479,17 +480,21 @@ where
         Some(f) => Some(crate::drafter::build(f, &model.dims, a.sycl)?),
         None => None,
     };
-    let mut runner = match ModelRunner::new(model, a.batch.max(idle)) {
-        Ok(r) => r,
-        Err(e) if idle > a.batch && a.idle_batch.is_none() => {
-            eprintln!(
-                "idle prefill batch {idle}: buffers do not fit ({e}); using --batch {}",
-                a.batch
-            );
-            idle = a.batch;
-            ModelRunner::new(model, a.batch)?
+    let mut runner = if idle > a.batch && dflash.is_none() {
+        ModelRunner::new_with_prefill(model, a.batch, a.batch.max(idle))?
+    } else {
+        match ModelRunner::new(model, a.batch.max(idle)) {
+            Ok(r) => r,
+            Err(e) if idle > a.batch && a.idle_batch.is_none() => {
+                eprintln!(
+                    "idle prefill batch {idle}: buffers do not fit ({e}); using --batch {}",
+                    a.batch
+                );
+                idle = a.batch;
+                ModelRunner::new(model, a.batch)?
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => return Err(e.into()),
     };
     if let Some(d) = &dflash {
         runner = runner.with_drafter(d.as_ref())?;
@@ -566,7 +571,7 @@ where
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
-            mtp_min_p: a.spec_min_p,
+            mtp_min_p: a.spec_min_p.unwrap_or(if hybrid { 0.5 } else { 0.0 }),
             ..Default::default()
         })?;
     }
@@ -713,9 +718,11 @@ where
             stats.spec_rollbacks
         );
         eprintln!(
-            "speculation time: {:.2} s verifying ({:.1} ms per pass), {:.2} s rolling back ({:.1} ms each)",
+            "speculation time: {:.2} s verifying ({:.1} ms per pass), {:.2} s drafting ({:.2} ms per token), {:.2} s rolling back ({:.1} ms each)",
             stats.spec_verify_time.as_secs_f64(),
             1e3 * stats.spec_verify_time.as_secs_f64() / stats.spec_verifies as f64,
+            stats.spec_draft_time.as_secs_f64(),
+            1e3 * stats.spec_draft_time.as_secs_f64() / stats.spec_drafted.max(1) as f64,
             stats.spec_rollback_time.as_secs_f64(),
             1e3 * stats.spec_rollback_time.as_secs_f64() / stats.spec_rollbacks.max(1) as f64
         );

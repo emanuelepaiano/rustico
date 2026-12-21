@@ -6,12 +6,13 @@
 //! in cache. Workspaces grow to the largest request and are reused.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustico_gguf::GgmlType;
 use rustico_quant::QK_K;
 
-use super::{BlockQ8K, DotFn, dot_fn, quantize_q8k};
-use crate::threads::{ThreadPool, part};
+use super::{BlockQ8K, DotFn, DotMultiFn, dot_fn, dot_multi_fn, quantize_q8k};
+use crate::threads::ThreadPool;
 
 /// One 3-D expert tensor (`n_expert` matrices of `rows × cols`) as raw GGUF bytes.
 #[derive(Clone, Copy)]
@@ -104,8 +105,8 @@ pub struct Pair {
 #[derive(Default)]
 struct Work {
     xq: Vec<BlockQ8K>,
-    /// Per pair: gate then up (`2 × ff`), then the activations quantized.
-    gu: Vec<f32>,
+    /// Per pair: fused `silu(gate) * up` activations (`ff`), then quantized into `aq`.
+    act: Vec<f32>,
     aq: Vec<BlockQ8K>,
     /// Groups: (expert, first pair, pair count), pairs sorted by expert.
     groups: Vec<(usize, usize, usize)>,
@@ -126,24 +127,33 @@ fn prefetch(p: &[u8]) {
     }
 }
 
-/// Raw pointer shared by the threads of one phase, each writing disjoint indices.
-#[derive(Clone, Copy)]
-struct Out(*mut f32);
-// SAFETY: every thread writes a disjoint set of indices (its rows of a phase), and `run` returns
-// only after all threads are done.
-unsafe impl Send for Out {}
+/// Raw pointer shared by the threads of one stage, each writing disjoint indices.
+struct Out<T>(*mut T);
+impl<T> Clone for Out<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Out<T> {}
+// SAFETY: every thread writes a disjoint set of indices (its stolen tiles/blocks of a stage),
+// separated by acquire/release barriers, and `run` returns only after all threads finish.
+unsafe impl<T> Send for Out<T> {}
 // SAFETY: as above.
-unsafe impl Sync for Out {}
+unsafe impl<T> Sync for Out<T> {}
 
-impl Out {
+impl<T> Out<T> {
     /// The pointer (a method, so closures capture the whole `Sync` wrapper).
-    fn at(self, i: usize) -> *mut f32 {
+    #[inline]
+    fn at(self, i: usize) -> *mut T {
         self.0.wrapping_add(i)
     }
 }
 
 /// Rows ahead prefetched (gate/up rows; twice as many of the shorter down rows).
 const PREFETCH_ROWS: usize = 2;
+/// Work-stealing tile sizes (rows per atomic claim).
+const GU_TILE: usize = 16;
+const DN_TILE: usize = 32;
 
 pub struct CpuExperts {
     pool: ThreadPool,
@@ -164,6 +174,10 @@ impl CpuExperts {
 
     /// For each pair: `out[slot] = FFN_expert(x[token])` (`x`: tokens × n_embd, `out`: slots ×
     /// n_embd). The layer must have passed [`ExpertLayer::check`].
+    ///
+    /// Executes in a single [`ThreadPool::run`] dispatch (K3.2) with dynamic atomic work-stealing,
+    /// fused gate+up+SwiGLU, parallel Q8_K quantization, and AVX-512 decode-once multi-token dots
+    /// when multiple tokens share an expert.
     pub fn run(&self, l: &ExpertLayer<'_>, x: &[f32], pairs: &[Pair], out: &mut [f32]) {
         if pairs.is_empty() {
             return;
@@ -195,7 +209,7 @@ impl CpuExperts {
             i += n;
         }
         let np = w.pairs.len();
-        w.gu.resize(np * 2 * ff, 0.0);
+        w.act.resize(np * ff, 0.0);
         w.aq.resize(np * bf, BlockQ8K::default());
 
         let (fg, fu, fd): (DotFn, DotFn, DotFn) = (
@@ -203,70 +217,216 @@ impl CpuExperts {
             dot_fn(l.up.ty).expect("checked"),
             dot_fn(l.down.ty).expect("checked"),
         );
+        let (fmg, fmu, fmd): (Option<DotMultiFn>, Option<DotMultiFn>, Option<DotMultiFn>) = (
+            dot_multi_fn(l.gate.ty),
+            dot_multi_fn(l.up.ty),
+            dot_multi_fn(l.down.ty),
+        );
         let (rbg, rbu, rbd) = (l.gate.row_bytes(), l.up.row_bytes(), l.down.row_bytes());
 
-        // Phase 1: rows of gate and up of every group, 2·ff per group.
-        {
-            let (groups, pairs, xq) = (&w.groups, &w.pairs, &w.xq);
-            let gu = Out(w.gu.as_mut_ptr());
-            let total = groups.len() * 2 * ff;
-            self.pool.run(&|t, n| {
-                for r in part(total, t, n) {
-                    let (g, rr) = (r / (2 * ff), r % (2 * ff));
-                    let (e, p0, cnt) = groups[g];
-                    let (row, f, off) = if rr < ff {
-                        (&l.gate.expert(e)[rr * rbg..(rr + 1) * rbg], fg, rr)
-                    } else {
-                        let k = rr - ff;
-                        (&l.up.expert(e)[k * rbu..(k + 1) * rbu], fu, rr)
-                    };
-                    if rr + PREFETCH_ROWS < ff {
-                        let k = rr + PREFETCH_ROWS;
-                        prefetch(&l.gate.expert(e)[k * rbg..(k + 1) * rbg]);
-                    } else if rr + PREFETCH_ROWS < 2 * ff {
-                        let k = rr + PREFETCH_ROWS - ff;
-                        prefetch(&l.up.expert(e)[k * rbu..(k + 1) * rbu]);
+        let (groups, pairs, xq) = (&w.groups, &w.pairs, &w.xq);
+        let act = Out(w.act.as_mut_ptr());
+        let aq = Out(w.aq.as_mut_ptr());
+        let o = Out(out.as_mut_ptr());
+
+        let gu_tiles_per_g = ff.div_ceil(GU_TILE);
+        let total_gu_tiles = groups.len() * gu_tiles_per_g;
+        let total_q_blocks = np * bf;
+        let dn_tiles_per_g = ne.div_ceil(DN_TILE);
+        let total_dn_tiles = groups.len() * dn_tiles_per_g;
+
+        let next_gu = AtomicUsize::new(0);
+        let done_gu = AtomicUsize::new(0);
+        let next_q = AtomicUsize::new(0);
+        let done_q = AtomicUsize::new(0);
+        let next_dn = AtomicUsize::new(0);
+
+        self.pool.run(&|_tid, nthreads| {
+            // Stage 1: fused gate + up + SwiGLU across dynamic work-stealing tiles.
+            loop {
+                let tile = next_gu.fetch_add(1, Ordering::Relaxed);
+                if tile >= total_gu_tiles {
+                    break;
+                }
+                let g = tile / gu_tiles_per_g;
+                let r0 = (tile % gu_tiles_per_g) * GU_TILE;
+                let r1 = (r0 + GU_TILE).min(ff);
+                let (e, p0, cnt) = groups[g];
+                let gate_e = l.gate.expert(e);
+                let up_e = l.up.expert(e);
+
+                if cnt == 1 {
+                    let tok = pairs[p0].token as usize;
+                    let y0 = &xq[tok * bx..(tok + 1) * bx];
+                    for rr in r0..r1 {
+                        if rr + PREFETCH_ROWS < ff {
+                            let k = rr + PREFETCH_ROWS;
+                            prefetch(&gate_e[k * rbg..(k + 1) * rbg]);
+                            prefetch(&up_e[k * rbu..(k + 1) * rbu]);
+                        }
+                        let gv = fg(&gate_e[rr * rbg..(rr + 1) * rbg], y0);
+                        let uv = fu(&up_e[rr * rbu..(rr + 1) * rbu], y0);
+                        // SAFETY: `(p0, rr)` is uniquely owned by this stolen tile.
+                        unsafe { *act.at(p0 * ff + rr) = gv / (1.0 + (-gv).exp()) * uv };
                     }
-                    for (j, p) in pairs[p0..p0 + cnt].iter().enumerate() {
-                        let tok = p.token as usize;
-                        let v = f(row, &xq[tok * bx..(tok + 1) * bx]);
-                        // SAFETY: index (p0 + j)·2ff + off < np·2ff; row r is this thread's.
-                        unsafe { *gu.at((p0 + j) * 2 * ff + off) = v };
+                } else {
+                    let mut ys_buf: [&[BlockQ8K]; 8] = [&[]; 8];
+                    let mut gv_buf = [0.0f32; 8];
+                    let mut uv_buf = [0.0f32; 8];
+                    if cnt <= 8 {
+                        for j in 0..cnt {
+                            let tok = pairs[p0 + j].token as usize;
+                            ys_buf[j] = &xq[tok * bx..(tok + 1) * bx];
+                        }
+                    }
+                    for rr in r0..r1 {
+                        if rr + PREFETCH_ROWS < ff {
+                            let k = rr + PREFETCH_ROWS;
+                            prefetch(&gate_e[k * rbg..(k + 1) * rbg]);
+                            prefetch(&up_e[k * rbu..(k + 1) * rbu]);
+                        }
+                        let grow = &gate_e[rr * rbg..(rr + 1) * rbg];
+                        let urow = &up_e[rr * rbu..(rr + 1) * rbu];
+                        let mut j0 = 0;
+                        while j0 < cnt {
+                            let k = (cnt - j0).min(8);
+                            if cnt > 8 {
+                                for j in 0..k {
+                                    let tok = pairs[p0 + j0 + j].token as usize;
+                                    ys_buf[j] = &xq[tok * bx..(tok + 1) * bx];
+                                }
+                            }
+                            let ys = &ys_buf[..k];
+                            match fmg {
+                                Some(fm) => fm(grow, ys, &mut gv_buf[..k]),
+                                None => {
+                                    for j in 0..k {
+                                        gv_buf[j] = fg(grow, ys[j]);
+                                    }
+                                }
+                            }
+                            match fmu {
+                                Some(fm) => fm(urow, ys, &mut uv_buf[..k]),
+                                None => {
+                                    for j in 0..k {
+                                        uv_buf[j] = fu(urow, ys[j]);
+                                    }
+                                }
+                            }
+                            for j in 0..k {
+                                let g_val = gv_buf[j];
+                                let res = g_val / (1.0 + (-g_val).exp()) * uv_buf[j];
+                                // SAFETY: `(p0 + j0 + j, rr)` is uniquely owned by this tile.
+                                unsafe { *act.at((p0 + j0 + j) * ff + rr) = res };
+                            }
+                            j0 += k;
+                        }
                     }
                 }
-            });
-        }
-        // SwiGLU and quantization of each pair's activations.
-        for (p, aq) in w.gu.chunks_exact_mut(2 * ff).zip(w.aq.chunks_exact_mut(bf)) {
-            let (g, u) = p.split_at_mut(ff);
-            for (g, &u) in g.iter_mut().zip(u.iter()) {
-                *g = *g / (1.0 + (-*g).exp()) * u;
             }
-            quantize_q8k(g, aq);
-        }
-        // Phase 2: rows of down of every group, n_embd per group.
-        {
-            let (groups, pairs, aq) = (&w.groups, &w.pairs, &w.aq);
-            let o = Out(out.as_mut_ptr());
-            let total = groups.len() * ne;
-            self.pool.run(&|t, n| {
-                for r in part(total, t, n) {
-                    let (g, rr) = (r / ne, r % ne);
-                    let (e, p0, cnt) = groups[g];
-                    let row = &l.down.expert(e)[rr * rbd..(rr + 1) * rbd];
-                    if rr + 2 * PREFETCH_ROWS < ne {
-                        let k = rr + 2 * PREFETCH_ROWS;
-                        prefetch(&l.down.expert(e)[k * rbd..(k + 1) * rbd]);
+
+            // Lightweight spin-barrier 1: wait for all Stage 1 `act` writes before quantizing.
+            if done_gu.fetch_add(1, Ordering::AcqRel) + 1 < nthreads {
+                while done_gu.load(Ordering::Acquire) < nthreads {
+                    std::hint::spin_loop();
+                }
+            }
+
+            // Stage 2: parallel Q8_K quantization of each 256-value activation block.
+            loop {
+                let qi = next_q.fetch_add(1, Ordering::Relaxed);
+                if qi >= total_q_blocks {
+                    break;
+                }
+                // SAFETY: Stage 1 completed across all threads (barrier 1); block `qi` is
+                // disjoint across threads and in bounds (`total_q_blocks = np * bf`).
+                let (src, dst) = unsafe {
+                    (
+                        std::slice::from_raw_parts(act.at(qi * QK_K) as *const f32, QK_K),
+                        std::slice::from_raw_parts_mut(aq.at(qi), 1),
+                    )
+                };
+                quantize_q8k(src, dst);
+            }
+
+            // Lightweight spin-barrier 2: wait for all Stage 2 `aq` writes before down proj.
+            if done_q.fetch_add(1, Ordering::AcqRel) + 1 < nthreads {
+                while done_q.load(Ordering::Acquire) < nthreads {
+                    std::hint::spin_loop();
+                }
+            }
+
+            // SAFETY: Stage 2 finished across all threads (barrier 2); `aq` is read-only below.
+            let aq_all =
+                unsafe { std::slice::from_raw_parts(aq.at(0) as *const BlockQ8K, np * bf) };
+
+            // Stage 3: down projection across dynamic work-stealing tiles.
+            loop {
+                let tile = next_dn.fetch_add(1, Ordering::Relaxed);
+                if tile >= total_dn_tiles {
+                    break;
+                }
+                let g = tile / dn_tiles_per_g;
+                let r0 = (tile % dn_tiles_per_g) * DN_TILE;
+                let r1 = (r0 + DN_TILE).min(ne);
+                let (e, p0, cnt) = groups[g];
+                let down_e = l.down.expert(e);
+
+                if cnt == 1 {
+                    let a0 = &aq_all[p0 * bf..(p0 + 1) * bf];
+                    let slot = pairs[p0].slot as usize;
+                    for rr in r0..r1 {
+                        if rr + 2 * PREFETCH_ROWS < ne {
+                            let k = rr + 2 * PREFETCH_ROWS;
+                            prefetch(&down_e[k * rbd..(k + 1) * rbd]);
+                        }
+                        let v = fd(&down_e[rr * rbd..(rr + 1) * rbd], a0);
+                        // SAFETY: `(slot, rr)` is uniquely owned by this stolen tile.
+                        unsafe { *o.at(slot * ne + rr) = v };
                     }
-                    for (j, p) in pairs[p0..p0 + cnt].iter().enumerate() {
-                        let a = &aq[(p0 + j) * bf..(p0 + j + 1) * bf];
-                        // SAFETY: slot < n_slot (checked) and each (slot, row) is written by the
-                        // thread owning row r only (pairs have distinct slots).
-                        unsafe { *o.at(p.slot as usize * ne + rr) = fd(row, a) };
+                } else {
+                    let mut as_buf: [&[BlockQ8K]; 8] = [&[]; 8];
+                    let mut ov_buf = [0.0f32; 8];
+                    if cnt <= 8 {
+                        for j in 0..cnt {
+                            as_buf[j] = &aq_all[(p0 + j) * bf..(p0 + j + 1) * bf];
+                        }
+                    }
+                    for rr in r0..r1 {
+                        if rr + 2 * PREFETCH_ROWS < ne {
+                            let k = rr + 2 * PREFETCH_ROWS;
+                            prefetch(&down_e[k * rbd..(k + 1) * rbd]);
+                        }
+                        let drow = &down_e[rr * rbd..(rr + 1) * rbd];
+                        let mut j0 = 0;
+                        while j0 < cnt {
+                            let k = (cnt - j0).min(8);
+                            if cnt > 8 {
+                                for j in 0..k {
+                                    as_buf[j] = &aq_all[(p0 + j0 + j) * bf..(p0 + j0 + j + 1) * bf];
+                                }
+                            }
+                            let as_slice = &as_buf[..k];
+                            match fmd {
+                                Some(fm) => fm(drow, as_slice, &mut ov_buf[..k]),
+                                None => {
+                                    for j in 0..k {
+                                        ov_buf[j] = fd(drow, as_slice[j]);
+                                    }
+                                }
+                            }
+                            for j in 0..k {
+                                let slot = pairs[p0 + j0 + j].slot as usize;
+                                // SAFETY: `(slot, rr)` is uniquely owned by this tile (pairs have
+                                // distinct slots).
+                                unsafe { *o.at(slot * ne + rr) = ov_buf[j] };
+                            }
+                            j0 += k;
+                        }
                     }
                 }
-            });
-        }
+            }
+        });
     }
 }
 
@@ -279,6 +439,9 @@ pub struct HostOptions {
     pub hugepages: bool,
     /// Lock the bytes in RAM (`mlock`): never paged out under memory pressure.
     pub mlock: bool,
+    /// Sequentially pre-fault the mapped expert pages into RAM at load time (`MADV_WILLNEED` +
+    /// page touch) so the first prompt/tokens do not suffer random NVMe page faults.
+    pub prefault: bool,
 }
 
 /// Expert bytes for the CPU: the model's mmap, or a hugepage copy.
@@ -296,6 +459,9 @@ impl<'m> HostBytes<'m> {
             }
             HostBytes::Copied(buf, src.len())
         } else {
+            if o.prefault && !src.is_empty() {
+                prefault_range(src);
+            }
             if o.mlock && !src.is_empty() {
                 lock_range(src)?;
             }
@@ -310,6 +476,33 @@ impl<'m> HostBytes<'m> {
             HostBytes::Copied(b, n) => &b.as_bytes()[..*n],
         }
     }
+}
+
+/// Advises `MADV_WILLNEED` and sequentially touches each page of `b` so the process's page
+/// tables are populated at load time instead of faulting randomly on the first decode tokens.
+fn prefault_range(b: &[u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let start = b.as_ptr() as usize / page * page;
+        let end = b.as_ptr() as usize + b.len();
+        // SAFETY: the range covers mapped pages of `b` (rounded to page boundaries);
+        // MADV_WILLNEED is a non-destructive kernel readahead hint.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_WILLNEED);
+        }
+        let mut acc = 0u8;
+        let mut off = 0usize;
+        while off < b.len() {
+            acc ^= b[off];
+            off += page;
+        }
+        acc ^= b[b.len() - 1];
+        std::hint::black_box(acc);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = b;
 }
 
 /// `mlock` of the pages under `b`.

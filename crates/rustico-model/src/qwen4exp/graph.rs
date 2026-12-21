@@ -325,6 +325,11 @@ impl Checkpoint {
 /// Rows of logits computed per output-head product.
 pub const LOGIT_ROWS: usize = 32;
 
+/// Maximum sub-chunk tokens for non-MoE ops (DeltaNet, sparse attention, HC, Engram) during
+/// layer-major prefill (`K2.4`): keeps mixer VRAM scratch bounded (~90 MiB) while MoE processes
+/// the full super-chunk (up to 8192 tokens) in a single pass so routed experts stream once.
+pub const LAYER_MAJOR_SUB: usize = 1024;
+
 pub struct Workspace<B: Backend> {
     max_batch: usize,
     x: B::Buffer,
@@ -336,6 +341,10 @@ pub struct Workspace<B: Backend> {
     /// One sequence's rows of x / y / res for [`Model::forward_multi`], made at its first use.
     seq: Option<[B::Buffer; 3]>,
     mtp: Option<MtpWs<B>>,
+    /// Set by [`Model::forward_layer_major`] when it already advanced the MTP attention cache
+    /// from its temporary full-sequence residual buffer, so a trailing [`Model::mtp_advance`]
+    /// call becomes a no-op.
+    mtp_advanced: bool,
     /// Feature taps for a block drafter ([`Model::enable_taps`]); `None`: no cost at all.
     taps: Option<Taps<B>>,
 }
@@ -421,9 +430,12 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
     }
 
-    /// The MoE blocks, layer by layer.
+    /// The MoE blocks, layer by layer (including the MTP block `blk.{n_layer}` when loaded).
     pub fn moe_layers(&self) -> impl Iterator<Item = &B::Moe<'m>> {
-        self.layers.iter().map(|l| &l.ffn)
+        self.layers
+            .iter()
+            .map(|l| &l.ffn)
+            .chain(self.mtp.iter().map(|m| &m.ffn))
     }
 
     pub fn backend(&self) -> &B {
@@ -952,6 +964,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         ws: &mut Workspace<B>,
         tokens: &[u32],
     ) -> Result<(), GraphError<B::Error>> {
+        if std::mem::take(&mut ws.mtp_advanced) {
+            return Ok(());
+        }
         let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) else {
             return Ok(());
         };
@@ -963,11 +978,29 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         if ws.mtp.is_none() {
             ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
         }
-        let w = ws.mtp.as_mut().expect("made above");
+        let Workspace { res, mtp, .. } = ws;
+        let w = mtp.as_mut().expect("made above");
         let chunk = MTP_BATCH.min(ws.max_batch);
+        self.mtp_advance_from(m, ms, w, res, tokens, chunk, b, be, wd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_advance_from(
+        &self,
+        m: &Mtp<'m, B>,
+        ms: &mut MtpState<B>,
+        w: &mut MtpWs<B>,
+        res: &B::Buffer,
+        tokens: &[u32],
+        chunk: usize,
+        b: &B,
+        be: fn(B::Error) -> GraphError<B::Error>,
+        wd: usize,
+    ) -> Result<(), GraphError<B::Error>> {
+        let n = tokens.len();
         // Qwen4 MTP pairs `(token[j], h[j - 1])` at MTP position `j - 1` (no `(token[0], 0)` row):
         // on the very first pass (`!ms.has_prev`), skip `tokens[0]` and start at `tokens[1..]`
-        // paired with `ws.res[0..n - 1]`. If `mtp_draft` already kept row `ms.attn_len` for
+        // paired with `res[0..n - 1]`. If `mtp_draft` already kept row `ms.attn_len` for
         // `tokens[0]` with the same `ms.h_prev`, reuse it directly (0 launches on `m == 0`).
         let mut start = if let Some(cached) = ms.cached_last.take() {
             if ms.has_prev && tokens[0] == cached {
@@ -988,18 +1021,17 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 b.copy_rows(&ms.h_prev, 0, &mut w.hin, 0, 1, wd)
                     .map_err(be)?;
                 if k > 1 {
-                    b.copy_rows(&ws.res, 0, &mut w.hin, 1, k - 1, wd)
-                        .map_err(be)?;
+                    b.copy_rows(res, 0, &mut w.hin, 1, k - 1, wd).map_err(be)?;
                 }
             } else {
-                b.copy_rows(&ws.res, start - 1, &mut w.hin, 0, k, wd)
+                b.copy_rows(res, start - 1, &mut w.hin, 0, k, wd)
                     .map_err(be)?;
             }
             self.mtp_attn_step(m, &mut ms.attn, w, &tokens[start..start + k])?;
             ms.attn_len += k;
             start += k;
         }
-        b.copy_rows(&ws.res, n - 1, &mut ms.h_prev, 0, 1, wd)
+        b.copy_rows(res, n - 1, &mut ms.h_prev, 0, 1, wd)
             .map_err(be)?;
         ms.has_prev = true;
         Ok(())
@@ -1053,8 +1085,12 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             self.mtp_block(m, &mut ms.attn, w, &[tok])?;
             b.hc_mix(&d.hc, &m.head_mix, &w.r, &mut w.x, None, 1)
                 .map_err(be)?;
-            if min_p <= 0.0 && !host_logits {
-                // Fast W4G128 draft argmax on device (target verify always uses exact logits).
+            if !host_logits {
+                // Fast sub-vocab draft head on device (target verify always uses exact full logits).
+                // When `min_p > 0`, fetch top-64 candidates on device (~0.65 ms, 512 B D2H) instead
+                // of downloading the full 248k logits to CPU (~3 ms); the top-64 softmax sum is
+                // tightly accurate whenever the top token clears `min_p` (e.g. 0.3–0.5).
+                let want_k = if min_p > 0.0 { 64 } else { 1 };
                 let mut best = [Vec::new()];
                 b.matmul_draft_top_k(
                     &self.output,
@@ -1062,12 +1098,21 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     logits,
                     1,
                     d.n_vocab,
-                    1,
+                    want_k,
                     special_base,
                     &mut best,
                 )
                 .map_err(be)?;
-                tok = best[0].first().map_or(0, |&(id, _)| id);
+                let Some(&(id, top)) = best[0].first() else {
+                    break;
+                };
+                if min_p > 0.0 {
+                    let z: f32 = best[0].iter().map(|&(_, v)| (v - top).exp()).sum();
+                    if 1.0 / z < min_p {
+                        break;
+                    }
+                }
+                tok = id;
                 out.push(tok);
                 if step + 1 < k {
                     b.copy_rows(&w.r, 0, &mut w.hin, 0, 1, wd).map_err(be)?;
@@ -1201,6 +1246,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             logits: alloc(max_batch.min(LOGIT_ROWS) * d.n_vocab)?,
             seq: None,
             mtp: None,
+            mtp_advanced: false,
             taps: None,
         })
     }
@@ -1613,6 +1659,7 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         logits: Logits,
         out: &mut [f32],
     ) -> Result<(), GraphError<B::Error>> {
+        ws.mtp_advanced = false;
         let (b, d) = (&self.backend, &self.dims);
         let n = tokens.len();
         if n == 0 || n > ws.max_batch {
@@ -1620,6 +1667,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 "batch of {n} tokens (workspace: 1..={})",
                 ws.max_batch
             )));
+        }
+        // Large single-sequence prefills use layer-major sub-chunking for non-MoE ops so mixer
+        // scratch stays bounded at `LAYER_MAJOR_SUB` while MoE streams experts once over all `n`.
+        if n > LAYER_MAJOR_SUB && ws.taps.is_none() {
+            return self.forward_layer_major(st, ws, tokens, logits, out);
         }
         b.prepare_rows(n).map_err(GraphError::Backend)?;
         let want = match logits {
@@ -1782,6 +1834,218 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                         &ws.y
                     };
                     b.matmul(&self.output, src, &mut ws.logits, rows)
+                        .map_err(be)?;
+                    b.download(&ws.logits, &mut out[r0 * v..(r0 + rows) * v])
+                        .map_err(be)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Layer-major prefill (`K2.4`): runs embed, Engram, DeltaNet, sparse attention and HC mixers
+    /// in sub-chunks of `sub = ws.max_batch.min(LAYER_MAJOR_SUB)` tokens (bounding mixer scratch
+    /// to ~90 MiB while keeping `ws` small for decode), and runs `moe_ffn` once per layer over all
+    /// `n` tokens so routed experts stream over PCIe **once** per super-chunk instead of once per
+    /// sub-chunk. Supports any `n >= 1` even when `n > ws.max_batch`.
+    pub fn forward_layer_major(
+        &self,
+        st: &mut State<B>,
+        ws: &mut Workspace<B>,
+        tokens: &[u32],
+        logits: Logits,
+        out: &mut [f32],
+    ) -> Result<(), GraphError<B::Error>> {
+        ws.mtp_advanced = false;
+        let (b, d) = (&self.backend, &self.dims);
+        let n = tokens.len();
+        if n == 0 {
+            return Err(GraphError::Usage("batch of 0 tokens".into()));
+        }
+        let want = match logits {
+            Logits::None => 0,
+            Logits::Last => d.n_vocab,
+            Logits::All => n * d.n_vocab,
+            Logits::Hidden => d.n_embd,
+            Logits::Argmax => n,
+        };
+        if out.len() != want {
+            return Err(GraphError::Usage(format!(
+                "{} logits for {logits:?} of {n} tokens, need {want}",
+                out.len()
+            )));
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= d.n_vocab) {
+            return Err(GraphError::Usage(format!(
+                "token {t} ≥ n_vocab {}",
+                d.n_vocab
+            )));
+        }
+        let be = GraphError::Backend;
+        let hc = &d.hc;
+        // Always run mixer sub-chunks at up to `LAYER_MAJOR_SUB` (1024) so dense projections
+        // amortize weight reads even when the decode workspace is small (e.g. `ws.max_batch=512`).
+        let sub = LAYER_MAJOR_SUB.min(n);
+        b.prepare_rows(n).map_err(be)?;
+
+        if let (Some((_, p, w)), Some(es)) = (&self.engram, &st.engram) {
+            b.engram_prefetch(p, w, tokens, es).map_err(be)?;
+        }
+
+        // Temporary full-sequence activation buffers freed back to the pool when prefill ends.
+        let mut res_all = b.alloc(n * hc.width()).map_err(be)?;
+        let mut x_all = b.alloc(n * d.n_embd).map_err(be)?;
+        let mut y_all = b.alloc(n * d.n_embd).map_err(be)?;
+        let mut inj_all = b.alloc(n * hc.count).map_err(be)?;
+        let mut tmp_sub = if sub > ws.max_batch {
+            Some((
+                b.alloc(sub * hc.width()).map_err(be)?,
+                b.alloc(sub * d.n_embd).map_err(be)?,
+                b.alloc(sub * d.n_embd).map_err(be)?,
+                b.alloc(sub * hc.count).map_err(be)?,
+            ))
+        } else {
+            None
+        };
+        let (s_res, s_x, s_y, s_inj) = match tmp_sub.as_mut() {
+            Some((r, x, y, i)) => (r, x, y, i),
+            None => (&mut ws.res, &mut ws.x, &mut ws.y, &mut ws.inject),
+        };
+
+        for s0 in (0..n).step_by(sub) {
+            let m = (n - s0).min(sub);
+            b.embed(&self.tok_embd, &tokens[s0..s0 + m], s_x)
+                .map_err(be)?;
+            if st.has_media() {
+                self.inject_media(st, st.pos + s0, m, s_x, 0)?;
+            }
+            b.hc_init(hc, s_x, s_res, m).map_err(be)?;
+            b.copy_rows(s_res, 0, &mut res_all, s0, m, hc.width())
+                .map_err(be)?;
+        }
+
+        let has_media = !st.media.is_empty();
+        for (il, (l, ls)) in self.layers.iter().zip(&mut st.layers).enumerate() {
+            // Phase A: Engram + attention/DeltaNet mixer + pre-FFN HC combine/mix in sub-chunks.
+            for s0 in (0..n).step_by(sub) {
+                let m = (n - s0).min(sub);
+                b.copy_rows(&res_all, s0, s_res, 0, m, hc.width())
+                    .map_err(be)?;
+                if let (Some((el, p, w)), Some(es)) = (&self.engram, &mut st.engram)
+                    && *el == il
+                {
+                    b.engram(p, w, &tokens[s0..s0 + m], es, s_res).map_err(be)?;
+                }
+                b.hc_mix(hc, &l.attn_mix, s_res, s_x, Some(s_inj), m)
+                    .map_err(be)?;
+                if let Some(t) = &mut ws.taps
+                    && let Some(j) = t.at[il]
+                    && s0 + m <= ws.max_batch
+                {
+                    b.copy_rows(s_x, 0, &mut t.bufs[j], s0, m, d.n_embd)
+                        .map_err(be)?;
+                }
+                match (&l.mixer, &mut *ls) {
+                    (Mixer::Recurrent(w), LayerState::Recurrent(s)) => {
+                        b.delta_net(&d.delta, w, s_x, s, s_y, m).map_err(be)?
+                    }
+                    (Mixer::Sparse(ad, w), LayerState::Sparse(s)) => {
+                        if has_media
+                            && let Some(pos) = media::rope_positions(&st.media, st.pos + s0, m)
+                        {
+                            b.set_rope_positions(s, Some(pos)).map_err(be)?;
+                        }
+                        b.sparse_attention(ad, w, s_x, s, s_y, m).map_err(be)?;
+                    }
+                    _ => unreachable!("state built by new_state"),
+                }
+                b.hc_combine_mix(hc, &l.ffn_mix, s_res, s_y, s_inj, s_x, m)
+                    .map_err(be)?;
+                b.copy_rows(s_res, 0, &mut res_all, s0, m, hc.width())
+                    .map_err(be)?;
+                b.copy_rows(s_x, 0, &mut x_all, s0, m, d.n_embd)
+                    .map_err(be)?;
+                b.copy_rows(s_inj, 0, &mut inj_all, s0, m, hc.count)
+                    .map_err(be)?;
+            }
+            // Phase B: MoE over ALL `n` tokens in one pass (streams uncached experts once).
+            b.moe_ffn(&d.moe, &l.ffn, &x_all, &mut y_all, n)
+                .map_err(be)?;
+            // Phase C: elementwise residual combine over all `n` tokens (0 scratch).
+            b.hc_combine(hc, &mut res_all, &y_all, &inj_all, n)
+                .map_err(be)?;
+        }
+
+        drop(tmp_sub);
+        drop(x_all);
+        drop(y_all);
+        drop(inj_all);
+        st.pos += n;
+        if let Some(t) = &mut ws.taps {
+            t.rows = n.min(ws.max_batch);
+        }
+        if let (Some(m), Some(ms)) = (&self.mtp, &mut st.mtp) {
+            if ws.mtp.is_none() {
+                ws.mtp = Some(self.mtp_ws(ws.max_batch)?);
+            }
+            let w = ws.mtp.as_mut().expect("made above");
+            let chunk = MTP_BATCH.min(ws.max_batch);
+            self.mtp_advance_from(m, ms, w, &res_all, tokens, chunk, b, be, hc.width())?;
+            ws.mtp_advanced = true;
+        }
+
+        match logits {
+            Logits::None => {}
+            Logits::Last => {
+                b.copy_rows(&res_all, n - 1, &mut ws.last, 0, 1, hc.width())
+                    .map_err(be)?;
+                b.hc_mix(hc, &self.head_mix, &ws.last, &mut ws.x, None, 1)
+                    .map_err(be)?;
+                b.matmul(&self.output, &ws.x, &mut ws.logits, 1)
+                    .map_err(be)?;
+                b.download(&ws.logits, out).map_err(be)?;
+            }
+            Logits::Hidden => {
+                b.copy_rows(&res_all, n - 1, &mut ws.last, 0, 1, hc.width())
+                    .map_err(be)?;
+                b.hc_mix(hc, &self.head_mix, &ws.last, &mut ws.x, None, 1)
+                    .map_err(be)?;
+                b.download(&ws.x, out).map_err(be)?;
+            }
+            Logits::Argmax => {
+                let v = d.n_vocab;
+                let step = LOGIT_ROWS.min(ws.max_batch);
+                let mut best = vec![Vec::new(); step];
+                for r0 in (0..n).step_by(step) {
+                    let rows = step.min(n - r0);
+                    b.copy_rows(&res_all, r0, &mut ws.res, 0, rows, hc.width())
+                        .map_err(be)?;
+                    b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, rows)
+                        .map_err(be)?;
+                    b.matmul_argmax(
+                        &self.output,
+                        &ws.x,
+                        &mut ws.logits,
+                        rows,
+                        v,
+                        &mut best[..rows],
+                    )
+                    .map_err(be)?;
+                    for (o, top) in out[r0..r0 + rows].iter_mut().zip(&best) {
+                        *o = top.first().map_or(0, |&(id, _)| id) as f32;
+                    }
+                }
+            }
+            Logits::All => {
+                let v = d.n_vocab;
+                let step = LOGIT_ROWS.min(ws.max_batch);
+                for r0 in (0..n).step_by(step) {
+                    let rows = step.min(n - r0);
+                    b.copy_rows(&res_all, r0, &mut ws.res, 0, rows, hc.width())
+                        .map_err(be)?;
+                    b.hc_mix(hc, &self.head_mix, &ws.res, &mut ws.x, None, rows)
+                        .map_err(be)?;
+                    b.matmul(&self.output, &ws.x, &mut ws.logits, rows)
                         .map_err(be)?;
                     b.download(&ws.logits, &mut out[r0 * v..(r0 + rows) * v])
                         .map_err(be)?;

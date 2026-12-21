@@ -368,6 +368,27 @@ fn block_q6_k(x: &[f32], out: &mut Vec<u8>) {
     out.extend_from_slice(&d.to_le_bytes());
 }
 
+fn block_q4_0(x: &[f32], out: &mut Vec<u8>) {
+    // Reference ggml `quantize_row_q4_0_ref` (MIT): signed max scale `d = max / -8.0`,
+    // 32 values packed as 16 bytes with low nibble = x[0..16] and high nibble = x[16..32].
+    let mut amax = 0.0f32;
+    let mut max = 0.0f32;
+    for &v in x {
+        if v.abs() > amax {
+            amax = v.abs();
+            max = v;
+        }
+    }
+    let d = max / -8.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+    for j in 0..16 {
+        let q0 = (nearest_int(x[j] * id).clamp(-8, 7) + 8) as u8;
+        let q1 = (nearest_int(x[j + 16] * id).clamp(-8, 7) + 8) as u8;
+        out.push(q0 | (q1 << 4));
+    }
+}
+
 fn block_q8_0(x: &[f32], out: &mut Vec<u8>) {
     let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
     let d = amax / 127.0;
@@ -382,13 +403,14 @@ type BlockFn = fn(&[f32], &mut Vec<u8>);
 pub fn can_quantize(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
     )
 }
 
 /// Quantizes `x` (a whole number of blocks of `ty`) and returns the blocks as stored in GGUF.
 pub fn quantize(ty: GgmlType, x: &[f32]) -> Result<Vec<u8>, QuantError> {
     let (bs, f): (usize, BlockFn) = match ty {
+        GgmlType::Q4_0 => (32, block_q4_0),
         GgmlType::Q8_0 => (32, block_q8_0),
         GgmlType::Q4_K => (QK_K, block_q4_k),
         GgmlType::Q5_K => (QK_K, block_q5_k),
