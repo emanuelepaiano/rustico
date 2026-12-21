@@ -513,3 +513,315 @@ fn openwebui_lists_models_from_the_browser_and_sends_content_parts() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Claude Code: Anthropic Messages API
+// ---------------------------------------------------------------------------------------------
+
+/// (event name, data) of every event of an Anthropic stream.
+fn events(body: &str) -> Vec<(String, Value)> {
+    body.split("\n\n")
+        .filter(|b| !b.trim().is_empty())
+        .map(|b| {
+            let name = b
+                .lines()
+                .find_map(|l| l.strip_prefix("event: "))
+                .unwrap_or_else(|| panic!("no event name in {b:?}"));
+            let data = b
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .unwrap_or_else(|| panic!("no data in {b:?}"));
+            let v: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(v["type"], name, "the `type` repeats the event name");
+            (name.to_owned(), v)
+        })
+        .collect()
+}
+
+fn claude_tools() -> Value {
+    json!([
+        {"name": "Read", "description": "Reads a file",
+         "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}},
+                          "required": ["file_path"]}},
+        {"name": "Bash", "description": "Runs a command",
+         "input_schema": {"type": "object", "properties": {"command": {"type": "string"}},
+                          "required": ["command"]}}
+    ])
+}
+
+#[test]
+fn claude_code_message_with_thinking_text_and_tool_use() {
+    let script = format!(
+        "{THINK}Reading it.\n{}",
+        native_call("Read", &[("file_path", "/repo/src/main.rs")])
+    );
+    serve(&[&script], qwen4(), Default::default(), &[], async |app| {
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/messages",
+            json!({
+                "model": "claude-sonnet-4-20250514", "max_tokens": 1024, "temperature": 0,
+                "system": [{"type": "text", "text": "You are Claude Code.",
+                            "cache_control": {"type": "ephemeral"}}],
+                "thinking": {"type": "enabled", "budget_tokens": 2000},
+                "tools": claude_tools(), "tool_choice": {"type": "auto"},
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What does main.rs do?"}]}],
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["type"], "message");
+        assert_eq!(v["role"], "assistant");
+        assert_eq!(v["model"], "claude-sonnet-4-20250514");
+        assert!(v["id"].as_str().unwrap().starts_with("msg_"));
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert!(v["stop_sequence"].is_null());
+        let kinds: Vec<&str> = v["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["thinking", "text", "tool_use"], "{v}");
+        assert_eq!(v["content"][0]["thinking"], "Need to look.");
+        assert_eq!(v["content"][1]["text"], "Reading it.");
+        let tu = &v["content"][2];
+        assert_eq!(tu["name"], "Read");
+        assert_eq!(tu["input"], json!({"file_path": "/repo/src/main.rs"}));
+        assert!(tu["id"].as_str().unwrap().len() > 8);
+        // `cache_control` is present: what was evaluated counts as created, none was read.
+        let u = &v["usage"];
+        assert_eq!(u["input_tokens"], 0);
+        assert!(
+            u["cache_creation_input_tokens"].as_u64().unwrap() > 100,
+            "{u}"
+        );
+        assert_eq!(u["cache_read_input_tokens"], 0);
+        assert!(u["output_tokens"].as_u64().unwrap() > 10);
+    });
+}
+
+#[test]
+fn claude_code_stream_follows_the_event_protocol() {
+    let script = format!(
+        "{THINK}Reading both.\n{}\n{}",
+        native_call("Read", &[("file_path", "a.rs")]),
+        native_call("Bash", &[("command", "ls")])
+    );
+    serve(&[&script], qwen4(), Default::default(), &[], async |app| {
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/messages",
+            json!({
+                "model": "claude", "max_tokens": 1024, "stream": true, "temperature": 0,
+                "system": "You are Claude Code.", "tools": claude_tools(),
+                "thinking": {"type": "enabled", "budget_tokens": 4000},
+                "messages": [{"role": "user", "content": "Show a.rs and the folder"}],
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let ev = events(&body);
+        let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(&names[..2], ["message_start", "ping"]);
+        assert_eq!(&names[names.len() - 2..], ["message_delta", "message_stop"]);
+        let m = &ev[0].1["message"];
+        assert!(m["id"].as_str().unwrap().starts_with("msg_"));
+        assert_eq!(
+            (m["role"].as_str(), m["content"].clone()),
+            (Some("assistant"), json!([]))
+        );
+        assert!(m["stop_reason"].is_null());
+        // Blocks: contiguous indexes, each opened once, written only while open, then closed.
+        let mut open: Option<(usize, String)> = None;
+        let mut next = 0;
+        let mut kinds = Vec::new();
+        let (mut thinking, mut text, mut partial) =
+            (String::new(), String::new(), Vec::<String>::new());
+        for (n, d) in &ev[2..ev.len() - 2] {
+            match n.as_str() {
+                "content_block_start" => {
+                    assert!(open.is_none(), "a block is already open");
+                    assert_eq!(d["index"], next);
+                    let k = d["content_block"]["type"].as_str().unwrap().to_owned();
+                    if k == "tool_use" {
+                        assert_eq!(d["content_block"]["input"], json!({}));
+                        assert!(d["content_block"]["id"].as_str().is_some());
+                        partial.push(String::new());
+                    }
+                    kinds.push(k.clone());
+                    open = Some((next, k));
+                }
+                "content_block_delta" => {
+                    let (i, k) = open.clone().expect("a delta outside a block");
+                    assert_eq!(d["index"], i);
+                    let dl = &d["delta"];
+                    match (k.as_str(), dl["type"].as_str().unwrap()) {
+                        ("thinking", "thinking_delta") => {
+                            thinking.push_str(dl["thinking"].as_str().unwrap())
+                        }
+                        ("text", "text_delta") => text.push_str(dl["text"].as_str().unwrap()),
+                        ("tool_use", "input_json_delta") => {
+                            partial
+                                .last_mut()
+                                .unwrap()
+                                .push_str(dl["partial_json"].as_str().unwrap());
+                        }
+                        other => panic!("{other:?} in {dl}"),
+                    }
+                }
+                "content_block_stop" => {
+                    let (i, _) = open.take().expect("a stop without a block");
+                    assert_eq!(d["index"], i);
+                    next += 1;
+                }
+                other => panic!("unexpected {other} inside the message"),
+            }
+        }
+        assert!(open.is_none());
+        assert_eq!(kinds, ["thinking", "text", "tool_use", "tool_use"]);
+        assert_eq!(thinking.trim(), "Need to look.");
+        assert_eq!(text.trim(), "Reading both.");
+        let inputs: Vec<Value> = partial
+            .iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect();
+        assert_eq!(
+            inputs,
+            [json!({"file_path": "a.rs"}), json!({"command": "ls"})]
+        );
+        let (_, last) = &ev[ev.len() - 2];
+        assert_eq!(last["delta"]["stop_reason"], "tool_use");
+        assert!(
+            last["usage"]["output_tokens"].as_u64().unwrap() > 10,
+            "{last}"
+        );
+        assert!(
+            last["usage"]["input_tokens"].as_u64().unwrap() > 100,
+            "{last}"
+        );
+        assert!(last["usage"].get("cache_read_input_tokens").is_some());
+    });
+}
+
+#[test]
+fn claude_code_second_turn_sends_tool_results_and_gets_text() {
+    let script = format!("{THINK}main.rs prints hello.");
+    serve(&[&script], qwen4(), Default::default(), &[], async |app| {
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/messages",
+            json!({
+                "model": "claude", "max_tokens": 512, "temperature": 0,
+                "system": "You are Claude Code.", "tools": claude_tools(),
+                "messages": [
+                    {"role": "user", "content": "What does main.rs do?"},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "Open the file first.", "signature": "sig"},
+                        {"type": "text", "text": "Let me read it."},
+                        {"type": "tool_use", "id": "toolu_01", "name": "Read",
+                         "input": {"file_path": "main.rs"}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_01",
+                         "content": [{"type": "text", "text": "fn main() { println!(\"hello\"); }"}]},
+                        {"type": "text", "text": "<system-reminder>be brief</system-reminder>"}]},
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert_eq!(v["content"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["content"][1]["text"], "main.rs prints hello.");
+        // The model saw the call, its result and the reminder, in order.
+        let (_, list) = call(&app, "GET", "/api/requests", json!(null)).await;
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let id = list["captured"][0]["id"].clone();
+        let (_, d) = call(&app, "GET", &format!("/api/requests/{id}"), json!(null)).await;
+        let d: Value = serde_json::from_str(&d).unwrap();
+        let p = d["prompt"].as_str().unwrap();
+        let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("{s:?} missing in {p}"));
+        assert!(at("<function=Read>") < at("fn main()"));
+        assert!(at("fn main()") < at("<system-reminder>"));
+        assert!(
+            p.contains("Open the file first."),
+            "the earlier thinking is kept"
+        );
+    });
+}
+
+#[test]
+fn claude_code_tool_choice_any_forces_a_call() {
+    let script = "<tool_call>\n<function=Bash>\n{\"command\": \"pwd\"}\n</function>\n</tool_call>";
+    serve(&[script], qwen4(), Default::default(), &[], async |app| {
+        let (st, body) = call(
+            &app,
+            "POST",
+            "/v1/messages",
+            json!({"model": "claude", "max_tokens": 256, "temperature": 0,
+                   "tools": claude_tools(),
+                   "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
+                   "messages": [{"role": "user", "content": "where am I?"}]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert_eq!(v["content"][0]["type"], "tool_use");
+        assert_eq!(v["content"][0]["input"], json!({"command": "pwd"}));
+    });
+}
+
+#[test]
+fn count_tokens_counts_the_prompt_with_its_tools() {
+    serve(&[], qwen4(), Default::default(), &[], async |app| {
+        let ask = |tools: bool| {
+            let mut b = json!({"model": "claude", "system": "You are Claude Code.",
+                               "messages": [{"role": "user", "content": "hello"}]});
+            if tools {
+                b["tools"] = claude_tools();
+            }
+            b
+        };
+        let (st, plain) = call(&app, "POST", "/v1/messages/count_tokens", ask(false)).await;
+        assert_eq!(st, StatusCode::OK, "{plain}");
+        let (_, with) = call(&app, "POST", "/v1/messages/count_tokens", ask(true)).await;
+        let n = |s: &str| {
+            serde_json::from_str::<Value>(s).unwrap()["input_tokens"]
+                .as_u64()
+                .unwrap()
+        };
+        assert!(
+            n(&plain) > 10 && n(&with) > n(&plain) + 50,
+            "{plain} {with}"
+        );
+    });
+}
+
+#[test]
+fn anthropic_errors_have_anthropic_shape() {
+    serve(&[], qwen4(), Default::default(), &[], async |app| {
+        let cases = [
+            json!({"max_tokens": 5}),
+            json!({"max_tokens": 5, "messages": [{"role": "system", "content": "x"}]}),
+            json!({"max_tokens": 5, "messages": [{"role": "user", "content": [{"type": "document"}]}]}),
+            json!({"max_tokens": 5, "tools": claude_tools(),
+                   "tool_choice": {"type": "tool", "name": "Nope"},
+                   "messages": [{"role": "user", "content": "x"}]}),
+        ];
+        for c in cases {
+            let (st, body) = call(&app, "POST", "/v1/messages", c.clone()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{c}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["type"], "error", "{body}");
+            assert_eq!(v["error"]["type"], "invalid_request_error");
+            assert!(!v["error"]["message"].as_str().unwrap().is_empty());
+        }
+    });
+}

@@ -10,6 +10,7 @@
 //! cancelled in the scheduler.
 
 mod advice;
+pub mod anthropic;
 pub mod api;
 mod embed;
 mod hw;
@@ -302,6 +303,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     } else {
         api.route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/messages", post(anthropic::messages))
+            .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
             .route("/v1/embeddings", post(embed::embeddings))
             .route("/v1/rerank", post(embed::rerank))
             .route("/rerank", post(embed::rerank))
