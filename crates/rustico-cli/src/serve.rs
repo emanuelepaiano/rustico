@@ -1077,6 +1077,83 @@ fn run_config(path: &std::path::Path, cli: &Args, cli_matches: &clap::ArgMatches
         })
         .collect();
     let registry = Registry::new(entries, routes, api_key, cors);
+    // Hot reload of `models.yaml`: the routes are replaced; whatever else changed needs a restart.
+    let snapshot: std::collections::BTreeMap<String, Vec<String>> = ids
+        .iter()
+        .map(|id| ((*id).clone(), cfg.models[*id].argv(id, &cfg)))
+        .collect();
+    let route_of = |cfg: &Config, ids: &[String]| -> Vec<(String, usize, RouteDefaults)> {
+        cfg.routes
+            .iter()
+            .filter_map(|(n, r)| {
+                let idx = ids.iter().position(|i| *i == r.target)?;
+                let d = &r.defaults;
+                Some((
+                    n.clone(),
+                    idx,
+                    RouteDefaults {
+                        temperature: d.temperature,
+                        top_p: d.top_p,
+                        enable_thinking: d.enable_thinking,
+                        system_prompt: d.system_prompt.clone(),
+                    },
+                ))
+            })
+            .collect()
+    };
+    let ids_owned: Vec<String> = ids.iter().map(|s| (*s).clone()).collect();
+    let cfg_path = path.to_path_buf();
+    type Dev = (bool, Option<usize>, Option<usize>);
+    let group_devices: Vec<(String, Dev)> = {
+        let mut v: Vec<(String, Dev)> = Vec::new();
+        for (a, _, e) in &parsed {
+            if let Some(g) = &e.group
+                && !v.iter().any(|x| x.0 == g.name)
+            {
+                v.push((g.name.clone(), (a.cpu, a.vulkan, a.sycl)));
+            }
+        }
+        v
+    };
+    registry.set_hooks(rustico_server::manager::Hooks {
+        reload: Box::new(move || {
+            let new = Config::load(&cfg_path).map_err(|e| format!("{e:#}"))?;
+            let problems = new.validate(false);
+            if let Some(p) = problems.iter().find(|p| p.is_error()) {
+                return Err(format!(
+                    "the configuration has errors, nothing changed: {p}"
+                ));
+            }
+            let mut notes = Vec::new();
+            for id in new.models.keys() {
+                match snapshot.get(id) {
+                    None => notes.push(format!("model {id} was added")),
+                    Some(old) if *old != new.models[id].argv(id, &new) => {
+                        notes.push(format!("model {id}: its options changed"));
+                    }
+                    _ => {}
+                }
+            }
+            for id in snapshot.keys() {
+                if !new.models.contains_key(id) {
+                    notes.push(format!("model {id} was removed"));
+                }
+            }
+            Ok(rustico_server::manager::Reload {
+                routes: route_of(&new, &ids_owned),
+                notes,
+            })
+        }),
+        memory: Box::new(move || {
+            group_devices
+                .iter()
+                .filter_map(|(g, (cpu, vk, sy))| {
+                    let (total, free) = crate::gpu::device_memory(*cpu, *vk, *sy)?;
+                    Some((g.clone(), total, free))
+                })
+                .collect()
+        }),
+    });
 
     let baselines: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicU64>> = groups
         .keys()

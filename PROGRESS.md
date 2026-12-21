@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-21 (parte 12) — M19 (P3.3): load/unload via API, reload delle route, pagina Models (`feature/platform-multimodel-roadmap`)
+- **Cosa**: in `rustico-server/src/manager.rs` `POST /api/models/load` e `/api/models/unload` (nome o alias nel body `{"model": ...}`; load su un gruppo tenuto da un modello `pinned` → 409; unload annulla le richieste in corso e libera la memoria, come `POST /api/model/unload`), `POST /api/config/reload`, `/api/models` con `groups` (modello sul device, memoria totale/libera), pagina `/models` (`web/models.html`, `web/js/models.js`: stato, Load/Unload, barre di memoria per gruppo, bottone reload) servita dal registro anche senza modelli caricati; `GET /` senza modelli caricati rimanda a `/models`. In `serve.rs` i due hook (`Hooks`) che rileggono il file e misurano la memoria del device di ogni gruppo.
+- **Limite del reload a caldo**: sostituisce solo le **route** (nomi con default); modelli aggiunti, rimossi o con opzioni cambiate vengono elencati in `restart_needed`, perché ogni modello ha il suo supervisore e il suo `AppState` creati all'avvio. Un file con errori lascia tutto com'è (422).
+- **Non toccato**: kernel, backend, modello, scheduler. Con un modello caricato `/` e `/ui/*` restano la dashboard di quel modello (i file statici ora li serve il registro, senza `--ui-dir`).
+- **Test**: 3 nuovi in `manager` (swap del gruppo via API con alias, 404/400, pinned → 409, gruppi con memoria, reload che sostituisce le route, reload senza hook → 422, pagina e js serviti); `rustico-server` 133 verdi, `rustico-cli` 47, clippy `-D warnings` e fmt ok. Prova su `serve --config --cpu` con modello scarico: `/` → 307 a `/models`, `/api/models`, reload senza e con modifica (segnala `its options changed`). Non provati su GPU load/unload via API (la logica è la stessa dello swap già misurato) e la pagina nel browser.
+- **Non fatto**: selettore di modello nel playground e nella dashboard del singolo modello; `upstreams` e `tool_parser` per route.
+- **Prossimo passo**: M20 (P4, nuove architetture MoE) oppure il selettore nel playground.
+
 ### 2026-12-21 (parte 11) — M19 (P3.2): 10 swap sulla 3060, chiusa (`feature/platform-multimodel-roadmap`)
 - Con la GPU libera (hai fermato il tuo `serve`): `docs/bench/2026-12-21-model-swap-3060.md`. 20 swap tra `GSQ-RCO-IQ3_XXS` e `B60-Q4_K` con `serve --config` sulla 3060: richiesta con swap 11,5–12 s (iq3) e ~20 s (q4k); **memoria dopo lo scarico 121 MiB in tutti i 20 punti**, picco con modello caricato identico dal sesto ciclo (iq3 5035 MiB, q4k 4939–4971 MiB), controllo VRAM mai scattato; `expert_stats` salvate e rilette; 5 richieste concorrenti su due modelli tutte 200, con un solo load per modello.
 - Il Q4_0 non è caricabile sul percorso ibrido CUDA (nessun dot product Q4_0 per gli esperti sulla CPU): errore chiaro al load, il gettone del gruppo viene rilasciato e il modello successivo parte.

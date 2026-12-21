@@ -22,7 +22,7 @@ use axum::extract::{Request as HttpRequest, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rustico_engine::scheduler::Client;
 use serde_json::{Value, json};
@@ -261,6 +261,14 @@ impl Entry {
         timeout: Duration,
         entries: &[Arc<Entry>],
     ) -> Result<(), (StatusCode, String)> {
+        self.check_group(entries)?;
+        self.control
+            .ensure_loaded(timeout)
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
+    }
+
+    /// A group held by a pinned model other than this one cannot be taken.
+    pub fn check_group(&self, entries: &[Arc<Entry>]) -> Result<(), (StatusCode, String)> {
         if self.control.state() != ModelState::Loaded
             && let Some(g) = &self.group
             && let Some(h) = g.holder()
@@ -275,9 +283,7 @@ impl Entry {
                 ),
             ));
         }
-        self.control
-            .ensure_loaded(timeout)
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
+        Ok(())
     }
 
     fn card(&self, name: &str, created: u64) -> Value {
@@ -296,18 +302,35 @@ impl Entry {
     }
 }
 
+#[derive(Clone)]
 struct Target {
     entry: usize,
     defaults: Option<RouteDefaults>,
 }
 
+/// What a hot reload of the configuration changed: the routes (names with defaults) are
+/// replaced; `notes` says what could not be applied without a restart.
+pub struct Reload {
+    pub routes: Vec<(String, usize, RouteDefaults)>,
+    pub notes: Vec<String>,
+}
+
+/// Provided by the program that owns the configuration file.
+pub struct Hooks {
+    /// Re-reads the configuration.
+    pub reload: Box<dyn Fn() -> Result<Reload, String> + Send + Sync>,
+    /// `(group, total bytes, free bytes)` of the devices the groups use, for the models page.
+    pub memory: Box<dyn Fn() -> Vec<(String, u64, u64)> + Send + Sync>,
+}
+
 pub struct Registry {
     pub entries: Vec<Arc<Entry>>,
-    names: BTreeMap<String, Target>,
+    names: RwLock<BTreeMap<String, Target>>,
     pub api_key: Option<String>,
     cors: Vec<String>,
     last_used: AtomicUsize,
     created: u64,
+    hooks: std::sync::OnceLock<Hooks>,
 }
 
 impl Registry {
@@ -319,35 +342,34 @@ impl Registry {
         api_key: Option<String>,
         cors: Vec<String>,
     ) -> Arc<Self> {
-        let mut names = BTreeMap::new();
-        for (i, e) in entries.iter().enumerate() {
-            for n in std::iter::once(&e.id).chain(&e.aliases) {
-                names.insert(
-                    n.clone(),
-                    Target {
-                        entry: i,
-                        defaults: None,
-                    },
-                );
-            }
-        }
-        for (n, i, d) in routes {
-            names.insert(
-                n,
-                Target {
-                    entry: i,
-                    defaults: Some(d),
-                },
-            );
-        }
+        let names = build_names(&entries, routes);
         Arc::new(Self {
             entries,
-            names,
+            names: RwLock::new(names),
             api_key,
             cors,
             last_used: AtomicUsize::new(0),
             created: crate::unix_now(),
+            hooks: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Lets the registry reload the configuration and report device memory (once).
+    pub fn set_hooks(&self, hooks: Hooks) {
+        let _ = self.hooks.set(hooks);
+    }
+
+    /// Re-reads the configuration and replaces the routes. Returns the notes of what needs a
+    /// restart.
+    pub fn reload(&self) -> Result<Vec<String>, String> {
+        let h = self
+            .hooks
+            .get()
+            .ok_or_else(|| "this server has no configuration file".to_string())?;
+        let r = (h.reload)()?;
+        let names = build_names(&self.entries, r.routes);
+        *self.names.write().unwrap_or_else(|e| e.into_inner()) = names;
+        Ok(r.notes)
     }
 
     /// Starts the arbiter of every swap group: when a model waits for a group another holds,
@@ -423,10 +445,12 @@ impl Registry {
             .unwrap_or(last)
     }
 
-    fn resolve(&self, name: &str) -> Option<(&Arc<Entry>, Option<&RouteDefaults>)> {
+    fn resolve(&self, name: &str) -> Option<(Arc<Entry>, Option<RouteDefaults>)> {
         self.names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(name)
-            .map(|t| (&self.entries[t.entry], t.defaults.as_ref()))
+            .map(|t| (self.entries[t.entry].clone(), t.defaults.clone()))
     }
 
     /// The HTTP application.
@@ -435,6 +459,11 @@ impl Registry {
             .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
             .route("/v1/models", get(models))
             .route("/api/models", get(api_models))
+            .route("/api/models/load", post(model_load))
+            .route("/api/models/unload", post(model_unload))
+            .route("/api/config/reload", post(config_reload))
+            .route("/models", get(models_page))
+            .route("/ui/{*file}", get(ui_file))
             .fallback(dispatch)
             .route_layer(middleware::from_fn_with_state(self.clone(), auth))
             .layer(middleware::from_fn_with_state(self.clone(), cors))
@@ -491,11 +520,45 @@ async fn cors(State(reg): State<Arc<Registry>>, req: HttpRequest, next: Next) ->
     crate::cors_with(&reg.cors, req, next).await
 }
 
+fn build_names(
+    entries: &[Arc<Entry>],
+    routes: Vec<(String, usize, RouteDefaults)>,
+) -> BTreeMap<String, Target> {
+    let mut names = BTreeMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        for n in std::iter::once(&e.id).chain(&e.aliases) {
+            names.insert(
+                n.clone(),
+                Target {
+                    entry: i,
+                    defaults: None,
+                },
+            );
+        }
+    }
+    for (n, i, d) in routes {
+        names.insert(
+            n,
+            Target {
+                entry: i,
+                defaults: Some(d),
+            },
+        );
+    }
+    names
+}
+
 async fn models(State(reg): State<Arc<Registry>>) -> Json<Value> {
-    let data: Vec<Value> = reg
+    let names: Vec<(String, usize)> = reg
         .names
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .map(|(n, t)| reg.entries[t.entry].card(n, reg.created))
+        .map(|(n, t)| (n.clone(), t.entry))
+        .collect();
+    let data: Vec<Value> = names
+        .iter()
+        .map(|(n, i)| reg.entries[*i].card(n, reg.created))
         .collect();
     Json(json!({"object": "list", "data": data}))
 }
@@ -514,7 +577,101 @@ async fn api_models(State(reg): State<Arc<Registry>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({"object": "list", "data": data}))
+    let mut seen: Vec<&Arc<SwapGroup>> = Vec::new();
+    for e in &reg.entries {
+        if let Some(g) = &e.group
+            && !seen.iter().any(|s| Arc::ptr_eq(s, g))
+        {
+            seen.push(g);
+        }
+    }
+    let memory = reg.hooks.get().map(|h| (h.memory)()).unwrap_or_default();
+    let groups: Vec<Value> = seen
+        .iter()
+        .map(|g| {
+            let mem = memory.iter().find(|m| m.0 == g.name);
+            json!({
+                "name": g.name,
+                "holder": g.holder().map(|i| reg.entries[i].id.clone()),
+                "total_bytes": mem.map(|m| m.1),
+                "free_bytes": mem.map(|m| m.2),
+            })
+        })
+        .collect();
+    Json(json!({"object": "list", "data": data, "groups": groups}))
+}
+
+/// Names the model of a `load`/`unload` body (`{"model": "..."}`).
+fn named_entry(reg: &Registry, body: &Value) -> Result<Arc<Entry>, Response> {
+    let Some(n) = body["model"].as_str() else {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "the body needs {\"model\": \"...\"}",
+        ));
+    };
+    reg.resolve(n)
+        .map(|(e, _)| e)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, &format!("model {n:?} not found")))
+}
+
+fn status_of(e: &Entry) -> Json<Value> {
+    let mut s = e.control.status();
+    s["id"] = json!(e.id);
+    Json(s)
+}
+
+/// `POST /api/models/load` `{"model": ...}`: asks for the model to be loaded (answers at once;
+/// `GET /api/models` shows the state). A model of a swap group makes the group's other model
+/// leave first.
+async fn model_load(State(reg): State<Arc<Registry>>, Json(body): Json<Value>) -> Response {
+    let e = match named_entry(&reg, &body) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    if let Err((code, msg)) = e.check_group(&reg.entries) {
+        return error(code, &msg);
+    }
+    e.control.request_load();
+    status_of(&e).into_response()
+}
+
+/// `POST /api/models/unload` `{"model": ...}`: cancels what the model is running and frees its
+/// memory.
+async fn model_unload(State(reg): State<Arc<Registry>>, Json(body): Json<Value>) -> Response {
+    let e = match named_entry(&reg, &body) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    if !e.control.can_unload() {
+        return error(StatusCode::CONFLICT, "this model is not managed");
+    }
+    let cancelled = e.state().map_or(0, |s| s.requests.cancel_all());
+    if e.control.begin_unload() {
+        e.client.shutdown();
+    }
+    let mut s = e.control.status();
+    s["id"] = json!(e.id);
+    s["cancelled"] = json!(cancelled);
+    Json(s).into_response()
+}
+
+/// `POST /api/config/reload`: re-reads `models.yaml` and applies the routes; says what needs a
+/// restart (models added, removed or with other options).
+async fn config_reload(State(reg): State<Arc<Registry>>) -> Response {
+    let r = reg.clone();
+    match tokio::task::spawn_blocking(move || r.reload()).await {
+        Ok(Ok(notes)) => Json(json!({"reloaded": true, "restart_needed": notes})).into_response(),
+        Ok(Err(e)) => error(StatusCode::UNPROCESSABLE_ENTITY, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn models_page() -> Response {
+    crate::ui::asset_response("models.html")
+}
+
+async fn ui_file(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    crate::ui::asset_response(&name)
 }
 
 /// Paths that are answered by a model without it having to be loaded first by this request.
@@ -535,10 +692,13 @@ async fn dispatch(State(reg): State<Arc<Registry>>, req: HttpRequest) -> Respons
         };
         json_body = serde_json::from_slice(&bytes).ok();
     }
+    if path == "/" && reg.entries.iter().all(|e| e.app().is_none()) {
+        return axum::response::Redirect::temporary("/models").into_response();
+    }
     let named = json_body.as_ref().and_then(|b| b["model"].as_str());
     let (entry, defaults) = match named {
         Some(n) => match reg.resolve(n) {
-            Some((e, d)) => (e.clone(), d.cloned()),
+            Some((e, d)) => (e, d),
             None => return error(StatusCode::NOT_FOUND, &format!("model {n:?} not found")),
         },
         None => (reg.entries[reg.default_entry()].clone(), None),
@@ -605,6 +765,8 @@ pub fn serve(reg: Arc<Registry>, addr: SocketAddr) -> std::io::Result<()> {
 /// Names of the entries, for logs.
 pub fn describe(reg: &Registry) -> HashMap<String, String> {
     reg.names
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(n, t)| (n.clone(), reg.entries[t.entry].id.clone()))
         .collect()
@@ -881,6 +1043,113 @@ mod tests {
         assert_eq!(by["fast/a"], "unloaded");
         let (_, body) = call(&app, "GET", "/api/models", Value::Null).await;
         assert!(body.contains("\"group\":\"gpu\""), "{body}");
+        stop.store(true, Ordering::Relaxed);
+        reg.quit();
+    }
+
+    async fn state_of(app: &Router, id: &str) -> String {
+        let (_, body) = call(app, "GET", "/api/models", Value::Null).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .map(|m| m["status"]["state"].as_str().unwrap().to_string())
+            .unwrap()
+    }
+
+    async fn wait_state(app: &Router, id: &str, want: &str) {
+        for _ in 0..200 {
+            if state_of(app, id).await == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{id} never became {want}: {}", state_of(app, id).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn load_and_unload_by_the_api_swap_the_group() {
+        let (reg, _log, stop) = setup(false);
+        let app = reg.app();
+        let (code, body) = call(&app, "POST", "/api/models/load", json!({"model": "a"})).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        wait_state(&app, "a", "loaded").await;
+        // The alias names the same model; loading b makes a leave.
+        let (code, _) = call(&app, "POST", "/api/models/load", json!({"model": "b"})).await;
+        assert_eq!(code, StatusCode::OK);
+        wait_state(&app, "b", "loaded").await;
+        wait_state(&app, "a", "unloaded").await;
+        let (code, body) = call(&app, "POST", "/api/models/unload", json!({"model": "b"})).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        wait_state(&app, "b", "unloaded").await;
+        let (code, _) = call(&app, "POST", "/api/models/load", json!({"model": "zzz"})).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let (code, _) = call(&app, "POST", "/api/models/load", json!({})).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        stop.store(true, Ordering::Relaxed);
+        reg.quit();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_group_refuses_the_api_load_and_groups_report_memory() {
+        let (reg, _log, stop) = setup(true);
+        reg.set_hooks(Hooks {
+            reload: Box::new(|| {
+                Ok(Reload {
+                    routes: vec![(
+                        "slow/b".into(),
+                        1,
+                        RouteDefaults {
+                            temperature: Some(1.0),
+                            ..Default::default()
+                        },
+                    )],
+                    notes: vec!["model z was added".into()],
+                })
+            }),
+            memory: Box::new(|| vec![("gpu".into(), 6 << 30, 1 << 30)]),
+        });
+        let app = reg.app();
+        let (code, _) = call(&app, "POST", "/api/models/load", json!({"model": "a"})).await;
+        assert_eq!(code, StatusCode::OK);
+        wait_state(&app, "a", "loaded").await;
+        let (code, _) = call(&app, "POST", "/api/models/load", json!({"model": "b"})).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        let (_, body) = call(&app, "GET", "/api/models", Value::Null).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["groups"][0]["holder"], "a");
+        assert_eq!(v["groups"][0]["free_bytes"], 1u64 << 30);
+        // The reload swaps the routes and reports what needs a restart.
+        let (code, body) = call(&app, "POST", "/api/config/reload", Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(body.contains("model z was added"), "{body}");
+        let (code, _) = call(
+            &app,
+            "POST",
+            "/tokenize",
+            json!({"model": "fast/a", "content": "x"}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "the old route is gone");
+        let (_, body) = call(&app, "GET", "/v1/models", Value::Null).await;
+        assert!(body.contains("slow/b"), "{body}");
+        stop.store(true, Ordering::Relaxed);
+        reg.quit();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reload_without_hooks_fails_and_the_models_page_is_served() {
+        let (reg, _log, stop) = setup(false);
+        let app = reg.app();
+        let (code, _) = call(&app, "POST", "/api/config/reload", Value::Null).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        let (code, body) = call(&app, "GET", "/models", Value::Null).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("models.js"));
+        let (code, _) = call(&app, "GET", "/ui/js/models.js", Value::Null).await;
+        assert_eq!(code, StatusCode::OK);
         stop.store(true, Ordering::Relaxed);
         reg.quit();
     }

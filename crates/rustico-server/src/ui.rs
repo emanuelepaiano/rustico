@@ -21,6 +21,7 @@ macro_rules! assets {
 
 assets!(
     "index.html",
+    "models.html",
     "style.css",
     "js/app.js",
     "js/util.js",
@@ -31,6 +32,7 @@ assets!(
     "js/playground.js",
     "js/requests.js",
     "js/config.js",
+    "js/models.js",
 );
 
 fn mime(name: &str) -> &'static str {
@@ -65,6 +67,14 @@ fn load(st: &AppState, name: &str) -> Option<String> {
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, s)| s.to_string())
+}
+
+/// A file of the dashboard served without a model (the models page of `--config`).
+pub(crate) fn asset_response(name: &str) -> Response {
+    match ASSETS.iter().find(|(n, _)| *n == name) {
+        Some((_, s)) => reply(name, s.to_string()),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 pub(crate) async fn index(State(st): State<Arc<AppState>>) -> Response {
