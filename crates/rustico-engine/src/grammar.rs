@@ -14,7 +14,7 @@ use thiserror::Error;
 
 mod json_schema;
 
-pub use json_schema::{json_object_gbnf, schema_to_gbnf};
+pub use json_schema::{gbnf_literal, json_object_gbnf, schema_to_gbnf, schemas_to_gbnf};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GrammarError {

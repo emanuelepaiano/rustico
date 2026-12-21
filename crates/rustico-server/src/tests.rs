@@ -1030,3 +1030,46 @@ fn embeddings_and_their_options() {
         assert_eq!(s, StatusCode::BAD_REQUEST);
     });
 }
+
+#[test]
+fn tool_choice_is_validated_before_the_request_runs() {
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        Default::default(),
+        async |app| {
+            for extra in [
+                json!({"tools": tools, "tool_choice": {"type": "function", "function": {"name": "g"}}}),
+                json!({"tool_choice": "required"}),
+                json!({"tools": tools, "tool_choice": "sometimes"}),
+                json!({"tools": tools, "tool_choice": "required", "response_format": {"type": "json_object"}}),
+            ] {
+                let (st, body) = call(
+                    &app,
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(extra.clone()),
+                )
+                .await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{extra}: {body}");
+            }
+            // `none` and `required` with a known tool are accepted.
+            for choice in [
+                json!("none"),
+                json!("required"),
+                json!({"type": "function", "function": {"name": "f"}}),
+            ] {
+                let (st, body) = call(
+                    &app,
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(json!({"tools": tools, "tool_choice": choice})),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK, "{choice}: {body}");
+            }
+        },
+    );
+}

@@ -38,6 +38,8 @@ pub enum Event {
 
 const OPEN: &str = "<function=";
 const CLOSE: &str = "</function>";
+const WRAP_OPEN: &str = "<tool_call>";
+const WRAP_CLOSE: &str = "</tool_call>";
 const OPENP: &str = "<parameter=";
 const CLOSEP: &str = "</parameter>";
 
@@ -56,6 +58,8 @@ enum State {
 struct Qwen4Parser {
     state: State,
     held: String,
+    /// A call just ended: a `</tool_call>` that follows is the template's wrapper, not content.
+    eat_wrapper: bool,
 }
 
 impl Qwen4Parser {
@@ -63,6 +67,7 @@ impl Qwen4Parser {
         Self {
             state: State::Scan,
             held: String::new(),
+            eat_wrapper: false,
         }
     }
 
@@ -75,25 +80,50 @@ impl Qwen4Parser {
         self.drain(true)
     }
 
+    /// How many trailing bytes of `held` must wait for more text: a partial `<function=`, or the
+    /// template's `<tool_call>` wrapper (with the whitespace after it) that may precede one.
+    fn hold(held: &str) -> usize {
+        let a = crate::reasoning::partial_suffix(held, OPEN);
+        let b = match held.rfind(WRAP_OPEN) {
+            // The wrapper is there: wait while what follows it can still become `<function=`.
+            Some(w) if OPEN.starts_with(held[w + WRAP_OPEN.len()..].trim_start()) => held.len() - w,
+            Some(_) => 0,
+            None => crate::reasoning::partial_suffix(held, WRAP_OPEN),
+        };
+        a.max(b)
+    }
+
     fn drain(&mut self, end: bool) -> Vec<Event> {
         let mut out: Vec<Event> = Vec::new();
         loop {
             let state = std::mem::replace(&mut self.state, State::Scan);
             match state {
                 State::Scan => {
+                    if self.eat_wrapper {
+                        let t = self.held.trim_start();
+                        if t.starts_with(WRAP_CLOSE) {
+                            let cut = self.held.len() - t.len() + WRAP_CLOSE.len();
+                            self.held.drain(..cut);
+                            self.eat_wrapper = false;
+                        } else if WRAP_CLOSE.starts_with(t) && !end {
+                            // Might still become the wrapper's close: wait.
+                            break;
+                        } else {
+                            self.eat_wrapper = false;
+                        }
+                    }
                     if let Some(i) = self.held.find(OPEN) {
-                        if i > 0 {
-                            out.push(Event::Content(self.held[..i].to_owned()));
+                        // `<tool_call>` right before the call is the template's wrapper.
+                        let before = self.held[..i].trim_end();
+                        let before = before.strip_suffix(WRAP_OPEN).unwrap_or(&self.held[..i]);
+                        if !before.is_empty() {
+                            out.push(Event::Content(before.to_owned()));
                         }
                         self.held.drain(..i + OPEN.len());
                         self.state = State::Name;
                         continue;
                     }
-                    let keep = if end {
-                        0
-                    } else {
-                        crate::reasoning::partial_suffix(&self.held, OPEN)
-                    };
+                    let keep = if end { 0 } else { Self::hold(&self.held) };
                     let n = self.held.len() - keep;
                     if n > 0 {
                         out.push(Event::Content(self.held[..n].to_owned()));
@@ -126,6 +156,7 @@ impl Qwen4Parser {
                             arguments: args,
                         });
                         self.state = State::Scan;
+                        self.eat_wrapper = true;
                         continue;
                     }
                     if end {
@@ -573,6 +604,182 @@ fn merge(events: Vec<Event>) -> Vec<Event> {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// `tool_choice`
+// ---------------------------------------------------------------------------------------------
+
+/// OpenAI's `tool_choice`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// The model decides (default).
+    Auto,
+    /// No tools: they are not shown to the model and nothing is parsed as a call.
+    None,
+    /// The answer must be one or more calls, of any tool.
+    Required,
+    /// The answer must be calls of this tool.
+    Function(String),
+}
+
+impl ToolChoice {
+    /// From the request value (`"auto"`, `"none"`, `"required"`,
+    /// `{"type":"function","function":{"name":…}}`); `None` is `Auto`.
+    pub fn from_value(v: Option<&Value>) -> Result<Self, String> {
+        let Some(v) = v.filter(|v| !v.is_null()) else {
+            return Ok(Self::Auto);
+        };
+        match v {
+            Value::String(s) => match s.as_str() {
+                "auto" => Ok(Self::Auto),
+                "none" => Ok(Self::None),
+                "required" => Ok(Self::Required),
+                o => Err(format!(
+                    "tool_choice {o:?} is not supported (auto, none, required or a function)"
+                )),
+            },
+            Value::Object(_) => {
+                let name = v
+                    .pointer("/function/name")
+                    .or_else(|| v.get("name"))
+                    .and_then(Value::as_str);
+                match (v.get("type").and_then(Value::as_str), name) {
+                    (Some("function") | None, Some(n)) if !n.is_empty() => {
+                        Ok(Self::Function(n.to_owned()))
+                    }
+                    _ => Err(
+                        "tool_choice needs {\"type\":\"function\",\"function\":{\"name\":…}}"
+                            .into(),
+                    ),
+                }
+            }
+            _ => Err("tool_choice must be a string or an object".into()),
+        }
+    }
+}
+
+/// `(name, parameters schema)` of every tool of a request's `tools` array
+/// (`{"type":"function","function":{…}}`, or the flat form without the wrapper). A tool without
+/// parameters takes any object.
+fn tool_specs(tools: &Value) -> Result<Vec<(String, Value)>, String> {
+    let arr = tools.as_array().ok_or("tools must be an array")?;
+    arr.iter()
+        .map(|t| {
+            let f = t.get("function").filter(|f| f.is_object()).unwrap_or(t);
+            let name = f
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .ok_or("every tool needs a function name")?;
+            let schema = f
+                .get("parameters")
+                .filter(|p| p.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object"}));
+            Ok((name.to_owned(), schema))
+        })
+        .collect()
+}
+
+/// The GBNF that makes the answer a valid call in `dialect`, for `tool_choice` `Required` or
+/// `Function`; `None` for `Auto` and `None` (nothing to enforce). `parallel` allows several calls
+/// in one answer. The arguments follow the tool's JSON schema. For the Qwen4 dialect they are
+/// written as one JSON object inside `<function=…>` (which `arguments_to_json` reads), not as
+/// `<parameter=…>` blocks: a block's text value has no escaping to constrain.
+pub fn tool_grammar(
+    dialect: ToolDialect,
+    tools: Option<&Value>,
+    choice: &ToolChoice,
+    parallel: bool,
+) -> Result<Option<String>, String> {
+    use rustico_engine::grammar::{gbnf_literal as lit, schemas_to_gbnf};
+    let forced = match choice {
+        ToolChoice::Auto | ToolChoice::None => return Ok(None),
+        ToolChoice::Required => None,
+        ToolChoice::Function(n) => Some(n.as_str()),
+    };
+    let Some(tools) = tools else {
+        return Err("tool_choice needs `tools`".into());
+    };
+    let mut specs = tool_specs(tools)?;
+    if let Some(n) = forced {
+        specs.retain(|(name, _)| name == n);
+        if specs.is_empty() {
+            return Err(format!("tool_choice names `{n}`, which is not in `tools`"));
+        }
+    }
+    if specs.is_empty() {
+        return Err("tool_choice \"required\" needs at least one tool".into());
+    }
+    let schemas: Vec<Value> = specs.iter().map(|(_, s)| s.clone()).collect();
+    let (mut g, roots) = schemas_to_gbnf(&schemas).map_err(|e| format!("tool schema: {e}"))?;
+    let dialect = if dialect == ToolDialect::Auto {
+        ToolDialect::Qwen4
+    } else {
+        dialect
+    };
+    let alts: Vec<String> = specs
+        .iter()
+        .zip(&roots)
+        .map(|((name, _), args)| match dialect {
+            ToolDialect::Qwen4 | ToolDialect::Auto => format!(
+                "{} {args} {}",
+                lit(&format!("<tool_call>\n<function={name}>\n")),
+                lit("\n</function>\n</tool_call>")
+            ),
+            ToolDialect::HermesJson => format!(
+                "{} {args} {}",
+                lit(&format!(
+                    "<tool_call>\n{{\"name\": \"{}\", \"arguments\": ",
+                    json_escape(name)
+                )),
+                lit("}\n</tool_call>")
+            ),
+            ToolDialect::DeepSeek => format!(
+                "{} {args} {}",
+                lit(&format!("{DS_CALL_BEGIN}function{DS_SEP}{name}\n```json\n")),
+                lit(&format!("\n```{DS_CALL_END}"))
+            ),
+            ToolDialect::Mistral => format!(
+                "{} {args} {}",
+                lit(&format!(
+                    "{{\"name\": \"{}\", \"arguments\": ",
+                    json_escape(name)
+                )),
+                lit("}")
+            ),
+        })
+        .collect();
+    g.push_str(&format!("tcall ::= {}\n", alts.join(" | ")));
+    let (sep, head, tail) = match dialect {
+        ToolDialect::Qwen4 | ToolDialect::HermesJson | ToolDialect::Auto => ("\"\\n\"", "", ""),
+        ToolDialect::DeepSeek => ("", DS_CALLS_BEGIN, DS_CALLS_END),
+        ToolDialect::Mistral => ("\",\" ws", "[TOOL_CALLS][", "]"),
+    };
+    let calls = if parallel {
+        format!("tcall ({sep} tcall)*")
+    } else {
+        "tcall".to_owned()
+    };
+    let head = if head.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", lit(head))
+    };
+    let tail = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", lit(tail))
+    };
+    g.push_str(&format!("root ::= {head}{calls}{tail}\n"));
+    Ok(Some(g))
+}
+
+/// `s` as the inside of a JSON string literal.
+fn json_escape(s: &str) -> String {
+    let q = Value::String(s.to_owned()).to_string();
+    q[1..q.len() - 1].to_owned()
 }
 
 /// A fresh tool-call id (`call_` + 24 hex digits): unique across requests, so a conversation that
@@ -1036,6 +1243,160 @@ trailing text
         assert_eq!(
             ToolDialect::Qwen4.resolve("<tool_call>", ""),
             ToolDialect::Qwen4
+        );
+    }
+
+    // ----- Qwen4 wrapper -----
+
+    #[test]
+    fn qwen4_template_wrapper_is_not_content() {
+        let text = "Checking.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=time>\n</function>\n</tool_call>";
+        for n in [1, 2, 5, 1000] {
+            let (t, c) = run(ToolDialect::Qwen4, text, n);
+            assert_eq!(t.trim_end(), "Checking.", "chunk {n}: {t:?}");
+            assert_eq!(
+                c,
+                vec![
+                    ("get_weather".into(), r#"{"city":"Rome"}"#.into()),
+                    ("time".into(), "{}".into())
+                ],
+                "chunk {n}"
+            );
+        }
+        // A lone `<tool_call>` that is not followed by a call is ordinary text.
+        let lone = "use <tool_call> tags";
+        assert_eq!(run(ToolDialect::Qwen4, lone, 3), (lone.to_owned(), vec![]));
+    }
+
+    // ----- tool_choice -----
+
+    fn tools() -> Value {
+        json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "time"}}
+        ])
+    }
+
+    #[test]
+    fn tool_choice_values() {
+        let c = |v: Value| ToolChoice::from_value(Some(&v));
+        assert_eq!(ToolChoice::from_value(None), Ok(ToolChoice::Auto));
+        assert_eq!(c(json!("none")), Ok(ToolChoice::None));
+        assert_eq!(c(json!("required")), Ok(ToolChoice::Required));
+        assert_eq!(
+            c(json!({"type": "function", "function": {"name": "f"}})),
+            Ok(ToolChoice::Function("f".into()))
+        );
+        assert!(c(json!("any")).is_err());
+        assert!(c(json!({"type": "function"})).is_err());
+        assert!(c(json!(3)).is_err());
+    }
+
+    /// The grammar of every dialect accepts a well-formed call, rejects a wrong one, and what it
+    /// accepts is read back by the dialect's own parser.
+    #[test]
+    fn forced_grammars_round_trip_through_the_parsers() {
+        use rustico_engine::grammar::Grammar;
+        let cases = [
+            (
+                ToolDialect::Qwen4,
+                "<tool_call>\n<function=get_weather>\n{\"city\": \"Rome\"}\n</function>\n</tool_call>",
+            ),
+            (
+                ToolDialect::HermesJson,
+                "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}\n</tool_call>",
+            ),
+            (
+                ToolDialect::DeepSeek,
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Rome\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+            ),
+            (
+                ToolDialect::Mistral,
+                "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}]",
+            ),
+        ];
+        let choice = ToolChoice::Function("get_weather".into());
+        for (d, sample) in cases {
+            let g = tool_grammar(d, Some(&tools()), &choice, true)
+                .unwrap()
+                .unwrap();
+            let g = Grammar::parse(&g).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+            assert!(g.accepts(sample.as_bytes()), "{d:?} rejects its own call");
+            let (t, calls) = run(d, sample, 4);
+            assert_eq!(t, "", "{d:?}");
+            assert_eq!(
+                calls,
+                vec![("get_weather".into(), r#"{"city":"Rome"}"#.into())],
+                "{d:?}"
+            );
+            // plain prose, a missing required argument and another tool are all refused
+            assert!(!g.accepts(b"The weather is sunny."), "{d:?}");
+            assert!(
+                !g.accepts(
+                    sample
+                        .replace("Rome", "")
+                        .replace("\"city\": \"\"", "")
+                        .as_bytes()
+                ),
+                "{d:?}"
+            );
+            assert!(
+                !g.accepts(sample.replace("get_weather", "time").as_bytes()),
+                "{d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_allows_any_tool_and_parallel_calls() {
+        use rustico_engine::grammar::Grammar;
+        let g = tool_grammar(
+            ToolDialect::HermesJson,
+            Some(&tools()),
+            &ToolChoice::Required,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let g = Grammar::parse(&g).unwrap();
+        let a = "<tool_call>\n{\"name\": \"time\", \"arguments\": {}}\n</tool_call>";
+        let b = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}\n</tool_call>";
+        assert!(g.accepts(a.as_bytes()));
+        assert!(g.accepts(format!("{a}\n{b}").as_bytes()));
+        let single = tool_grammar(
+            ToolDialect::HermesJson,
+            Some(&tools()),
+            &ToolChoice::Required,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let single = Grammar::parse(&single).unwrap();
+        assert!(single.accepts(a.as_bytes()));
+        assert!(!single.accepts(format!("{a}\n{b}").as_bytes()));
+    }
+
+    #[test]
+    fn tool_grammar_errors_and_no_ops() {
+        let t = tools();
+        for c in [ToolChoice::Auto, ToolChoice::None] {
+            assert_eq!(
+                tool_grammar(ToolDialect::Qwen4, Some(&t), &c, true),
+                Ok(None)
+            );
+        }
+        let missing = ToolChoice::Function("nope".into());
+        assert!(tool_grammar(ToolDialect::Qwen4, Some(&t), &missing, true).is_err());
+        assert!(tool_grammar(ToolDialect::Qwen4, None, &ToolChoice::Required, true).is_err());
+        assert!(
+            tool_grammar(
+                ToolDialect::Qwen4,
+                Some(&json!([])),
+                &ToolChoice::Required,
+                true
+            )
+            .is_err()
         );
     }
 }

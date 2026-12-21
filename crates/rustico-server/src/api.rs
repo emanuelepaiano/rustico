@@ -80,6 +80,10 @@ pub struct ChatRequest {
     pub model: Option<String>,
     pub messages: Vec<Value>,
     pub tools: Option<Value>,
+    /// `auto` (default), `none`, `required` or `{"type":"function","function":{"name":…}}`.
+    pub tool_choice: Option<Value>,
+    /// `false`: at most one call per answer (only enforced when `tool_choice` forces a call).
+    pub parallel_tool_calls: Option<bool>,
     pub reasoning_effort: Option<String>,
     /// Extra template variables (`enable_thinking`, …), as llama.cpp's server accepts.
     pub chat_template_kwargs: Option<serde_json::Map<String, Value>>,

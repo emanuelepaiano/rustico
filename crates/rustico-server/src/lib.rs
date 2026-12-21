@@ -1226,7 +1226,7 @@ async fn chat_completions(
     State(st): State<Arc<AppState>>,
     JsonBody(r): JsonBody<ChatRequest>,
 ) -> Result<Response, ApiError> {
-    let p = r
+    let mut p = r
         .fields
         .params(st.tokenizer.n_vocab())
         .map_err(ApiError::bad)?;
@@ -1279,8 +1279,28 @@ async fn chat_completions(
         None => d.budget,
     };
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
-    let has_tools = r.tools.is_some();
-    if let Some(t) = r.tools {
+    let choice =
+        toolcalls::ToolChoice::from_value(r.tool_choice.as_ref()).map_err(ApiError::bad)?;
+    // `tool_choice: "none"`: the model is not told about the tools and nothing is parsed as a call.
+    let tools = r.tools.filter(|_| choice != toolcalls::ToolChoice::None);
+    let has_tools = tools.is_some();
+    let dialect = d.tool_dialect.resolve(ct.source(), "");
+    if let Some(g) = toolcalls::tool_grammar(
+        dialect,
+        tools.as_ref(),
+        &choice,
+        r.parallel_tool_calls.unwrap_or(true),
+    )
+    .map_err(ApiError::bad)?
+    {
+        if p.grammar.is_some() {
+            return Err(ApiError::bad(
+                "tool_choice \"required\" or a named function cannot be combined with response_format, json_schema or grammar",
+            ));
+        }
+        p.grammar = Some(g);
+    }
+    if let Some(t) = tools {
         vars["tools"] = t;
     }
     for (k, v) in &d.kwargs {
