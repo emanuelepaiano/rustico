@@ -58,7 +58,6 @@
   "139": "2026-12-10 — Batch multi-sequenza, priorità e limite della coda (scheduler M5 b, c)",
   "142": "GgufWriter",
   "144": "3. Da dove viene la velocità di B-Line",
-  "147": "encoder.rs",
   "156": "Tokenizer",
   "159": "Modello target: Qwen4-35B-A3B — dump GGUF",
   "160": "stop.rs",

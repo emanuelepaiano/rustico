@@ -21,6 +21,8 @@ int main(int argc, char ** argv) {
         GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
         GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
         GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
+        // Appended last: the RNG stream of the fixtures above must not move.
+        GGML_TYPE_MXFP4,
     };
     const int n_blocks = 8;
     for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {

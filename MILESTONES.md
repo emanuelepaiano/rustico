@@ -361,6 +361,21 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 
 ---
 
+## M21 — Porting di NemoChonk Nano (`nemochonk`) sulla B60 (`docs/piano-nemochonk.md`, D-056)
+
+Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
+
+- [x] F0 Sorgenti llama.cpp e header dei GGUF
+- [x] F1a Dequantizzazione MXFP4 con golden da ggml
+- [x] F1b `NemoChonkConfig` e forme dei tensori
+- [ ] F1c Tokenizer `tekken-num3`
+- [ ] F1d Blocchi di riferimento f32 (residuo, FFN, MoE latente, GDP, indexer, MQA)
+- [ ] F1e Grafo completo, logit contro llama.cpp
+- [ ] F2 Planner scheda/RAM e kernel CPU MXFP4
+- [ ] F3 Kernel SYCL e MoE diviso
+- [ ] F4 Server: template, reasoning effort, tool call, checkpoint
+- [ ] F5 MTP e prestazioni
+
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
 - [x] Embeddings / reranking endpoint — `/v1/embeddings` (stato nascosto dell'ultimo token, `Logits::Hidden`) e `/v1/rerank` (sì/no per documento); provato sulla RTX 3060 Q4_K: rerank corretto, embeddings poco discriminanti (coseno 0,763 vs 0,762) — per la ricerca serve un modello dedicato dietro il router (2026-12-19)
