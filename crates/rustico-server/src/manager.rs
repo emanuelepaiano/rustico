@@ -1154,6 +1154,58 @@ mod tests {
         reg.quit();
     }
 
+    /// Many clients asking for three models of one group at once: every request is answered, the
+    /// group never holds two models (loads and drops alternate), and at the end nothing is left
+    /// loaded behind (what a leak of device memory would be) once every model is unloaded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_for_three_models_never_overlap_on_the_device() {
+        let (reg, log, stop) = setup(false);
+        let app = reg.app();
+        let mut tasks = Vec::new();
+        for i in 0..60 {
+            let app = app.clone();
+            let name = ["a", "b", "c", "vision/a"][i % 4];
+            tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis((i as u64 % 7) * 9)).await;
+                call(
+                    &app,
+                    "POST",
+                    "/tokenize",
+                    json!({"model": name, "content": "x"}),
+                )
+                .await
+                .0
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), StatusCode::OK);
+        }
+        for id in ["a", "b", "c"] {
+            let _ = call(&app, "POST", "/api/models/unload", json!({"model": id})).await;
+        }
+        for id in ["a", "b", "c"] {
+            wait_state(&app, id, "unloaded").await;
+        }
+        let l = log.lock().unwrap().clone();
+        let mut on_device = 0i32;
+        let (mut loads, mut drops) = (0, 0);
+        for ev in &l {
+            if ev.starts_with("load ") {
+                on_device += 1;
+                loads += 1;
+            } else {
+                on_device -= 1;
+                drops += 1;
+            }
+            assert!((0..=1).contains(&on_device), "two models at once: {l:?}");
+        }
+        assert_eq!(on_device, 0, "a model is still on the device: {l:?}");
+        assert_eq!(loads, drops);
+        assert!(loads >= 3, "{l:?}");
+        stop.store(true, Ordering::Relaxed);
+        reg.quit();
+    }
+
     #[test]
     fn route_defaults_fill_only_what_the_request_leaves_out() {
         let d = RouteDefaults {

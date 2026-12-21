@@ -34,6 +34,12 @@
 
 ## Log sessioni
 
+### 2026-12-21 (parte 14) — M21 (P5): stress di swap, guide dei client (`feature/platform-multimodel-roadmap`)
+- **Cosa**: test `concurrent_requests_for_three_models_never_overlap_on_the_device` (60 richieste concorrenti su 3 modelli e un alias di un gruppo swap; tutte 200, load e drop si alternano senza mai due modelli sul device, a fine prova nulla resta caricato; ripetuto 7 volte, stabile); guide §4c in `docs/GUIDA.md` e `GUIDA.it.md` (`serve --config`, API di load/unload/reload, tabella dei cinque client); `config check` su `docs/config.example.yaml`: 0 errori, 1 avviso (gruppo `cpu-aux` senza modelli).
+- **Limiti dichiarati**: i payload dei client (Claude Code, OpenCode, Goose, `dsh`, OpenWebUI) sono testati in `client_compat.rs`, ma i client veri non sono stati avviati; le impostazioni nella guida sono da verificare. Il controllo della VRAM è sulla 3060 (P3.2), il test unitario usa supervisori finti.
+- **Test**: `rustico-server` 134, `rustico-cli` 47, clippy `-D warnings` e fmt ok.
+- **Non fatto**: release 0.4.0 (bump, CHANGELOG, tag).
+
 ### 2026-12-21 (parte 13) — M20 (P4) rinviata per decisione dell'utente
 - Letto M20: P4.0 (`LoadedModel` come dispatch per architettura) tocca il percorso di decode. Chiesto come procedere: se si riprende, **solo crate/file nuovi** senza modificare `qwen4exp`, kernel, backend, scheduler; sul modello di test l'utente ha deciso di **non supportare per ora** altre architetture (nessun GGUF `qwen3moe` in locale). Nessun codice scritto; annotato in MILESTONES.
 - **Prossimo passo**: M21 (suite E2E con payload reali dei client, guide, release 0.4.0).

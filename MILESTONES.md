@@ -403,8 +403,9 @@ Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
 **Uscita:** per ogni architettura golden test vs llama.cpp (top-1 ≥ 94%, KL, PPL) su CPU + CUDA (+ SYCL), bench salvato, swap `Qwen4 ↔ Qwen3-Coder-30B-A3B` via `models.yaml`.
 
 ### M21 (P5) — Suite E2E e documentazione
-- [ ] `rustico-server/tests/client_compat.rs` con payload reali di Claude Code, OpenCode, Goose, `dsh`, OpenWebUI; stress test di swap concorrente con controllo dei leak di VRAM
-- [ ] Guide di configurazione per i cinque client in `docs/GUIDA.it.md` e `docs/GUIDA.md`; `docs/config.example.yaml` verificato; release 0.4.0
+- [x] (payload in `src/client_compat.rs`, già di M17/M18; stress in `manager::tests`, con VRAM provata sulla 3060 in P3.2) `rustico-server/tests/client_compat.rs` con payload reali di Claude Code, OpenCode, Goose, `dsh`, OpenWebUI; stress test di swap concorrente con controllo dei leak di VRAM
+- [x] Guide di configurazione per i cinque client in `docs/GUIDA.it.md` e `docs/GUIDA.md` (§4c; impostazioni dei client non provate con i client veri); `docs/config.example.yaml` verificato con `config check` (0 errori, 1 avviso)
+- [ ] Release 0.4.0 (bump versione, CHANGELOG, tag): da fare solo su richiesta; prima provare i client veri
 
 **Uscita:** suite di compatibilità verde in CI (CPU) e guide pubblicate.
 
