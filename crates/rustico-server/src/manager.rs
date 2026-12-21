@@ -463,6 +463,8 @@ impl Registry {
             .route("/api/models/unload", post(model_unload))
             .route("/api/config/reload", post(config_reload))
             .route("/models", get(models_page))
+            .route("/ui", get(dashboard_page))
+            .route("/ui/", get(dashboard_page))
             .route("/ui/{*file}", get(ui_file))
             .fallback(dispatch)
             .route_layer(middleware::from_fn_with_state(self.clone(), auth))
@@ -642,6 +644,10 @@ async fn model_unload(State(reg): State<Arc<Registry>>, Json(body): Json<Value>)
         Ok(e) => e,
         Err(r) => return r,
     };
+    unload(&e).await
+}
+
+async fn unload(e: &Entry) -> Response {
     if !e.control.can_unload() {
         return error(StatusCode::CONFLICT, "this model is not managed");
     }
@@ -664,6 +670,10 @@ async fn config_reload(State(reg): State<Arc<Registry>>) -> Response {
         Ok(Err(e)) => error(StatusCode::UNPROCESSABLE_ENTITY, &e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+async fn dashboard_page() -> Response {
+    crate::ui::asset_response("index.html")
 }
 
 async fn models_page() -> Response {
@@ -695,15 +705,41 @@ async fn dispatch(State(reg): State<Arc<Registry>>, req: HttpRequest) -> Respons
     if path == "/" && reg.entries.iter().all(|e| e.app().is_none()) {
         return axum::response::Redirect::temporary("/models").into_response();
     }
-    let named = json_body.as_ref().and_then(|b| b["model"].as_str());
-    let (entry, defaults) = match named {
-        Some(n) => match reg.resolve(n) {
+    // The dashboard's pages name the model they show in a header (they have no body).
+    let viewed = parts
+        .headers
+        .get("x-rustico-model")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let named = json_body
+        .as_ref()
+        .and_then(|b| b["model"].as_str())
+        .map(str::to_owned);
+    let by_body = named.is_some();
+    let (entry, defaults) = match named.or(viewed) {
+        Some(n) => match reg.resolve(&n) {
             Some((e, d)) => (e, d),
             None => return error(StatusCode::NOT_FOUND, &format!("model {n:?} not found")),
         },
         None => (reg.entries[reg.default_entry()].clone(), None),
     };
-    reg.last_used.store(entry.idx, Ordering::Relaxed);
+    if by_body {
+        reg.last_used.store(entry.idx, Ordering::Relaxed);
+    }
+    // The model's own lifecycle endpoints work whether or not it is loaded.
+    match (path.as_str(), &parts.method) {
+        ("/api/model", &Method::GET) => return status_of(&entry).into_response(),
+        ("/api/model/load", &Method::POST) => {
+            if let Err((code, msg)) = entry.check_group(&reg.entries) {
+                return error(code, &msg);
+            }
+            entry.control.request_load();
+            return status_of(&entry).into_response();
+        }
+        ("/api/model/unload", &Method::POST) => return unload(&entry).await,
+        _ => {}
+    }
     if loads_the_model(&path) {
         let (e, all) = (entry.clone(), reg.entries.clone());
         let r = tokio::task::spawn_blocking(move || e.ensure_loaded(LOAD_WAIT, &all)).await;
@@ -1202,6 +1238,43 @@ mod tests {
         assert_eq!(on_device, 0, "a model is still on the device: {l:?}");
         assert_eq!(loads, drops);
         assert!(loads >= 3, "{l:?}");
+        stop.store(true, Ordering::Relaxed);
+        reg.quit();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dashboard_header_picks_the_model_even_when_it_is_unloaded() {
+        use axum::body::Body;
+        let (reg, _log, stop) = setup(false);
+        let app = reg.app();
+        let get = |path: &str, method: &str, model: &str| {
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header("x-rustico-model", model)
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let code = r.status();
+                let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                (code, String::from_utf8_lossy(&b).to_string())
+            }
+        };
+        let (code, body) = get("/api/model", "GET", "b").await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(body.contains("\"state\":\"unloaded\""), "{body}");
+        let (code, _) = get("/api/model/load", "POST", "b").await;
+        assert_eq!(code, StatusCode::OK);
+        wait_state(&app, "b", "loaded").await;
+        let (_, body) = get("/api/model", "GET", "b").await;
+        assert!(body.contains("\"state\":\"loaded\""), "{body}");
+        let (code, _) = get("/api/model/unload", "POST", "b").await;
+        assert_eq!(code, StatusCode::OK);
+        wait_state(&app, "b", "unloaded").await;
+        let (code, _) = get("/api/model", "GET", "nope").await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
         stop.store(true, Ordering::Relaxed);
         reg.quit();
     }

@@ -34,6 +34,11 @@
 
 ## Log sessioni
 
+### 2026-12-21 (parte 15) — M19 (P3.3): selettore di modello nella dashboard e nel playground
+- **Cosa**: le pagine mandano l'header `X-Rustico-Model` (scelto con il selettore nella barra laterale, che compare solo con `serve --config`, salvato nel browser); il registro (`manager.rs`) lo usa per scegliere il modello quando la richiesta non ha `model` nel body, e risponde da solo a `GET /api/model`, `POST /api/model/load|unload` anche a modello scarico (la dashboard mostra "model unloaded / Load model"). `/ui` serve la dashboard anche senza modelli caricati. Il playground aveva già il menu dei modelli da `/v1/models`: ora mostra anche lo stato.
+- **Test**: nuovo `the_dashboard_header_picks_the_model_even_when_it_is_unloaded`; `rustico-server` 135 verdi, clippy ok. Provato nel browser su `serve --config --cpu` a modello scarico: selettore "qwen4 · unloaded", dashboard con Load model. Non provato con un modello caricato; con il modello scarico lo stream delle statistiche mostra "reconnecting…" (risponde 503 finché non è caricato).
+- Nessuna modifica a kernel, backend, modello, scheduler.
+
 ### 2026-12-21 (parte 14) — M21 (P5): stress di swap, guide dei client (`feature/platform-multimodel-roadmap`)
 - **Cosa**: test `concurrent_requests_for_three_models_never_overlap_on_the_device` (60 richieste concorrenti su 3 modelli e un alias di un gruppo swap; tutte 200, load e drop si alternano senza mai due modelli sul device, a fine prova nulla resta caricato; ripetuto 7 volte, stabile); guide §4c in `docs/GUIDA.md` e `GUIDA.it.md` (`serve --config`, API di load/unload/reload, tabella dei cinque client); `config check` su `docs/config.example.yaml`: 0 errori, 1 avviso (gruppo `cpu-aux` senza modelli).
 - **Limiti dichiarati**: i payload dei client (Claude Code, OpenCode, Goose, `dsh`, OpenWebUI) sono testati in `client_compat.rs`, ma i client veri non sono stati avviati; le impostazioni nella guida sono da verificare. Il controllo della VRAM è sulla 3060 (P3.2), il test unitario usa supervisori finti.

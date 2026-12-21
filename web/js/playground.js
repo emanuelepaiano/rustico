@@ -409,7 +409,7 @@ export function mount(root) {
   async function loadModels() {
     try {
       const j = await api('/v1/models'); const cur = model.value;
-      model.replaceChildren(el('option', { value: '', text: 'default model' }), ...j.data.map(m => el('option', { value: m.id, text: m.id + (m.owned_by && m.owned_by !== 'rustico' ? ` (${m.owned_by})` : '') })));
+      model.replaceChildren(el('option', { value: '', text: 'default model' }), ...j.data.map(m => el('option', { value: m.id, text: m.id + (m.owned_by && m.owned_by !== 'rustico' ? ` (${m.owned_by})` : '') + (typeof m.status === 'string' ? ` · ${m.status}` : '') })));
       model.value = cur || (conv && conv.model) || '';
     } catch { /* needs a key */ }
   }

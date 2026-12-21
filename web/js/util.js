@@ -27,7 +27,10 @@ export const store = {
 let key = localStorage.getItem('rk') || '';
 export const getKey = () => key;
 export function setKey(k) { key = k; localStorage.setItem('rk', k); }
-export const headers = (extra = {}) => ({ ...(key ? { Authorization: 'Bearer ' + key } : {}), ...extra });
+// The model the pages show when the server serves several (`serve --config`); '' = the server's default.
+export const getView = () => { try { return localStorage.getItem('rustico.view') || ''; } catch { return ''; } };
+export const setView = v => { try { localStorage.setItem('rustico.view', v); } catch { /* blocked */ } };
+export const headers = (extra = {}) => ({ ...(key ? { Authorization: 'Bearer ' + key } : {}), ...(getView() ? { 'X-Rustico-Model': getView() } : {}), ...extra });
 
 export async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: headers(opts.headers) });

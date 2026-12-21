@@ -1,5 +1,5 @@
 // Shell: hash routes, theme, API key, connection state, shortcuts.
-import { $, $$, fmt, getKey, setKey, startStats, onStats, store, api } from './util.js';
+import { $, $$, fmt, getKey, setKey, getView, setView, startStats, onStats, store, api } from './util.js';
 
 const routes = {
   dashboard: () => import('./dashboard.js'),
@@ -64,3 +64,15 @@ addEventListener('hashchange', go);
 startStats(connState);
 api('/api/config').then(c => { $('#ver').textContent = 'v' + c.version; }).catch(() => {});
 go();
+
+// Several models (`serve --config`): a selector for the model the pages show.
+api('/api/models').then(j => {
+  const sel = $('#view');
+  const fill = d => {
+    sel.replaceChildren(...[{ id: '', state: '' }, ...d].map(m => { const o = document.createElement('option'); o.value = m.id; o.textContent = m.id ? `${m.id} · ${m.status.state}` : 'default model'; return o; }));
+    sel.value = getView();
+  };
+  fill(j.data); sel.hidden = false;
+  sel.onchange = () => { setView(sel.value); location.reload(); };
+  setInterval(() => document.activeElement === sel || api('/api/models').then(x => fill(x.data)).catch(() => {}), 5000);
+}).catch(() => {});
