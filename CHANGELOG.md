@@ -10,6 +10,19 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 
 ## [0.3.7] — 2026-12-21
 
+### 🚀 CUDA & Hybrid CPU/GPU Performance (NVIDIA RTX 3060 Laptop 6 GB · `sm_86`)
+- 🚀 **Decode speed up to 61–63 tok/s (+82% vs baseline)** on `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`: plain decode jumped from **31.0 → 50.0–55.1 tok/s** (`+60–66%`), and `--spec mtp --spec-force` reaches **56.5 tok/s median / 61.0 tok/s peak** (`3/3` bit-identical MD5 greedy output, ~83% of Strata on standard GGUF).
+- ⚡ **3.85× faster long-prompt prefill**: layer-major MoE prefill (up to 8192 tokens), `PrefillRing`, GPU `moe_route_f32`, and `StagerPool` lift 7.4k-token prefill from **253.7 → 881–978 tok/s** and `pp512@4k` from **352 → 731 tok/s (2.07×)**, with 64k VRAM safety verified at **5.59 GB (0 OOM)**.
+- 🔥 **Multi-token speculative verify (`r = 0.32`)**: decode-once `vec_dot_multi` across all 11 quant types, `mmvq_grouped_multi`, fused `hc_combine_rms_norm` + `swiglu_q8_1` (−238 kernel launches/tok), AVX-512 multi-token decode-once, and an 8-core host-participating 1-barrier `ThreadPool` cut `verify k=1..4` from **100.6 → 51.1 ms**; O(1) lazy DeltaNet + `truncate_attention` slashes rollback from **26 → 0.2 ms (−99.2%)**.
+- 🧠 **Fast zero-VRAM MTP draft head & smarter hybrid cache**: 65k sub-vocab `matmul_draft_top_k` (0 MiB extra VRAM), hybrid `blk.40` budgeting (+280 VRAM expert slots: 51 → 58/layer), anti-thrashing cache admission, aux-pinned `UploadWorker`, and automatic `--spec-min-p 0.5` on hybrid GPUs (with exact prefix-measurable `max_x q(x) < min_p` stopping in sampled MTP — zero bias via Leviathan sampling).
+- ❄️ **Sustained laptop thermal stability & instant TTFT (`--pre-fault`)**: `RUSTICO_CPU_SPIN_US=0` default cuts CPU burn from **400% → 217%** (eliminating thermal throttling on 1,500-token Playground runs at `temp=0.7`: **54.5 tok/s** avg / **63.2 peak** at `--ctx 8192`, **50.9 tok/s** steady at `--ctx 64000 --cache-type-k q4_0`, **1.94× llama.cpp**); new `--pre-fault` flag (`MADV_WILLNEED` + sequential page touch) drops cold TTFT from **4.94 → 0.72 s**.
+
+### 🚀 SYCL Performance & Speculative Decoding (Intel Arc Pro B60 24 GB · Xe2 / ESIMD XMX)
+- 🚀 **Plain decode up to 98.0 tok/s** warm (**96.2 tok/s** median on `AutoRound-Q4_0`, beating Xenithium's 94.6–96.2 tok/s) and **ESIMD XMX/DPAS prefill at 2,233 tok/s** (`pp1024`), with `moe_dpas` running all 40 MoE layers in **2.10 ms**.
+- ⚡ **MTP & Hybrid Prompt-Lookup Speculative Decoding up to 166 tok/s**: `--spec mtp --spec-force` hits **122.5 tok/s median** (**165.5 / 166.1 peak** on code, **126.3 / 128.1 peak** on prose, `3/3` bit-identical MD5 greedy output) powered by a fast 1-stage W4G128 draft head (`131k` + 128 specials, `draft_ms = 0.94 ms`), O(1) `truncate_attention`, and `MtpState::cached_last`.
+- 🔥 **Exact Leviathan Speculative Sampling at `temp=0.7`**: Playground default (`temp=0.7, top_p=0.95, top_k=40`) reaches **122.4–133.0 tok/s (+64–79% vs 74.5 tok/s plain)** and **141.4–142.4 tok/s** at `temp=0.0`, with zero distribution bias.
+
+### 👁️ Vision, Multimodal & Dashboard
 - Vision on Intel: the image tower of `--mmproj` runs on the SYCL device (`serve --sycl N --mmproj …`), 225 image tokens in about 0.5 s instead of ~12 s on the CPU; `--vision-device auto|gpu|cpu`; the weights leave the device after each image when less than 4 GiB stay free (plan `docs/piano-vision-sycl.md`)
 - Dashboard: attach files in the playground (images, text; drag, paste or 📎), kept in memory only and never stored; live "Thinking…" indicator with time, tokens and tok/s; "Running now" shows the thinking state, thinking tokens and decode tok/s (thinking tokens are decoded, and counted, like any other)
 - `serve --allow-remote-media`: `http://` image URLs (public addresses only, no redirects, 20 MB, 10 s); `video` content parts as a sequence of frames with their times
