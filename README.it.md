@@ -1,124 +1,180 @@
 # rustico
 
-*Italiano · [English](README.md)*
+***Italiano** · [English](README.md)*
 
-**Sito web:** <https://emanuelepaiano.github.io/rustico>
+**Sito web:** <https://emanuelepaiano.github.io/rustico> · **Ultima release:** [v0.3.7](https://github.com/emanuelepaiano/rustico/releases/latest) · **Changelog:** [CHANGELOG.it.md](CHANGELOG.it.md)
 
-Motore di inferenza in Rust per **Qwen4-35B-A3B** (MoE) su una GPU piccola: gli esperti vivono in
-RAM, quelli caldi in una cache VRAM, il resto gira sulla CPU. Pensato per una RTX 3060 da 6 GB,
-gira anche per intero su una Intel Arc Pro B60 (24 GB) con SYCL.
-Espone un'API compatibile OpenAI (chat, tool calls, JSON schema e grammatiche, embeddings), una dashboard e un router verso altri motori.
+**rustico** è un motore di inferenza standalone in Rust per **Qwen4-35B-A3B** (MoE), progettato per girare al massimo delle prestazioni su GPU consumer:
 
-**Ultima versione: 0.3.0** — [pacchetti](https://github.com/emanuelepaiano/rustico/releases/latest) per Linux: `.deb` (Ubuntu/Debian), `.tar.gz` e `.zip`, in tre varianti: CPU, CUDA (NVIDIA) e SYCL (Intel Arc). [CHANGELOG.it.md](CHANGELOG.it.md)
+- **NVIDIA CUDA (da 6 GB VRAM):** gli esperti MoE caldi stanno in una cache VRAM, mentre gli esperti freddi girano in parallelo sulla CPU (AVX2 / AVX-512) direttamente sui blocchi GGUF quantizzati.
+- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** l'intero modello gira sul dispositivo con kernel ESIMD XMX/DPAS ed encoder Vision su GPU.
+- **Server pronto per la produzione:** API compatibile OpenAI (streaming, tool calls, JSON schema e grammatiche GBNF, vision/multimodale, embeddings, rerank), dashboard e playground integrati, metriche Prometheus e router HTTP.
 
-**Documentazione**
-- [docs/GUIDA.it.md](docs/GUIDA.it.md) — installazione, setup, avvio del server, esempi, tuning su hardware diverso, problemi comuni
-- [docs/tecnica.html](docs/tecnica.html) — documentazione tecnica (architettura, memoria, flussi, API, estendere)
-- Libri: [docs/libro/](docs/libro/) — guida per principianti e guida per sviluppatori che passano all'AI engineering (PDF in italiano e inglese)
+---
 
-Specifiche: [APP.md](APP.md) · piano: [MILESTONES.md](MILESTONES.md) · stato: [PROGRESS.md](PROGRESS.md).
+## Prestazioni di riferimento (v0.3.7)
+
+Tutti i numeri sono misurati e documentati nei report datati in [`docs/bench/`](docs/bench/).
+
+| Hardware | Modello | Decode plain | Speculative (MTP) | Prefill |
+| :--- | :--- | ---: | ---: | ---: |
+| **NVIDIA RTX 3060 Laptop 6 GB** (`sm_86`) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` | **50,0–55,1 tok/s** | **56,5 mediani / 63,2 picco** (`1,94×` llama.cpp a 64k) | **881–978 tok/s** (`pp7.4k`) |
+| **Intel Arc Pro B60 24 GB** (`Xe2 / SYCL`) | `Qwen4-35B-A3B-AutoRound-Q4_0` | **96,2–98,0 tok/s** | **122,5–133,0 tok/s** (**166,1 picco** su codice) | **2.233 tok/s** (`pp1024`) |
+
+> Il decoding speculativo (`--spec mtp --spec-force`) è **3/3 bit-identico** in modalità greedy e **statisticamente esatto** (sampling di Leviathan) a `temp > 0`.
+
+---
+
+## Documentazione
+
+| Risorsa | Descrizione |
+| :--- | :--- |
+| 🌐 **[Sito web e Tutorial](https://emanuelepaiano.github.io/rustico/it/)** | Guide pratiche per NVIDIA 6 GB e Intel Arc Pro B60, esempi e benchmark |
+| 📘 **[Guida utente](docs/GUIDA.it.md)** | Installazione, configurazione del server, tuning su altro hardware e problemi comuni |
+| 🛠️ **[Documentazione tecnica](https://emanuelepaiano.github.io/rustico/it/tecnica.html)** | Architettura, planner di memoria, pipeline decode/prefill, trait `Backend` e API |
+| 📚 **[Libri](docs/libro/)** | Guida per principianti e guida per sviluppatori verso l'AI engineering (PDF IT/EN) |
+| 📋 **Documenti di progetto** | [APP.md](APP.md) (specifiche) · [MILESTONES.md](MILESTONES.md) (piano) · [PROGRESS.md](PROGRESS.md) (stato) |
+
+---
 
 ## Installare da una release
 
+I pacchetti precompilati Linux `x86_64` sono disponibili nella [pagina Releases](https://github.com/emanuelepaiano/rustico/releases/latest) in tre varianti: **CPU**, **CUDA (NVIDIA)** e **SYCL (Intel Arc)** (`.deb`, `.tar.gz`, `.zip`, con `SHA256SUMS`).
+
 ```bash
-sudo apt install ./rustico_0.3.0_amd64.deb            # CPU; oppure rustico-cuda_… / rustico-sycl_… (uno solo)
-# oppure: tar xzf rustico-0.3.0-linux-x86_64-cuda.tar.gz && ./rustico-0.3.0-linux-x86_64-cuda/bin/rustico --version
+# Debian / Ubuntu (.deb — installare una sola variante: rustico, rustico-cuda o rustico-sycl)
+sudo apt install ./rustico-cuda_0.3.7_amd64.deb
+
+# Archivio portabile (.tar.gz)
+tar xzf rustico-0.3.7-linux-x86_64-cuda.tar.gz
+./rustico-0.3.7-linux-x86_64-cuda/bin/rustico --version
+
+# Verifica checksum
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-I pacchetti `cuda` e `sycl` richiedono il driver NVIDIA o il runtime di calcolo Intel sul sistema (le librerie
-oneAPI sono incluse). Il `.deb` di `sycl` è costruito su Ubuntu 24.04. Per fare i pacchetti da soli:
-`scripts/package-release.sh release/0.3.0 --variant cpu,cuda,sycl --format deb,tar,zip`.
+> **Requisiti runtime:** i pacchetti `cuda` richiedono il driver NVIDIA; i pacchetti `sycl` richiedono il compute runtime Intel (le librerie oneAPI sono incluse; il `.deb` è compilato su Ubuntu 24.04). Per creare i pacchetti in locale: `scripts/package-release.sh release/0.3.7 --variant cpu,cuda,sycl --format deb,tar,zip`.
+
+---
 
 ## Quickstart
 
-Guida completa con tuning per altro hardware: [docs/GUIDA.it.md](docs/GUIDA.it.md).
+### Compilazione da sorgente
 
 ```bash
-make check && make build                    # controlla i prerequisiti e compila (rileva GPU e architettura)
-# oppure: cargo build --release              # richiede nvcc (altrimenti NVRTC a runtime)
-export RUSTICO_MODELS=~/models
-./target/release/rustico serve --model $RUSTICO_MODELS/Qwen4-35B-A3B-…-00001-of-00002.gguf \
-    --ctx 8192 --prefix-cache-ram 2G
+# NVIDIA CUDA (rileva GPU e architettura; usa nvcc oppure fallback NVRTC)
+make check && make build
+
+# Intel Arc / Xe2 (SYCL)
+source /opt/intel/oneapi/setvars.sh
+cargo build --release --features sycl -p rustico-cli
+
+# Solo CPU (riferimento)
+cargo build --release --no-default-features --features cpu
 ```
 
-Poi apri <http://127.0.0.1:8080/> (dashboard e playground) oppure usa un client OpenAI:
+### Avvio del server
+
+**NVIDIA RTX 3060 6 GB (velocità massima con MTP e avvio a freddo rapido):**
+```bash
+export RUSTICO_MODELS=~/models
+./target/release/rustico serve \
+  --model "$RUSTICO_MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
+  --ctx 8192 --prefix-cache-ram 2G --spec mtp --spec-force --pre-fault
+```
+*(Per 64k di contesto su 6 GB di VRAM, aggiungi `--ctx 64000 --cache-type-k q4_0`.)*
+
+**Intel Arc Pro B60 24 GB (SYCL):**
+```bash
+./target/release/rustico hw   # mostra l'indice del dispositivo SYCL
+./target/release/rustico serve --sycl 0 \
+  --model "$RUSTICO_MODELS/Qwen4-35B-A3B-AutoRound-Q4_0.gguf" \
+  --ctx 32768 --prefix-cache-ram 4G --spec mtp --spec-force
+```
+
+### Dashboard e API
+
+Apri **<http://127.0.0.1:8080/>** per la Dashboard e il Playground integrati, oppure usa l'API compatibile OpenAI:
 
 ```bash
-curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Ciao!"}],"max_tokens":64,"stream":true}'
 ```
 
-Solo CPU: `cargo build --release --no-default-features --features cpu` e `--cpu` (lento, riferimento).
-
-Intel Arc / Xe2 (SYCL, tutto il modello sulla scheda): `source /opt/intel/oneapi/setvars.sh`, poi
-`cargo build --release --features sycl -p rustico-cli`; `rustico hw` mostra l'indice del dispositivo, poi
-`rustico serve --sycl <indice> …`. Su una Arc Pro B60 (24 GB) il modello IQ3_XXS va a circa 66 tok/s
-(decode) e 510 tok/s (prefill), circa 72–75 tok/s in decode (client in streaming, 2026-12-19) con un file a esperti Q4_K fatto da `rustico quantize`, 72 con il checkpoint AutoRound W4A16 convertito da `rustico quantize --experts autoround`; vedi [docs/GUIDA.it.md §7.5](docs/GUIDA.it.md).
+---
 
 ## Docker
 
-Serve l'[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
+Richiede [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
 
 ```bash
 MODELS_DIR=~/models MODEL_FILE=Qwen4-35B-A3B-…-00001-of-00002.gguf \
   docker compose -f docker/compose.yaml up --build
-# con un llama.cpp di riserva come upstream del router:
-FALLBACK_MODEL=piccolo.gguf … docker compose -f docker/compose.yaml --profile router up --build
+
+# Con un llama.cpp di riserva come upstream del router integrato:
+FALLBACK_MODEL=piccolo.gguf MODELS_DIR=~/models MODEL_FILE=Qwen4-35B-A3B-…-00001-of-00002.gguf \
+  docker compose -f docker/compose.yaml --profile router up --build
 ```
 
-L'immagine ha utente non root, volumi `/models` (sola lettura) e `/cache` (KV su disco, statistiche),
-`HEALTHCHECK` su `/health`. Architetture dei kernel: `--build-arg CUDA_ARCHS=86,89` (default `86`).
+Il container gira con utente non root, volumi `/models` (sola lettura) e `/cache` (KV su disco e statistiche) e `HEALTHCHECK` su `/health`. Per le architetture CUDA: `--build-arg CUDA_ARCHS=86,89` (default `86`).
 
-## Flag principali di `rustico serve`
+<details>
+<summary><b>Windows (Docker Desktop): usare un volume nominato per i modelli</b></summary>
 
-| Flag | Significato |
-|------|-------------|
-| `--model` | primo file `.gguf` (gli split si trovano da soli) |
-| `--host`, `--port`, `--api-key` | rete e chiave (`RUSTICO_API_KEY`) |
-| `--ctx`, `--parallel` | contesto totale e sequenze simultanee (si dividono il contesto) |
-| `--vram-budget` | VRAM che il piano può usare (default `5.8G`) |
-| `--expert-cache`, `--cpu-threads` | cache VRAM degli esperti e thread per quelli mancanti |
-| `--cache-type-k/-v` | tipo della KV: `f32`, `f16`, `q8_0` (default), `q4_0` |
-| `--kv-offload` | KV in `vram`, `ram` (pinned) o `auto` |
-| `--prefix-cache-ram`, `--kv-disk-cache` | prefix cache L1 (RAM) e L2 (disco) |
-| `--spec ngram\|mtp\|dflash2` | decoding speculativo (solo greedy; `ngram` e `mtp` si spengono se non conviene). `dflash2` richiede `--drafter` e conviene solo sul codice (circa ×1,9 con `--spec-force`) |
-| `--drafter FILE` | drafter a blocchi DFlash 2 (GGUF creato da `rustico convert-dflash`), per `--spec dflash2` |
-| `--idle-unload SECONDI` | scarica il modello (RAM e memoria del dispositivo) dopo quel tempo senza lavoro; la richiesta successiva lo ricarica ([guida §7.7](docs/GUIDA.it.md)) |
-| `--sycl N` | usa il dispositivo SYCL `N` (vedi `rustico hw`); richiede la build con `--features sycl` |
-| `--router router.toml` | instrada altri modelli verso altri motori ([esempio](docs/router.example.toml)) |
-| `--profile chat\|coding\|agent\|batch` | valori di partenza per l'uso previsto (`rustico profiles`) |
-| `--alias` | nome del modello nell'API |
-| `--mmproj FILE` | abilita le immagini (`image_url` con URL `data:`); encoder su GPU con ripiego CPU |
-| `--chat-template[-file]`, `--chat-template-kwargs` | sostituisce il template di chat / ne imposta le variabili |
-| `--reasoning on\|off`, `--reasoning-effort`, `--reasoning-format`, `--reasoning-budget N` | controllo del pensiero; gli stessi campi si possono dare per richiesta ([guida §4.6](docs/GUIDA.it.md)) |
+`rustico` mappa in memoria (`mmap`) i file GGUF (inclusa la tabella Engram). Docker Desktop per Windows serve i bind mount su 9P, dove i page fault possono bloccare indefinitamente la prima richiesta di inferenza (`wchan: p9_client_rpc`). Copia i modelli in un volume nominato nativo della VM:
 
-Tutti i flag: `rustico serve --help`. Altri comandi: `bench`, `run`, `inspect`, `tokenize`,
-`perplexity`, `ngram-build`, `router`, `describe` (immagine + prompt, sperimentale), `convert-dflash`
-(drafter DFlash 2 da safetensors a GGUF), `quantize` (checkpoint BF16 safetensors → GGUF, vedi [docs/GUIDA.it.md §7.6](docs/GUIDA.it.md)).
+```bash
+docker compose -f docker/compose.yaml build
+docker volume create rustico-models
+docker run -d --name model-copy -v rustico-models:/dst --entrypoint sleep rustico:latest 3600
+docker cp "$MODELS_DIR"/Qwen4-35B-A3B-…-00001-of-00002.gguf model-copy:/dst/
+docker cp "$MODELS_DIR"/Qwen4-35B-A3B-…-00002-of-00002.gguf model-copy:/dst/
+docker rm -f model-copy
+MODEL_FILE=Qwen4-35B-A3B-…-00001-of-00002.gguf \
+  docker compose -f docker/compose.yaml -f docker/compose.models-volume.yaml up -d
+```
 
-## Endpoint
+</details>
 
-`/v1/chat/completions` e `/v1/completions` (con `response_format` json_schema / json_object, `json_schema`, `grammar`: [guida §4.7](docs/GUIDA.it.md)), `/v1/models`, `/health`, `/props`, `/tokenize`,
-`/detokenize`, `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats`, `/api/stats/stream`
-(SSE), `/api/logs`, `/api/logs/stream`, `/api/requests` (+ `/{id}`, `POST /{id}/cancel`, `/{id}/live` SSE di una richiesta in corso), `/api/config`,
-`/api/model` (+ `POST /load`, `POST /unload`),
-`/` (dashboard: Dashboard con tasto per scaricare/caricare il modello, Playground che segue anche una generazione avviata altrove, Slots, Logs, Requests, Config; `serve --ui-dir web` per modificarla dal vivo,
-`--capture-requests N` per tenere prompt e risposte in memoria, `--log-lines N`).
+---
 
-## Router
+## Flag principali (`rustico serve`)
 
-`rustico serve --router router.toml` (il modello locale è un target) o `rustico router --config
-router.toml` (nessun modello). Routing per `model`, alias con fallback ordinato, retry, health check e
-circuit breaker; SSE passato com'è. Solo upstream `http://`. Vedi [docs/router.example.toml](docs/router.example.toml).
+| Categoria | Flag | Descrizione |
+| :--- | :--- | :--- |
+| **Modello e GPU** | `--model`, `--alias`, `--sycl N`, `--cpu`, `--vram-budget` | Primo file GGUF (split rilevati automaticamente), selezione backend, budget VRAM (default `5.8G`) |
+| **Contesto e KV** | `--ctx`, `--parallel`, `--cache-type-k/-v`, `--kv-offload` | Contesto totale, slot paralleli, tipo KV (`q8_0` default, `q4_0`, `f16`, `f32`), VRAM/RAM |
+| **Cache e Avvio** | `--expert-cache`, `--prefix-cache-ram`, `--kv-disk-cache`, `--pre-fault`, `--idle-unload` | Cache esperti, prefix cache L1/L2, pre-caricamento mmap (`--pre-fault`), rilascio memoria a riposo |
+| **Speculative** | `--spec ngram\|mtp\|dflash2`, `--spec-force`, `--spec-min-p`, `--drafter` | Decoding speculativo MTP, n-gram o DFlash 2 (greedy e sampling esatto di Leviathan) |
+| **Vision e Media** | `--mmproj`, `--vision-device auto\|gpu\|cpu`, `--vision-cache-ram`, `--allow-remote-media` | Supporto immagini/video con encoder GPU (CUDA e SYCL) e cache per contenuto |
+| **Reasoning e Template** | `--chat-template[-file]`, `--reasoning`, `--reasoning-effort`, `--reasoning-budget` | Template Jinja personalizzati e controllo dei token di pensiero (anche per richiesta) |
+| **Rete e Router** | `--host`, `--port`, `--api-key`, `--router router.toml`, `--profile` | Autenticazione (`RUSTICO_API_KEY`), router HTTP multi-upstream, profili (`chat\|coding\|agent\|batch`) |
 
-## Sviluppo
+Elenco completo con `rustico serve --help`. Altri sottocomandi: `bench`, `run`, `inspect`, `hw`, `profiles`, `tune`, `tokenize`, `perplexity`, `ngram-build`, `router`, `describe`, `quantize`, `convert-dflash`.
+
+---
+
+## API HTTP e Dashboard
+
+- **Inferenza:** `POST /v1/chat/completions`, `POST /v1/completions` (streaming, `tool_calls`, `response_format` JSON schema/object, grammatiche GBNF, `reasoning_content`, `image_url` / `video`), `POST /v1/embeddings`, `POST /v1/rerank`
+- **Modello e Tokenizer:** `GET /v1/models`, `GET /health`, `GET /props`, `POST /tokenize`, `POST /detokenize`, `GET/POST /api/model[/load|/unload]`
+- **Slot, Cache e Telemetria:** `/slots`, `/cache/stats`, `/metrics` (Prometheus), `/api/stats[/stream]`, `/api/logs[/stream]`, `/api/requests[/{id}/live|/cancel]`, `/api/config`, `/api/advice`
+- **Web UI (`/`):** Dashboard e Playground integrati con allegati file/immagini, indicatore "Thinking…" in tempo reale, mappa cache esperti, pannello memoria e vista live delle richieste (`--ui-dir web` per modifiche dal vivo).
+
+### Router
+Avvia `rustico serve --router router.toml` (include il modello locale come target) oppure `rustico router --config router.toml` standalone. Supporta routing per modello/alias con fallback ordinato, retry, health check, circuit breaker e passthrough SSE trasparente (upstream `http://`; vedi [docs/router.example.toml](docs/router.example.toml)).
+
+---
+
+## Sviluppo e Licenza
 
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --features golden -- --ignored   # richiede i modelli e llama.cpp
+cargo test --workspace --features golden -- --ignored   # richiede modelli e llama.cpp
 ```
 
-Regole per contributori e agenti: [AGENTS.md](AGENTS.md). Attribuzioni: [THIRD_PARTY.md](THIRD_PARTY.it.md)
-(il codice derivato da ggml/llama.cpp è MIT). Licenza: Apache-2.0 (come dichiarato in `Cargo.toml`).
+- Regole per contributori e agenti: [AGENTS.md](AGENTS.md)
+- Attribuzioni terze parti: [THIRD_PARTY.it.md](THIRD_PARTY.it.md) (il codice derivato da ggml/llama.cpp è MIT)
+- Licenza: **Apache-2.0** (come dichiarato in `Cargo.toml`)
