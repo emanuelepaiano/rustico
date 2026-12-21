@@ -17,6 +17,7 @@ mod hw;
 mod inflight;
 pub mod lifecycle;
 pub mod logs;
+pub mod manager;
 mod messages;
 mod monitor;
 pub mod reasoning;
@@ -219,7 +220,7 @@ impl AppState {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -325,7 +326,11 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// and adds the allow headers to every other answer, errors included. The origin is echoed when
 /// it is in the list (`*` allows any); without the option nothing is added.
 async fn cors(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> Response {
-    if st.cors.is_empty() {
+    cors_with(&st.cors, req, next).await
+}
+
+pub(crate) async fn cors_with(origins: &[String], req: HttpRequest, next: Next) -> Response {
+    if origins.is_empty() {
         return next.run(req).await;
     }
     let origin = req
@@ -333,9 +338,9 @@ async fn cors(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> 
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let any = st.cors.iter().any(|o| o == "*");
+    let any = origins.iter().any(|o| o == "*");
     let allowed = match &origin {
-        Some(o) if st.cors.iter().any(|c| c == o) => Some(o.clone()),
+        Some(o) if origins.iter().any(|c| c == o) => Some(o.clone()),
         Some(_) if any => Some("*".to_owned()),
         None if any => Some("*".to_owned()),
         _ => None,
@@ -545,7 +550,7 @@ async fn health() -> Json<Value> {
 
 /// What the model offers, for the clients that read it from `/v1/models` (OpenWebUI shows the
 /// context and the abilities; llama-swap style UIs the state).
-fn model_card(st: &AppState) -> Value {
+pub(crate) fn model_card(st: &AppState) -> Value {
     let src = st.chat.as_ref().map_or("", |c| c.source());
     let reasoning = ["enable_thinking", "reasoning_effort", "<think>"]
         .iter()
