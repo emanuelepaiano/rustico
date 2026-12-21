@@ -58,8 +58,10 @@ pub struct Server {
     pub cors_origin: Option<String>,
     /// Where the caches live (`--kv-disk-cache`, `--expert-stats`… default under it).
     pub cache_dir: Option<PathBuf>,
-    /// Seconds of inactivity after which a model without its own `ttl_s` is unloaded.
+    /// Seconds of inactivity after which a model without its own `ttl_s` is unloaded (0: never).
     pub default_ttl_s: Option<f64>,
+    /// Seconds to wait for the requests in flight before a swap (default 30).
+    pub drain_timeout_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -73,16 +75,25 @@ pub struct Group {
     pub vram_budget: Option<Amount>,
 }
 
-/// Request defaults of a route (an alias of a model that applies its own sampling/template
-/// settings; the model stays loaded, so using it costs no swap).
+/// Request defaults of a route.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Route {
+pub struct Defaults {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
     pub enable_thinking: Option<bool>,
     pub tool_parser: Option<String>,
     pub system_prompt: Option<String>,
+}
+
+/// A virtual name for a model with its own request defaults; the model stays loaded, so using
+/// it costs no swap.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub target: String,
+    #[serde(default)]
+    pub defaults: Defaults,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -97,8 +108,6 @@ pub struct Model {
     pub group: Option<String>,
     /// Other names the model answers to (may contain `/`).
     pub aliases: Vec<String>,
-    /// Virtual names that point at this model with their own request defaults.
-    pub routes: BTreeMap<String, Route>,
     pub backend: Option<String>,
     pub device: Option<usize>,
     pub ctx: Option<usize>,
@@ -119,7 +128,7 @@ pub struct Model {
     pub tool_parser: Option<String>,
     /// `true`: thinking on unless a request says otherwise; `false`: off.
     pub default_thinking: Option<bool>,
-    /// Unload after this many idle seconds (default: `server.default_ttl_s`).
+    /// Unload after this many idle seconds (0: never; default: `server.default_ttl_s`).
     pub ttl_s: Option<f64>,
     /// Loaded at start-up and never evicted by a swap.
     pub pinned: bool,
@@ -147,6 +156,7 @@ pub struct Config {
     pub server: Server,
     pub groups: BTreeMap<String, Group>,
     pub models: BTreeMap<String, Model>,
+    pub routes: BTreeMap<String, Route>,
     pub upstreams: Vec<Upstream>,
 }
 
@@ -176,7 +186,37 @@ const BACKENDS: [&str; 4] = ["cuda", "sycl", "vulkan", "cpu"];
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        serde_yaml_ng::from_str(text).context("models.yaml")
+        let mut c: Config = serde_yaml_ng::from_str(text).context("models.yaml")?;
+        c.expand_home(std::env::var_os("HOME").map(PathBuf::from).as_deref());
+        Ok(c)
+    }
+
+    /// `~/…` in every path becomes `$HOME/…`.
+    fn expand_home(&mut self, home: Option<&Path>) {
+        let Some(home) = home else { return };
+        let fix = |p: &mut PathBuf| {
+            if let Ok(rest) = p.strip_prefix("~") {
+                *p = home.join(rest);
+            }
+        };
+        if let Some(p) = &mut self.server.cache_dir {
+            fix(p);
+        }
+        for m in self.models.values_mut() {
+            fix(&mut m.model);
+            m.splits.iter_mut().for_each(fix);
+            for p in [
+                &mut m.mmproj,
+                &mut m.expert_stats,
+                &mut m.engram_stats,
+                &mut m.chat_template_file,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                fix(p);
+            }
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -198,9 +238,9 @@ impl Config {
             for a in &m.aliases {
                 out.insert(a.clone(), id.clone());
             }
-            for r in m.routes.keys() {
-                out.insert(r.clone(), id.clone());
-            }
+        }
+        for (name, r) in &self.routes {
+            out.insert(name.clone(), r.target.clone());
         }
         out
     }
@@ -214,7 +254,7 @@ impl Config {
         }
         let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
         for (id, m) in &self.models {
-            for n in std::iter::once(id).chain(&m.aliases).chain(m.routes.keys()) {
+            for n in std::iter::once(id).chain(&m.aliases) {
                 if n.trim().is_empty() {
                     p.push(Error(format!("model {id}: empty name")));
                 } else if let Some(other) = seen.insert(n, id) {
@@ -262,8 +302,10 @@ impl Config {
                     BACKENDS.join(", ")
                 )));
             }
-            if m.ttl_s.is_some_and(|v| v <= 0.0) {
-                p.push(Error(format!("model {id}: ttl_s must be more than 0")));
+            if m.ttl_s.is_some_and(|v| v < 0.0) {
+                p.push(Error(format!(
+                    "model {id}: ttl_s must not be negative (0: never)"
+                )));
             }
             if m.ctx == Some(0) || m.parallel == Some(0) {
                 p.push(Error(format!("model {id}: ctx and parallel start at 1")));
@@ -285,6 +327,21 @@ impl Config {
             {
                 p.push(Warning(format!(
                     "model {id}: this build runs CUDA on device 0 only; `device` is ignored"
+                )));
+            }
+        }
+        for (name, r) in &self.routes {
+            if name.trim().is_empty() {
+                p.push(Error("a route has an empty name".into()));
+            } else if let Some(other) = seen.get(name.as_str()) {
+                p.push(Error(format!(
+                    "the name {name:?} is used by {other} and by a route"
+                )));
+            }
+            if !self.models.contains_key(&r.target) {
+                p.push(Error(format!(
+                    "route {name}: unknown target model {:?}",
+                    r.target
                 )));
             }
         }
@@ -470,6 +527,7 @@ impl Model {
             kv("reasoning", if t { "on" } else { "off" }.into());
         }
         if let Some(s) = self.ttl_s.or(cfg.server.default_ttl_s)
+            && s > 0.0
             && !self.pinned
         {
             kv("idle-unload", s.to_string());
@@ -600,12 +658,13 @@ models:
     pre_fault: true
     default_thinking: false
     pinned: true
-    routes:
-      "coding/qwen4": { temperature: 0.2, enable_thinking: false }
     flags: { prefix_cache_ram: 2G, no_prompt_checkpoints: true }
   bge:
-    model: /m/bge.gguf
+    model: ~/bge.gguf
     group: aux
+    ttl_s: 0
+routes:
+  "coding/qwen4": { target: qwen4, defaults: { temperature: 0.2, enable_thinking: false } }
 upstreams:
   - { name: llama, url: "http://127.0.0.1:8081", models: ["qwen3-coder"] }
 "#;
@@ -650,7 +709,8 @@ upstreams:
         assert!(!line.contains("--idle-unload"), "{line}");
         let b = c.models["bge"].argv("bge", &c).join(" ");
         assert!(b.contains("--cpu"), "{b}");
-        assert!(b.contains("--idle-unload 600"), "{b}");
+        // ttl_s: 0 means never, whatever the server default is.
+        assert!(!b.contains("--idle-unload"), "{b}");
     }
 
     #[test]
@@ -667,7 +727,10 @@ groups: { g: { swap: true } }
 models:
   a: { model: x, group: g, pinned: true, aliases: [b] }
   b: { model: y, group: g, pinned: true }
-  c: { model: z, group: nope, backend: tpu, ttl_s: 0, flags: { ctx: 4 } }
+  c: { model: z, group: nope, backend: tpu, ttl_s: -1, flags: { ctx: 4 } }
+routes:
+  r: { target: ghost }
+  a: { target: b }
 upstreams:
   - { name: u, url: "https://x" }
 "#,
@@ -679,7 +742,9 @@ upstreams:
         assert!(all.contains("2 are pinned"), "{all}");
         assert!(all.contains("unknown group \"nope\""), "{all}");
         assert!(all.contains("backend \"tpu\""), "{all}");
-        assert!(all.contains("ttl_s must be more than 0"), "{all}");
+        assert!(all.contains("ttl_s must not be negative"), "{all}");
+        assert!(all.contains("unknown target model \"ghost\""), "{all}");
+        assert!(all.contains("\"a\" is used by a and by a route"), "{all}");
         assert!(all.contains("flags.ctx"), "{all}");
         assert!(all.contains("http://"), "{all}");
     }
@@ -693,5 +758,13 @@ upstreams:
             with.iter()
                 .any(|p| p.to_string().contains("/m/qwen4.gguf does not exist"))
         );
+    }
+
+    #[test]
+    fn home_is_expanded_in_paths() {
+        let mut c: Config = serde_yaml_ng::from_str(EXAMPLE).unwrap();
+        c.expand_home(Some(Path::new("/home/x")));
+        assert_eq!(c.models["bge"].model, PathBuf::from("/home/x/bge.gguf"));
+        assert_eq!(c.models["qwen4"].model, PathBuf::from("/m/qwen4.gguf"));
     }
 }
