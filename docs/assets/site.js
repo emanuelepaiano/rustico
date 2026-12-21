@@ -84,7 +84,7 @@
   <header class="sticky top-0 z-40 backdrop-blur-md bg-[#fdf9f0]/88 border-b border-lecce-200/90">
     <div class="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
       <a href="index.html" class="flex items-center gap-2.5 font-extrabold text-lg tracking-tight text-stone-900 group">
-        <img src="${A}assets/logo.svg" alt="" class="h-9 w-9 rounded-lg shadow-sm group-hover:scale-105 transition-transform">
+        <img src="${A}assets/logo.jpg" alt="" class="h-9 w-9 rounded-lg shadow-sm group-hover:scale-105 transition-transform">
         <span>rustico</span>
         <span class="hidden sm:inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-lecce-100 text-rust-700 border border-lecce-300/70">v0.3</span>
       </a>
@@ -110,7 +110,7 @@
     <div class="max-w-6xl mx-auto px-4 py-12 grid gap-10 md:grid-cols-3 text-sm text-stone-600">
       <div>
         <div class="flex items-center gap-2.5 font-extrabold text-stone-900 text-base">
-          <img src="${A}assets/logo.svg" alt="" class="h-7 w-7 rounded-md"> rustico
+          <img src="${A}assets/logo.jpg" alt="" class="h-7 w-7 rounded-md"> rustico
         </div>
         <p class="mt-3 leading-relaxed">${T.tag}</p>
       </div>
