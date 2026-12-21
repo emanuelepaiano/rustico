@@ -387,7 +387,7 @@ Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
 
 ### M19 (P3) — Multi-modello in stile `llama-swap` (`--config models.yaml`)
 - [x] P3.1 `rustico-cli/src/config_yaml.rs`: `server`, `groups` (`swap`, `backend`, `device`), `models` (path, splits, mmproj, alias, parametri di serving, `ttl_s`, `pinned`), `routes` con default di richiesta, `upstreams` (assorbe `router.toml`); `rustico config check` con stima VRAM via `rustico_moe::plan`
-- [ ] P3.2 (progetto in `docs/adr/ADR-008-model-manager.it.md`, da approvare) `rustico-server/src/manager.rs`: `ModelManager` da 1 a N modelli; swap deterministico (drain delle richieste, salvataggio `expert_stats`/`engram_stats`, drop completo di `Scheduler`/`Model`/`Backend`, verifica VRAM libera, caricamento del successivo); coalescing delle richieste durante il load; `serve --model` = manager con 1 modello `pinned`
+- [~] P3.2 (implementato; manca la prova con VRAM, vedi PROGRESS; progetto in `docs/adr/ADR-008-model-manager.it.md`, da approvare) `rustico-server/src/manager.rs`: `ModelManager` da 1 a N modelli; swap deterministico (drain delle richieste, salvataggio `expert_stats`/`engram_stats`, drop completo di `Scheduler`/`Model`/`Backend`, verifica VRAM libera, caricamento del successivo); coalescing delle richieste durante il load; `serve --model` = manager con 1 modello `pinned`
 - [ ] P3.3 `/v1/models` con stato live, `/api/models`, `POST /api/models/load|unload` (nome nel body), `POST /api/config/reload`; dashboard e playground con selettore modello, badge e barre VRAM per gruppo
 
 **Uscita:** swap A → B → A su RTX 3060 6 GB senza leak (picco VRAM identico dopo 10 swap), stats salvate e ripristinate, richieste parallele durante lo swap, hot-reload, CLI esistente invariata.

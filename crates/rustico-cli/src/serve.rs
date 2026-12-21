@@ -31,9 +31,15 @@ enum VisionDevice {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// First (or only) .gguf file of the model.
-    #[arg(long)]
-    model: PathBuf,
+    /// First (or only) .gguf file of the model (not with `--config`).
+    #[arg(long, required_unless_present = "config")]
+    model: Option<PathBuf>,
+    /// Serve the models of this `models.yaml` instead of one (see docs/config.example.yaml and
+    /// `rustico config check`): a request's `model` picks one, loading it on demand and swapping
+    /// out another of its group when the device holds one at a time. `--host`, `--port`,
+    /// `--api-key` and `--cors-origin` given here win over the file's `server:`.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
     /// Extra split files with non-standard names (also `RUSTICO_SPLIT`, comma separated).
     #[arg(
         long = "split",
@@ -281,24 +287,37 @@ struct Supervisor {
     client: rustico_engine::scheduler::Client,
     ctl: std::sync::Arc<rustico_server::lifecycle::ModelControl>,
     server: std::sync::Mutex<Option<std::thread::JoinHandle<std::io::Result<()>>>>,
+    /// Set when the model is one of several (`--config`): its state is published there, and the
+    /// HTTP server is the registry's, not this model's.
+    entry: Option<std::sync::Arc<rustico_server::manager::Entry>>,
 }
 
 /// The `serve` options an argument list (without the subcommand) sets, as `rustico serve` would
 /// read them; used to check a `models.yaml` entry before anything is loaded.
-pub(crate) fn parse_args(argv: &[String]) -> Result<Args> {
-    use clap::Parser;
+pub(crate) fn parse_args(argv: &[String]) -> Result<(Args, clap::ArgMatches)> {
+    use clap::{CommandFactory, FromArgMatches, Parser};
     #[derive(Parser)]
     struct Wrap {
         #[command(flatten)]
         args: Args,
     }
     let it = std::iter::once("serve".to_string()).chain(argv.iter().cloned());
-    Ok(Wrap::try_parse_from(it)?.args)
+    let m = Wrap::command().try_get_matches_from(it)?;
+    let w = Wrap::from_arg_matches(&m)?;
+    Ok((w.args, m))
 }
 
 impl Args {
+    /// The model file; `--model` is required unless `--config` is given, and that path never
+    /// gets here.
+    fn model_file(&self) -> &PathBuf {
+        self.model
+            .as_ref()
+            .expect("--model is required without --config")
+    }
+
     pub(crate) fn model_path(&self) -> (&PathBuf, &[PathBuf]) {
-        (&self.model, &self.splits)
+        (self.model_file(), &self.splits)
     }
 
     pub(crate) fn gpu_args(&self) -> &GpuArgs {
@@ -311,6 +330,9 @@ impl Args {
 }
 
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
+    if let Some(c) = args.config.clone() {
+        return run_config(&c, &args, matches);
+    }
     let done = apply_profile(&mut args, matches)?;
     apply_hardware(&mut args, matches, &done)?;
     let a = &args;
@@ -332,6 +354,7 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         client: rustico_engine::scheduler::Client::detached(a.max_queue),
         ctl: std::sync::Arc::new(rustico_server::lifecycle::ModelControl::managed(idle)),
         server: std::sync::Mutex::new(None),
+        entry: None,
     };
     let mut first = true;
     loop {
@@ -403,7 +426,7 @@ fn session(
     sup: &Supervisor,
     t_load: Instant,
 ) -> Result<Vec<PathBuf>> {
-    let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+    let (m, cfg) = crate::load::open(a.model_file(), &a.splits)?;
     let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
     if a.cpu {
         let mut model = Model::load(CpuBackend::new(), &m, &cfg)?;
@@ -466,6 +489,98 @@ fn session(
 
 /// Prompt tokens per layer-major super-chunk on CUDA while nothing is generating (`K2.4`).
 const IDLE_BATCH_CUDA: usize = 8192;
+
+/// The state the handlers of one model share: tokenizer, template, defaults, the image tower.
+/// `managed`: the model is one of several (`--config`); the registry answers for the API key and
+/// CORS, and there is no router.
+#[allow(clippy::too_many_arguments)]
+fn build_state(
+    a: &Args,
+    sup: &Supervisor,
+    tok: Tokenizer,
+    chat: Option<rustico_tokenizer::ChatTemplate>,
+    chat_defaults: rustico_server::reasoning::ChatDefaults,
+    cfg: &SchedulerConfig,
+    device: &str,
+    managed: bool,
+) -> Result<AppState> {
+    let name = a.alias.clone().unwrap_or_else(|| {
+        a.model_file()
+            .file_name()
+            .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+    });
+    let state = AppState::new(
+        sup.client.clone(),
+        tok,
+        chat,
+        ServerConfig {
+            model_name: name,
+            n_ctx: cfg.n_ctx,
+            n_slots: cfg.n_slots,
+            api_key: if managed { None } else { a.api_key.clone() },
+            slot_save_path: a.slot_save_path.clone(),
+        },
+    );
+    let state = state
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_cors_origins(
+            a.cors_origin
+                .iter()
+                .filter(|_| !managed)
+                .flat_map(|s| s.split(','))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+        .with_device(device);
+    let state = match &a.ui_dir {
+        Some(d) => state.with_ui_dir(d.clone()),
+        None => state,
+    };
+    let state = match &a.mmproj {
+        Some(p) => {
+            let t = std::time::Instant::now();
+            let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
+            let enc = crate::vision::ImageTower::load(
+                p,
+                !on_cpu,
+                a.sycl.filter(|_| !on_cpu),
+                rustico_moe::parse_size(&a.vision_cache_ram)? as usize,
+            )?;
+            eprintln!(
+                "vision: {} on the {}, loaded in {:.1} s",
+                p.display(),
+                if enc.on_gpu() { "GPU" } else { "CPU" },
+                t.elapsed().as_secs_f64()
+            );
+            state
+                .with_vision(std::sync::Arc::new(enc))
+                .with_remote_media(a.allow_remote_media)
+        }
+        None => state,
+    };
+    let state = match a.router.as_ref().filter(|_| !managed) {
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            let rc = rustico_server::router::RouterConfig::parse(&text)?;
+            eprintln!(
+                "router: {} upstream(s), {} alias(es)",
+                rc.upstreams.len(),
+                rc.aliases.len()
+            );
+            let name = state.cfg.model_name.clone();
+            state.with_router(std::sync::Arc::new(rustico_server::router::Router::new(
+                rc,
+                Some(name),
+            )))
+        }
+        None => state,
+    };
+    Ok(state)
+}
 
 fn serve<B: Backend>(
     a: &Args,
@@ -635,87 +750,39 @@ where
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_none();
-    if first {
-        let name = a.alias.clone().unwrap_or_else(|| {
-            a.model
-                .file_name()
-                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
-        });
-        let state = AppState::new(
-            sup.client.clone(),
+    if let Some(entry) = &sup.entry {
+        // One of several models: the registry's server routes to this state while it is loaded.
+        let state = build_state(
+            a,
+            sup,
             tok,
             chat,
-            ServerConfig {
-                model_name: name,
-                n_ctx: cfg.n_ctx,
-                n_slots: cfg.n_slots,
-                api_key: a.api_key.clone(),
-                slot_save_path: a.slot_save_path.clone(),
-            },
-        );
-        let state = state
-            .with_model_control(sup.ctl.clone())
-            .with_chat_defaults(chat_defaults)
-            .with_capture(a.capture_requests)
-            .with_cors_origins(
-                a.cors_origin
-                    .iter()
-                    .flat_map(|s| s.split(','))
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            )
-            .with_device(model.backend().name());
-        let state = match &a.ui_dir {
-            Some(d) => state.with_ui_dir(d.clone()),
-            None => state,
-        };
-        let state = match &a.mmproj {
-            Some(p) => {
-                let t = std::time::Instant::now();
-                let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
-                let enc = crate::vision::ImageTower::load(
-                    p,
-                    !on_cpu,
-                    a.sycl.filter(|_| !on_cpu),
-                    rustico_moe::parse_size(&a.vision_cache_ram)? as usize,
-                )?;
-                eprintln!(
-                    "vision: {} on the {}, loaded in {:.1} s",
-                    p.display(),
-                    if enc.on_gpu() { "GPU" } else { "CPU" },
-                    t.elapsed().as_secs_f64()
-                );
-                state
-                    .with_vision(std::sync::Arc::new(enc))
-                    .with_remote_media(a.allow_remote_media)
-            }
-            None => state,
-        };
-        let state = match &a.router {
-            Some(p) => {
-                let text = std::fs::read_to_string(p)
-                    .with_context(|| format!("reading {}", p.display()))?;
-                let rc = rustico_server::router::RouterConfig::parse(&text)?;
-                eprintln!(
-                    "router: {} upstream(s), {} alias(es)",
-                    rc.upstreams.len(),
-                    rc.aliases.len()
-                );
-                let name = state.cfg.model_name.clone();
-                state.with_router(std::sync::Arc::new(rustico_server::router::Router::new(
-                    rc,
-                    Some(name),
-                )))
-            }
-            None => state,
-        };
+            chat_defaults,
+            &cfg,
+            model.backend().name(),
+            true,
+        )?;
+        entry.publish(std::sync::Arc::new(state));
+    } else if first {
+        let state = build_state(
+            a,
+            sup,
+            tok,
+            chat,
+            chat_defaults,
+            &cfg,
+            model.backend().name(),
+            false,
+        )?;
         let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
         *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
+    let listening = match &sup.entry {
+        Some(_) => "ready".to_string(),
+        None => format!("listening on http://{addr} (Ctrl-C to stop)"),
+    };
     eprintln!(
-        "loaded in {:.1} s on {}; {} slot(s) of {} positions; listening on http://{addr} \
-         (Ctrl-C to stop)",
+        "loaded in {:.1} s on {}; {} slot(s) of {} positions; {listening}",
         t_load.elapsed().as_secs_f64(),
         model.backend().name(),
         cfg.n_slots,
@@ -750,6 +817,9 @@ where
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         stats
     });
+    if let Some(e) = &sup.entry {
+        e.unpublish();
+    }
     if block {
         crate::drafter::report(&stats);
     } else if stats.spec_verifies > 0 {
@@ -824,7 +894,7 @@ const ENGRAM_STATS_ROWS: usize = 1 << 20;
 
 /// The model files: name, size and mtime of each.
 fn model_files(a: &Args) -> String {
-    std::iter::once(&a.model)
+    std::iter::once(a.model_file())
         .chain(&a.splits)
         .map(|p| {
             let m = std::fs::metadata(p).ok();
@@ -871,4 +941,247 @@ fn disk_tag(a: &Args, with_block: bool) -> u64 {
         },
         if a.cpu { "cpu" } else { "gpu" },
     ])
+}
+
+/// How much free device memory may fall short of what the group had when empty before a load
+/// is refused (a leak, or something else took the memory).
+const VRAM_REFUSE: f64 = 0.90;
+/// … and before it is only reported.
+const VRAM_WARN: f64 = 0.98;
+
+/// `rustico serve --config models.yaml`: one supervisor thread per model (the loop of
+/// [`run`], with the group's token taken before each load), and the registry's HTTP server on
+/// this thread.
+fn run_config(path: &std::path::Path, cli: &Args, cli_matches: &clap::ArgMatches) -> Result<()> {
+    use crate::config_yaml::{Config, Problem};
+    use rustico_server::manager::{Entry, Registry, RouteDefaults, SwapGroup};
+    use std::sync::Arc;
+
+    let cfg = Config::load(path)?;
+    let problems = cfg.validate(true);
+    for p in &problems {
+        eprintln!("{p}");
+    }
+    if problems.iter().any(Problem::is_error) {
+        bail!(
+            "{}: the configuration has errors (see `rustico config check`)",
+            path.display()
+        );
+    }
+    if !cfg.upstreams.is_empty() {
+        eprintln!("warning: `upstreams` are not served yet (use --router with a single model)");
+    }
+    for (n, r) in &cfg.routes {
+        if r.defaults.tool_parser.is_some() {
+            eprintln!("warning: route {n}: `tool_parser` is not applied per route yet");
+        }
+    }
+    let typed = |f: &str| {
+        cli_matches
+            .value_source(f)
+            .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
+    };
+    let host = if typed("host") {
+        cli.host.clone()
+    } else {
+        cfg.server.host.clone().unwrap_or_else(|| cli.host.clone())
+    };
+    let port = if typed("port") {
+        cli.port
+    } else {
+        cfg.server.port.unwrap_or(cli.port)
+    };
+    let api_key = cli.api_key.clone().or_else(|| cfg.server.api_key.clone());
+    let cors_text = if typed("cors_origin") {
+        cli.cors_origin.clone()
+    } else {
+        cfg.server
+            .cors_origin
+            .clone()
+            .or_else(|| cli.cors_origin.clone())
+    };
+    let cors: Vec<String> = cors_text
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .with_context(|| format!("bad address {host}:{port}"))?;
+    let drain = Duration::from_secs_f64(cfg.server.drain_timeout_s.unwrap_or(30.0).max(0.0));
+
+    // Models, in the file's (alphabetical) order, with their own arguments.
+    let ids: Vec<&String> = cfg.models.keys().collect();
+    let mut groups: std::collections::HashMap<String, Arc<SwapGroup>> =
+        std::collections::HashMap::new();
+    let mut parsed = Vec::new();
+    for (idx, id) in ids.iter().enumerate() {
+        let m = &cfg.models[*id];
+        let (mut args, matches) =
+            parse_args(&m.argv(id, &cfg)).with_context(|| format!("model {id}"))?;
+        args.config = None;
+        let done = apply_profile(&mut args, &matches)?;
+        apply_hardware(&mut args, &matches, &done)?;
+        let group = match (&m.group, cfg.group_of(m)) {
+            (Some(name), Some(g)) if g.swap => Some(
+                groups
+                    .entry(name.clone())
+                    .or_insert_with(|| SwapGroup::new(name, drain))
+                    .clone(),
+            ),
+            _ => None,
+        };
+        let idle = match args.idle_unload {
+            Some(s) if s > 0.0 => Some(Duration::from_secs_f64(s)),
+            _ => None,
+        };
+        let entry = Entry::new(
+            idx,
+            id,
+            m.aliases.clone(),
+            group,
+            m.pinned,
+            idle,
+            args.max_queue,
+        );
+        parsed.push((args, matches, entry));
+    }
+    if let Some((a, _, _)) = parsed.first() {
+        if a.log_lines > 0 {
+            rustico_server::logs::install(a.log_lines)?;
+        }
+        let threads = match a.threads {
+            Some(n) => n,
+            None => std::thread::available_parallelism()?.get(),
+        };
+        rustico_cpu::reference::set_threads(threads);
+    }
+    let entries: Vec<Arc<Entry>> = parsed.iter().map(|p| p.2.clone()).collect();
+    let routes: Vec<(String, usize, RouteDefaults)> = cfg
+        .routes
+        .iter()
+        .filter_map(|(n, r)| {
+            let idx = ids.iter().position(|i| **i == r.target)?;
+            let d = &r.defaults;
+            Some((
+                n.clone(),
+                idx,
+                RouteDefaults {
+                    temperature: d.temperature,
+                    top_p: d.top_p,
+                    enable_thinking: d.enable_thinking,
+                    system_prompt: d.system_prompt.clone(),
+                },
+            ))
+        })
+        .collect();
+    let registry = Registry::new(entries, routes, api_key, cors);
+
+    let baselines: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicU64>> = groups
+        .keys()
+        .map(|k| (k.clone(), Arc::new(std::sync::atomic::AtomicU64::new(0))))
+        .collect();
+    let mut workers = Vec::new();
+    for (args, matches, entry) in parsed {
+        let base = entry
+            .group
+            .as_ref()
+            .and_then(|g| baselines.get(&g.name).cloned());
+        if entry.pinned {
+            entry.control.request_load();
+        }
+        workers.push(std::thread::spawn(move || {
+            supervise(args, matches, entry, base)
+        }));
+    }
+    eprintln!(
+        "serving {} model(s) ({} name(s)) on http://{addr} (Ctrl-C to stop)",
+        registry.entries.len(),
+        rustico_server::manager::describe(&registry).len()
+    );
+    let r = rustico_server::manager::serve(registry, addr);
+    for w in workers {
+        let _ = w.join();
+    }
+    r.context("HTTP server")
+}
+
+/// The loop of one model of `--config`: waits to be asked, takes its group's token (so the
+/// group's other model has left the device), loads, serves until unloaded, releases the token.
+fn supervise(
+    a: Args,
+    matches: clap::ArgMatches,
+    entry: std::sync::Arc<rustico_server::manager::Entry>,
+    baseline: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) {
+    use rustico_server::lifecycle::{ModelState, Next};
+    use std::sync::atomic::Ordering;
+    let sup = Supervisor {
+        client: entry.client.clone(),
+        ctl: entry.control.clone(),
+        server: std::sync::Mutex::new(None),
+        entry: Some(entry.clone()),
+    };
+    loop {
+        if sup.ctl.wait_next() == Next::Quit {
+            break;
+        }
+        // Loading from here on: requests for the model wait, also while the group is freed.
+        sup.ctl.set_state(ModelState::Loading);
+        if let Some(g) = &entry.group
+            && !g.acquire(entry.idx)
+        {
+            break;
+        }
+        let t_load = Instant::now();
+        let refused = baseline.as_ref().and_then(|b| {
+            let free = device_memory(&a).map(|m| m.1).filter(|f| *f > 0)?;
+            let want = b.load(Ordering::Relaxed);
+            if want == 0 {
+                b.store(free, Ordering::Relaxed);
+                return None;
+            }
+            let ratio = free as f64 / want as f64;
+            if ratio < VRAM_WARN {
+                eprintln!(
+                    "{}: {} MiB of device memory free before the load, {} MiB when the group was empty",
+                    entry.id,
+                    free >> 20,
+                    want >> 20
+                );
+            }
+            (ratio < VRAM_REFUSE).then(|| {
+                format!(
+                    "only {} MiB of device memory is free, {} MiB when the group was empty: the previous model did not give it back",
+                    free >> 20,
+                    want >> 20
+                )
+            })
+        });
+        let result = match refused {
+            Some(why) => Err(anyhow::anyhow!(why)),
+            None => session(&a, &matches, &sup, t_load),
+        };
+        entry.unpublish();
+        match result {
+            Ok(files) => {
+                drop_file_cache(&files);
+                if !sup.ctl.quitting() {
+                    eprintln!("{}: unloaded; RAM and device memory released", entry.id);
+                    sup.ctl.set_state(ModelState::Unloaded);
+                }
+            }
+            Err(e) => {
+                eprintln!("{}: loading failed: {e:#}", entry.id);
+                sup.ctl.load_failed(format!("{e:#}"));
+            }
+        }
+        if let Some(g) = &entry.group {
+            g.release(entry.idx);
+        }
+        if sup.ctl.quitting() {
+            break;
+        }
+    }
 }

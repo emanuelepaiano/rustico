@@ -136,8 +136,10 @@ pub struct Model {
     pub flags: BTreeMap<String, Scalar>,
 }
 
+/// Parsed and checked; `serve --config` does not route to upstreams yet.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 pub struct Upstream {
     pub name: String,
     pub url: String,
@@ -231,6 +233,7 @@ impl Config {
     }
 
     /// Every name a request may use, mapped to the model that serves it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn names(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (id, m) in &self.models {
@@ -595,7 +598,7 @@ pub fn check(path: &Path, files: bool) -> Result<()> {
     let mib = |b: u64| b >> 20;
     for (id, m) in &cfg.models {
         let argv = m.argv(id, &cfg);
-        let args = match crate::serve::parse_args(&argv) {
+        let args = match crate::serve::parse_args(&argv).map(|(a, _)| a) {
             Ok(a) => a,
             Err(e) => {
                 problems.push(Problem::Error(format!("model {id}: {e}")));
