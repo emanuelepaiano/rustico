@@ -361,11 +361,59 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 
 ---
 
+## Piattaforma multi-modello e client agentic (branch `feature/platform-multimodel-roadmap`)
+Piano completo in `docs/piano-piattaforma-multimodello.md`; esempio di configurazione in `docs/config.example.yaml`.
+Obiettivo: sostituto di `llama-server` + `llama-swap` per modelli MoE, compatibile con Claude Code, OpenCode, Goose, `dsh` e OpenWebUI.
+Invarianti: `rustico serve --model …` resta identico; niente tipi CUDA/SYCL fuori dai backend; niente iperparametri hardcodati; niente build Node; ogni nuova architettura ha golden test vs llama.cpp e bench in `docs/bench/`.
+Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
+
+### M17 (P1) — Compatibilità agentic OpenAI (OpenCode, Goose, `dsh`, OpenWebUI)
+- [ ] P1.1 Parser tool-call multi-dialetto in `rustico-server/src/toolcalls.rs`: `ToolDialect { Qwen4, HermesJson, DeepSeek, Mistral, Auto }`, rilevamento da chat template e architettura, override `tool_parser`
+- [ ] P1.1 Streaming SSE OpenAI rigoroso: `delta.tool_calls` con `index`, `id`, `type`, `function` incrementale; `finish_reason: "tool_calls"` quando ci sono chiamate; `parallel_tool_calls`
+- [ ] P1.2 `tool_choice` (`none`/`auto`/`required`/funzione forzata) con vincolo GBNF dal dialetto attivo; `strict: true` sullo schema dei parametri
+- [ ] P1.3 `max_completion_tokens`, ruolo `developer` → `system`, messaggi `role: "tool"` (`tool_call_id`, `name`, contenuto stringa o blocchi), `assistant` con `tool_calls` + `reasoning_content` nei turni successivi, `stream_options.include_usage` con tool call e thinking
+- [ ] P1.4 OpenWebUI: metadati ricchi in `/v1/models` (`context_length`, `capabilities`, `status`), `--cors-origin`, protezione dello slot caldo dalle richieste ausiliarie (titolo/tag), prefix cache con immagini su L2 disco e ripiego se MTP è attivo sul turno con immagine
+- [ ] Test con payload reali di OpenWebUI, OpenCode, Goose e `dsh` (multi-turno, tool call paralleli, `tool_choice: required`, `reasoning_content`, SSE) + prova manuale
+
+**Uscita:** i quattro client lavorano su Qwen4 senza proxy né adattamenti.
+
+### M18 (P2) — Endpoint Anthropic nativo per Claude Code
+- [ ] P2.1 `rustico-server/src/anthropic.rs`: `POST /v1/messages` (SSE e JSON), `POST /v1/messages/count_tokens`, `x-api-key` + `anthropic-version`, errori nel formato Anthropic
+- [ ] P2.2 Traduzione richieste: `system` (stringa/blocchi con `cache_control` → checkpoint prefix cache), blocchi `text`/`image`/`tool_use`/`tool_result`/`thinking`, `tools` + `tool_choice` (`any` → `required`, `tool` → forzata), `thinking.budget_tokens` con chiusura forzata di `</think>`
+- [ ] P2.3 Streaming SSE Anthropic fedele (`message_start` con `cache_read_input_tokens` / `cache_creation_input_tokens` reali, `content_block_*`, `message_delta` con `stop_reason`, `message_stop`, `ping` durante prefill lunghi); cancellazione dello slot quando il client chiude
+- [ ] Test di protocollo (schema di ogni evento) + sessione reale con Claude Code (read/grep/edit/bash multi-step, cache hit sui turni successivi, Ctrl-C)
+
+**Uscita:** `ANTHROPIC_BASE_URL=http://127.0.0.1:8182 claude` funziona su Qwen4 senza proxy esterni.
+
+### M19 (P3) — Multi-modello in stile `llama-swap` (`--config models.yaml`)
+- [ ] P3.1 `rustico-cli/src/config_yaml.rs`: `server`, `groups` (`swap`, `backend`, `device`), `models` (path, splits, mmproj, alias, parametri di serving, `ttl_s`, `pinned`), `routes` con default di richiesta, `upstreams` (assorbe `router.toml`); `rustico config check` con stima VRAM via `rustico_moe::plan`
+- [ ] P3.2 `rustico-server/src/manager.rs`: `ModelManager` da 1 a N modelli; swap deterministico (drain delle richieste, salvataggio `expert_stats`/`engram_stats`, drop completo di `Scheduler`/`Model`/`Backend`, verifica VRAM libera, caricamento del successivo); coalescing delle richieste durante il load; `serve --model` = manager con 1 modello `pinned`
+- [ ] P3.3 `/v1/models` con stato live, `/api/models`, `POST /api/models/load|unload` (nome nel body), `POST /api/config/reload`; dashboard e playground con selettore modello, badge e barre VRAM per gruppo
+
+**Uscita:** swap A → B → A su RTX 3060 6 GB senza leak (picco VRAM identico dopo 10 swap), stats salvate e ripristinate, richieste parallele durante lo swap, hot-reload, CLI esistente invariata.
+
+### M20 (P4) — Architetture multi-MoE in `rustico-model`
+- [ ] P4.0 `enum Arch` da `general.architecture` + `LoadedModel<'m, B>` a dispatch statico con la stessa interfaccia (`forward`, `forward_layer_major`, `verify`, `spec_*`, `mtp_*`, `checkpoint/rewind`, `moe_layers`); `rustico_moe::plan` generalizzato (con/senza Engram, DeltaNet, MLA, shared expert)
+- [ ] P4.1 `qwen3moe` / `qwen3next`: `Backend::gqa_attention` (riferimento CPU f32 poi CUDA/SYCL) sul KV paginato, router softmax top-k con `norm_topk_prob`, riuso del DeltaNet; golden vs llama.cpp, bench, Qwen3-Coder-30B-A3B su 6 GB
+- [ ] P4.2 `deepseek2` (DeepSeek-V2/V3/R1, GLM-4.5-Air): blocco MLA con cache del solo latente, RoPE decoupled, routing sigmoid + `exp_probs_b` + group-limited top-k, shared experts, MTP
+- [ ] P4.3 Mixtral / GPT-OSS: GQA + MoE, sliding window, attention sinks, quant MXFP4 opzionale
+- [ ] P4.4 Modelli densi compatti (`llama`/`qwen2`/`qwen3`/`bert`) per embedding e reranker sempre residenti
+
+**Uscita:** per ogni architettura golden test vs llama.cpp (top-1 ≥ 94%, KL, PPL) su CPU + CUDA (+ SYCL), bench salvato, swap `Qwen4 ↔ Qwen3-Coder-30B-A3B` via `models.yaml`.
+
+### M21 (P5) — Suite E2E e documentazione
+- [ ] `rustico-server/tests/client_compat.rs` con payload reali di Claude Code, OpenCode, Goose, `dsh`, OpenWebUI; stress test di swap concorrente con controllo dei leak di VRAM
+- [ ] Guide di configurazione per i cinque client in `docs/GUIDA.it.md` e `docs/GUIDA.md`; `docs/config.example.yaml` verificato; release 0.4.0
+
+**Uscita:** suite di compatibilità verde in CI (CPU) e guide pubblicate.
+
+---
+
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
 - [x] Embeddings / reranking endpoint — `/v1/embeddings` (stato nascosto dell'ultimo token, `Logits::Hidden`) e `/v1/rerank` (sì/no per documento); provato sulla RTX 3060 Q4_K: rerank corretto, embeddings poco discriminanti (coseno 0,763 vs 0,762) — per la ricerca serve un modello dedicato dietro il router (2026-12-19)
 - [ ] Multi-GPU (pipeline per layer, esperti distribuiti)
-- [ ] Supporto altre architetture MoE (DeepSeek, GLM, gpt-oss, Mixtral)
+- [~] Supporto altre architetture MoE (DeepSeek, GLM, gpt-oss, Mixtral) — pianificato in M20 (P4)
 - [ ] Quantizzazione on-the-fly degli esperti (es. ricompressione per la cache VRAM) — misurato, non implementato: raddoppiare gli slot (13→27/layer) moltiplica il decode ×3,2 sulla 3060 (`docs/bench/2026-12-19-expert-cache-size-3060.md`); prima serve la perplexity Q4_K vs formato basso sullo stesso testo
 - [ ] Placement "channel-aware": misurare la banda di ogni hugepage da 2 MB e mettere gli esperti più usati nelle pagine in zona dual channel (utile solo con DIMM asimmetriche)
 - [ ] LoRA a runtime
