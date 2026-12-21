@@ -34,6 +34,10 @@
 
 ## Log sessioni
 
+### 2026-12-21 (parte 9) — M19 (P3.2): progetto del `ModelManager`, nessun codice (`feature/platform-multimodel-roadmap`)
+- Scritto `docs/adr/ADR-008-model-manager.it.md` (proposta). Scoperte che ne guidano la forma: il ciclo carica → serve → scarica con drop completo e salvataggio delle statistiche esiste già (`run`/`session`, usato da `--idle-unload`); `ModelControl` fa già il coalescing; `Client::shutdown` è già un drain. Manca solo che `AppState` (tokenizer, template, vision, grammatiche) è uno solo, e che il gestore tokenizza prima di `ensure_loaded`.
+- Proposta: un `AppState` per modello invariato, con sopra un livello di smistamento per nome (`manager.rs`), un supervisore per modello e un gettone per i gruppi `swap`, controllo della VRAM libera prima di ogni carico; `serve --model` resta sul percorso attuale. Nessuna modifica a motore, kernel, backend. In attesa di approvazione.
+
 ### 2026-12-21 (parte 8) — M19 (P3.1): `models.yaml` e `rustico config check` (`feature/platform-multimodel-roadmap`)
 - **Vincolo rispettato**: solo `rustico-cli` (nuovo `config_yaml.rs`, un helper `parse_args` e tre accessor in `serve.rs`, il sottocomando in `main.rs`) e documentazione. Nessuna modifica a motore, kernel, backend, scheduler o decode. La riga di `admit` (`854fb1e`) resta: l'utente ha detto di tenerla.
 - **Schema**: `server`, `groups` (`swap`, `backend`, `device`, `vram_budget`), `models` (path, `splits`, `mmproj`, `aliases`, `ctx`, `parallel`, budget, tipi KV, `spec*`, `pre_fault`, stats, template, `tool_parser`, `default_thinking`, `ttl_s` con 0 = mai, `pinned`, `flags` libero), `routes` di primo livello (`target` + `defaults`), `upstreams`, `server.drain_timeout_s`; `~` espanso nei percorsi. Lo schema segue il `docs/config.example.yaml` già presente (che resta com'è e viene validato dal comando: 0 errori, 1 avviso `cpu-aux` senza modelli, perché l'esempio di bge-m3 è commentato). Per errore l'avevo sovrascritto con un mio esempio; l'ho ripristinato e ho adattato il parser. Chiavi sconosciute rifiutate (`deny_unknown_fields`).
