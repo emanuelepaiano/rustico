@@ -29,6 +29,8 @@
       <a href="#modello">Il modello</a>
       <a href="#piano">Piano di memoria</a>
       <a href="#avvio">Avvia il server</a>
+      <a href="#50tps">50–60+ tok/s (MTP)</a>
+      <a href="#benchmark">Benchmark RTX 3060</a>
       <a href="#affinare">Mettilo a punto</a>
       <a href="#problemi">Problemi</a>
     </nav>
@@ -36,7 +38,7 @@
 
   <article class="prose-r min-w-0">
     <h1 class="text-4xl font-extrabold tracking-tight text-stone-900">Tutorial: rustico su GPU NVIDIA</h1>
-    <p class="text-lg">Da una macchina Linux pulita a Qwen4-35B-A3B che risponde su <a href="http://127.0.0.1:8080/">localhost:8080</a>, su una GPU da 6&nbsp;GB di VRAM (riferimento: RTX&nbsp;3060 Laptop). Circa 34–38&nbsp;tok/s in decode.</p>
+    <p class="text-lg">Da una macchina Linux pulita a Qwen4-35B-A3B che risponde su <a href="http://127.0.0.1:8080/">localhost:8080</a>, su una GPU da 6&nbsp;GB di VRAM (riferimento: RTX&nbsp;3060 Laptop). <strong>50–55&nbsp;tok/s</strong> in decode plain, fino a <strong>56–63&nbsp;tok/s</strong> con MTP speculativo (e <strong>51&nbsp;tok/s sostenuti</strong> anche a 64k di contesto).</p>
 
     <h2 id="prima">1. Prima di cominciare</h2>
     <ul>
@@ -78,19 +80,58 @@ M=$(ls $RUSTICO_MODELS/*-00001-of-0000*.gguf | head -1)   <span class="c"># semp
   -d '{"messages":[{"role":"user","content":"Ciao!"}],"max_tokens":64,"stream":true}'</pre>
     <div class="note warn">Per altre macchine servono <code class="i">--host 0.0.0.0</code> <strong>e</strong> <code class="i">--api-key &lt;chiave&gt;</code>. Mai esporre il server senza chiave.</div>
 
-    <h2 id="affinare">6. Mettilo a punto sulla tua macchina</h2>
+    <h2 id="50tps">6. Raggiungere 50–60+ tok/s su 6 GB (MTP + pre-fault + cache calda)</h2>
+    <p>Per spremere il massimo dalla RTX&nbsp;3060 6&nbsp;GB (o qualsiasi NVIDIA Ampere/Ada/Blackwell con offload ibrido MoE), combina quattro leve ora attive in <code class="i">rustico</code>:</p>
+    <ul>
+      <li><code class="i">--spec mtp --spec-force</code>: attiva il blocco MTP (<code class="i">blk.40</code> in cache ibrida, head veloce sul sub-vocabolario 65k a 0&nbsp;MiB extra, <code class="i">--spec-min-p 0.5</code> automatico su GPU ibride, rollback <code class="i">dn_lazy</code> in 0,2&nbsp;ms). Guadagno netto <strong>+12–19%</strong> sia in greedy (100% bit-identico) sia a <code class="i">temperature = 0,7</code> (sampling Leviathan esatto).</li>
+      <li><code class="i">--pre-fault</code>: pre-carica sequenzialmente gli esperti in RAM all'avvio (<code class="i">MADV_WILLNEED</code>), eliminando i ~4–5&nbsp;s di page fault NVMe sui primi token (TTFT <strong>0,72&nbsp;s</strong>).</li>
+      <li><code class="i">--expert-stats</code> e <code class="i">--engram-stats</code>: salvano alla chiusura gli esperti e le righe Engram più usati; dal secondo avvio la cache VRAM parte già calda (76–82% hit dal primo token).</li>
+      <li><strong>Tenuta termica laptop automatica</strong>: il thread pool CPU parcheggia i worker tra un layer GPU e l'altro (<code class="i">RUSTICO_CPU_SPIN_US=0</code> di default), quasi dimezzando il consumo CPU (400% → 217%) ed evitando il throttling a 90&nbsp;°C sulle generazioni lunghe.</li>
+    </ul>
+
+    <p><strong>Configurazione massima (8k–16k di contesto, 54–61 tok/s, picco 63 tok/s):</strong></p>
+    <pre class="code">./target/release/rustico serve --model $M \
+    --ctx 8192 --port 8080 --pre-fault \
+    --spec mtp --spec-force \
+    --expert-stats ~/.cache/rustico/qwen4-experts.bin \
+    --engram-stats ~/.cache/rustico/qwen4-engram.bin</pre>
+
+    <p><strong>Contesto lungo 64k sostenuto (51 tok/s costanti su 1.500+ token, 4,5–5,2 GB VRAM):</strong></p>
+    <pre class="code">./target/release/rustico serve --model $M \
+    --ctx 64000 --cache-type-k q4_0 --port 8080 --pre-fault \
+    --spec mtp --spec-force \
+    --expert-stats ~/.cache/rustico/qwen4-experts.bin \
+    --engram-stats ~/.cache/rustico/qwen4-engram.bin</pre>
+
+    <p><strong>Contesto 128k</strong>: aggiungi <code class="i">--kv-offload ram</code> (sposta la KV in RAM tenendo 163&nbsp;MiB di cache blocchi KV in VRAM e recupera <strong>+728&nbsp;MiB</strong> di cache esperti: ~48 slot/layer invece di 32).</p>
+
+    <h2 id="benchmark">7. Benchmark misurati su RTX 3060 Laptop 6 GB</h2>
+    <p>Stesso portatile (RTX&nbsp;3060 Laptop 6&nbsp;GB <code class="i">sm_86</code>, Intel i7-11800H 8C/16T AVX-512, 38&nbsp;GB DDR4, PCIe 6,3–6,7&nbsp;GB/s), modello <code class="i">Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS</code> in formato GGUF standard (0 file convertiti):</p>
+    <table>
+      <tr><th>Scenario</th><th>Configurazione</th><th>Velocità misurata</th><th>Note</th></tr>
+      <tr><td><strong>Decode MTP greedy</strong> (<code class="i">stream_bench</code>)</td><td><code class="i">--ctx 8192 --spec mtp --spec-force</code></td><td><strong>56,5 tok/s</strong> mediana (picco <strong>61,0</strong>)</td><td><code class="i">code</code> 53,6 · <code class="i">essay3</code> 60,7 · MD5 3/3 bit-identico</td></tr>
+      <tr><td><strong>Playground sostenuto</strong> (1.500 tok, <code class="i">temp=0,7</code>)</td><td><code class="i">--ctx 8192 --pre-fault --spec mtp --spec-force</code></td><td><strong>54,5 tok/s</strong> media (picco <strong>63,2</strong>)</td><td>mai sotto 50,0 tok/s · TTFT 0,73&nbsp;s · 217% CPU</td></tr>
+      <tr><td><strong>Contesto 64k sostenuto</strong> (1.500 tok, <code class="i">temp=0,7</code>)</td><td><code class="i">--ctx 64000 --cache-type-k q4_0 --pre-fault --spec mtp --spec-force</code></td><td><strong>50,9 tok/s</strong> costanti</td><td>50,8 → 51,6 tok/s senza calo termico · 4,5&nbsp;GB pool</td></tr>
+      <tr><td><strong>Decode plain</strong> (<code class="i">stream_bench</code> / <code class="i">tg128@4k</code>)</td><td><code class="i">--ctx 8192</code> (senza MTP)</td><td><strong>50–55 tok/s</strong></td><td>+66% rispetto alla baseline K0 (31,0 tok/s)</td></tr>
+      <tr><td><strong>Prefill prompt lungo</strong> (7.340 tok, <code class="i">layer-major</code>)</td><td><code class="i">--ctx 16384</code> (RAM calda)</td><td><strong>881–978 tok/s</strong> (7,6–8,3&nbsp;s)</td><td>3,85× rispetto a K0 (254 tok/s) · <code class="i">pp512@4k</code> 627–731</td></tr>
+      <tr><td><strong>Verifica batch</strong> (<code class="i">k=1..4</code>)</td><td><code class="i">bench --depth 4096 --verify 1,2,3,4</code></td><td><strong>26,0 / 34,2 / 45,6 / 51,1 ms</strong></td><td><code class="i">r = 0,32</code> · rollback <strong>0,2 ms</strong></td></tr>
+      <tr><td><strong>64k VRAM safety</strong> (<code class="i">--depth 65536</code>)</td><td><code class="i">--ctx 66560 --cache-type-k q8_0 --cache-type-v q4_0</code></td><td><strong>265,7 tok/s</strong> <code class="i">pp512</code></td><td>5,59&nbsp;GB VRAM usati · 0 OOM · 9/9 needle</td></tr>
+    </table>
+
+    <h2 id="affinare">8. Mettilo a punto sulla tua macchina</h2>
     <table>
       <tr><th>Obiettivo</th><th>Cosa fare</th></tr>
-      <tr><td>Memoria esaurita in VRAM</td><td>abbassa <code class="i">--vram-budget</code> di 0,3–0,5&nbsp;G o riduci <code class="i">--ctx</code>.</td></tr>
-      <tr><td>Contesti lunghi (64k)</td><td><code class="i">--cache-type-k q8_0 --cache-type-v q4_0</code> dimezza la KV; oltre la VRAM, <code class="i">--kv-offload ram</code> (più lento).</td></tr>
+      <tr><td>Memoria esaurita in VRAM</td><td>abbassa <code class="i">--vram-budget</code> di 0,3–0,5&nbsp;G o usa <code class="i">--cache-type-k q4_0</code> / riduci <code class="i">--ctx</code>.</td></tr>
+      <tr><td>Contesti lunghi (64k–128k)</td><td><code class="i">--cache-type-k q4_0 --cache-type-v q4_0</code> riduce la KV al minimo; a 128k aggiungi <code class="i">--kv-offload ram</code> per liberare +728&nbsp;MiB di cache esperti.</td></tr>
+      <tr><td>Partenza istantanea senza cali iniziali</td><td>usa <code class="i">--pre-fault</code> insieme a <code class="i">--expert-stats</code> e <code class="i">--engram-stats</code>.</td></tr>
       <tr><td>12&nbsp;GB di VRAM</td><td><code class="i">--vram-budget 11.5G</code>: cache degli esperti più grande, meno lavoro per la CPU. Vedi il <a href="examples.html#12gb">piano per 12&nbsp;GB</a>.</td></tr>
       <tr><td>System prompt ripetuti</td><td><code class="i">--prefix-cache-ram 2G</code> (e <code class="i">--kv-disk-cache DIR</code> per sopravvivere ai riavvii).</td></tr>
       <tr><td>Lascia scegliere a rustico</td><td><code class="i">rustico tune</code> misura i candidati per un profilo (<code class="i">--profile chat|coding|agent|batch</code>).</td></tr>
-      <tr><td>Liberare RAM e VRAM quando è fermo</td><td><code class="i">--idle-unload 300</code> scarica il modello dopo 5 minuti senza lavoro; la richiesta successiva lo ricarica (ci mette quanto un avvio). Anche la dashboard ha il tasto Unload/Load.</td></tr>
+      <tr><td>Liberare RAM e VRAM quando è fermo</td><td><code class="i">--idle-unload 300</code> scarica il modello dopo 5 minuti senza lavoro; la richiesta successiva lo ricarica. Anche la dashboard ha il tasto Unload/Load.</td></tr>
     </table>
-    <div class="note">La velocità oscilla con il throttling termico del portatile (da 17 a 31&nbsp;tok/s con la stessa configurazione). Per numeri ripetibili: profilo energetico <em>Performance</em> e ventole al massimo. Il decoding speculativo (<code class="i">--spec</code>) su questo hardware non accelera: lascialo spento.</div>
+    <div class="note">Su portatili con dissipazione condivisa CPU+GPU, <code class="i">rustico</code> riduce automaticamente il consumo CPU in idle tra i layer (<code class="i">RUSTICO_CPU_SPIN_US=0</code>). Su desktop con raffreddamento abbondante puoi provare <code class="i">RUSTICO_CPU_SPIN_US=200</code> per limare ancora qualche decimo di millisecondo.</div>
 
-    <h2 id="problemi">7. Se qualcosa va storto</h2>
+    <h2 id="problemi">9. Se qualcosa va storto</h2>
     <table>
       <tr><th>Sintomo</th><th>Cosa fare</th></tr>
       <tr><td><code class="i">nvcc not found</code></td><td>lo mostra <code class="i">make check</code>; imposta <code class="i">NVCC=/percorso/di/nvcc</code> o <code class="i">RUSTICO_NVRTC=1</code>.</td></tr>

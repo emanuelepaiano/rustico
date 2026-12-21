@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>rustico — inferenza MoE in Rust: da 6 GB NVIDIA a 166 tok/s su Intel Arc B60</title>
-<meta name="description" content="rustico è un motore di inferenza in Rust per modelli Mixture-of-Experts (Qwen4-35B-A3B): fino a 166 tok/s su Intel Arc Pro B60 (SYCL Xe2 + MTP) e 34–38 tok/s a 64k su RTX 3060 6 GB (CUDA). API OpenAI, dashboard, Docker. Apache 2.0.">
+<meta name="description" content="rustico è un motore di inferenza in Rust per modelli Mixture-of-Experts (Qwen4-35B-A3B): fino a 166 tok/s su Intel Arc Pro B60 (SYCL Xe2 + MTP) e 51–63 tok/s su RTX 3060 6 GB (CUDA + MTP). API OpenAI, dashboard, Docker. Apache 2.0.">
 <link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
@@ -39,8 +39,8 @@
           <strong class="text-stone-900">rustico</strong> è un motore di inferenza scritto da zero in Rust per modelli
           <em>Mixture-of-Experts</em>. Su una <strong class="text-stone-900">Intel Arc Pro B60 (24&nbsp;GB)</strong> gira
           interamente su GPU con kernel ESIMD/XMX fino a <strong class="text-rust-700">166&nbsp;tok/s</strong>; su una
-          <strong class="text-stone-900">RTX&nbsp;3060 Laptop da 6&nbsp;GB</strong> fa entrare 64k di contesto in VRAM
-          a <strong class="text-rust-700">34–38&nbsp;tok/s</strong>.
+          <strong class="text-stone-900">RTX&nbsp;3060 Laptop da 6&nbsp;GB</strong> raggiunge
+          <strong class="text-rust-700">51–63&nbsp;tok/s</strong> con offload ibrido, MTP e prefill fino a 978&nbsp;tok/s.
         </p>
         <div class="mt-8 flex flex-wrap gap-3">
           <a href="install.html" class="inline-flex items-center gap-2 rounded-xl bg-rust-600 hover:bg-rust-700 text-white font-bold px-5 py-3 shadow-md shadow-rust-600/25 transition-all">
@@ -50,8 +50,8 @@
           <a href="tutorial-b60.html" class="inline-flex items-center rounded-xl border border-lecce-300 bg-white/90 hover:border-rust-500 text-stone-800 font-bold px-5 py-3 transition-colors">
             Guida Intel B60
           </a>
-          <a href="examples.html" class="inline-flex items-center rounded-xl px-4 py-3 font-semibold text-stone-700 hover:text-rust-700 transition-colors">
-            RTX 3060 6/12 GB →
+          <a href="tutorial-nvidia.html" class="inline-flex items-center rounded-xl px-4 py-3 font-semibold text-stone-700 hover:text-rust-700 transition-colors">
+            RTX 3060 6 GB (50+ tok/s) →
           </a>
         </div>
       </div>
@@ -86,15 +86,13 @@
 <pre class="code !text-[.79rem]"><span class="c"># compila CUDA (rileva GPU e architettura in automatico)</span>
 <span class="p">$</span> make check &amp;&amp; make build
 
-<span class="c"># avvia il server OpenAI-compatibile in 5.8 GB di VRAM</span>
-<span class="p">$</span> ./target/release/rustico serve <span class="f">--model</span> $M \
-    <span class="f">--profile</span> coding <span class="f">--vram-budget</span> 5.8G
+<span class="c"># avvia su RTX 3060 6 GB con MTP, pre-fault e cache calda</span>
+<span class="p">$</span> ./target/release/rustico serve <span class="f">--model</span> $M <span class="f">--ctx</span> 8192 \
+    <span class="f">--pre-fault --spec</span> mtp <span class="f">--spec-force</span> \
+    <span class="f">--expert-stats</span> ~/.cache/rustico/qwen4-experts.bin
 
-<span class="s">✓</span> listening on http://127.0.0.1:8080 · 64k ctx · 34–38 tok/s
-
-<span class="c"># ...e usa qualsiasi client OpenAI</span>
-<span class="p">$</span> curl localhost:8080/v1/chat/completions <span class="f">-H</span> 'Content-Type: application/json' \
-    <span class="f">-d</span> '{"messages":[{"role":"user","content":"Ciao!"}]}'</pre>
+<span class="s">✓</span> listening on http://127.0.0.1:8080 · 5.1 GB VRAM · 56–63 tok/s
+<span class="c"># 64k sostenuti: aggiungi --ctx 64000 --cache-type-k q4_0 (51 tok/s)</span></pre>
           </div>
         </div>
       </div>
@@ -115,9 +113,9 @@
         <div class="mt-0.5 text-xs text-stone-500">5,7× rispetto al prefill base (pp1024)</div>
       </div>
       <div class="text-center">
-        <div class="text-3xl sm:text-4xl font-extrabold text-rust-600 tracking-tight">37,5 <span class="text-xl font-bold text-crosta-500">tok/s</span></div>
-        <div class="mt-1.5 text-sm font-semibold text-stone-800">RTX 3060 6 GB @ 64k contesto</div>
-        <div class="mt-0.5 text-xs text-stone-500">1,43× più veloce di llama.cpp · 9/9 needle</div>
+        <div class="text-3xl sm:text-4xl font-extrabold text-rust-600 tracking-tight">61 <span class="text-xl font-bold text-crosta-500">tok/s</span></div>
+        <div class="mt-1.5 text-sm font-semibold text-stone-800">RTX 3060 6 GB · CUDA + MTP</div>
+        <div class="mt-0.5 text-xs text-stone-500">56,5 mediana · 51 tok/s sostenuti a 64k</div>
       </div>
       <div class="text-center">
         <div class="text-3xl sm:text-4xl font-extrabold text-rust-600 tracking-tight">0 <span class="text-xl font-bold text-crosta-500">dip. ML</span></div>
@@ -196,42 +194,49 @@
             <h3 class="font-extrabold text-lg text-stone-900">NVIDIA RTX 3060 Laptop (6 GB · CUDA)</h3>
             <span class="text-xs font-bold px-2.5 py-1 rounded-full bg-lecce-100 text-stone-700 border border-lecce-300">GSQ-RCO-IQ3_XXS</span>
           </div>
-          <p class="mt-1 text-xs text-stone-500">Modello da 35B con offload ibrido VRAM + RAM (38 GB DDR4) + AVX-512, 5,67 GB VRAM usati.</p>
+          <p class="mt-1 text-xs text-stone-500">Modello da 35B GGUF standard con offload ibrido VRAM + RAM + AVX-512 multi-token + MTP (<code class="i">r=0,32</code>, rollback 0,2&nbsp;ms).</p>
           <div class="mt-6 space-y-4 text-sm">
             <div>
               <div class="flex justify-between font-bold text-stone-900">
-                <span>rustico CUDA · contesto 16k</span>
-                <span class="text-rust-600">38,0 tok/s</span>
+                <span>rustico CUDA + MTP · greedy (picco 61,0)</span>
+                <span class="text-rust-600">56,5 tok/s</span>
               </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:95%"></div></div>
+              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:94%"></div></div>
             </div>
             <div>
               <div class="flex justify-between font-bold text-stone-900">
-                <span>rustico CUDA · contesto 64k (1,43× llama.cpp)</span>
-                <span class="text-rust-600">37,5 tok/s</span>
+                <span>rustico CUDA + MTP · Playground 1.500 tok (temp=0,7, picco 63,2)</span>
+                <span class="text-rust-600">54,5 tok/s</span>
               </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:93%"></div></div>
+              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:90%"></div></div>
             </div>
             <div>
               <div class="flex justify-between font-semibold text-stone-800">
-                <span>rustico CUDA · contesto 128k (KV in RAM pinned)</span>
-                <span class="text-rust-700">34,0 tok/s</span>
+                <span>rustico CUDA + MTP · 64k sostenuti (1,94× llama.cpp)</span>
+                <span class="text-rust-700">50,9 tok/s</span>
               </div>
               <div class="bar-track mt-1.5"><div class="bar-fill gold-grad" style="--w:84%"></div></div>
+            </div>
+            <div>
+              <div class="flex justify-between font-semibold text-stone-800">
+                <span>rustico CUDA plain · senza MTP (8k)</span>
+                <span class="text-rust-700">50–55 tok/s</span>
+              </div>
+              <div class="bar-track mt-1.5"><div class="bar-fill gold-grad" style="--w:82%"></div></div>
             </div>
             <div>
               <div class="flex justify-between text-stone-600">
                 <span>llama.cpp CUDA · contesto 64k (stesso portatile)</span>
                 <span>26,2 tok/s</span>
               </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill muted-grad" style="--w:65%"></div></div>
+              <div class="bar-track mt-1.5"><div class="bar-fill muted-grad" style="--w:43%"></div></div>
             </div>
           </div>
         </div>
         <div class="mt-6 pt-4 border-t border-lecce-200 grid grid-cols-3 gap-3 text-center text-xs">
+          <div class="rounded-lg bg-lecce-50 p-2.5"><div class="font-extrabold text-base text-rust-600">978 tok/s</div><div class="text-stone-600">Prefill 7,4k (3,85×)</div></div>
+          <div class="rounded-lg bg-lecce-50 p-2.5"><div class="font-extrabold text-base text-rust-600">0,2 ms</div><div class="text-stone-600">Rollback MTP</div></div>
           <div class="rounded-lg bg-lecce-50 p-2.5"><div class="font-extrabold text-base text-rust-600">9 / 9</div><div class="text-stone-600">Needle 16k–64k</div></div>
-          <div class="rounded-lg bg-lecce-50 p-2.5"><div class="font-extrabold text-base text-rust-600">23s → 4s</div><div class="text-stone-600">TTFT prefix 7k</div></div>
-          <div class="rounded-lg bg-lecce-50 p-2.5"><div class="font-extrabold text-base text-rust-600">256k</div><div class="text-stone-600">Max ctx in 5,8 GB</div></div>
         </div>
       </div>
     </div>
@@ -359,7 +364,7 @@
         <h3 class="font-bold text-base text-stone-900">Cosa funziona alla grande</h3>
         <ul class="mt-3 space-y-2 text-stone-700 list-disc pl-5">
           <li><strong>Backend SYCL (Intel Arc Pro B60 / Xe2)</strong>: ESIMD XMX/DPAS, 98&nbsp;tok/s plain, fino a 166&nbsp;tok/s con MTP + prompt-lookup, 122–133&nbsp;tok/s a <code class="i">temp=0.7</code>, prefill 2.233&nbsp;tok/s, Vision SYCL.</li>
-          <li><strong>Backend CUDA (RTX 3060 6 GB)</strong>: offload MoE ibrido, 34–38&nbsp;tok/s fino a 64k, verificato contro llama.cpp (top-1, KL, perplexity).</li>
+          <li><strong>Backend CUDA (RTX 3060 6 GB)</strong>: offload MoE ibrido + AVX-512 multi-token + prefill <code class="i">layer-major</code> (881–978&nbsp;tok/s), 50–55&nbsp;tok/s plain, <strong>56,5&nbsp;tok/s</strong> mediana con MTP (picco <strong>61–63&nbsp;tok/s</strong>, MD5 3/3 bit-identico), <strong>51&nbsp;tok/s sostenuti</strong> a 64k.</li>
           <li>Server OpenAI, grammar/JSON schema, embeddings, prefix cache RAM/disco, Dashboard v2, router multi-upstream, <code class="i">rustico quantize</code> e Docker.</li>
         </ul>
       </div>
@@ -368,7 +373,7 @@
         <ul class="mt-3 space-y-2 text-stone-700 list-disc pl-5">
           <li>Supporta attualmente un'architettura: <strong>Qwen4-35B-A3B</strong> (<code class="i">qwen4exp</code>).</li>
           <li>Solo <strong>Linux x86-64</strong>. Backend Vulkan funzionante ma più lento di SYCL; ROCm (AMD) non ancora implementato.</li>
-          <li>Lo speculative decoding MTP accelera molto sulla B60 (24&nbsp;GB); sull'offload 6&nbsp;GB CUDA resta spento di default.</li>
+          <li>Supporto multi-modello YAML (stile <code class="i">llama-swap</code>), endpoint Anthropic <code class="i">/v1/messages</code> e architetture MoE aggiuntive (Qwen3-MoE, DeepSeek) sono nella roadmap.</li>
           <li>KV cache quantizzata <code class="i">int8</code> su SYCL per contesti oltre 32k e batching multi-utente 4× sono i prossimi passi.</li>
         </ul>
       </div>
