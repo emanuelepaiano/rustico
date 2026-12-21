@@ -42,7 +42,7 @@
   (test ignorato `matches_the_published_gguf`, `RUSTICO_NEMOCHONK_GGUF`). In `config.rs` solo visibilità di `Meta` a `pub(crate)`.
 - Test: `cargo test --workspace --release --no-fail-fast` 368 passati, 0 falliti, 17 ignorati; clippy -D warnings ok. **Le suite `rustico-sycl`
   non girano**: abort del driver (`drm_neo.cpp:1693`), anche `sycl-ls` abortisce; B60 in D3cold.
-- Prossimo passo: F1c (tokenizer `tekken-num3`, serve compilare llama.cpp aggiornato per i golden). Per F1e serve scaricare il modello (51,9 GB).
+- Prossimo passo: F1c (tokenizer `tekken-num3`, serve compilare llama.cpp aggiornato per i golden). Per F1-conv e F1e servono i safetensors ufficiali (63,3 GB).
 
 ### 2026-12-20 (parte 12) — Tuning Playground `temp=0,7`, `--pre-fault` e tenuta termica CPU (`docs/bench/2026-12-20-cuda-playground-thermal.md`)
 - Diagnosticato dal server live (`/api/stats`) il calo progressivo su generazioni lunghe da Playground: `ThreadPool::spin = 1500 µs` bruciava 400–700% CPU continui durante i gap GPU spingendo il laptop a `90 °C / 1,6 GHz` (`15,5 tok/s`); inoltre `mtp_draft_sampled` usava `cum_q < 0,25` (69% rollback su 6 GB) e `SpecCosts::decode_ms` restava congelato sul picco cold-start (`41 ms`).
@@ -2770,7 +2770,7 @@
 - **D-053 (2026-12-19)** — `APP.md` aggiornato su richiesta esplicita dell'utente (nuova §14 e ritocchi a §4.1, §8.1, §9, §11, §12): backend SYCL/Vulkan, tool calling, quantize, distribuzione con `scripts/package-release.sh` e `release.yml`. Il branch `website` (GitHub Pages) non va mai cancellato (AGENTS.md §9).
 - **D-056 (2026-12-21)** — Porting di `nemochonk` (NemoChonk Nano) con target **Arc Pro B60 + 25–32 GB di RAM**, scelta dell'utente, su
   `feature/nemochonk`, **senza merge finché non lo chiede**. Riapre il rinvio delle nuove architetture; si estende per aggiunta e `qwen4exp` resta
-  invariato. NemoChonk è esentato dal requisito di girare sulla RTX 3060 (AGENTS.md §7). GGUF di riferimento: `APEX-I-Balanced`. Numeri D-056/M21
+  invariato. NemoChonk è esentato dal requisito di girare sulla RTX 3060 (AGENTS.md §7). GGUF prodotto in locale dai safetensors ufficiali di Mistral, non da quantizzazioni di terzi (correzione dell'utente, 2026-12-22). Numeri D-056/M21
   per non collidere con `feature/platform-multimodel-roadmap`. Piano: `docs/piano-nemochonk.md`.
 
 ## Problemi noti / domande aperte

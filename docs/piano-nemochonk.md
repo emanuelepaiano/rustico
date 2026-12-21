@@ -35,9 +35,17 @@ Dimensioni di `I-Balanced`: 48,34 GiB di tensori, di cui **44,625 GiB di esperti
 MXFP4** e 3,72 GiB di tutto il resto (Q5_K, Q6_K, BF16, F32). `token_embd` (0,6 GiB) può restare in
 RAM.
 
-**Scelta del file: `APEX-I-Balanced`** (51,9 GB). Gli esperti sono copiati bit per bit dal rilascio
-ufficiale e l'unico tipo nuovo per rustico è MXFP4. `I-Compact` (46,2 GB) ricomprime gli esperti in
-`Q3_K`, che rustico non supporta, e aggiunge errore.
+**Il file di lavoro non è uno di questi** (richiesta dell'utente, 2026-12-22): il GGUF si produce in
+locale **dai safetensors ufficiali di Mistral** (`consolidated-0000{1..4}-of-00004.safetensors`,
+63,3 GB, più `params.json` e `tekken.json`). I GGUF della community sono serviti solo a leggere la
+struttura.
+
+- Gli esperti MXFP4 si copiano senza riquantizzarli (da verificare sull'header dei safetensors).
+- I pesi densi si quantizzano con gli encoder di `rustico-quant` (Q5_K/Q6_K, BF16).
+- `rustico quantize` oggi richiede un GGUF modello (`--template`): serve un percorso senza template
+  per `nemochonk` (nomi dei tensori, iperparametri da `params.json`, tokenizer da `tekken.json`).
+- Controllo: confronto con l'uscita del convertitore di llama.cpp (`conversion/nemochonk.py`) sugli
+  stessi safetensors.
 
 ## 3. Memoria
 
@@ -98,6 +106,7 @@ Ogni voce ha un test di confronto; nessuna affermazione di velocità senza `rust
 
 - **F0 — Verifiche** ✅ sorgenti llama.cpp e header GGUF.
 - **F1 — Riferimento CPU**
+  - F1-conv convertitore safetensors → GGUF senza template (richiede i safetensors);
   - F1a dequantizzazione MXFP4 con golden da ggml;
   - F1b `NemoChonkConfig` e controllo delle forme dei tensori;
   - F1c tokenizer `tekken-num3` con golden da llama.cpp;
