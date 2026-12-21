@@ -386,7 +386,7 @@ Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
 **Uscita:** `ANTHROPIC_BASE_URL=http://127.0.0.1:8182 claude` funziona su Qwen4 senza proxy esterni.
 
 ### M19 (P3) — Multi-modello in stile `llama-swap` (`--config models.yaml`)
-- [ ] P3.1 `rustico-cli/src/config_yaml.rs`: `server`, `groups` (`swap`, `backend`, `device`), `models` (path, splits, mmproj, alias, parametri di serving, `ttl_s`, `pinned`), `routes` con default di richiesta, `upstreams` (assorbe `router.toml`); `rustico config check` con stima VRAM via `rustico_moe::plan`
+- [x] P3.1 `rustico-cli/src/config_yaml.rs`: `server`, `groups` (`swap`, `backend`, `device`), `models` (path, splits, mmproj, alias, parametri di serving, `ttl_s`, `pinned`), `routes` con default di richiesta, `upstreams` (assorbe `router.toml`); `rustico config check` con stima VRAM via `rustico_moe::plan`
 - [ ] P3.2 `rustico-server/src/manager.rs`: `ModelManager` da 1 a N modelli; swap deterministico (drain delle richieste, salvataggio `expert_stats`/`engram_stats`, drop completo di `Scheduler`/`Model`/`Backend`, verifica VRAM libera, caricamento del successivo); coalescing delle richieste durante il load; `serve --model` = manager con 1 modello `pinned`
 - [ ] P3.3 `/v1/models` con stato live, `/api/models`, `POST /api/models/load|unload` (nome nel body), `POST /api/config/reload`; dashboard e playground con selettore modello, badge e barre VRAM per gruppo
 

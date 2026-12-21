@@ -1,112 +1,49 @@
-# Esempio di configurazione multi-modello per `rustico serve --config models.yaml`
-# (Piano P3 — stile `llama-swap`, retrocompatibile con `rustico serve --model ...`).
+# models.yaml — several models for one server (M19). Check it with:
+#   rustico config check --config docs/config.example.yaml [--no-files]
+# Each model becomes the arguments of `rustico serve`; any serve option without a typed key
+# goes under `flags:` (long name, underscores or dashes).
 
 server:
-  host: "127.0.0.1"
-  port: 8182
-  # api_key: "local-dev-key"       # opzionale; accettata sia come Bearer che x-api-key (Anthropic)
-  cors_origin: "*"                 # utile per OpenWebUI da browser/Docker
-  cache_dir: "~/.cache/rustico"
-  default_ttl_s: 600               # scarica i modelli inattivi dopo 10 min (0 = mai)
-  drain_timeout_s: 30              # attesa richieste in-flight prima dello swap
+  host: 127.0.0.1
+  port: 8080
+  cors_origin: "*"          # for OpenWebUI in the browser
+  default_ttl_s: 900        # idle seconds before a model without its own ttl_s is unloaded
 
-# Gruppi di risorse:
-# - swap: true  → al massimo 1 modello carico nel gruppo (swap automatico su richiesta)
-# - swap: false → più modelli possono convivere contemporaneamente
 groups:
-  rtx3060:
+  rtx3060:                  # 6 GB: one model at a time
     swap: true
     backend: cuda
-    device: 0
-  arc-b60:
-    swap: true
-    backend: sycl
-    device: 0
-  cpu-aux:
+    vram_budget: 5.8G
+  cpu-aux:                  # always resident, off the GPU
     swap: false
     backend: cpu
 
 models:
-  # Modello principale Qwen4-35B-A3B sulla RTX 3060 6 GB (con vision mmproj abilitato)
   qwen4-35b-a3b:
+    model: /models/Qwen4-35B-A3B-Q4_K_M.gguf
     group: rtx3060
-    model: "~/Modelli/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
-    # Vision encoder (abilita immagini via image_url / Anthropic image block)
-    mmproj: "~/Modelli/Qwen4-35b-a3b/mmproj-qwen4-35b-a3b-f16.gguf"
-    vision_cache_mb: 128             # cache RAM embedding immagini (opzionale)
-    # Alias diretti (anche con prefissi stile route `categoria/modello`, zero swap tra alias)
-    aliases:
-      - "qwen4"
-      - "vision/qwen4-35b-a3b"
-      - "claude-sonnet-4-20250514"   # alias comodo per Claude Code
-    ctx: 64000
-    cache_type_k: q4_0
-    cache_type_v: q4_0
-    pre_fault: true
-    spec: ["mtp"]
-    spec_force: true
-    expert_stats: "~/.cache/rustico/qwen4-iq3xxs-experts.bin"
-    engram_stats: "~/.cache/rustico/qwen4-iq3xxs-engram.bin"
-    tool_parser: qwen4
-    reasoning_format: auto
-    pinned: false
-
-  # Esempio futuro (P4.1): Qwen3-Coder-30B-A3B nello stesso gruppo rtx3060 (swap automatico!)
-  qwen3-coder-30b:
-    group: rtx3060
-    model: "~/Modelli/Qwen3-Coder-30B-A3B-IQ4_XS.gguf"
-    aliases: ["coding/qwen3-coder-30b", "qwen3-coder"]
-    ctx: 65536
-    cache_type_k: q8_0
-    cache_type_v: q4_0
-    pre_fault: true
-    expert_stats: "~/.cache/rustico/qwen3-coder-experts.bin"
-    tool_parser: hermes_json
-    reasoning_format: auto
-
-  # Esempio futuro (P4.2): DeepSeek MoE sulla Intel Arc Pro B60 24 GB (convive con rtx3060!)
-  deepseek-moe:
-    group: arc-b60
-    model: "~/Modelli/DeepSeek-V2-Lite-Chat-Q4_K_M.gguf"
-    aliases: ["reasoning/deepseek-moe", "dsh-default"]
+    aliases: ["vision/qwen4-35b-a3b"]
+    mmproj: /models/mmproj-qwen4.gguf
+    vision_cache_mb: 256
     ctx: 32768
-    tool_parser: deepseek
-    reasoning_format: deepseek
+    parallel: 2
+    cache_type_k: q8_0
+    cache_type_v: q8_0
+    spec: [ngram, mtp]
+    pre_fault: true
+    expert_stats: /var/cache/rustico/qwen4.stats
+    pinned: true            # loaded at start-up, never evicted by a swap
+    routes:                 # same loaded model, other request defaults (no swap)
+      "coding/qwen4-35b-a3b": { temperature: 0.2, enable_thinking: false, tool_parser: qwen4 }
+      "chat/qwen4-35b-a3b":   { temperature: 0.7, enable_thinking: true }
+    flags:
+      prefix_cache_ram: 2G
+      no_prompt_checkpoints: true
 
-  # Esempio futuro (P4.4): piccolo embedding sempre residente su CPU per OpenWebUI RAG
-  # bge-m3:
-  #   group: cpu-aux
-  #   model: "~/Modelli/bge-m3-Q8_0.gguf"
-  #   aliases: ["embeddings/bge-m3"]
-  #   pinned: true
-  #   ttl_s: 0
+  bge-m3:
+    model: /models/bge-m3-Q8_0.gguf
+    group: cpu-aux
+    pinned: true
 
-# Route / alias virtuali con override di default per caso d'uso:
-# puntano allo stesso modello già carico (ZERO swap VRAM!), cambiando solo i parametri di richiesta
-# (es. coding con temperatura bassa + thinking, chat veloce senza thinking, ecc.).
-routes:
-  "coding/qwen4-35b-a3b":
-    target: qwen4-35b-a3b
-    defaults:
-      temperature: 0.2
-      top_p: 0.95
-      enable_thinking: true
-      tool_parser: qwen4
-  "chat/qwen4-35b-a3b":
-    target: qwen4-35b-a3b
-    defaults:
-      temperature: 0.7
-      top_p: 0.95
-      enable_thinking: false
-  "fast/qwen4-35b-a3b":
-    target: qwen4-35b-a3b
-    defaults:
-      temperature: 0.0
-      enable_thinking: false
-
-# Opzionale: fallback/upstream esterni (unifica il vecchio router.toml)
-upstreams: []
-  # - name: llama-cpp-fallback
-  #   url: "http://127.0.0.1:8080"
-  #   models: ["*"]
-  #   priority: 10
+upstreams:                  # what router.toml did: models served by other engines
+  - { name: llama, url: "http://127.0.0.1:8081", models: ["qwen3-coder-30b"] }

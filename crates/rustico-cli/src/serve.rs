@@ -283,6 +283,33 @@ struct Supervisor {
     server: std::sync::Mutex<Option<std::thread::JoinHandle<std::io::Result<()>>>>,
 }
 
+/// The `serve` options an argument list (without the subcommand) sets, as `rustico serve` would
+/// read them; used to check a `models.yaml` entry before anything is loaded.
+pub(crate) fn parse_args(argv: &[String]) -> Result<Args> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        args: Args,
+    }
+    let it = std::iter::once("serve".to_string()).chain(argv.iter().cloned());
+    Ok(Wrap::try_parse_from(it)?.args)
+}
+
+impl Args {
+    pub(crate) fn model_path(&self) -> (&PathBuf, &[PathBuf]) {
+        (&self.model, &self.splits)
+    }
+
+    pub(crate) fn gpu_args(&self) -> &GpuArgs {
+        &self.gpu
+    }
+
+    pub(crate) fn mtp(&self) -> bool {
+        self.spec.iter().any(|s| s == "mtp")
+    }
+}
+
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     let done = apply_profile(&mut args, matches)?;
     apply_hardware(&mut args, matches, &done)?;
