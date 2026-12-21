@@ -34,6 +34,10 @@
 
 ## Log sessioni
 
+### 2026-12-21 (parte 13) — M20 (P4) rinviata per decisione dell'utente
+- Letto M20: P4.0 (`LoadedModel` come dispatch per architettura) tocca il percorso di decode. Chiesto come procedere: se si riprende, **solo crate/file nuovi** senza modificare `qwen4exp`, kernel, backend, scheduler; sul modello di test l'utente ha deciso di **non supportare per ora** altre architetture (nessun GGUF `qwen3moe` in locale). Nessun codice scritto; annotato in MILESTONES.
+- **Prossimo passo**: M21 (suite E2E con payload reali dei client, guide, release 0.4.0).
+
 ### 2026-12-21 (parte 12) — M19 (P3.3): load/unload via API, reload delle route, pagina Models (`feature/platform-multimodel-roadmap`)
 - **Cosa**: in `rustico-server/src/manager.rs` `POST /api/models/load` e `/api/models/unload` (nome o alias nel body `{"model": ...}`; load su un gruppo tenuto da un modello `pinned` → 409; unload annulla le richieste in corso e libera la memoria, come `POST /api/model/unload`), `POST /api/config/reload`, `/api/models` con `groups` (modello sul device, memoria totale/libera), pagina `/models` (`web/models.html`, `web/js/models.js`: stato, Load/Unload, barre di memoria per gruppo, bottone reload) servita dal registro anche senza modelli caricati; `GET /` senza modelli caricati rimanda a `/models`. In `serve.rs` i due hook (`Hooks`) che rileggono il file e misurano la memoria del device di ogni gruppo.
 - **Limite del reload a caldo**: sostituisce solo le **route** (nomi con default); modelli aggiunti, rimossi o con opzioni cambiate vengono elencati in `restart_needed`, perché ogni modello ha il suo supervisore e il suo `AppState` creati all'avvio. Un file con errori lascia tutto com'è (422).

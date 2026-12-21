@@ -393,6 +393,7 @@ Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
 **Uscita:** swap A → B → A su RTX 3060 6 GB senza leak (picco VRAM identico dopo 10 swap), stats salvate e ripristinate, richieste parallele durante lo swap, hot-reload, CLI esistente invariata.
 
 ### M20 (P4) — Architetture multi-MoE in `rustico-model`
+> **Rinviata (2026-12-21, decisione dell'utente): per ora nessuna architettura oltre `qwen4exp`.** Se riprende: solo crate/file nuovi, senza toccare `qwen4exp`, kernel, backend, scheduler (il dispatch per architettura sta sopra, in CLI/server); nessun GGUF `qwen3moe` è disponibile in locale.
 - [ ] P4.0 `enum Arch` da `general.architecture` + `LoadedModel<'m, B>` a dispatch statico con la stessa interfaccia (`forward`, `forward_layer_major`, `verify`, `spec_*`, `mtp_*`, `checkpoint/rewind`, `moe_layers`); `rustico_moe::plan` generalizzato (con/senza Engram, DeltaNet, MLA, shared expert)
 - [ ] P4.1 `qwen3moe` / `qwen3next`: `Backend::gqa_attention` (riferimento CPU f32 poi CUDA/SYCL) sul KV paginato, router softmax top-k con `norm_topk_prob`, riuso del DeltaNet; golden vs llama.cpp, bench, Qwen3-Coder-30B-A3B su 6 GB
 - [ ] P4.2 `deepseek2` (DeepSeek-V2/V3/R1, GLM-4.5-Air): blocco MLA con cache del solo latente, RoPE decoupled, routing sigmoid + `exp_probs_b` + group-limited top-k, shared experts, MTP
