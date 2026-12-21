@@ -36,6 +36,7 @@ x-rustico-env: &rustico-env
   RUSTICO_CHAT_TEMPLATE_KWARGS:
   RUSTICO_REASONING:
   RUSTICO_REASONING_EFFORT:
+  RUSTICO_CPU_SPIN_US: ${RUSTICO_CPU_SPIN_US:-0}
 
 x-rustico-common: &rustico-common
   ports:
@@ -64,8 +65,12 @@ services:
       - --model=/models/${MODEL_FILE:?imposta MODEL_FILE col nome del file .gguf}
       - --host=0.0.0.0
       - --ctx=${CTX:-8192}
-      - --prefix-cache-ram=2G
+      - --cache-type-k=${CACHE_TYPE_K:-q8_0}
+      - --prefix-cache-ram=${PREFIX_CACHE_RAM:-2G}
       - --kv-disk-cache=/cache/kv
+      - --spec=${SPEC:-mtp}
+      - --spec-force
+      - --pre-fault
       - --router=/etc/rustico/router.toml
     environment:
       <<: *rustico-env
@@ -89,15 +94,18 @@ services:
       args:
         ONEAPI_TAG: ${ONEAPI_TAG:-2025.2.0-0-devel-ubuntu24.04}
         SYCL_TARGETS: ${SYCL_TARGETS:-}
+        SYCL_AOT: ${SYCL_AOT:-}
     image: rustico:intel
     command:
       - serve
       - --model=/models/${MODEL_FILE:?imposta MODEL_FILE col nome del file .gguf}
       - --sycl=${SYCL_DEVICE:-0}
       - --host=0.0.0.0
-      - --ctx=${CTX:-8192}
-      - --prefix-cache-ram=2G
+      - --ctx=${CTX:-32768}
+      - --prefix-cache-ram=${PREFIX_CACHE_RAM:-4G}
       - --kv-disk-cache=/cache/kv
+      - --spec=${SPEC:-mtp}
+      - --spec-force
       - --router=/etc/rustico/router.toml
     environment:
       <<: *rustico-env

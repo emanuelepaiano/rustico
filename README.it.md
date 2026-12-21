@@ -1,8 +1,15 @@
-# rustico
+<p align="center">
+  <img src="docs/assets/logo.jpg" alt="rustico logo" width="160" style="border-radius: 24px;" />
+</p>
 
-***Italiano** · [English](README.md)*
+<h1 align="center">rustico</h1>
 
-**Sito web:** <https://emanuelepaiano.github.io/rustico> · **Ultima release:** [v0.3.7](https://github.com/emanuelepaiano/rustico/releases/latest) · **Changelog:** [CHANGELOG.it.md](CHANGELOG.it.md)
+<p align="center">
+  <em><strong>Italiano</strong> · <a href="README.md">English</a></em><br/>
+  <strong>Sito web:</strong> <a href="https://emanuelepaiano.github.io/rustico/it/">emanuelepaiano.github.io/rustico</a> ·
+  <strong>Ultima release:</strong> <a href="https://github.com/emanuelepaiano/rustico/releases/latest">v0.3.7</a> ·
+  <strong>Changelog:</strong> <a href="CHANGELOG.it.md">CHANGELOG.it.md</a>
+</p>
 
 **rustico** è un motore di inferenza standalone in Rust per **Qwen4-35B-A3B** (MoE), progettato per girare al massimo delle prestazioni su GPU consumer:
 
@@ -32,6 +39,7 @@ Tutti i numeri sono misurati e documentati nei report datati in [`docs/bench/`](
 | 🌐 **[Sito web e Tutorial](https://emanuelepaiano.github.io/rustico/it/)** | Guide pratiche per NVIDIA 6 GB e Intel Arc Pro B60, esempi e benchmark |
 | 📘 **[Guida utente](docs/GUIDA.it.md)** | Installazione, configurazione del server, tuning su altro hardware e problemi comuni |
 | 🛠️ **[Documentazione tecnica](https://emanuelepaiano.github.io/rustico/it/tecnica.html)** | Architettura, planner di memoria, pipeline decode/prefill, trait `Backend` e API |
+| 📖 **[Libro Architettura (PDF)](https://emanuelepaiano.github.io/rustico/assets/rustico-architettura.pdf)** | Libro PDF di 13 pagine sui 16 crate, diagrammi vettoriali, kernel CUDA/SYCL e benchmark |
 | 📚 **[Libri](docs/libro/)** | Guida per principianti e guida per sviluppatori verso l'AI engineering (PDF IT/EN) |
 | 📋 **Documenti di progetto** | [APP.md](APP.md) (specifiche) · [MILESTONES.md](MILESTONES.md) (piano) · [PROGRESS.md](PROGRESS.md) (stato) |
 
