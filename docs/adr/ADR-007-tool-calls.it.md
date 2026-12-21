@@ -45,3 +45,27 @@ sulle chiamate (lo smoke test dell'eval executive-assistant falliva proprio per 
   prompt/template devono indurre la chiamata; il server non ne forza mai una.
 - Il playground della dashboard mostra le tool call come testo del content finché non arriva M16c
   («tool call come schede»).
+## Aggiornamento 2026-12-21 (M17, P1.1–P1.3)
+
+I limiti elencati sopra sono superati in parte; le decisioni restano.
+
+- **Dialetti.** `toolcalls::ToolDialect` = `Qwen4`, `HermesJson` (`<tool_call>{…}</tool_call>`),
+  `DeepSeek` (`<｜tool▁calls▁begin｜>…`, sia la forma V3/R1 con fence sia la V3.1) e `Mistral`
+  (`[TOOL_CALLS][…]`). `--tool-parser auto` (default) sceglie dai marcatori del chat template, poi
+  da `general.architecture`. Tutti tranne Qwen4 condividono un parser a blocco; un blocco il cui
+  corpo non è una chiamata valida resta in `content`. Il wrapper `<tool_call>` che il template Qwen4
+  chiede ora viene tolto dal `content`.
+- **`tool_choice`** è onorato: `none` nasconde i tools e non parsa nulla; `required` e una funzione
+  nominata vincolano la risposta con una GBNF costruita dalla sintassi del dialetto e dallo schema
+  `parameters` del tool (400 se il nome è sconosciuto, se mancano i `tools` o se confligge con
+  `response_format`/`grammar`). `parallel_tool_calls: false` ammette una sola chiamata. Col dialetto
+  Qwen4 gli argomenti forzati sono un unico oggetto JSON dentro `<function=…>`, non blocchi
+  `<parameter=…>` (nessun escaping da vincolare).
+- **Id** unici per chiamata (`call_` + 24 cifre esadecimali), non più `call_0`, così più turni non
+  ne ripetono uno.
+- **Messaggi** dei client agentic adattati al template (`messages.rs`): `developer`, array di
+  testo, risultati `tool` di qualunque forma, `reasoning`/`reasoning_content`.
+- **Ancora aperto:** `function.arguments` parte intero alla chiusura della chiamata, non mentre
+  viene scritto (D-055: il formato nativo non si può trasformare in JSON prima della fine, e i
+  client previsti ricostruiscono comunque la chiamata dai frammenti); `strict` con
+  `tool_choice: auto` richiede una grammatica che parte al primo marcatore, che il motore non ha.

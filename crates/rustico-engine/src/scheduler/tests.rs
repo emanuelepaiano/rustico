@@ -1484,6 +1484,49 @@ fn image(start: usize, gh: usize, gw: usize) -> Media {
     }
 }
 
+/// The prefix cache's disk tier keys images by content too: after a restart the same picture and
+/// text start from the saved blocks, another picture does not.
+#[test]
+fn images_reach_the_disk_tier_and_come_back_after_a_restart() {
+    let dir = rustico_kv::disk::scratch_dir("sched-img");
+    let img = |hash: u64| Media {
+        hash,
+        ..image(4, 2, 2)
+    };
+    let p: Vec<u32> = (0..40).collect();
+    let started = |s: &mut Scheduler<Fake>, media: Vec<Media>| {
+        let mut r = req(p.clone(), 3);
+        r.media = media;
+        let h = s.client().submit(r).unwrap();
+        drain(s);
+        let Event::Started { cached, .. } = h.events.recv().unwrap() else {
+            panic!("not started")
+        };
+        collect(&h).unwrap();
+        cached
+    };
+    {
+        let mut s = sched_media();
+        s.enable_prefix_cache(8, 1 << 20).unwrap();
+        s.enable_disk_cache(&dir, 7, 0, false).unwrap();
+        assert_eq!(started(&mut s, vec![img(7)]), 0);
+        s.flush_disk_cache();
+        assert!(s.disk_cache().unwrap().written_blocks > 0);
+    }
+    let mut s = sched_media();
+    s.enable_prefix_cache(8, 1 << 20).unwrap();
+    s.enable_disk_cache(&dir, 7, 0, false).unwrap();
+    assert_eq!(started(&mut s, vec![img(8)]), 0, "another picture");
+    assert_eq!(started(&mut s, vec![img(7)]), 32, "the same picture");
+    assert!(s.disk_cache().unwrap().read_hits > 0);
+    assert_eq!(
+        s.model().attached.len(),
+        2,
+        "the image is registered before the blocks"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn images_need_a_model_that_takes_them_and_fit_the_prompt() {
     // Not supported.

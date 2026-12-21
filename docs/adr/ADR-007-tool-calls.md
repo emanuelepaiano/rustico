@@ -45,3 +45,27 @@ executive-assistant eval smoke test failed on exactly this).
   prompt/template must induce the call; the server never enforces one.
 - The dashboard playground shows tool calls as content text until M16c ("tool call come schede")
   lands.
+## Update 2026-12-21 (M17, P1.1–P1.3)
+
+The limits listed above are lifted in part; the decisions stay.
+
+- **Dialects.** `toolcalls::ToolDialect` = `Qwen4`, `HermesJson` (`<tool_call>{…}</tool_call>`),
+  `DeepSeek` (`<｜tool▁calls▁begin｜>…`, both the V3/R1 fenced form and the V3.1 form) and
+  `Mistral` (`[TOOL_CALLS][…]`). `--tool-parser auto` (default) picks one from the markers in the
+  chat template, then from `general.architecture`. All but Qwen4 share one block parser; a block
+  whose body is not a valid call stays in `content`. The Qwen4 `<tool_call>` wrapper the template
+  asks for is now removed from `content`.
+- **`tool_choice`** is honoured: `none` hides the tools and parses nothing; `required` and a named
+  function constrain the answer with a GBNF built from the dialect's syntax and the tool's
+  `parameters` schema (400 if the name is unknown, if `tools` is missing, or if it clashes with
+  `response_format`/`grammar`). `parallel_tool_calls: false` allows one call. With the Qwen4
+  dialect the forced arguments are one JSON object inside `<function=…>`, not
+  `<parameter=…>` blocks (no escaping to constrain).
+- **Ids** are unique per call (`call_` + 24 hex), no longer `call_0`, so several turns never repeat
+  one.
+- **Messages** from agentic clients are adapted to the template (`messages.rs`): `developer`,
+  text-part arrays, tool results of any shape, `reasoning`/`reasoning_content`.
+- **Still open:** `function.arguments` is sent whole when the call closes, not as it is written
+  (D-055: the native format cannot be turned into JSON before the end, and the clients targeted
+  rebuild the call from fragments either way); `strict` with `tool_choice: auto` needs a grammar
+  that starts at the first marker, which the engine does not have.
