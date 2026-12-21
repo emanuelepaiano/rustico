@@ -197,39 +197,39 @@
           <p class="mt-1 text-xs text-stone-500">Modello da 35B GGUF standard con offload ibrido VRAM + RAM + AVX-512 multi-token + MTP (<code class="i">r=0,32</code>, rollback 0,2&nbsp;ms).</p>
           <div class="mt-6 space-y-4 text-sm">
             <div>
+              <div class="flex justify-between text-stone-600">
+                <span>Strata 0.1.77 + MTP (formato <code class="i">.strata</code>, picco 73,0)</span>
+                <span>68,5 tok/s</span>
+              </div>
+              <div class="bar-track mt-1.5"><div class="bar-fill muted-grad" style="--w:100%"></div></div>
+            </div>
+            <div>
               <div class="flex justify-between font-bold text-stone-900">
-                <span>rustico CUDA + MTP · greedy (picco 61,0)</span>
+                <span>rustico CUDA + MTP · greedy GGUF (picco 61,0)</span>
                 <span class="text-rust-600">56,5 tok/s</span>
               </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:94%"></div></div>
+              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:82%"></div></div>
             </div>
             <div>
               <div class="flex justify-between font-bold text-stone-900">
                 <span>rustico CUDA + MTP · Playground 1.500 tok (temp=0,7, picco 63,2)</span>
                 <span class="text-rust-600">54,5 tok/s</span>
               </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:90%"></div></div>
+              <div class="bar-track mt-1.5"><div class="bar-fill rust-grad" style="--w:80%"></div></div>
             </div>
             <div>
               <div class="flex justify-between font-semibold text-stone-800">
                 <span>rustico CUDA + MTP · 64k sostenuti (1,94× llama.cpp)</span>
                 <span class="text-rust-700">50,9 tok/s</span>
               </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill gold-grad" style="--w:84%"></div></div>
-            </div>
-            <div>
-              <div class="flex justify-between font-semibold text-stone-800">
-                <span>rustico CUDA plain · senza MTP (8k)</span>
-                <span class="text-rust-700">50–55 tok/s</span>
-              </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill gold-grad" style="--w:82%"></div></div>
+              <div class="bar-track mt-1.5"><div class="bar-fill gold-grad" style="--w:74%"></div></div>
             </div>
             <div>
               <div class="flex justify-between text-stone-600">
                 <span>llama.cpp CUDA · contesto 64k (stesso portatile)</span>
                 <span>26,2 tok/s</span>
               </div>
-              <div class="bar-track mt-1.5"><div class="bar-fill muted-grad" style="--w:43%"></div></div>
+              <div class="bar-track mt-1.5"><div class="bar-fill muted-grad" style="--w:38%"></div></div>
             </div>
           </div>
         </div>

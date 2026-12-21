@@ -118,6 +118,18 @@ M=$(ls $RUSTICO_MODELS/*-00001-of-0000*.gguf | head -1)   <span class="c"># alwa
       <tr><td><strong>64k VRAM safety</strong> (<code class="i">--depth 65536</code>)</td><td><code class="i">--ctx 66560 --cache-type-k q8_0 --cache-type-v q4_0</code></td><td><strong>265.7 tok/s</strong> <code class="i">pp512</code></td><td>5.59&nbsp;GB VRAM used · 0 OOM · 9/9 needle</td></tr>
     </table>
 
+    <h3>Head-to-head: rustico vs Strata 0.1.77 vs llama.cpp (same RTX 3060 6 GB)</h3>
+    <p>Same laptop, same PCIe link (6.3–6.7&nbsp;GB/s), and same <code class="i">Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS</code> model (<code class="i">stream_bench.py</code> 256 tokens greedy, 7.3–7.4k-token <code class="i">PROGRESS.md</code> long prompt):</p>
+    <table>
+      <tr><th>Metric (RTX 3060 6 GB)</th><th>rustico CUDA (GGUF)</th><th>Strata 0.1.77 (<code class="i">.strata</code>)</th><th>llama.cpp CUDA</th><th>rustico / Strata</th></tr>
+      <tr><td><strong>Plain decode</strong> (median / <code class="i">essay3</code>)</td><td><strong>50–51.5 / 55.1 tok/s</strong></td><td>64.8 / 67.6 tok/s</td><td>26.2 tok/s (@64k)</td><td><strong>79–82%</strong></td></tr>
+      <tr><td><strong>MTP decode</strong> (median / <code class="i">essay3</code> / peak)</td><td><strong>56.5 / 60.7 / 61.0 tok/s</strong></td><td>68.5 / 72.1 / 73.0 tok/s</td><td>—</td><td><strong>82–84%</strong></td></tr>
+      <tr><td><strong>Playground <code class="i">temp=0.7</code></strong> (1,500 tok sustained)</td><td><strong>54.5 tok/s</strong> (<strong>63.2</strong> peak · <strong>50.9</strong> @64k)</td><td>—</td><td>—</td><td>Exact Leviathan</td></tr>
+      <tr><td><strong>7.3–7.4k long prompt</strong> (warm RAM)</td><td><strong>881–978 tok/s</strong> (7.6–8.3&nbsp;s)</td><td>1,131–1,195 tok/s (6.1–6.5&nbsp;s)</td><td>—</td><td><strong>82–86%</strong></td></tr>
+      <tr><td><strong>Peak VRAM</strong> (<code class="i">--ctx 8192–16384</code>)</td><td><strong>5.04–5.18 GB</strong> (58–60 slots/layer)</td><td>5.33–5.34 GB (33–48 slots/layer)</td><td>~5.5 GB</td><td>more free slots</td></tr>
+      <tr><td><strong>Format &amp; startup</strong></td><td><strong>Standard GGUF</strong> (1.6–5.6&nbsp;s, 0 extra files)</td><td><code class="i">.strata</code> repack + ~12&nbsp;s RAM preload</td><td>Standard GGUF</td><td>no repacking</td></tr>
+    </table>
+
     <h2 id="affinare">8. Tune it for your machine</h2>
     <table>
       <tr><th>Goal</th><th>What to do</th></tr>
