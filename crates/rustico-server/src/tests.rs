@@ -30,9 +30,9 @@ fn byte_chars() -> Vec<char> {
     t
 }
 
-const EOG: u32 = 256;
+pub(crate) const EOG: u32 = 256;
 
-fn toy_tokenizer() -> Tokenizer {
+pub(crate) fn toy_tokenizer() -> Tokenizer {
     let mut tokens: Vec<String> = byte_chars().iter().map(|c| c.to_string()).collect();
     tokens.push("<|im_end|>".into());
     let n = tokens.len();
@@ -162,14 +162,37 @@ fn with_server_cors<R>(
     cors: &[&str],
     f: impl AsyncFnOnce(Router) -> R,
 ) -> R {
+    with_server_model(Fake, 64, api_key, routing, chat, defaults, cors, f)
+}
+
+/// Like `with_server_cors`, over any model and context size.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_server_model<M, R>(
+    model: M,
+    n_ctx: usize,
+    api_key: Option<&str>,
+    routing: Option<&str>,
+    chat: Option<rustico_tokenizer::ChatTemplate>,
+    defaults: crate::reasoning::ChatDefaults,
+    cors: &[&str],
+    f: impl AsyncFnOnce(Router) -> R,
+) -> R
+where
+    M: Forward + Send,
+    M::Error: Send,
+    M::State: Send,
+    M::Checkpoint: Send,
+{
+    // A large context is for scripted models that need each prompt in one pass.
+    let big = n_ctx > 64;
     let sched = Scheduler::new(
-        Fake,
+        model,
         SchedulerConfig {
             n_slots: 2,
-            n_ctx: 64,
-            prefill_chunk: 16,
+            n_ctx,
+            prefill_chunk: if big { n_ctx } else { 16 },
             idle_chunk: 0,
-            prompt_checkpoints: true,
+            prompt_checkpoints: !big,
             max_queue: 0,
         },
     )
@@ -183,7 +206,7 @@ fn with_server_cors<R>(
             chat,
             ServerConfig {
                 model_name: "toy".into(),
-                n_ctx: 64,
+                n_ctx,
                 n_slots: 2,
                 api_key: api_key.map(Into::into),
                 slot_save_path: None,
@@ -210,7 +233,12 @@ fn with_server_cors<R>(
     })
 }
 
-async fn call(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, String) {
+pub(crate) async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, String) {
     let req = Http::builder()
         .method(method)
         .uri(uri)

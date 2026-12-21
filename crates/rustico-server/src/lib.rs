@@ -1720,4 +1720,6 @@ fn emit_one(
 }
 
 #[cfg(test)]
+mod client_compat;
+#[cfg(test)]
 mod tests;
