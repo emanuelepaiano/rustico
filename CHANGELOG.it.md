@@ -8,6 +8,8 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ## [Non rilasciato]
 
+## [0.3.7] — 2026-12-21
+
 - Vision su Intel: la torre delle immagini di `--mmproj` gira sul dispositivo SYCL (`serve --sycl N --mmproj …`), 225 token d'immagine in circa 0,5 s invece di ~12 s sulla CPU; `--vision-device auto|gpu|cpu`; i pesi lasciano il dispositivo dopo ogni immagine se restano meno di 4 GiB liberi (piano `docs/piano-vision-sycl.md`)
 - Dashboard: allegati nel playground (immagini, testo; trascina, incolla o 📎), solo in memoria e mai salvati; indicatore "Thinking…" in tempo reale con durata, token e tok/s; "Running now" mostra lo stato di thinking, i token di thinking e i tok/s di decode (i token di thinking sono decodificati, e contati, come gli altri)
 - `serve --allow-remote-media`: URL `http://` per le immagini (solo indirizzi pubblici, senza redirect, 20 MB, 10 s); parti `video` come sequenza di fotogrammi con il loro istante
