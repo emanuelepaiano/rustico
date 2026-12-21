@@ -10,9 +10,9 @@
 
 use crate::safetensors::StDir;
 use anyhow::{Context, Result, bail};
-use rustico_gguf::{GgmlType, GgufFile, TensorInfo, Value, writer::StreamWriter};
+use rustico_gguf::{GgmlType, GgufFile, TensorInfo, Value, ValueType, writer::StreamWriter};
 use rustico_quant::{dequantize, encode};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -20,11 +20,15 @@ pub struct Args {
     #[arg(long)]
     src: PathBuf,
     /// First GGUF file of an existing quantization of the same model: names, shapes, metadata.
+    /// Optional when only `--mmproj-out` is requested.
     #[arg(long)]
-    template: PathBuf,
+    template: Option<PathBuf>,
     /// Output .gguf (the first split; the second one of the template is used as is).
-    #[arg(long, required_unless_present = "verify")]
+    #[arg(long)]
     out: Option<PathBuf>,
+    /// Also (or only) export the Qwen4 vision tower & merger as a standalone `mmproj-BF16.gguf`.
+    #[arg(long)]
+    mmproj_out: Option<PathBuf>,
     /// Which types to use: `b60` (Q4_K experts, Q5_K trunk, Q6_K output: the types the Intel Arc
     /// Pro B60 reads fastest), `keep` (the template's types where the quantizer supports them).
     #[arg(long, default_value = "b60")]
@@ -475,7 +479,7 @@ fn parse_type(s: &str) -> Result<GgmlType> {
         "bf16" => GgmlType::BF16,
         "f16" => GgmlType::F16,
         "f32" => GgmlType::F32,
-        o => bail!("type {o}: q8_0, q4_k, q5_k, q6_k, bf16, f16 or f32"),
+        o => bail!("type {o}: q4_0, q8_0, q4_k, q5_k, q6_k, bf16, f16 or f32"),
     };
     Ok(t)
 }
@@ -619,8 +623,22 @@ pub fn run(a: &Args) -> Result<()> {
     let threads = a
         .threads
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let tpl = GgufFile::open(&a.template)?;
+    let do_llm = a.verify || a.out.is_some();
+    if !do_llm && a.mmproj_out.is_none() {
+        bail!("pass --out, --mmproj-out, or --verify");
+    }
     let st = StDir::open(&a.src, a.verify)?;
+    if let Some(mm_out) = &a.mmproj_out {
+        export_mmproj(&a.src, &st, mm_out)?;
+    }
+    if !do_llm {
+        return Ok(());
+    }
+    let tpl_path = a
+        .template
+        .as_ref()
+        .context("--template is required with --out or --verify")?;
+    let tpl = GgufFile::open(tpl_path)?;
     let policy = Policy::new(&a.preset, &a.rules)?;
     let mtp = match a.mtp.as_str() {
         "template" => false,
@@ -730,6 +748,349 @@ pub fn run(a: &Args) -> Result<()> {
         copied
     );
     Ok(())
+}
+
+// ---- mmproj export (Qwen4 / Qwen3-VL vision tower) --------------------------------------------
+
+/// Export `model.visual.*` from a Qwen4 safetensors checkpoint as a standalone `mmproj-BF16.gguf`
+/// compatible with `rustico-vision` and `llama.cpp` (`clip.projector_type = "qwen3vl_merger"`).
+fn export_mmproj(src_dir: &Path, st: &StDir, out: &Path) -> Result<()> {
+    let cfg_text = std::fs::read_to_string(src_dir.join("config.json"))
+        .with_context(|| format!("read {}/config.json", src_dir.display()))?;
+    let cfg_json: serde_json::Value =
+        serde_json::from_str(&cfg_text).context("parse config.json")?;
+    let vc = cfg_json
+        .get("vision_config")
+        .context("config.json has no vision_config")?;
+    let u = |k: &str| -> Result<usize> {
+        vc.get(k)
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .with_context(|| format!("vision_config.{k} missing"))
+    };
+    let n_embd = u("hidden_size")?;
+    let n_ff = u("intermediate_size")?;
+    let n_layer = u("depth")?;
+    let n_head = u("num_heads")?;
+    let patch_size = u("patch_size")?;
+    let merge = u("spatial_merge_size")?;
+    let temporal = vc
+        .get("temporal_patch_size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2) as usize;
+    if temporal != 2 {
+        bail!("unsupported temporal_patch_size {temporal} (expected 2)");
+    }
+    let n_pos = u("num_position_embeddings")?;
+    let proj_dim = u("out_hidden_size")?;
+    let in_ch = vc.get("in_channels").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+    if in_ch != 3 {
+        bail!("unsupported in_channels {in_ch} (expected 3)");
+    }
+    if let Some(ds) = vc
+        .get("deepstack_visual_indexes")
+        .and_then(|v| v.as_array())
+        && !ds.is_empty()
+    {
+        bail!("deepstack_visual_indexes is not supported");
+    }
+
+    let (mean, std_v) = read_preprocessor_norm(src_dir);
+    let model_name = src_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Qwen4-35B-A3B")
+        .to_string();
+
+    let kv: Vec<(String, Value)> = vec![
+        ("general.type".into(), Value::String("mmproj".into())),
+        ("general.architecture".into(), Value::String("clip".into())),
+        ("general.name".into(), Value::String(model_name)),
+        ("general.license".into(), Value::String("apache-2.0".into())),
+        ("clip.has_vision_encoder".into(), Value::Bool(true)),
+        ("clip.use_gelu".into(), Value::Bool(true)),
+        (
+            "clip.projector_type".into(),
+            Value::String("qwen3vl_merger".into()),
+        ),
+        (
+            "clip.vision.embedding_length".into(),
+            Value::U32(n_embd as u32),
+        ),
+        (
+            "clip.vision.feed_forward_length".into(),
+            Value::U32(n_ff as u32),
+        ),
+        ("clip.vision.block_count".into(), Value::U32(n_layer as u32)),
+        (
+            "clip.vision.attention.head_count".into(),
+            Value::U32(n_head as u32),
+        ),
+        (
+            "clip.vision.patch_size".into(),
+            Value::U32(patch_size as u32),
+        ),
+        (
+            "clip.vision.spatial_merge_size".into(),
+            Value::U32(merge as u32),
+        ),
+        (
+            "clip.vision.projection_dim".into(),
+            Value::U32(proj_dim as u32),
+        ),
+        (
+            "clip.vision.attention.layer_norm_epsilon".into(),
+            Value::F32(1e-6),
+        ),
+        (
+            "clip.vision.image_mean".into(),
+            Value::Array(
+                ValueType::F32,
+                mean.iter().map(|&x| Value::F32(x)).collect(),
+            ),
+        ),
+        (
+            "clip.vision.image_std".into(),
+            Value::Array(
+                ValueType::F32,
+                std_v.iter().map(|&x| Value::F32(x)).collect(),
+            ),
+        ),
+    ];
+
+    // Build tensor plan: 2D/4D matrices in BF16 (lossless from BF16 checkpoint), 1D biases/norms in F32.
+    enum VisSrc {
+        PatchTemporal(usize),
+        Direct(String),
+    }
+    let m_dim = (merge * merge * n_embd) as u64;
+    let p = patch_size as u64;
+    let e = n_embd as u64;
+    let ff = n_ff as u64;
+    let mut entries: Vec<(String, Vec<u64>, GgmlType, VisSrc)> = vec![
+        (
+            "v.patch_embd.weight".into(),
+            vec![p, p, 3, e],
+            GgmlType::BF16,
+            VisSrc::PatchTemporal(0),
+        ),
+        (
+            "v.patch_embd.weight.1".into(),
+            vec![p, p, 3, e],
+            GgmlType::BF16,
+            VisSrc::PatchTemporal(1),
+        ),
+        (
+            "v.patch_embd.bias".into(),
+            vec![e],
+            GgmlType::F32,
+            VisSrc::Direct("model.visual.patch_embed.proj.bias".into()),
+        ),
+        (
+            "v.position_embd.weight".into(),
+            vec![e, n_pos as u64],
+            GgmlType::BF16,
+            VisSrc::Direct("model.visual.pos_embed.weight".into()),
+        ),
+    ];
+    for i in 0..n_layer {
+        let hp = format!("model.visual.blocks.{i}");
+        let gp = format!("v.blk.{i}");
+        for (g_sub, dims, ty, h_sub) in [
+            ("ln1.weight", vec![e], GgmlType::F32, "norm1.weight"),
+            ("ln1.bias", vec![e], GgmlType::F32, "norm1.bias"),
+            ("ln2.weight", vec![e], GgmlType::F32, "norm2.weight"),
+            ("ln2.bias", vec![e], GgmlType::F32, "norm2.bias"),
+            (
+                "attn_qkv.weight",
+                vec![e, 3 * e],
+                GgmlType::BF16,
+                "attn.qkv.weight",
+            ),
+            ("attn_qkv.bias", vec![3 * e], GgmlType::F32, "attn.qkv.bias"),
+            (
+                "attn_out.weight",
+                vec![e, e],
+                GgmlType::BF16,
+                "attn.proj.weight",
+            ),
+            ("attn_out.bias", vec![e], GgmlType::F32, "attn.proj.bias"),
+            (
+                "ffn_up.weight",
+                vec![e, ff],
+                GgmlType::BF16,
+                "mlp.linear_fc1.weight",
+            ),
+            (
+                "ffn_up.bias",
+                vec![ff],
+                GgmlType::F32,
+                "mlp.linear_fc1.bias",
+            ),
+            (
+                "ffn_down.weight",
+                vec![ff, e],
+                GgmlType::BF16,
+                "mlp.linear_fc2.weight",
+            ),
+            (
+                "ffn_down.bias",
+                vec![e],
+                GgmlType::F32,
+                "mlp.linear_fc2.bias",
+            ),
+        ] {
+            entries.push((
+                format!("{gp}.{g_sub}"),
+                dims,
+                ty,
+                VisSrc::Direct(format!("{hp}.{h_sub}")),
+            ));
+        }
+    }
+    for (g_name, dims, ty, h_name) in [
+        (
+            "v.post_ln.weight",
+            vec![e],
+            GgmlType::F32,
+            "model.visual.merger.norm.weight",
+        ),
+        (
+            "v.post_ln.bias",
+            vec![e],
+            GgmlType::F32,
+            "model.visual.merger.norm.bias",
+        ),
+        (
+            "mm.0.weight",
+            vec![m_dim, m_dim],
+            GgmlType::BF16,
+            "model.visual.merger.linear_fc1.weight",
+        ),
+        (
+            "mm.0.bias",
+            vec![m_dim],
+            GgmlType::F32,
+            "model.visual.merger.linear_fc1.bias",
+        ),
+        (
+            "mm.2.weight",
+            vec![m_dim, proj_dim as u64],
+            GgmlType::BF16,
+            "model.visual.merger.linear_fc2.weight",
+        ),
+        (
+            "mm.2.bias",
+            vec![proj_dim as u64],
+            GgmlType::F32,
+            "model.visual.merger.linear_fc2.bias",
+        ),
+    ] {
+        entries.push((g_name.into(), dims, ty, VisSrc::Direct(h_name.into())));
+    }
+
+    let plan: Vec<(String, Vec<u64>, GgmlType)> = entries
+        .iter()
+        .map(|(n, d, ty, _)| (n.clone(), d.clone(), *ty))
+        .collect();
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::io::BufWriter::with_capacity(
+        8 << 20,
+        std::fs::File::create(out).with_context(|| out.display().to_string())?,
+    );
+    let mut w = StreamWriter::new(file, &kv, &plan)?;
+
+    // Decode patch_embed.proj.weight once and split along temporal axis `t in {0, 1}`.
+    let patch_src = "model.visual.patch_embed.proj.weight";
+    let patch_info = st
+        .get(patch_src)
+        .with_context(|| format!("{patch_src} not in checkpoint"))?;
+    let want_patch_shape = [n_embd as u64, 3, 2, patch_size as u64, patch_size as u64];
+    if patch_info.shape != want_patch_shape {
+        bail!(
+            "{patch_src}: expected shape {:?}, got {:?}",
+            want_patch_shape,
+            patch_info.shape
+        );
+    }
+    let patch_f32 = st.f32(patch_src)?;
+    let spatial = patch_size * patch_size;
+    let slice_temporal = |t_idx: usize| -> Vec<f32> {
+        let mut out_v = Vec::with_capacity(n_embd * 3 * spatial);
+        for o in 0..n_embd {
+            for ch in 0..3 {
+                let base = ((o * 3 + ch) * 2 + t_idx) * spatial;
+                out_v.extend_from_slice(&patch_f32[base..base + spatial]);
+            }
+        }
+        out_v
+    };
+
+    let mut total_bytes = 0u64;
+    for (g_name, dims, ty, src) in &entries {
+        let data = match src {
+            VisSrc::PatchTemporal(t_idx) => {
+                let vals = slice_temporal(*t_idx);
+                encode_tensor(*ty, &vals, 1)?
+            }
+            VisSrc::Direct(h_name) => {
+                let info = st
+                    .get(h_name)
+                    .with_context(|| format!("{h_name} not in checkpoint"))?;
+                let want: Vec<u64> = dims.iter().rev().copied().collect();
+                if info.shape != want {
+                    bail!(
+                        "{g_name} ({h_name}): expected shape {:?}, got {:?}",
+                        want,
+                        info.shape
+                    );
+                }
+                if *ty == GgmlType::BF16 && info.dtype == "BF16" {
+                    st.bytes(info).to_vec()
+                } else {
+                    let vals = st.f32(h_name)?;
+                    encode_tensor(*ty, &vals, 1)?
+                }
+            }
+        };
+        total_bytes += data.len() as u64;
+        w.write_tensor(&data)?;
+    }
+    w.finish()?;
+    println!(
+        "wrote mmproj {} ({:.1} MB, {} tensors)",
+        out.display(),
+        total_bytes as f64 / 1e6,
+        entries.len()
+    );
+    Ok(())
+}
+
+fn read_preprocessor_norm(src_dir: &Path) -> ([f32; 3], [f32; 3]) {
+    let default = ([0.5f32; 3], [0.5f32; 3]);
+    let Ok(text) = std::fs::read_to_string(src_dir.join("preprocessor_config.json")) else {
+        return default;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return default;
+    };
+    let triple = |k: &str| -> Option<[f32; 3]> {
+        let arr = json.get(k)?.as_array()?;
+        let v: Vec<f32> = arr
+            .iter()
+            .filter_map(|x| x.as_f64())
+            .map(|x| x as f32)
+            .collect();
+        v.try_into().ok()
+    };
+    (
+        triple("image_mean").unwrap_or(default.0),
+        triple("image_std").unwrap_or(default.1),
+    )
 }
 
 /// Relative error the template's own quantization may have, per type (a wrong recipe gives ≥ 1).
@@ -1049,5 +1410,73 @@ mod tests {
         let mut z = qzeros.clone();
         z[0] = 0x78;
         assert!(gptq_to_q4_0(&qweight, &z, &scales, in_dim, out_dim).is_err());
+    }
+
+    #[test]
+    fn mmproj_export_loads_and_encodes() {
+        // Tiny 1-layer Qwen3-VL/Qwen4-VL vision checkpoint: e=8, ff=16, heads=2 (hd=4), patch=2,
+        // merge=2, pos_side=2 (4 pos embeddings), proj_dim=6.
+        let (e, ff, p, merge, n_pos, proj_dim) = (8usize, 16usize, 2usize, 2usize, 4usize, 6usize);
+        let m = merge * merge * e;
+        let shapes: Vec<(&str, Vec<usize>)> = vec![
+            ("model.visual.patch_embed.proj.weight", vec![e, 3, 2, p, p]),
+            ("model.visual.patch_embed.proj.bias", vec![e]),
+            ("model.visual.pos_embed.weight", vec![n_pos, e]),
+            ("model.visual.blocks.0.norm1.weight", vec![e]),
+            ("model.visual.blocks.0.norm1.bias", vec![e]),
+            ("model.visual.blocks.0.norm2.weight", vec![e]),
+            ("model.visual.blocks.0.norm2.bias", vec![e]),
+            ("model.visual.blocks.0.attn.qkv.weight", vec![3 * e, e]),
+            ("model.visual.blocks.0.attn.qkv.bias", vec![3 * e]),
+            ("model.visual.blocks.0.attn.proj.weight", vec![e, e]),
+            ("model.visual.blocks.0.attn.proj.bias", vec![e]),
+            ("model.visual.blocks.0.mlp.linear_fc1.weight", vec![ff, e]),
+            ("model.visual.blocks.0.mlp.linear_fc1.bias", vec![ff]),
+            ("model.visual.blocks.0.mlp.linear_fc2.weight", vec![e, ff]),
+            ("model.visual.blocks.0.mlp.linear_fc2.bias", vec![e]),
+            ("model.visual.merger.norm.weight", vec![e]),
+            ("model.visual.merger.norm.bias", vec![e]),
+            ("model.visual.merger.linear_fc1.weight", vec![m, m]),
+            ("model.visual.merger.linear_fc1.bias", vec![m]),
+            ("model.visual.merger.linear_fc2.weight", vec![proj_dim, m]),
+            ("model.visual.merger.linear_fc2.bias", vec![proj_dim]),
+        ];
+        let refs: Vec<(&str, &[usize])> = shapes.iter().map(|(n, s)| (*n, s.as_slice())).collect();
+        let (dir, st) = checkpoint(&refs);
+        std::fs::write(
+            dir.join("config.json"),
+            format!(
+                r#"{{"vision_config":{{"hidden_size":{e},"intermediate_size":{ff},"depth":1,"num_heads":2,"patch_size":{p},"spatial_merge_size":{merge},"temporal_patch_size":2,"num_position_embeddings":{n_pos},"out_hidden_size":{proj_dim},"in_channels":3,"deepstack_visual_indexes":[]}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}"#,
+        )
+        .unwrap();
+        let mm_out = dir.join("mmproj-BF16.gguf");
+        export_mmproj(&dir, &st, &mm_out).unwrap();
+
+        let gf = GgufFile::open(&mm_out).unwrap();
+        let cfg = rustico_vision::VisionConfig::from_header(&gf.header).unwrap();
+        assert_eq!(
+            (cfg.n_embd, cfg.n_ff, cfg.n_layer, cfg.n_head),
+            (e, ff, 1, 2)
+        );
+        assert_eq!(
+            (cfg.patch_size, cfg.merge, cfg.n_pos_side, cfg.proj_dim),
+            (p, merge, 2, proj_dim)
+        );
+        let enc = rustico_vision::VisionEncoder::load(&gf, &cfg).unwrap();
+        let img = rustico_vision::PreprocessedImage {
+            w: p * merge,
+            h: p * merge,
+            data: vec![0.25f32; 3 * (p * merge) * (p * merge)],
+        };
+        let emb = enc.encode(&img).unwrap();
+        assert_eq!(emb.len(), proj_dim);
+        assert!(emb.iter().all(|v| v.is_finite()));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -18,25 +18,32 @@ use crate::{CudaError, Result};
 
 /// Small blocks are rounded to this many bytes...
 const SMALL_ROUND: usize = 512;
-/// ...up to this size; larger ones to multiples of [`LARGE_ROUND`].
+/// ...up to this size; medium ones (`<= MID_MAX`, e.g. single expert slots) to `MID_ROUND`;
+/// larger ones to multiples of [`LARGE_ROUND`].
 const SMALL_MAX: usize = 1 << 20;
+const MID_ROUND: usize = 64 << 10;
+const MID_MAX: usize = 4 << 20;
 const LARGE_ROUND: usize = 2 << 20;
 
 /// Bytes actually taken from the driver for a request of `bytes`.
 pub fn size_class(bytes: usize) -> usize {
     let r = if bytes <= SMALL_MAX {
         SMALL_ROUND
+    } else if bytes <= MID_MAX {
+        MID_ROUND
     } else {
         LARGE_ROUND
     };
     bytes.max(1).div_ceil(r) * r
 }
 
-/// Largest cached block that may serve a request of class `class` (limits waste to 2×; small
-/// blocks are only reused within the small range).
+/// Largest cached block that may serve a request of class `class` (limits waste to 2×; each
+/// tier is only reused within its own range).
 fn reuse_limit(class: usize) -> usize {
     if class <= SMALL_MAX {
         (2 * class).min(SMALL_MAX)
+    } else if class <= MID_MAX {
+        (2 * class).min(MID_MAX)
     } else {
         2 * class
     }
@@ -446,10 +453,16 @@ mod tests {
         assert_eq!(size_class(1), 512);
         assert_eq!(size_class(513), 1024);
         assert_eq!(size_class(1 << 20), 1 << 20);
-        assert_eq!(size_class((1 << 20) + 1), 2 << 20);
+        assert_eq!(size_class((1 << 20) + 1), (1 << 20) + (64 << 10));
+        assert_eq!(size_class(4 << 20), 4 << 20);
         assert_eq!(size_class((5 << 20) + 7), 6 << 20);
         assert_eq!(reuse_limit(512), 1024);
         assert_eq!(reuse_limit(1 << 20), 1 << 20);
-        assert_eq!(reuse_limit(4 << 20), 8 << 20);
+        assert_eq!(
+            reuse_limit((1 << 20) + (64 << 10)),
+            2 * ((1 << 20) + (64 << 10))
+        );
+        assert_eq!(reuse_limit(4 << 20), 4 << 20);
+        assert_eq!(reuse_limit(6 << 20), 12 << 20);
     }
 }

@@ -278,3 +278,127 @@ pub fn get_rows(
     unsafe { b.launch(k.grid_1d(n * ncols)) }.map_err(launch_err)?;
     Ok(())
 }
+
+/// GPU per-row argmax (`k == 1`, ties to lower column index): writes packed `[idx, f32_bits(val)]`
+/// pairs (`2 * rows` u32) into `out_u32`.
+#[allow(clippy::too_many_arguments)]
+pub fn argmax_rows(
+    k: &Kernels,
+    x: &DeviceBuf,
+    rows: usize,
+    cols: usize,
+    part_idx: &mut DeviceBuf,
+    part_val: &mut DeviceBuf,
+    out_u32: &mut DeviceBuf,
+    s: &Stream,
+) -> Result<()> {
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let parts = cols.div_ceil(4096).clamp(1, 128);
+    x.check_len::<f32>(rows * cols)?;
+    part_idx.check_len::<u32>(rows * parts)?;
+    part_val.check_len::<f32>(rows * parts)?;
+    out_u32.check_len::<u32>(2 * rows)?;
+    let (nc, np) = (u32_arg(cols)?, u32_arg(parts)?);
+    let f1 = k.function("basic", "argmax_rows_stage1")?;
+    let cfg1 = LaunchConfig {
+        grid_dim: (np, u32_arg(rows)?, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b1 = s.inner.launch_builder(&f1);
+    b1.arg(part_idx.raw_mut())
+        .arg(part_val.raw_mut())
+        .arg(x.raw())
+        .arg(&nc)
+        .arg(&np);
+    // SAFETY: matches `argmax_rows_stage1(uint*, float*, const float*, uint, uint)`;
+    // `x` holds `rows × cols`, `part_idx`/`part_val` hold `rows × parts` (checked above).
+    unsafe { b1.launch(cfg1) }.map_err(launch_err)?;
+
+    let f2 = k.function("basic", "argmax_rows_stage2")?;
+    let cfg2 = LaunchConfig {
+        grid_dim: (u32_arg(rows)?, 1, 1),
+        block_dim: (if parts <= 64 { 64 } else { 128 }, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b2 = s.inner.launch_builder(&f2);
+    b2.arg(out_u32.raw_mut())
+        .arg(part_idx.raw())
+        .arg(part_val.raw())
+        .arg(&np);
+    // SAFETY: matches `argmax_rows_stage2(uint*, const uint*, const float*, uint)`;
+    // `out_u32` holds `2 * rows` u32 and `part_*` hold `rows × parts` (checked above).
+    unsafe { b2.launch(cfg2) }.map_err(launch_err)?;
+    Ok(())
+}
+
+/// GPU per-row top-`k` (`1 <= k <= 64`, `cols.div_ceil(4096) * k <= 4096`, ties to lower column):
+/// writes `rows × k` packed `[idx, f32_bits(val)]` pairs (`2 * rows * k` u32) into `out_u32`.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_rows(
+    k: &Kernels,
+    x: &DeviceBuf,
+    rows: usize,
+    cols: usize,
+    top_k: usize,
+    part_idx: &mut DeviceBuf,
+    part_val: &mut DeviceBuf,
+    out_u32: &mut DeviceBuf,
+    s: &Stream,
+) -> Result<()> {
+    if rows == 0 || cols == 0 || top_k == 0 {
+        return Ok(());
+    }
+    let parts = cols.div_ceil(4096).max(1);
+    let n_cand = parts * top_k;
+    if top_k > 64 || n_cand > 4096 {
+        return Err(CudaError::Kernel(format!(
+            "topk_rows: unsupported top_k={top_k}, parts={parts} (n_cand={n_cand} > 4096)"
+        )));
+    }
+    x.check_len::<f32>(rows * cols)?;
+    part_idx.check_len::<u32>(rows * n_cand)?;
+    part_val.check_len::<f32>(rows * n_cand)?;
+    out_u32.check_len::<u32>(2 * rows * top_k)?;
+    let (nc, np, ku, ncu) = (
+        u32_arg(cols)?,
+        u32_arg(parts)?,
+        u32_arg(top_k)?,
+        u32_arg(n_cand)?,
+    );
+    let f1 = k.function("basic", "topk_rows_stage1")?;
+    let cfg1 = LaunchConfig {
+        grid_dim: (np, u32_arg(rows)?, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b1 = s.inner.launch_builder(&f1);
+    b1.arg(part_idx.raw_mut())
+        .arg(part_val.raw_mut())
+        .arg(x.raw())
+        .arg(&nc)
+        .arg(&np)
+        .arg(&ku);
+    // SAFETY: matches `topk_rows_stage1(uint*, float*, const float*, uint, uint, uint)`;
+    // `x` holds `rows × cols` and `part_*` hold `rows × parts × top_k` (checked above).
+    unsafe { b1.launch(cfg1) }.map_err(launch_err)?;
+
+    let f2 = k.function("basic", "topk_rows_stage2")?;
+    let cfg2 = LaunchConfig {
+        grid_dim: (u32_arg(rows)?, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b2 = s.inner.launch_builder(&f2);
+    b2.arg(out_u32.raw_mut())
+        .arg(part_idx.raw())
+        .arg(part_val.raw())
+        .arg(&ncu)
+        .arg(&ku);
+    // SAFETY: matches `topk_rows_stage2(uint*, const uint*, const float*, uint, uint)`;
+    // `n_cand <= 4096` (checked above) and `out_u32` holds `2 * rows * top_k` u32.
+    unsafe { b2.launch(cfg2) }.map_err(launch_err)?;
+    Ok(())
+}

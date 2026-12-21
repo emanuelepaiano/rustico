@@ -119,14 +119,15 @@ fn pool_reuses_blocks_and_respects_budget() {
         (1, 1, 0, 1024)
     );
 
-    // 3 MB → a 4 MB block: over budget with the 1 KB block in use.
+    // 4 MB block (with K1 64 KiB mid-tier, 3 MB stays 3 MB; 4 MB fills the budget): over budget
+    // with the 1 KB block in use.
     assert!(matches!(
-        pool.alloc(3 << 20, &s),
+        pool.alloc(4 << 20, &s),
         Err(CudaError::OutOfBudget { .. })
     ));
     drop(b);
     // Now the cached 1 KB block is released to make room.
-    let big = pool.alloc(3 << 20, &s).unwrap();
+    let big = pool.alloc(4 << 20, &s).unwrap();
     let st = pool.stats();
     assert_eq!((st.reserved, st.cached, st.in_use), (4 << 20, 0, 4 << 20));
     assert!(matches!(

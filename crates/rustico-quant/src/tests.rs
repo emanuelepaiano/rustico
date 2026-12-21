@@ -139,6 +139,7 @@ fn quantize_then_dequantize_is_close() {
         (GgmlType::Q6_K, 0.02),
         (GgmlType::Q5_K, 0.04),
         (GgmlType::Q4_K, 0.09),
+        (GgmlType::Q4_0, 0.14),
     ] {
         let q = encode::quantize(ty, &x).unwrap();
         let mut y = vec![0f32; x.len()];
