@@ -61,3 +61,9 @@ limitati dagli esperti sulla scheda. Blocchi fino a 512 non cambiano nulla.
 | Test modello vero, decode (primi N) | 15,1 tok/s | – | 17,8 tok/s |
 
 Top-1 uguale a llama.cpp su 13/13 posizioni.
+
+## Contesto lungo (oltre i 2048 token dell'indexer)
+
+Riferimento llama.cpp CPU su un prompt di 3010 token (`tools/logit-dump`, ultime 24 posizioni,
+`use_extra_bufts=false`: con il repack gli esperti non stanno in RAM). Top-1 uguale 24/24.
+KL massima 6,2e-2 con i matvec interi sulla scheda, 2,3e-2 in f32 (a contesto corto 8,8e-3).

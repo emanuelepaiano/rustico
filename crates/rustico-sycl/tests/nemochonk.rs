@@ -549,3 +549,74 @@ fn expert_usage_and_call_cost() {
         );
     }
 }
+
+/// A prompt past the indexer's `top_k` cells against llama.cpp. `RUSTICO_NEMOCHONK_LONG`: the
+/// tool `tools/logit-dump` output cut to the last positions (`RXL1`, the logits of the last
+/// rows only).
+#[test]
+#[ignore = "needs the released model, a long llama.cpp dump and the GPU"]
+fn long_context_matches_llama_cpp() {
+    let model = GgufModel::open(env("RUSTICO_NEMOCHONK_GGUF")).unwrap();
+    let cfg = NemoChonkConfig::from_header(model.header()).unwrap();
+    let dump = std::fs::read(env("RUSTICO_NEMOCHONK_LONG")).unwrap();
+    assert_eq!(&dump[..4], b"RXL1");
+    let word = |at: usize| u32::from_le_bytes(dump[at..at + 4].try_into().unwrap()) as usize;
+    let (n, n_vocab) = (word(4), word(8));
+    let tokens: Vec<u32> = (0..n).map(|i| word(12 + 4 * i) as u32).collect();
+    let at = 12 + 4 * n;
+    let rows: Vec<f32> = dump[at..]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let last = rows.len() / n_vocab;
+    let top_k = cfg.indexer_top_k as usize;
+    assert!(n - last > top_k, "{n} tokens do not pass {top_k} cells");
+
+    let plan = split(
+        model.tensors(),
+        &cfg,
+        &Options {
+            vram_budget: 22 << 30,
+            ram_budget: Some(28 << 30),
+            ctx: 8192,
+            n_seq: 1,
+            reserve: 1 << 30,
+        },
+    )
+    .unwrap();
+    let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
+    let dev = SyclDevice::new(0).unwrap();
+    let mut net = NemoChonkSycl::new(
+        dev,
+        cfg,
+        &model,
+        &first_experts(&counts),
+        8192,
+        64,
+        ThreadPool::new(8, None),
+    )
+    .unwrap();
+    let mut st = net.new_state().unwrap();
+    for part in tokens[..n - last].chunks(64) {
+        net.forward(&mut st, part, false, None, None).unwrap();
+    }
+    let (mut same, mut worst) = (0, 0f64);
+    for (i, want) in rows.chunks_exact(n_vocab).enumerate() {
+        let got = net
+            .forward(&mut st, &tokens[n - last + i..][..1], true, None, None)
+            .unwrap()
+            .unwrap();
+        let (a, b) = (argmax(want), argmax(&got));
+        let d = kl(want, &got);
+        println!(
+            "position {}: top-1 llama.cpp {a} rustico {b}, KL {d:.2e}",
+            n - last + i
+        );
+        same += usize::from(a == b);
+        worst = worst.max(d);
+    }
+    println!("{same}/{last} top-1, worst KL {worst:.2e}");
+    // Past `top_k` the integer activations (q8_1 against llama.cpp's Q8_K) show up to about
+    // 6e-2 on the released model; 2e-2 with float matvecs.
+    assert!(same * 10 >= last * 9 && worst < 1e-1);
+}

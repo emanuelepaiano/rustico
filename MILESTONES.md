@@ -385,14 +385,14 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
     - [x] F4d Checkpoint, cache dei prefissi, salvataggio degli slot
 - [ ] F5 MTP e prestazioni
     - [x] F5a Esperti residenti scelti in base all'uso (conteggi in `~/.cache/rustico/nemochonk/`; decode +35–40%)
-    - [ ] F5b Contesti lunghi (oltre i 2048 token), confrontati con llama.cpp
+    - [x] F5b Contesti lunghi (oltre i 2048 token), confrontati con llama.cpp (3010 token: top-1 24/24)
     - [x] F5c Profilo e ottimizzazione degli esperti su CPU (kernel a 4 righe; il limite in decode è la banda RAM)
     - [x] F5d Profilo e ottimizzazione della lettura del prompt (CPU e scheda sovrapposte: +35–70%)
-    - [ ] F5e Avvio a freddo
+    - [x] F5e Avvio a freddo (esperti su host letti in anticipo: 65 s su B60, e decode subito a regime)
     - [ ] F5f MTP: decisione con misure
-    - [ ] F5g `rustico run`
-- [ ] F6 Forward condiviso: la logica in un solo posto, ogni backend fornisce le operazioni
-- [ ] F7 Vulkan (B60 e RTX 3060): kernel, test contro la CPU, `serve` e `run`
+    - [x] F5g `rustico run` (SYCL e Vulkan)
+- [x] F6 Forward condiviso: la logica in un solo posto, ogni backend fornisce le operazioni
+- [x] F7 Vulkan (B60 e RTX 3060): kernel, test contro la CPU, `serve` e `run` (`docs/bench/2026-12-22-nemochonk-vulkan.md`)
 - [ ] F8 CUDA (RTX 3060 6 GB): kernel, test contro la CPU, `serve` e `run` (gli esperti non stanno
   nella RAM di questa macchina: velocità limitata dal disco, da misurare)
 
