@@ -86,7 +86,37 @@ il budget è automatico: ora una sola (circa +1 punto).
 | Vulkan (B60) | verde | verde | 24/24, KL massima 3,0e-2 |
 | CUDA | verde | verde | 24/24, KL massima 4,7e-2 |
 
-## Da rivalutare
+## MTP: rimisurato con il kernel nuovo (F5i)
 
-La decisione di non fare l'MTP (`2026-12-22-nemochonk-sycl-prestazioni.md`) si basava sul costo dei
-passi da 4 token con il kernel lento: va rimisurata.
+Stesso test (B60, statistiche d'uso), budget ridotto di 1,6 GiB, quanto occuperebbero gli esperti dello
+strato MTP. Mediana di tre passate a macchina scarica:
+
+| token nel passo | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|
+| ms | 24,2 | 32,9 | 41,4 | 51,3 | 84,5 |
+| di cui esperti su CPU | 7,7 | 13,0 | 18,3 | 26,0 | 44,2 |
+
+Un passo da 4 token costa 2,1 volte quello da 1 (prima 2,7). Togliere 1,6 GiB agli esperti non cambia
+in modo visibile il passo da 1 token (24–25 ms). Due serie prese con altri programmi attivi sono state scartate.
+
+Guadagno atteso per probabilità di accettazione `p`, con `k` token di bozza. Al passo si aggiungono 1,6 ms
+a riga per la testa (misurati nel profilo) e **circa 3 ms a bozza per lo strato MTP, che è una stima**:
+
+| k | ms | pareggio a p | p = 0,6 | 0,7 | 0,8 | 0,9 | 1 |
+|---|---|---|---|---|---|---|---|
+| 1 | 37,5 | 0,55 | 1,03× | 1,10× | 1,16× | 1,23× | 1,29× |
+| 2 | 50,6 | 0,66 | 0,94× | 1,05× | 1,17× | 1,30× | 1,43× |
+| 3 | 65,1 | 0,74 | 0,81× | 0,94× | 1,10× | 1,28× | 1,49× |
+
+Con bozze gratuite (n-gram, dal testo già visto):
+
+| k | ms | pareggio a p | p = 0,6 | 0,7 | 0,8 | 0,9 | 1 |
+|---|---|---|---|---|---|---|---|
+| 1 | 34,5 | 0,43 | 1,12× | 1,19× | 1,26× | 1,33× | 1,40× |
+| 2 | 44,6 | 0,55 | 1,06× | 1,19× | 1,32× | 1,47× | 1,63× |
+| 3 | 56,1 | 0,64 | 0,94× | 1,09× | 1,27× | 1,48× | 1,73× |
+
+Non misurati: l'accettazione reale dell'MTP e il ripristino dello stato GDP dopo un rifiuto, che
+peggiora questi numeri. **L'MTP resta non implementato**: da perdita netta è diventato un guadagno
+piccolo, sotto il 20% fino a `p = 0,8`, a fronte di uno strato in più da convertire, caricare e scrivere
+per ogni backend.

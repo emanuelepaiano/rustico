@@ -70,6 +70,8 @@ KL massima 6,2e-2 con i matvec interi sulla scheda, 2,3e-2 in f32 (a contesto co
 
 ## MTP: decisione (F5f)
 
+(Rimisurato con il kernel nuovo in `2026-12-22-nemochonk-revisione.md`: stessa decisione.)
+
 Costo di un passo di decode a regime (B60, esperti dei token già in page cache, 8 thread, blocchi
 dello stesso testo, seconda passata):
 

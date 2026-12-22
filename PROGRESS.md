@@ -41,7 +41,8 @@
 - **Risultati, B60 SYCL** (`docs/bench/2026-12-22-nemochonk-revisione.md`): stesso test, decode 22–24 → 42 tok/s, prompt 39–42 → 97–106 tok/s; `rustico run` 26–31 tok/s (17–22 nelle misure precedenti). Vulkan 12 → 15–17, CUDA 12,5 → 14–15 con gli esperti in page cache.
 - **Correttezza**: kernel e accodamento danno logit identici bit per bit su 48 posizioni; contro llama.cpp 24/24 sul contesto lungo e test sul modello vero verdi su SYCL, Vulkan e CUDA.
 - **Test**: `cargo test --release --workspace` 419 verdi, 0 falliti, 36 ignorati; clippy pulito con e senza `sycl`/`vulkan`.
-- **Aperto**: rimisurare l'MTP (F5i), deciso col kernel lento; server non rimisurato; la prima corsa della CLI resta lenta (19,4 s per il primo prompt).
+- **MTP rimisurato (F5i)**: un passo da 4 token costa ora 2,1 volte quello da 1 (era 2,7); guadagno atteso sotto il 20% fino all'80% di accettazione (accettazione non misurata, costo della bozza stimato): resta non implementato.
+- **Aperto**: server non rimisurato; la prima corsa della CLI resta lenta (19,4 s per il primo prompt).
 
 ### 2026-12-22 (parte 12) — M21 F5–F8: prestazioni, Vulkan e CUDA (`feature/nemochonk`, non mergiato)
 - **Fatto**: esperti residenti scelti per uso; kernel CPU MXFP4 a 4 righe (AVX-512) e sovrapposizione con la scheda; forward spostato nel crate `rustico-nemochonk` dietro il trait `NemoDevice`; backend Vulkan (`shaders/`, `src/nemochonk.rs`, `VkDevice::kick`) e CUDA (`kernels/nemochonk.cu`, `src/nemochonk.rs`); `rustico run` e `serve` su CUDA, SYCL e Vulkan; esperti su host letti in anticipo.

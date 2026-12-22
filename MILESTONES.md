@@ -393,7 +393,8 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
     - [x] F5g `rustico run` (SYCL e Vulkan)
     - [x] F5h Revisione delle prestazioni: kernel esperti SYCL a parole allineate, accodamento durante gli esperti su CPU,
       residenti scelti su tutti gli strati (B60: decode 22–24 → 42 tok/s, `docs/bench/2026-12-22-nemochonk-revisione.md`)
-    - [ ] F5i Rimisurare la convenienza dell'MTP con il kernel nuovo (F5f decisa con quello lento)
+    - [x] F5i MTP rimisurato con il kernel nuovo: un passo da 4 token costa 2,1 volte quello da 1; guadagno atteso
+      sotto il 20% fino all'80% di accettazione, resta non implementato
 - [x] F6 Forward condiviso: la logica in un solo posto, ogni backend fornisce le operazioni
 - [x] F7 Vulkan (B60 e RTX 3060): kernel, test contro la CPU, `serve` e `run` (`docs/bench/2026-12-22-nemochonk-vulkan.md`)
 - [x] F8 CUDA (RTX 3060 6 GB): kernel, test contro la CPU, `serve` e `run` (gli esperti non stanno
