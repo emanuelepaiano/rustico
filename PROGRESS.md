@@ -34,6 +34,12 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 3) — M21 F1c: tokenizer `tekken-num3` (`feature/nemochonk`)
+- `split_tekken_num3` in `rustico-tokenizer`, tabella maiuscole/minuscole generata da `unicode-data.cpp` (le tabelle N/L/M sono rimaste identiche).
+- Golden `tests/golden/tokenizer/tekken/` da llama.cpp 71cc0a444 (compilato a parte, CPU): 3110 testi × 2, 133207 token, 0 differenze, attributi compresi
+  (`RUSTICO_NEMOCHONK_GGUF=… cargo test -p rustico-tokenizer --features golden tekken -- --ignored`).
+- Template di chat non ancora verificato (F4).
+
 ### 2026-12-22 (parte 2) — M21 F1-conv: safetensors di Mistral → GGUF (`feature/nemochonk`)
 - Scaricato il rilascio ufficiale (revisione `001e8a39`, 63,3 GB, SHA-256 verificati) in `~/models/NemoChonk-Nano-95B-A7B-Preview-safetensors`.
 - Nuovo `rustico convert-nemochonk` (`crates/rustico-cli/src/convert_nemochonk.rs`): 1048 tensori, 51,9 GB in 395 s, in

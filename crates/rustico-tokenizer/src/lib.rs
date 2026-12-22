@@ -16,7 +16,7 @@ use std::collections::{BinaryHeap, HashMap};
 use rustico_gguf::{GgufHeader, Value};
 
 pub use chat::{ChatTemplate, ChatTemplateError};
-pub use pretok::split_qwen35;
+pub use pretok::{split_qwen35, split_tekken_num3};
 
 pub type TokenId = u32;
 
@@ -70,6 +70,7 @@ impl TokenType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreTokenizer {
     Qwen35,
+    TekkenNum3,
 }
 
 pub struct Tokenizer {
@@ -136,6 +137,7 @@ impl Tokenizer {
         let (pre_kind, ignore_merges) = match (model, pre) {
             ("gpt2", "qwen35") => (PreTokenizer::Qwen35, false),
             ("gpt2", "qwen4") => (PreTokenizer::Qwen35, true),
+            ("gpt2", "tekken-num3") => (PreTokenizer::TekkenNum3, true),
             _ => {
                 return Err(TokenizerError::Unsupported {
                     model: model.into(),
@@ -382,6 +384,7 @@ impl Tokenizer {
     fn encode_fragment(&self, text: &str, out: &mut Vec<TokenId>) {
         let words = match self.pre {
             PreTokenizer::Qwen35 => split_qwen35(text),
+            PreTokenizer::TekkenNum3 => split_tekken_num3(text),
         };
         let mut word = String::new();
         let mut bpe = Bpe::default();

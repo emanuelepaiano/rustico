@@ -1,6 +1,12 @@
 //! Codepoint classes and the GPT-2 byte ↔ unicode mapping, matching llama.cpp's `unicode.cpp`.
 
-use crate::unicode_tables::{CATEGORY_RANGES, WHITESPACE};
+use crate::unicode_tables::{CASE_RANGES, CATEGORY_RANGES, WHITESPACE};
+
+/// Letter case of `c`: 1 for `\p{Ll}`, 2 for `\p{Lu}`/`\p{Lt}`, 0 otherwise.
+pub fn letter_case(c: char) -> u8 {
+    let i = CASE_RANGES.partition_point(|&(start, _)| start <= c as u32) - 1;
+    CASE_RANGES[i].1
+}
 
 /// Codepoint classes used by the pre-tokenizer. `0` means "outside the fragment".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
