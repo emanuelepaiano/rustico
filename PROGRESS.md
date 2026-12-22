@@ -34,6 +34,11 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 7) — M21 F3a, F3b: scambi scheda–CPU ed esperti MXFP4 su SYCL (`feature/nemochonk`)
+- **Fatto**: F3 divisa in F3a–F3e. `rustico-sycl/cpp/mxfp4.cpp` e `src/mxfp4.rs` (`SyclDevice::mxfp4_experts`), test contro i kernel CPU e misura ignorata in `tests/mxfp4_experts.rs`. Nessun percorso di Qwen4 toccato.
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`): scambio 12–28 µs (≈0,6 ms a token), il rischio Thunderbolt del piano non si presenta; esperti sulla B60 0,90 ms a livello (37,3 GB/s); scheda e CPU coincidono entro 2e-7.
+- **Prossimo passo**: F3c, GDP su SYCL.
+
 ### 2026-12-22 (parte 6) — M21 F2: piano di memoria e kernel CPU MXFP4 (`feature/nemochonk`)
 - **Fatto**: `rustico-cpu/src/kernels/mxfp4.rs` (Q8_0 come ggml; scalare, AVX2, AVX-512 VNNI **bit-identici**; `LatentExperts`); `rustico-moe/src/nemochonk.rs` (divisione scheda/RAM senza copie doppie); `inspect --vram-budget` e `bench-experts` riconoscono `nemochonk`.
 - **Risultati** (`docs/bench/2026-12-22-nemochonk-esperti-cpu.md`): 8 thread 12,6 GB/s (74 ms per 280 esperti), limitato dalla memoria; con 22 GiB di scheda 5532 esperti residenti su 14336, 27,4 GiB in RAM.

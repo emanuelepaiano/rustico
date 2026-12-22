@@ -266,6 +266,11 @@ int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float*
                                      float* normed, int n, int n_v, int n_k, int hd, int ch, int qk, int stride,
                                      float eps);
 
+
+// NemoChonk's latent experts (mxfp4.cpp): out[i] = down[ids[i]] * relu^2(up[ids[i]] * x), MXFP4.
+int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* ids,
+                        int n, const float* x, float* out, void* scratch, float limit);
+
 #ifdef __cplusplus
 }
 #endif

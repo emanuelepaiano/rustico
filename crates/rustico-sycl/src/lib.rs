@@ -14,6 +14,8 @@ mod kernels;
 mod vision;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
 pub use kernels::gemm_ok;
+mod mxfp4;
+pub use mxfp4::{MXFP4_MAX_EXPERTS, mxfp4_scratch_bytes};
 pub use vision::{VIT_MAX_TOKENS, VitDType, VitInput, VitSpec, VitSycl, VitWeights};
 
 #[repr(C)]
