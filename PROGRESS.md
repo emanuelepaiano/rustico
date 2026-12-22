@@ -34,6 +34,15 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 13) — M21 F5h: revisione delle prestazioni di NemoChonk (`feature/nemochonk`, non mergiato)
+- **Causa principale trovata col profilo**: il kernel SYCL degli esperti (`cpp/mxfp4.cpp`) leggeva i blocchi da 17 byte un byte alla volta: circa 40 GB/s, 60% del tempo dei kernel in decode e 84% nel prompt. Ora legge parole allineate: 132–217 GB/s.
+- **Forward condiviso**: gli esperti su CPU partono mentre il thread chiamante accoda il lavoro della scheda (`ThreadPool::run_beside`, `LatentExperts::run_beside`); giova anche a Vulkan e CUDA. Il router ordina solo i 10 esperti che servono.
+- **Residenti**: scelti per uso su tutti gli strati insieme (`most_used_experts`); corretta la riserva di 1 GiB sottratta due volte dalla CLI col budget automatico.
+- **Risultati, B60 SYCL** (`docs/bench/2026-12-22-nemochonk-revisione.md`): stesso test, decode 22–24 → 42 tok/s, prompt 39–42 → 97–106 tok/s; `rustico run` 26–31 tok/s (17–22 nelle misure precedenti). Vulkan 12 → 15–17, CUDA 12,5 → 14–15 con gli esperti in page cache.
+- **Correttezza**: kernel e accodamento danno logit identici bit per bit su 48 posizioni; contro llama.cpp 24/24 sul contesto lungo e test sul modello vero verdi su SYCL, Vulkan e CUDA.
+- **Test**: `cargo test --release --workspace` 419 verdi, 0 falliti, 36 ignorati; clippy pulito con e senza `sycl`/`vulkan`.
+- **Aperto**: rimisurare l'MTP (F5i), deciso col kernel lento; server non rimisurato; la prima corsa della CLI resta lenta (19,4 s per il primo prompt).
+
 ### 2026-12-22 (parte 12) — M21 F5–F8: prestazioni, Vulkan e CUDA (`feature/nemochonk`, non mergiato)
 - **Fatto**: esperti residenti scelti per uso; kernel CPU MXFP4 a 4 righe (AVX-512) e sovrapposizione con la scheda; forward spostato nel crate `rustico-nemochonk` dietro il trait `NemoDevice`; backend Vulkan (`shaders/`, `src/nemochonk.rs`, `VkDevice::kick`) e CUDA (`kernels/nemochonk.cu`, `src/nemochonk.rs`); `rustico run` e `serve` su CUDA, SYCL e Vulkan; esperti su host letti in anticipo.
 - **Correttezza**: su tutti e tre i backend top-1 13/13 sul modello vero e 24/24 su 3010 token contro llama.cpp (KL massima: SYCL 6,2e-2, Vulkan 3,0e-2, CUDA 4,7e-2); modello giocattolo entro 3e-6 dal riferimento CPU.
