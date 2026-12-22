@@ -18,22 +18,27 @@ __attribute__((constructor)) static void rsycl_init_env() {
     setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
 }
 
-static std::vector<sycl::device> gpus() {
-    std::vector<sycl::device> v;
-    for (auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) v.push_back(d);
-    return v;
+// Enumerated once: concurrent `sycl::device::get_devices` calls can corrupt the heap inside libsycl
+// (oneAPI 2026.3, in `detail::parseAllowList`). The function-local static is initialized by one
+// thread; it is never destroyed, so no SYCL object outlives the runtime at exit.
+static const std::vector<sycl::device>& gpus() {
+    static const auto* v = new std::vector<sycl::device>(
+        sycl::device::get_devices(sycl::info::device_type::gpu));
+    return *v;
 }
 
 int rsycl_is_stub(void) { return 0; }
 int rsycl_device_count(void) { return (int)gpus().size(); }
 const char* rsycl_device_name(int i) {
-    static std::vector<std::string> names;
-    if (names.empty())
-        for (auto& d : gpus()) names.push_back(d.get_info<sycl::info::device::name>());
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> n;
+        for (auto& d : gpus()) n.push_back(d.get_info<sycl::info::device::name>());
+        return n;
+    }();
     return i >= 0 && i < (int)names.size() ? names[i].c_str() : nullptr;
 }
 const char* rsycl_device_backend(int i) {
-    auto g = gpus();
+    const auto& g = gpus();
     if (i < 0 || i >= (int)g.size()) return nullptr;
     switch (g[i].get_backend()) {
         case sycl::backend::opencl: return "OpenCL";
@@ -42,7 +47,7 @@ const char* rsycl_device_backend(int i) {
     }
 }
 int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free) {
-    auto g = gpus();
+    const auto& g = gpus();
     if (i < 0 || i >= (int)g.size()) return 1;
     try {
         *total = g[i].get_info<sycl::info::device::global_mem_size>();
@@ -57,7 +62,7 @@ int rsycl_device_mem(int i, unsigned long long* total, unsigned long long* free)
     }
 }
 rsycl_ctx* rsycl_ctx_new(int device, int flags) {
-    auto g = gpus();
+    const auto& g = gpus();
     if (device < 0 || device >= (int)g.size()) return nullptr;
     try {
         const bool prof = flags & RSYCL_PROFILE;
