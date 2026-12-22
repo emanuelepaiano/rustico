@@ -389,7 +389,7 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
     - [x] F5c Profilo e ottimizzazione degli esperti su CPU (kernel a 4 righe; il limite in decode è la banda RAM)
     - [x] F5d Profilo e ottimizzazione della lettura del prompt (CPU e scheda sovrapposte: +35–70%)
     - [x] F5e Avvio a freddo (esperti su host letti in anticipo: 65 s su B60, e decode subito a regime)
-    - [ ] F5f MTP: decisione con misure
+    - [x] F5f MTP: decisione con misure (non si fa: un passo da 4 token costa 2,7 volte quello da 1)
     - [x] F5g `rustico run` (SYCL e Vulkan)
 - [x] F6 Forward condiviso: la logica in un solo posto, ogni backend fornisce le operazioni
 - [x] F7 Vulkan (B60 e RTX 3060): kernel, test contro la CPU, `serve` e `run` (`docs/bench/2026-12-22-nemochonk-vulkan.md`)

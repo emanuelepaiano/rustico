@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 12) — M21 F5–F8: prestazioni, Vulkan e CUDA (`feature/nemochonk`, non mergiato)
+- **Fatto**: esperti residenti scelti per uso; kernel CPU MXFP4 a 4 righe (AVX-512) e sovrapposizione con la scheda; forward spostato nel crate `rustico-nemochonk` dietro il trait `NemoDevice`; backend Vulkan (`shaders/`, `src/nemochonk.rs`, `VkDevice::kick`) e CUDA (`kernels/nemochonk.cu`, `src/nemochonk.rs`); `rustico run` e `serve` su CUDA, SYCL e Vulkan; esperti su host letti in anticipo.
+- **Correttezza**: su tutti e tre i backend top-1 13/13 sul modello vero e 24/24 su 3010 token contro llama.cpp (KL massima: SYCL 6,2e-2, Vulkan 3,0e-2, CUDA 4,7e-2); modello giocattolo entro 3e-6 dal riferimento CPU.
+- **Velocità**: B60 SYCL decode 18 tok/s (17–22 con `run`), Vulkan 12; RTX 3060 (esperti dal disco) CUDA 6,5–7 tok/s a freddo, 12,5 con gli esperti in page cache, Vulkan 2,2 (`docs/bench/2026-12-22-nemochonk-*.md`).
+- **Decisioni**: niente MTP (un passo da 4 token costa 2,7 volte quello da 1); un `--ram-budget` troppo piccolo non rifiuta più NemoChonk, gli esperti si leggono dal disco con un avviso.
+- **Test**: `cargo test --release --workspace` 415 verdi, 0 falliti; clippy pulito con e senza `sycl`/`vulkan`; golden Vulkan verdi su B60 e RTX 3060 (con il Qwen4 Q4_K al posto del modello mancante).
+- **Aperto**: caricamento di circa 65 s sulla B60; Vulkan più lento di SYCL (matvec in f32); nessuna decodifica speculativa né immagini. Il merge in `develop` aspetta il via dell'utente.
+
 ### 2026-12-22 (parte 11) — M21 F4: NemoChonk nel server (`feature/nemochonk`)
 - **Fatto**: `NemoChonkSycl` prende fino a 64 token per chiamata, con `State` e `Checkpoint` separati dai pesi; `rustico-cli/src/nemochonk.rs` (`Forward`) e ramo dedicato in `serve`; in `rustico-server` i tag `[THINK]`, il parser `[TOOL_CALLS]nome[ARGS]{…}`, `reasoning_effort` low/high/max e il BOS non doppio. Il percorso Qwen4 non cambia (formato scelto dal template). La correzione di `hc_fuse` è portata anche su questo branch.
 - **Verifiche sul server, B60**: completamento, ragionamento separato in `reasoning_content`, tool call e turno con il risultato dello strumento, cache dei prefissi, slot salvato e ripristinato dopo un riavvio con la stessa risposta di una corsa da zero.

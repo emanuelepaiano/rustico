@@ -67,3 +67,18 @@ Top-1 uguale a llama.cpp su 13/13 posizioni.
 Riferimento llama.cpp CPU su un prompt di 3010 token (`tools/logit-dump`, ultime 24 posizioni,
 `use_extra_bufts=false`: con il repack gli esperti non stanno in RAM). Top-1 uguale 24/24.
 KL massima 6,2e-2 con i matvec interi sulla scheda, 2,3e-2 in f32 (a contesto corto 8,8e-3).
+
+## MTP: decisione (F5f)
+
+Costo di un passo di decode a regime (B60, esperti dei token già in page cache, 8 thread, blocchi
+dello stesso testo, seconda passata):
+
+| token nel passo | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| ms | 56 | 90 | 152–155 | 267 |
+
+Con una bozza di 3 token (verifica di 4) il guadagno massimo, con accettazione del 100% e bozza a
+costo zero, è 1,47×. Con probabilità di accettazione `p` i token attesi per passo sono
+`1 + p + p² + p³`: a `p = 0,7` sono 2,5 in 152 ms (16,6 tok/s contro 17,9: si perde), a `p = 0,8`
+sono 3,0 (1,08×, prima di pagare lo strato MTP). **L'MTP non si implementa**: il costo dei passi a più
+token è quello degli esperti letti dalla RAM. Si rivaluta se gli esperti stanno tutti sulla scheda.
