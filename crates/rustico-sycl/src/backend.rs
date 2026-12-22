@@ -46,6 +46,12 @@ fn use_prefill_xmx() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_PREFILL_XMX").is_none())
 }
 
+/// The XMX prefill attention past `top_k` (bf16); `RUSTICO_SYCL_NO_SPARSE_XMX=1` keeps the f32 one.
+fn use_sparse_xmx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_SPARSE_XMX").is_none())
+}
+
 /// An f32 activation buffer on the device.
 pub struct SyclBuf {
     buf: DeviceBuf,
@@ -2386,7 +2392,7 @@ impl Backend for SyclBackend {
         let xmx = n >= PREFILL_XMX_MIN
             && use_prefill_xmx()
             && hd == 256
-            && d.n_head.is_multiple_of(d.n_head_kv)
+            && d.n_head % d.n_head_kv == 0
             && d.n_head / d.n_head_kv <= 8;
         // S2.2: when every token's causal prefix fits inside `top_k`, every past position is attended,
         // so skip `idx_q`, `rms_norm`, `rope`, `qsa_scores` and `qsa_select` (-5 launches/layer!).
@@ -2475,7 +2481,7 @@ impl Backend for SyclBackend {
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
         }
-        if xmx && 16usize.is_multiple_of(d.kpool) {
+        if xmx && use_sparse_xmx() && 16 % d.kpool == 0 {
             let un = b(
                 16,
                 n.div_ceil(8) * SyclDevice::union_stride(stride, d.kpool),

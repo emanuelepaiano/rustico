@@ -34,6 +34,15 @@
 
 ## Log sessioni
 
+### 2026-12-22 — Qwen4 su B60: prefill di testo vero e prompt lunghi (`feature/sycl-qwen4-b60-perf`)
+- **Richiesta**: margine di prefill e decode con `serve --sycl 0 --ctx 200000 --spec mtp --spec-force`. Branch staccato da `feature/nemochonk`, non mergiato.
+- **Causa principale**: `SyclBackend` non anticipava le righe Engram; ogni pagina della tabella era un page fault sincrono con la GPU ferma. `rustico bench` non lo mostrava (token uguali a ogni esecuzione, page cache calda).
+- **Fatto**: `EngramRows` nel backend SYCL (`backend.rs`), con `--engram-cache` ora rispettato; attenzione sparsa XMX per il prefill (`qsa_union`, `qsa_attend_sparse_prefill`) e punteggi a tessere (`qsa_scores_prefill`) in `cpp/prefill.cpp`; `Forward::prefetch_next` chiamato dallo scheduler dopo un pezzo di prompt; letture di stati e KV senza doppie copie. I kernel di decode e verifica non sono cambiati.
+- **Risultati** (`docs/bench/2026-12-22-sycl-qwen4-prefill-lungo.md`): prefill 562 → 1.186 tok/s (2,5k token), 614 → 1.202 (11k), 596 → 1.088 (46k); decode +10–23% alla prima richiesta, +2–4% a caldo, invariato dopo 46k.
+- **Qualità**: a 8192 token top-1 95,31% col riferimento f32 come prima, KL 0,0144 contro 0,0132. Oltre 2048 token il testo greedy può differire da prima (bf16 nel prefill); `RUSTICO_SYCL_NO_SPARSE_XMX=1` torna al kernel f32.
+- **Test**: `rustico-sycl` 29 verdi (2 nuovi, più `long_prefill` golden), workspace 422 verdi, 0 falliti, 36 ignorati; clippy pulito anche con le feature `sycl`, `vulkan`, `golden`.
+- **Aperto**: Vulkan ha lo stesso difetto (`VkBackend` non implementa `engram_prefetch`); con `--idle-batch` maggiore di `--prefix-block` la cache dei prefissi non salva blocchi.
+
 ### 2026-12-22 (parte 14) — M21 F5j: speculazione n-gram per NemoChonk (`feature/nemochonk`, non mergiato)
 - **Fatto**: `NemoChonk::{enable_verify, verify, keep}` nel forward condiviso, quindi su SYCL, Vulkan e CUDA; `--spec ngram` in `run` e `serve` (`mtp` e `dflash2` rifiutati). Dopo un rifiuto si riesegue solo la ricorrenza GDP dagli ingressi salvati. `serve` ora rifiuta `--ngram-cache` e `--ngram-static` con questo modello: prima li ignorava.
 - **Correttezza**: greedy identico a quello senza speculazione sul modello vero (tre backend) e bit per bit sul modello giocattolo. Bozze limitate a 14 token.
