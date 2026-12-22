@@ -58,6 +58,24 @@ fn half_scale(e: u8) -> f32 {
     }
 }
 
+/// Added to the table to make it unsigned for `vpdpbusd`.
+const OFFSET: i8 = 12;
+
+/// `12 · Σ qs` of every group of four activations of a block: what the offset adds to a sum.
+pub type Correction = [i32; 8];
+
+fn correction(y: &BlockQ8) -> Correction {
+    std::array::from_fn(|l| {
+        y.qs[4 * l..4 * l + 4]
+            .iter()
+            .map(|&q| q as i32 * OFFSET as i32)
+            .sum()
+    })
+}
+
+/// Four consecutive weight rows against the same activations.
+pub type Dot4 = fn(rows: &[u8], y: &[BlockQ8], c: &[Correction]) -> [f32; 4];
+
 /// Dot product of one weight row with the activations.
 pub type Dot = fn(row: &[u8], y: &[BlockQ8]) -> f32;
 
@@ -92,7 +110,7 @@ pub fn dot_scalar(row: &[u8], y: &[BlockQ8]) -> f32 {
 mod x86 {
     use std::arch::x86_64::*;
 
-    use super::{BLOCK_BYTES, BlockQ8, TABLE, half_scale, reduce};
+    use super::{BLOCK_BYTES, BlockQ8, Correction, OFFSET, TABLE, half_scale, reduce};
 
     /// The 32 values of a block, in order.
     #[target_feature(enable = "avx2")]
@@ -145,6 +163,55 @@ mod x86 {
             acc = block(acc, w, y);
         }
         finish(acc)
+    }
+
+    /// Four rows at once, a block of two rows per vector: each row's sums are added in the
+    /// scalar code's order, so the results are the same bits.
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+    pub fn dot4_avx512(rows: &[u8], y: &[BlockQ8], c: &[Correction]) -> [f32; 4] {
+        let rb = y.len() * BLOCK_BYTES;
+        assert!(rows.len() == 4 * rb && c.len() == y.len());
+        let table: [i8; 16] = std::array::from_fn(|i| TABLE[i] + OFFSET);
+        // SAFETY: `table` is 16 bytes.
+        let table = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(table.as_ptr().cast()) });
+        let low = _mm512_set1_epi8(0x0f);
+        let mut acc = [_mm512_setzero_ps(); 2];
+        let p = rows.as_ptr();
+        for (b, (y, c)) in y.iter().zip(c).enumerate() {
+            let q = _mm512_broadcast_i64x4(activations(y));
+            // SAFETY: 32 bytes.
+            let c = _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(c.as_ptr().cast()) });
+            for (pair, acc) in acc.iter_mut().enumerate() {
+                let at = 2 * pair * rb + b * BLOCK_BYTES;
+                // SAFETY: rows `2 pair` and `2 pair + 1` of block `b` are `BLOCK_BYTES` bytes
+                // inside `rows` (length checked above).
+                let (h0, h1, codes) = unsafe {
+                    let (a, z) = (p.add(at), p.add(at + rb));
+                    let codes = _mm256_loadu2_m128i(z.add(1).cast(), a.add(1).cast());
+                    (*a, *z, codes)
+                };
+                // [a low, b low, a high, b high] → [a low, a high, b low, b high]
+                let wide = _mm512_castsi256_si512(codes);
+                let both = _mm512_inserti64x4(wide, _mm256_srli_epi16(codes, 4), 1);
+                let idx = _mm512_and_si512(_mm512_shuffle_i64x2(both, both, 0b11_01_10_00), low);
+                let w = _mm512_shuffle_epi8(table, idx);
+                let sums = _mm512_sub_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w, q), c);
+                let s = _mm512_mask_blend_ps(
+                    0xff00,
+                    _mm512_set1_ps(half_scale(h0) * y.d),
+                    _mm512_set1_ps(half_scale(h1) * y.d),
+                );
+                *acc = _mm512_add_ps(*acc, _mm512_mul_ps(_mm512_cvtepi32_ps(sums), s));
+            }
+        }
+        let [a, b] = acc.map(|v| {
+            let high = _mm512_extractf64x4_pd(_mm512_castps_pd(v), 1);
+            [
+                finish(_mm512_castps512_ps256(v)),
+                finish(_mm256_castpd_ps(high)),
+            ]
+        });
+        [a[0], a[1], b[0], b[1]]
     }
 
     /// Two blocks per vector, VNNI.
@@ -200,6 +267,16 @@ pub fn implementations() -> Vec<(&'static str, Dot)> {
     v
 }
 
+/// The four-row kernel, if this CPU has one.
+pub fn implementation4() -> Option<Dot4> {
+    #[cfg(target_arch = "x86_64")]
+    if super::avx512::available() {
+        // SAFETY: the features of `dot4_avx512` were detected.
+        return Some(|r, y, c| unsafe { x86::dot4_avx512(r, y, c) });
+    }
+    None
+}
+
 /// ReLU with a tanh soft clamp at `limit` (none if 0), then squared, as llama.cpp.
 #[inline]
 pub fn relu_sqr(v: f32, limit: f32) -> f32 {
@@ -228,13 +305,16 @@ fn expert<'a>(t: &ExpertTensor<'a>, e: u32, rb: usize) -> &'a [u8] {
 #[derive(Default)]
 struct Work {
     xq: Vec<BlockQ8>,
+    xc: Vec<Correction>,
     h: Vec<f32>,
     hq: Vec<BlockQ8>,
+    hc: Vec<Correction>,
 }
 
 pub struct LatentExperts {
     pool: ThreadPool,
     dot: Dot,
+    dot4: Option<Dot4>,
     name: &'static str,
     work: Mutex<Work>,
 }
@@ -245,6 +325,7 @@ impl LatentExperts {
         Self {
             pool,
             dot,
+            dot4: implementation4(),
             name,
             work: Mutex::new(Work::default()),
         }
@@ -252,32 +333,6 @@ impl LatentExperts {
 
     pub fn implementation(&self) -> &'static str {
         self.name
-    }
-
-    /// Runs one stage of `rows` output rows per pair: `f(pair, row)` into `out[pair·rows + row]`.
-    fn stage(
-        &self,
-        pairs: usize,
-        rows: usize,
-        out: Out<f32>,
-        f: &(dyn Fn(usize, usize) -> f32 + Sync),
-    ) {
-        let tiles = rows.div_ceil(TILE);
-        let next = AtomicUsize::new(0);
-        self.pool.run(&|_, _| {
-            loop {
-                let t = next.fetch_add(1, Ordering::Relaxed);
-                if t >= pairs * tiles {
-                    break;
-                }
-                let (p, r0) = (t / tiles, (t % tiles) * TILE);
-                for r in r0..(r0 + TILE).min(rows) {
-                    // SAFETY: `(p, r)` belongs to this tile only, and the buffer holds
-                    // `pairs · rows` values.
-                    unsafe { *out.at(p * rows + r) = f(p, r) };
-                }
-            }
-        });
     }
 
     /// For each pair: `out[slot] = down_e · relu²(up_e · x[token])`. `x` is tokens × latent, `out`
@@ -310,49 +365,90 @@ impl LatentExperts {
         }
 
         let mut w = self.work.lock().unwrap_or_else(|e| e.into_inner());
-        let Work { xq, h, hq } = &mut *w;
+        let Work { xq, xc, h, hq, hc } = &mut *w;
         xq.resize(tokens * bl, BlockQ8::default());
         quantize_q8(&x[..tokens * latent], xq);
+        xc.clear();
+        xc.extend(xq.iter().map(correction));
         h.resize(pairs.len() * hidden, 0.0);
         hq.resize(pairs.len() * bh, BlockQ8::default());
 
-        let dot = self.dot;
-        let row = |w: &[u8], r: usize, rb: usize, rows: usize| {
-            if r + PREFETCH_ROWS < rows {
-                prefetch(&w[(r + PREFETCH_ROWS) * rb..(r + PREFETCH_ROWS + 1) * rb]);
+        let (dot, dot4) = (self.dot, self.dot4);
+        // rows `r0..r1` of the matrix `w` against `q`, each handed to `put`
+        let tile = |w: &[u8],
+                    rb: usize,
+                    rows: usize,
+                    (r0, r1): (usize, usize),
+                    q: &[BlockQ8],
+                    c: &[Correction],
+                    put: &mut dyn FnMut(usize, f32)| {
+            let ahead = |r: usize| {
+                if r + PREFETCH_ROWS < rows {
+                    prefetch(&w[(r + PREFETCH_ROWS) * rb..(r + PREFETCH_ROWS + 1) * rb]);
+                }
+            };
+            let mut r = r0;
+            if let Some(dot4) = dot4 {
+                while r + 4 <= r1 {
+                    (r..r + 4).for_each(ahead);
+                    let v = dot4(&w[r * rb..(r + 4) * rb], q, c);
+                    v.into_iter().enumerate().for_each(|(i, v)| put(r + i, v));
+                    r += 4;
+                }
+            }
+            for r in r..r1 {
+                ahead(r);
+                put(r, dot(&w[r * rb..(r + 1) * rb], q));
             }
         };
+        // every `(pair, tile of rows)` of one stage, on the pool
+        let stage = |rows: usize, f: &(dyn Fn(usize, (usize, usize)) + Sync)| {
+            let tiles = rows.div_ceil(TILE);
+            let next = AtomicUsize::new(0);
+            self.pool.run(&|_, _| {
+                loop {
+                    let t = next.fetch_add(1, Ordering::Relaxed);
+                    if t >= pairs.len() * tiles {
+                        break;
+                    }
+                    let r0 = (t % tiles) * TILE;
+                    f(t / tiles, (r0, (r0 + TILE).min(rows)));
+                }
+            });
+        };
 
-        self.stage(pairs.len(), hidden, Out(h.as_mut_ptr()), &|p, r| {
+        let hp = Out(h.as_mut_ptr());
+        stage(hidden, &|p, range| {
             let (w, t) = (expert(up, pairs[p].expert, rbu), pairs[p].token as usize);
-            row(w, r, rbu, hidden);
-            relu_sqr(
-                dot(&w[r * rbu..(r + 1) * rbu], &xq[t * bl..(t + 1) * bl]),
-                relu_clamp,
-            )
+            let q = &xq[t * bl..(t + 1) * bl];
+            tile(
+                w,
+                rbu,
+                hidden,
+                range,
+                q,
+                &xc[t * bl..(t + 1) * bl],
+                &mut |r, v| {
+                    // SAFETY: `(p, r)` belongs to this tile only, and `h` holds `pairs · hidden`
+                    // values.
+                    unsafe { *hp.at(p * hidden + r) = relu_sqr(v, relu_clamp) }
+                },
+            );
         });
         for (h, q) in h.chunks_exact(hidden).zip(hq.chunks_exact_mut(bh)) {
             quantize_q8(h, q);
         }
+        hc.clear();
+        hc.extend(hq.iter().map(correction));
         let out = Out(out.as_mut_ptr());
-        let next = AtomicUsize::new(0);
-        let tiles = latent.div_ceil(TILE);
-        self.pool.run(&|_, _| {
-            loop {
-                let t = next.fetch_add(1, Ordering::Relaxed);
-                if t >= pairs.len() * tiles {
-                    break;
-                }
-                let (p, r0) = (t / tiles, (t % tiles) * TILE);
-                let w = expert(down, pairs[p].expert, rbd);
-                for r in r0..(r0 + TILE).min(latent) {
-                    row(w, r, rbd, latent);
-                    let v = dot(&w[r * rbd..(r + 1) * rbd], &hq[p * bh..(p + 1) * bh]);
-                    // SAFETY: the slots are distinct and in range (checked above), and `(slot, r)`
-                    // belongs to this tile only.
-                    unsafe { *out.at(pairs[p].slot as usize * latent + r) = v };
-                }
-            }
+        stage(latent, &|p, range| {
+            let w = expert(down, pairs[p].expert, rbd);
+            let (q, c) = (&hq[p * bh..(p + 1) * bh], &hc[p * bh..(p + 1) * bh]);
+            tile(w, rbd, latent, range, q, c, &mut |r, v| {
+                // SAFETY: the slots are distinct and in range (checked above), and `(slot, r)`
+                // belongs to this tile only.
+                unsafe { *out.at(pairs[p].slot as usize * latent + r) = v }
+            });
         });
     }
 }
@@ -419,6 +515,25 @@ mod tests {
                     want.to_bits(),
                     "{name}, {blocks} blocks"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_four_row_kernel_matches_the_scalar_one() {
+        let Some(dot4) = implementation4() else {
+            return;
+        };
+        let mut s = 19u64;
+        for blocks in [1, 3, 24, 128] {
+            let w = weights(&mut s, 4 * blocks);
+            let mut q = vec![BlockQ8::default(); blocks];
+            quantize_q8(&activations(&mut s, blocks), &mut q);
+            let c: Vec<Correction> = q.iter().map(correction).collect();
+            let got = dot4(&w, &q, &c);
+            for (r, row) in w.chunks_exact(blocks * BLOCK_BYTES).enumerate() {
+                let want = dot_scalar(row, &q);
+                assert_eq!(got[r].to_bits(), want.to_bits(), "row {r}, {blocks} blocks");
             }
         }
     }
