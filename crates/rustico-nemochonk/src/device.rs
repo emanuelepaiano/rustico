@@ -55,6 +55,11 @@ pub trait NemoDevice {
         bytes: usize,
     ) -> Result<(), Self::Error>;
     fn wait(&self) -> Result<(), Self::Error>;
+    /// Starts what is enqueued without waiting, on backends that would otherwise hold it until
+    /// the next wait: the host has its own work to do meanwhile.
+    fn kick(&self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Whether [`Self::matvec`] takes weights of this type.
     fn weight_type_supported(&self, ty: GgmlType) -> bool;

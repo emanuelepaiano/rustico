@@ -4,6 +4,7 @@
 mod backend;
 mod device;
 mod memory;
+pub mod nemochonk;
 mod pipeline;
 pub mod tables;
 

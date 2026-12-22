@@ -1128,6 +1128,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 &w.experts_scratch,
                 c.relu_clamp,
             )?;
+            self.dev.kick()?;
         }
         let mut host = vec![0.0; host_pairs.len() * latent];
         if !host_pairs.is_empty() {

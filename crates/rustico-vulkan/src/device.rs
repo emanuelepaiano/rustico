@@ -61,6 +61,8 @@ pub(crate) struct Inner {
     pub queue: Mutex<vk::Queue>,
     /// Command buffer being recorded (and its command count) while batching.
     pub batch: Mutex<Option<(vk::CommandBuffer, usize)>>,
+    /// Batches submitted by [`VkDevice::kick`] and not waited for yet.
+    inflight: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
     pub batching: AtomicBool,
     /// Counters: submissions, recorded commands, nanoseconds waiting for the GPU.
     pub stats: [std::sync::atomic::AtomicU64; 3],
@@ -347,6 +349,7 @@ impl VkDevice {
                 device,
                 queue: Mutex::new(queue),
                 batch: Mutex::new(None),
+                inflight: Mutex::new(Vec::new()),
                 batching: AtomicBool::new(false),
                 stats: Default::default(),
                 profile: std::env::var_os("RUSTICO_VK_PROFILE")
@@ -376,8 +379,13 @@ impl VkDevice {
         Ok(())
     }
 
-    /// Submits the recorded commands and waits for them.
-    pub fn flush(&self) -> Result<()> {
+    /// Submits the recorded commands without waiting, so the device works while the host does;
+    /// the next [`Self::flush`] waits for them.
+    pub fn kick(&self) -> Result<()> {
+        // the profiling timestamps are read batch by batch
+        if self.inner.qpool.is_some() {
+            return Ok(());
+        }
         let pending = self
             .inner
             .batch
@@ -386,6 +394,65 @@ impl VkDevice {
             .take();
         let Some((cb, cmds)) = pending else {
             return Ok(());
+        };
+        let d = &self.inner.device;
+        let q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `cb` is a recording primary buffer of our pool; it and the fence are kept in
+        // `inflight` until `flush` has waited for the fence.
+        unsafe {
+            chk(d.end_command_buffer(cb))?;
+            let fence = chk(d.create_fence(&vk::FenceCreateInfo::default(), None))?;
+            let cbs = [cb];
+            let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            chk(d.queue_submit(*q, &si, fence))?;
+            self.inner
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((cb, fence));
+        }
+        let st = &self.inner.stats;
+        st[0].fetch_add(1, Ordering::Relaxed);
+        st[1].fetch_add(cmds as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Waits for the batches [`Self::kick`] submitted.
+    fn wait_inflight(&self) -> Result<()> {
+        let inflight = std::mem::take(
+            &mut *self
+                .inner
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let d = &self.inner.device;
+        let _q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut result = Ok(());
+        for (cb, fence) in inflight {
+            // SAFETY: the fence belongs to the submission of `cb`; both are freed once, after
+            // the wait, under the queue lock that serializes the pool.
+            unsafe {
+                if result.is_ok() {
+                    result = chk(d.wait_for_fences(&[fence], true, u64::MAX));
+                }
+                d.destroy_fence(fence, None);
+                d.free_command_buffers(self.inner.pool, &[cb]);
+            }
+        }
+        result
+    }
+
+    /// Submits the recorded commands and waits for them and for the kicked ones.
+    pub fn flush(&self) -> Result<()> {
+        let pending = self
+            .inner
+            .batch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some((cb, cmds)) = pending else {
+            return self.wait_inflight();
         };
         let t0 = std::time::Instant::now();
         let d = &self.inner.device;
@@ -427,7 +494,8 @@ impl VkDevice {
             st[0].fetch_add(1, Ordering::Relaxed);
             st[1].fetch_add(cmds as u64, Ordering::Relaxed);
             st[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            r
+            drop(q);
+            r.and(self.wait_inflight())
         }
     }
 

@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "gdp_head.glsl"
+#include "gdp_input.glsl"
+layout(std430, binding = 3) buffer H { float hist[]; };
+// the history the next call starts from (read before written: `at` never moves back)
+void main() {
+    const uint ch = gl_GlobalInvocationID.x, k1 = p.kernel - 1u;
+    if (ch >= CHANNELS) return;
+    float next[8];
+    for (uint i = 0u; i < k1; i++) {
+        const int at = int(p.tokens) - int(k1) + int(i);
+        next[i] = at >= 0 ? inp(uint(at), ch) : hist[ch * k1 + i + p.tokens];
+    }
+    for (uint i = 0u; i < k1; i++) hist[ch * k1 + i] = next[i];
+}

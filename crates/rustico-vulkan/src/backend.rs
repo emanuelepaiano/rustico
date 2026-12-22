@@ -231,12 +231,12 @@ pub struct VulkanBackend {
 }
 
 /// Batches of at least this many tokens use the tiled GEMM instead of one matvec per token.
-const GEMM_MIN_TOKENS: usize = 16;
+pub(crate) const GEMM_MIN_TOKENS: usize = 16;
 /// ... and only when they fill at least this many workgroups.
-const GEMM_MIN_TILES: usize = 64;
+pub(crate) const GEMM_MIN_TILES: usize = 64;
 
 /// The GEMM shader of a matvec shader, for the types that have one.
-fn gemm_of(shader: &str) -> Option<&'static str> {
+pub(crate) fn gemm_of(shader: &str) -> Option<&'static str> {
     Some(match shader {
         "matvec_f32" => "gemm_f32",
         "matvec_f16" => "gemm_f16",

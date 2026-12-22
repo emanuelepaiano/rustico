@@ -1,0 +1,21 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// score[c] = sum_h max(0, q_h . k_c) * w_h / sqrt(dim * heads)
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer I { float idx[]; };
+layout(std430, binding = 3) writeonly buffer S { float score[]; };
+layout(push_constant) uniform P { uint heads; uint dim; uint cells; } p;
+void main() {
+    const uint cell = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u, lane = gl_SubgroupInvocationID;
+    if (cell >= p.cells) return;
+    const float scale = inversesqrt(float(p.dim * p.heads));
+    float sum = 0.0;
+    for (uint h = 0u; h < p.heads; h++) {
+        float d = 0.0;
+        for (uint i = lane; i < p.dim; i += 32u) d += q[h * p.dim + i] * idx[cell * p.dim + i];
+        sum += max(subgroupAdd(d), 0.0) * (w[h] * scale);
+    }
+    if (lane == 0u) score[cell] = sum;
+}
