@@ -10,6 +10,7 @@ mod experts;
 mod hostio;
 pub mod hwbench;
 mod kernels;
+pub mod nemochonk;
 pub mod ops;
 mod paged;
 mod pool;

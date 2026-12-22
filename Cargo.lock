@@ -761,6 +761,7 @@ dependencies = [
  "rustico-gguf",
  "rustico-model",
  "rustico-moe",
+ "rustico-nemochonk",
  "rustico-quant",
  "thiserror",
 ]
