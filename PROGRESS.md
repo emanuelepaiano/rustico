@@ -39,7 +39,10 @@
 - Nuovo `rustico convert-nemochonk` (`crates/rustico-cli/src/convert_nemochonk.rs`): 1048 tensori, 51,9 GB in 395 s, in
   `~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-balanced.gguf`.
 - Verifiche: forme contro `NemoChonkConfig`; conteggi per tipo, parametri, dimensione dei dati e numero di merge uguali al GGUF di llama.cpp letto
-  in F0. **Non** confrontati i byte dei tensori né i token uno per uno con llama.cpp.
+  in F0.
+- Con il permesso dell'utente riscaricato l'header (32 MiB) di `APEX-I-Balanced`: tutte le chiavi comuni sono identiche (token, merge, tipi,
+  template, iperparametri); stessi 1048 tensori con stesse forme e tipi. Mancano solo chiavi descrittive (`general.tags`, `languages`,
+  `size_label`, `quantize.imatrix.*`). **Non** confrontati i byte dei tensori.
 
 ### 2026-12-22 — M21 NemoChonk: piano, F0, F1a, F1b (`feature/nemochonk`, non mergiato)
 - Piano `docs/piano-nemochonk.md`, milestone M21, decisione D-056.
