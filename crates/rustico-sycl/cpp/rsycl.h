@@ -282,6 +282,12 @@ typedef struct {
 } rsycl_gdp_buffers;
 int rsycl_gdp(rsycl_ctx* c, const rsycl_gdp_dims* dims, const rsycl_gdp_buffers* buf, int tokens);
 
+// NemoChonk's sparse attention (mqa.cpp). All buffers but `ids` are f32 device memory.
+int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const float* index, float* score, int heads,
+                         int dim, int cells);
+int rsycl_mqa_attend(rsycl_ctx* c, const float* q, const float* keys, const float* values, const uint32_t* ids,
+                     float* scratch, float* out, int heads, int dim, int n);
+
 #ifdef __cplusplus
 }
 #endif

@@ -138,6 +138,71 @@ pub fn gdp_token(
     y
 }
 
+/// Score of every cell of the index: `q` is `[head][dim]`, `weights` one per head, `index`
+/// `[cell][dim]`.
+pub fn indexer_scores(q: &[f32], weights: &[f32], index: &[f32], dim: usize) -> Vec<f32> {
+    let scale = 1.0 / ((dim * weights.len()) as f32).sqrt();
+    index
+        .chunks(dim)
+        .map(|k| {
+            q.chunks(dim)
+                .zip(weights)
+                .map(|(q, w)| {
+                    let dot: f32 = q.iter().zip(k).map(|(a, b)| a * b).sum();
+                    dot.max(0.0) * (w * scale)
+                })
+                .sum()
+        })
+        .collect()
+}
+
+/// The `top_k` best scored cells, in cell order. Ties (keys no head likes score zero) go to the
+/// older cell; llama.cpp leaves them open.
+pub fn top_cells(scores: &[f32], top_k: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    if top_k == 0 {
+        order.clear();
+    } else if top_k < order.len() {
+        order.select_nth_unstable_by(top_k - 1, |&a, &b| {
+            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
+        });
+        order.truncate(top_k);
+        order.sort_unstable();
+    }
+    order
+}
+
+/// Attention of every query head over the `cells` of the single key/value head: `[head][dim]`.
+/// `keys` and `values` are `[cell][dim]`.
+pub fn mqa_attend(
+    q: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    cells: &[usize],
+    dim: usize,
+) -> Vec<f32> {
+    let scale = 1.0 / (dim as f32).sqrt();
+    let mut out = vec![0.0; q.len()];
+    for (q, o) in q.chunks(dim).zip(out.chunks_mut(dim)) {
+        let logits: Vec<f32> = cells
+            .iter()
+            .map(|&c| {
+                let k = &keys[c * dim..(c + 1) * dim];
+                q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale
+            })
+            .collect();
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exp: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
+        let sum: f32 = exp.iter().sum();
+        for (&c, e) in cells.iter().zip(&exp) {
+            for (o, v) in o.iter_mut().zip(&values[c * dim..(c + 1) * dim]) {
+                *o += e / sum * v;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct LayerState {
     /// GDP: the last `conv_kernel - 1` inputs of every channel.
@@ -308,8 +373,7 @@ impl<'m> NemoChonk<'m> {
         trace: &mut Trace,
     ) -> Result<Vec<usize>, WeightError> {
         let p = |s: &str| format!("blk.{il}.indexer.{s}");
-        let (heads, dim, top_k) = (
-            self.cfg.indexer_heads as usize,
+        let (dim, top_k) = (
             self.cfg.indexer_head_dim as usize,
             self.cfg.indexer_top_k as usize,
         );
@@ -319,27 +383,10 @@ impl<'m> NemoChonk<'m> {
             return Ok((0..cells).collect());
         }
         let q = self.mul(&p("attn_q_b.weight"), &self.layer_norm(x, &p("q_norm"))?)?;
-        let scale = 1.0 / ((dim * heads) as f32).sqrt();
         let weights = self.mul(&p("proj.weight"), x)?;
-        let scores: Vec<f32> = index
-            .chunks(dim)
-            .map(|k| {
-                q.chunks(dim)
-                    .zip(&weights)
-                    .map(|(q, w)| {
-                        let dot: f32 = q.iter().zip(k).map(|(a, b)| a * b).sum();
-                        dot.max(0.0) * (w * scale)
-                    })
-                    .sum()
-            })
-            .collect();
+        let scores = indexer_scores(&q, &weights, index, dim);
         trace("indexer_score", il, &scores);
-        // ties (keys no head likes score zero) go to the older cell; llama.cpp leaves them open
-        let mut order: Vec<usize> = (0..cells).collect();
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-        order.truncate(top_k);
-        order.sort_unstable();
-        Ok(order)
+        Ok(top_cells(&scores, top_k))
     }
 
     fn attention(
@@ -349,7 +396,7 @@ impl<'m> NemoChonk<'m> {
         trace: &mut Trace,
     ) -> Result<Vec<f32>, WeightError> {
         let p = |s: &str| format!("blk.{il}.{s}");
-        let (heads, dim) = (self.cfg.n_head as usize, self.cfg.head_dim as usize);
+        let dim = self.cfg.head_dim as usize;
         let q = self.mul(&p("attn_q.weight"), x)?;
         let k = self.mul(&p("attn_k.weight"), x)?;
         let v = self.mul(&p("attn_v.weight"), x)?;
@@ -362,26 +409,7 @@ impl<'m> NemoChonk<'m> {
 
         let cells = self.select_cells(il, x, trace)?;
         let st = &self.state[il];
-        let scale = 1.0 / (dim as f32).sqrt();
-        let mut out = vec![0.0; heads * dim];
-        // one key/value head shared by all query heads
-        for (q, o) in q.chunks(dim).zip(out.chunks_mut(dim)) {
-            let logits: Vec<f32> = cells
-                .iter()
-                .map(|&c| {
-                    let k = &st.keys[c * dim..(c + 1) * dim];
-                    q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale
-                })
-                .collect();
-            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exp: Vec<f32> = logits.iter().map(|l| (l - max).exp()).collect();
-            let sum: f32 = exp.iter().sum();
-            for (&c, e) in cells.iter().zip(&exp) {
-                for (o, v) in o.iter_mut().zip(&st.values[c * dim..(c + 1) * dim]) {
-                    *o += e / sum * v;
-                }
-            }
-        }
+        let out = mqa_attend(&q, &st.keys, &st.values, &cells, dim);
         trace("kqv_out", il, &out);
         self.mul(&p("attn_output.weight"), &out)
     }

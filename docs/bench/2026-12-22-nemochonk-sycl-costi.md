@@ -36,3 +36,20 @@ dalla convoluzione alla RMSNorm, senza le matvec di ingresso e uscita.
 
 Sui 32 livelli GDP: 1,5–2,3 ms a token in decode, circa 0,77 ms a token nel prefill. Coincide con il
 riferimento CPU entro 5e-7 (uscita, stato ricorrente), con i token divisi in chiamate di ogni lunghezza.
+
+## Attenzione sparsa sulla scheda (`cpp/mqa.cpp`)
+
+Dimensioni del modello (indexer 4 teste da 128, top 2048; 16 teste di query, una testa chiave/valore da
+256), cache f32, ingressi casuali, un token. Sopra le 2048 celle il tempo include i punteggi sulla
+scheda, la loro lettura, la scelta delle celle sulla CPU e l'invio della lista. Senza le proiezioni e le
+norme. `cargo test --release -p rustico-sycl --test mqa -- --ignored --nocapture`, tre corse di 100 token.
+
+| celle in cache | ms a livello |
+|---|---|
+| 256 | 0,135 / 0,119 / 0,098 |
+| 2 048 | 0,501 / 0,499 / 0,498 |
+| 8 192 | 0,659 / 0,646 / 0,652 |
+| 32 768 | 1,290 / 1,375 / 1,570 |
+
+Sugli 8 livelli: circa 4 ms a token a 2048 celle, 10–13 ms a 32k. Carico della macchina all'inizio
+della misura: 5,6. Coincide con il riferimento CPU entro 3e-6 (punteggi entro 1e-6).
