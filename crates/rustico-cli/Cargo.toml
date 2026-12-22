@@ -20,6 +20,7 @@ zstd = ["rustico-kv/zstd"]
 
 [dependencies]
 anyhow.workspace = true
+rustico-nemochonk = { path = "../rustico-nemochonk" }
 clap = { workspace = true, features = ["derive", "env"] }
 rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }

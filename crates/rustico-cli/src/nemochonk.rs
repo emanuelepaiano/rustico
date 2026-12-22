@@ -1,15 +1,16 @@
-//! NemoChonk behind the scheduler: its device forward (`rustico_sycl::nemochonk`) as a
-//! [`Forward`], and the loading of one with the experts the memory plan keeps on the device.
+//! NemoChonk behind the scheduler: its device forward (`rustico_nemochonk`, on any backend that
+//! implements [`NemoDevice`]) as a [`Forward`], and the loading of one with the experts the
+//! memory plan keeps on the device.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use rustico_engine::scheduler::Forward;
 use rustico_gguf::GgufModel;
 use rustico_model::nemochonk::NemoChonkConfig;
 use rustico_moe::nemochonk::{Options, split};
-use rustico_sycl::nemochonk::{Checkpoint, NemoChonkSycl, State, Usage, most_used_experts};
-use rustico_sycl::{SyclDevice, SyclError};
+use rustico_nemochonk::{Checkpoint, NemoChonk, NemoDevice, State, Usage, most_used_experts};
 
 /// Most tokens of one device pass: more would grow the activation buffers without a gain, the
 /// experts on the host dominate.
@@ -19,6 +20,7 @@ const RESERVE: u64 = 1 << 30;
 
 /// Tokens between two writes of the usage file.
 const SAVE_EVERY: usize = 256;
+const WARM_THREADS: usize = 4;
 const USAGE_MAGIC: &[u8; 4] = b"NCU1";
 
 /// Where the router's choices for `model` are counted across runs: the next load keeps the most
@@ -70,15 +72,80 @@ fn decode_usage(bytes: &[u8], layers: usize, n_expert: usize) -> Option<Usage> {
     b.is_empty().then_some(usage)
 }
 
+/// Reads the experts that stay in RAM into the page cache, in file order: the first requests
+/// would otherwise fetch them from disk one by one, at random. Skipped when they do not fit in
+/// the memory available.
+fn warm_host_experts(model: &GgufModel, resident: &[Vec<u32>], n_expert: usize) {
+    let mut slices = Vec::new();
+    for (il, ids) in resident.iter().enumerate() {
+        let mut on_device = vec![false; n_expert];
+        ids.iter().for_each(|&e| on_device[e as usize] = true);
+        for name in ["ffn_down_exps", "ffn_up_exps"] {
+            let Some(data) = model.tensor_data(&format!("blk.{il}.{name}.weight")) else {
+                continue;
+            };
+            let host = data.chunks_exact(data.len() / n_expert).zip(&on_device);
+            slices.extend(host.filter(|(_, on)| !**on).map(|(e, _)| e));
+        }
+    }
+    let bytes: u64 = slices.iter().map(|s| s.len() as u64).sum();
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    if bytes > crate::profile::mem_available() {
+        eprintln!("nemochonk: {gib:.1} GiB of experts do not fit in the free RAM, not read ahead");
+        return;
+    }
+    let start = std::time::Instant::now();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..WARM_THREADS {
+            scope.spawn(|| {
+                while let Some(slice) = slices.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    read_ahead(slice);
+                    let sum = slice.iter().step_by(4096).fold(0u8, |a, &b| a ^ b);
+                    std::hint::black_box(sum);
+                }
+            });
+        }
+    });
+    eprintln!(
+        "nemochonk: {gib:.1} GiB of host experts in RAM in {:.1} s",
+        start.elapsed().as_secs_f64()
+    );
+}
+
+/// Asks for the whole of a mapped slice at once: by page faults alone the kernel sees several
+/// threads at different offsets, gives up on read-ahead and reads 4 KiB at a time.
+fn read_ahead(slice: &[u8]) {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let start = slice.as_ptr() as usize;
+        let from = start - start % page;
+        // SAFETY: the range starts on the page holding the slice's first byte and ends with the
+        // slice, so it is mapped; WILLNEED changes no content.
+        unsafe {
+            libc::madvise(
+                from as *mut libc::c_void,
+                start - from + slice.len(),
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = slice;
+}
+
 /// Whether the model file is a NemoChonk (the other commands expect a Qwen4).
 pub fn is_nemochonk(model: &Path) -> bool {
     rustico_gguf::GgufModel::open(model)
         .is_ok_and(|m| m.header().get_str("general.architecture") == Some("nemochonk"))
 }
 
-/// What `--sycl N`, the budgets and the sequences ask for.
+/// What the device flag, the budgets and the sequences ask for.
 pub struct LoadOptions {
-    pub device: usize,
+    /// The device's `(total, free)` memory, where it reports it.
+    pub memory: Option<(u64, u64)>,
     /// `None`: the free device memory.
     pub vram_budget: Option<u64>,
     pub ram_budget: Option<u64>,
@@ -91,13 +158,13 @@ pub struct LoadOptions {
     pub usage: Option<PathBuf>,
 }
 
-pub struct Runner<'m> {
-    net: NemoChonkSycl<'m>,
+pub struct Runner<'m, D: NemoDevice> {
+    net: NemoChonk<'m, D>,
     usage_path: Option<PathBuf>,
     unsaved: usize,
 }
 
-impl Runner<'_> {
+impl<D: NemoDevice> Runner<'_, D> {
     /// Writes the usage file, through a temporary one. Statistics only: a failure is reported
     /// and nothing else.
     fn save_usage(&mut self) {
@@ -119,20 +186,25 @@ impl Runner<'_> {
     }
 }
 
-impl Drop for Runner<'_> {
+impl<D: NemoDevice> Drop for Runner<'_, D> {
     fn drop(&mut self) {
         self.save_usage();
     }
 }
 
 /// Loads the model with the resident experts of the plan.
-pub fn load<'m>(model: &'m GgufModel, o: &LoadOptions) -> Result<Runner<'m>> {
+pub fn load<'m, D: NemoDevice>(
+    model: &'m GgufModel,
+    o: &LoadOptions,
+    dev: D,
+) -> Result<Runner<'m, D>> {
     let cfg = NemoChonkConfig::from_header(model.header())?;
     cfg.validate_tensors(model)?;
     let vram = match o.vram_budget {
         Some(b) => b,
         None => {
-            let (total, free) = rustico_sycl::device_memory(o.device)
+            let (total, free) = o
+                .memory
                 .context("the device does not report its memory: give --vram-budget")?;
             let free = if free > 0 { free } else { total };
             free.saturating_sub(RESERVE)
@@ -168,12 +240,12 @@ pub fn load<'m>(model: &'m GgufModel, o: &LoadOptions) -> Result<Runner<'m>> {
     if seen.is_some() {
         eprintln!("nemochonk: keeping the experts used most in the previous runs");
     }
-    let dev = SyclDevice::new(o.device)?;
-    let mut net = NemoChonkSycl::new(
+    let kept = most_used_experts(seen.as_ref().unwrap_or(&Vec::new()), &counts);
+    let mut net = NemoChonk::new(
         dev,
         cfg,
         model,
-        &most_used_experts(seen.as_ref().unwrap_or(&Vec::new()), &counts),
+        &kept,
         o.ctx,
         o.chunk.clamp(1, MAX_CHUNK),
         rustico_cpu::threads::ThreadPool::new(o.threads, None),
@@ -181,6 +253,7 @@ pub fn load<'m>(model: &'m GgufModel, o: &LoadOptions) -> Result<Runner<'m>> {
     if let Some(seen) = seen {
         net.usage = seen;
     }
+    warm_host_experts(model, &kept, n_expert);
     Ok(Runner {
         net,
         usage_path: o.usage.clone(),
@@ -188,10 +261,10 @@ pub fn load<'m>(model: &'m GgufModel, o: &LoadOptions) -> Result<Runner<'m>> {
     })
 }
 
-impl Forward for Runner<'_> {
-    type State = State;
+impl<D: NemoDevice> Forward for Runner<'_, D> {
+    type State = State<D::Buf>;
     type Checkpoint = Checkpoint;
-    type Error = SyclError;
+    type Error = D::Error;
 
     fn n_vocab(&self) -> usize {
         self.net.cfg.n_vocab as usize
@@ -201,16 +274,16 @@ impl Forward for Runner<'_> {
         self.net.chunk()
     }
 
-    fn new_state(&mut self) -> Result<State, SyclError> {
+    fn new_state(&mut self) -> Result<Self::State, D::Error> {
         self.net.new_state()
     }
 
     fn forward(
         &mut self,
-        st: &mut State,
+        st: &mut Self::State,
         tokens: &[u32],
         mut logits: Option<&mut [f32]>,
-    ) -> Result<(), SyclError> {
+    ) -> Result<(), D::Error> {
         let chunk = self.net.chunk();
         let calls = tokens.len().div_ceil(chunk);
         for (i, part) in tokens.chunks(chunk).enumerate() {
@@ -227,11 +300,11 @@ impl Forward for Runner<'_> {
         Ok(())
     }
 
-    fn checkpoint(&mut self, st: &State) -> Result<Checkpoint, SyclError> {
+    fn checkpoint(&mut self, st: &Self::State) -> Result<Checkpoint, D::Error> {
         self.net.checkpoint(st)
     }
 
-    fn rewind(&mut self, st: &mut State, cp: &Checkpoint) -> Result<(), SyclError> {
+    fn rewind(&mut self, st: &mut Self::State, cp: &Checkpoint) -> Result<(), D::Error> {
         self.net.restore(st, cp)
     }
 
@@ -239,15 +312,20 @@ impl Forward for Runner<'_> {
         true
     }
 
-    fn export_kv(&mut self, st: &State, from: usize, to: usize) -> Result<Vec<u8>, SyclError> {
+    fn export_kv(&mut self, st: &Self::State, from: usize, to: usize) -> Result<Vec<u8>, D::Error> {
         self.net.export_rows(st, from, to)
     }
 
-    fn import_kv(&mut self, st: &mut State, from: usize, data: &[u8]) -> Result<(), SyclError> {
+    fn import_kv(
+        &mut self,
+        st: &mut Self::State,
+        from: usize,
+        data: &[u8],
+    ) -> Result<(), D::Error> {
         self.net.import_rows(st, from, data)
     }
 
-    fn restore_recurrent(&mut self, st: &mut State, cp: &Checkpoint) -> Result<(), SyclError> {
+    fn restore_recurrent(&mut self, st: &mut Self::State, cp: &Checkpoint) -> Result<(), D::Error> {
         self.net.restore(st, cp)
     }
 

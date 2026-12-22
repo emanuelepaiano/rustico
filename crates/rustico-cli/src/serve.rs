@@ -372,7 +372,7 @@ fn session(
     sup: &Supervisor,
     t_load: Instant,
 ) -> Result<Vec<PathBuf>> {
-    #[cfg(feature = "sycl")]
+    #[cfg(any(feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
         return session_nemochonk(a, sup, t_load);
     }
@@ -437,20 +437,36 @@ fn session(
     bail!("built without CUDA: use --cpu")
 }
 
-/// [`session`] for NemoChonk, which runs its own forward on a SYCL device: no speculation,
-/// vision or Qwen4 options.
-#[cfg(feature = "sycl")]
+/// [`session`] for NemoChonk, which runs its own forward on a SYCL or Vulkan device: no
+/// speculation, vision or Qwen4 options.
+#[cfg(any(feature = "sycl", feature = "vulkan"))]
 fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
     crate::nemochonk::refuse(&[
         (!a.spec.is_empty(), "--spec"),
         (a.drafter.is_some(), "--drafter"),
         (a.mmproj.is_some(), "--mmproj"),
         (a.cpu, "--cpu"),
-        (a.vulkan.is_some(), "--vulkan"),
     ])?;
-    let Some(device) = a.sycl else {
-        bail!("nemochonk runs on SYCL: add --sycl N");
-    };
+    #[cfg(feature = "vulkan")]
+    if let Some(idx) = a.vulkan {
+        let dev = rustico_vulkan::nemochonk::VulkanNemo::new(idx)?;
+        return serve_nemochonk(a, sup, t_load, dev);
+    }
+    #[cfg(feature = "sycl")]
+    if let Some(idx) = a.sycl {
+        let dev = rustico_sycl::SyclDevice::new(idx)?;
+        return serve_nemochonk(a, sup, t_load, dev);
+    }
+    bail!("nemochonk runs on SYCL or Vulkan: add --sycl N or --vulkan N")
+}
+
+#[cfg(any(feature = "sycl", feature = "vulkan"))]
+fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
+    a: &Args,
+    sup: &Supervisor,
+    t_load: Instant,
+    dev: D,
+) -> Result<Vec<PathBuf>> {
     let m = if a.splits.is_empty() {
         rustico_gguf::GgufModel::open(&a.model)
     } else {
@@ -478,7 +494,7 @@ fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<
     let runner = crate::nemochonk::load(
         &m,
         &crate::nemochonk::LoadOptions {
-            device,
+            memory: device_memory(a),
             vram_budget: rustico_moe::parse_budget(&a.gpu.vram_budget)?,
             ram_budget: a.gpu.ram_bytes()?,
             ctx: n_ctx,
@@ -487,6 +503,7 @@ fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<
             threads,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
         },
+        dev,
     )?;
     let mut sched = Scheduler::new(
         runner,
