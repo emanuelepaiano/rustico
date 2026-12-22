@@ -138,6 +138,11 @@
   non girano**: abort del driver (`drm_neo.cpp:1693`), anche `sycl-ls` abortisce; B60 in D3cold.
 - Prossimo passo: F1c (tokenizer `tekken-num3`, serve compilare llama.cpp aggiornato per i golden). Per F1-conv e F1e servono i safetensors ufficiali (63,3 GB).
 
+### 2026-12-22 — Crash intermittente di `hc_fuse` (`feature/hc-fuse-crash`)
+- **Causa**: `gpus()` in `rustico-sycl/cpp/rsycl.cpp` chiamava `sycl::device::get_devices` a ogni uso; con due `SyclBackend::new` in parallelo lo heap si corrompeva in libsycl (backtrace con `gdb-oneapi`). Con `--test-threads=1` o un test per volta non succedeva (0 su 200 ciascuno).
+- **Correzione**: elenco dei dispositivi (e dei nomi) costruito una sola volta con un'inizializzazione statica thread-safe.
+- **Verifica**: prima 16 crash su 300, dopo 0 su 371; clippy pulito, `cargo test --release --workspace` 388 verdi, 0 falliti, 20 ignorati.
+
 ### 2026-12-20 (parte 12) — Tuning Playground `temp=0,7`, `--pre-fault` e tenuta termica CPU (`docs/bench/2026-12-20-cuda-playground-thermal.md`)
 - Diagnosticato dal server live (`/api/stats`) il calo progressivo su generazioni lunghe da Playground: `ThreadPool::spin = 1500 µs` bruciava 400–700% CPU continui durante i gap GPU spingendo il laptop a `90 °C / 1,6 GHz` (`15,5 tok/s`); inoltre `mtp_draft_sampled` usava `cum_q < 0,25` (69% rollback su 6 GB) e `SpecCosts::decode_ms` restava congelato sul picco cold-start (`41 ms`).
 - **Fix applicati**:
@@ -2868,7 +2873,7 @@
   per non collidere con `feature/platform-multimodel-roadmap`. Piano: `docs/piano-nemochonk.md`.
 
 ## Problemi noti / domande aperte
-- [ ] **`rustico-sycl --test hc_fuse` si interrompe a volte** (2026-12-22, B60): abort `malloc(): unaligned tcache chunk detected` o segfault. 4 esecuzioni su 40 al commit 36e9a58 (prima di M21 F3), 1 su 40 con F3c: preesistente, causa non indagata.
+- [x] **`rustico-sycl --test hc_fuse` si interrompeva a volte** (2026-12-22, B60, circa 5% delle esecuzioni: abort `malloc(): unaligned tcache chunk detected` o segfault): due thread che chiamano `sycl::device::get_devices` insieme corrompono lo heap dentro libsycl (oneAPI 2026.3, `detail::parseAllowList`). `rustico-sycl` ora enumera i dispositivi una volta sola.
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
   512 con 4 richieste uguali insieme. Contraddice l'identità bit per bit di `multi_seq` sul percorso SYCL: va
