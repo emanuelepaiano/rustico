@@ -45,6 +45,10 @@ fn key(name: &str, il: usize) -> String {
 
 #[test]
 fn toy_model_matches_the_cpu_reference_with_experts_on_both_sides() {
+    if rustico_vulkan::enumerate().map_or(true, |d| d.is_empty()) {
+        eprintln!("no device, skipped");
+        return;
+    }
     const TOKENS: [u32; 12] = [1, 17, 5, 42, 9, 63, 2, 2, 30, 11, 54, 7];
     let path = std::env::temp_dir().join(format!("rustico-nc-vulkan-{}.gguf", std::process::id()));
     std::fs::write(&path, nemochonk_toy::toy(true)).unwrap();

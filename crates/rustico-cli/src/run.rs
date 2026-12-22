@@ -116,7 +116,7 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     rustico_cpu::reference::set_threads(threads);
 
     let t_load = Instant::now();
-    #[cfg(any(feature = "sycl", feature = "vulkan"))]
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
         return run_nemochonk(a, t_load, threads);
     }
@@ -407,30 +407,45 @@ where
     Ok(())
 }
 
-/// `run` for NemoChonk, which has its own forward on a SYCL or Vulkan device.
-#[cfg(any(feature = "sycl", feature = "vulkan"))]
+/// `run` for NemoChonk, which has its own forward on a CUDA, SYCL or Vulkan device.
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn run_nemochonk(a: &Args, t_load: Instant, threads: usize) -> Result<()> {
     crate::nemochonk::refuse(&[
         (!a.spec.is_empty(), "--spec"),
         (a.drafter.is_some(), "--drafter"),
         (a.cpu, "--cpu"),
     ])?;
-    #[cfg(feature = "vulkan")]
     if let Some(idx) = a.vulkan {
-        let dev = rustico_vulkan::nemochonk::VulkanNemo::new(idx)?;
-        let memory = crate::gpu::device_memory(false, Some(idx), None);
-        return run_nemochonk_on(a, t_load, threads, dev, memory, "vulkan");
+        #[cfg(feature = "vulkan")]
+        {
+            let dev = rustico_vulkan::nemochonk::VulkanNemo::new(idx)?;
+            let memory = crate::gpu::device_memory(false, Some(idx), None);
+            return run_nemochonk_on(a, t_load, threads, dev, memory, "vulkan");
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
     }
-    #[cfg(feature = "sycl")]
     if let Some(idx) = a.sycl {
-        let dev = rustico_sycl::SyclDevice::new(idx)?;
-        let memory = crate::gpu::device_memory(false, None, Some(idx));
-        return run_nemochonk_on(a, t_load, threads, dev, memory, "sycl");
+        #[cfg(feature = "sycl")]
+        {
+            let dev = rustico_sycl::SyclDevice::new(idx)?;
+            let memory = crate::gpu::device_memory(false, None, Some(idx));
+            return run_nemochonk_on(a, t_load, threads, dev, memory, "sycl");
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
     }
-    bail!("nemochonk runs on SYCL or Vulkan: add --sycl N or --vulkan N")
+    #[cfg(feature = "cuda")]
+    {
+        let dev = rustico_cuda::nemochonk::CudaNemo::new(0)?;
+        let memory = crate::gpu::device_memory(false, None, None);
+        run_nemochonk_on(a, t_load, threads, dev, memory, "cuda")
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: add --sycl N or --vulkan N")
 }
 
-#[cfg(any(feature = "sycl", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
     a: &Args,
     t_load: Instant,

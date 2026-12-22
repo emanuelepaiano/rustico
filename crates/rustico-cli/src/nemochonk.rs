@@ -75,7 +75,12 @@ fn decode_usage(bytes: &[u8], layers: usize, n_expert: usize) -> Option<Usage> {
 /// Reads the experts that stay in RAM into the page cache, in file order: the first requests
 /// would otherwise fetch them from disk one by one, at random. Skipped when they do not fit in
 /// the memory available.
-fn warm_host_experts(model: &GgufModel, resident: &[Vec<u32>], n_expert: usize) {
+fn warm_host_experts(
+    model: &GgufModel,
+    resident: &[Vec<u32>],
+    n_expert: usize,
+    ram_budget: Option<u64>,
+) {
     let mut slices = Vec::new();
     for (il, ids) in resident.iter().enumerate() {
         let mut on_device = vec![false; n_expert];
@@ -90,7 +95,8 @@ fn warm_host_experts(model: &GgufModel, resident: &[Vec<u32>], n_expert: usize) 
     }
     let bytes: u64 = slices.iter().map(|s| s.len() as u64).sum();
     let gib = bytes as f64 / (1u64 << 30) as f64;
-    if bytes > crate::profile::mem_available() {
+    let available = crate::profile::mem_available();
+    if bytes > ram_budget.map_or(available, |b| b.min(available)) {
         eprintln!("nemochonk: {gib:.1} GiB of experts do not fit in the free RAM, not read ahead");
         return;
     }
@@ -215,7 +221,9 @@ pub fn load<'m, D: NemoDevice>(
         &cfg,
         &Options {
             vram_budget: vram,
-            ram_budget: o.ram_budget,
+            // the experts on the host are mapped from the file: a small RAM budget makes them
+            // come from disk (warned below), it does not stop the load
+            ram_budget: None,
             ctx: o.ctx,
             n_seq: o.n_seq,
             reserve: RESERVE,
@@ -237,6 +245,12 @@ pub fn load<'m, D: NemoDevice>(
         .as_ref()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| decode_usage(&b, layers, n_expert));
+    if o.ram_budget.is_some_and(|b| plan.host_experts > b) {
+        eprintln!(
+            "nemochonk: the experts left on the host exceed --ram-budget: part of them is read \
+             from disk at every token"
+        );
+    }
     if seen.is_some() {
         eprintln!("nemochonk: keeping the experts used most in the previous runs");
     }
@@ -253,7 +267,7 @@ pub fn load<'m, D: NemoDevice>(
     if let Some(seen) = seen {
         net.usage = seen;
     }
-    warm_host_experts(model, &kept, n_expert);
+    warm_host_experts(model, &kept, n_expert, o.ram_budget);
     Ok(Runner {
         net,
         usage_path: o.usage.clone(),

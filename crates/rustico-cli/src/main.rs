@@ -14,7 +14,7 @@ mod gpu;
 mod hardware;
 mod inspect;
 mod load;
-#[cfg(any(feature = "sycl", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 mod nemochonk;
 mod ngram_build;
 mod perplexity;

@@ -251,7 +251,10 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<Vec<&'static str>
 }
 
 /// `(total, free)` memory of the device the model runs on.
-#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "sycl", feature = "vulkan")),
+    allow(dead_code)
+)]
 fn device_memory(a: &Args) -> Option<(u64, u64)> {
     crate::gpu::device_memory(a.cpu, a.vulkan, a.sycl)
 }
@@ -372,7 +375,7 @@ fn session(
     sup: &Supervisor,
     t_load: Instant,
 ) -> Result<Vec<PathBuf>> {
-    #[cfg(any(feature = "sycl", feature = "vulkan"))]
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
         return session_nemochonk(a, sup, t_load);
     }
@@ -437,9 +440,9 @@ fn session(
     bail!("built without CUDA: use --cpu")
 }
 
-/// [`session`] for NemoChonk, which runs its own forward on a SYCL or Vulkan device: no
+/// [`session`] for NemoChonk, which runs its own forward on a CUDA, SYCL or Vulkan device: no
 /// speculation, vision or Qwen4 options.
-#[cfg(any(feature = "sycl", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
     crate::nemochonk::refuse(&[
         (!a.spec.is_empty(), "--spec"),
@@ -447,20 +450,30 @@ fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<
         (a.mmproj.is_some(), "--mmproj"),
         (a.cpu, "--cpu"),
     ])?;
-    #[cfg(feature = "vulkan")]
     if let Some(idx) = a.vulkan {
-        let dev = rustico_vulkan::nemochonk::VulkanNemo::new(idx)?;
-        return serve_nemochonk(a, sup, t_load, dev);
+        #[cfg(feature = "vulkan")]
+        return serve_nemochonk(
+            a,
+            sup,
+            t_load,
+            rustico_vulkan::nemochonk::VulkanNemo::new(idx)?,
+        );
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
     }
-    #[cfg(feature = "sycl")]
     if let Some(idx) = a.sycl {
-        let dev = rustico_sycl::SyclDevice::new(idx)?;
-        return serve_nemochonk(a, sup, t_load, dev);
+        #[cfg(feature = "sycl")]
+        return serve_nemochonk(a, sup, t_load, rustico_sycl::SyclDevice::new(idx)?);
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
     }
-    bail!("nemochonk runs on SYCL or Vulkan: add --sycl N or --vulkan N")
+    #[cfg(feature = "cuda")]
+    return serve_nemochonk(a, sup, t_load, rustico_cuda::nemochonk::CudaNemo::new(0)?);
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: add --sycl N or --vulkan N")
 }
 
-#[cfg(any(feature = "sycl", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
     a: &Args,
     sup: &Supervisor,

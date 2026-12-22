@@ -11,16 +11,16 @@ path = "src/main.rs"
 
 [features]
 default = ["cuda", "zstd"]
-cuda = ["dep:rustico-cuda"]
+cuda = ["dep:rustico-cuda", "dep:rustico-nemochonk"]
 # Vulkan backend (M12, in development): builds the shaders with shaderc (needs cmake).
-vulkan = ["dep:rustico-vulkan"]
-sycl = ["dep:rustico-sycl"]
+vulkan = ["dep:rustico-vulkan", "dep:rustico-nemochonk"]
+sycl = ["dep:rustico-sycl", "dep:rustico-nemochonk"]
 # zstd compression of the disk KV cache (`--kv-disk-zstd`).
 zstd = ["rustico-kv/zstd"]
 
 [dependencies]
 anyhow.workspace = true
-rustico-nemochonk = { path = "../rustico-nemochonk" }
+rustico-nemochonk = { path = "../rustico-nemochonk", optional = true }
 clap = { workspace = true, features = ["derive", "env"] }
 rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
