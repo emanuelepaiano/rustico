@@ -91,6 +91,9 @@ pub trait Forward {
     ) -> Result<(), Self::Error> {
         unreachable!("embed_dim is 0")
     }
+    /// `tokens` are the next prompt tokens of `st`: what they need from disk can be read while the
+    /// device still works on the pass just enqueued (default: nothing).
+    fn prefetch_next(&mut self, _st: &Self::State, _tokens: &[u32]) {}
     /// The sequence `st` at its current position.
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
@@ -1686,6 +1689,13 @@ impl<F: Forward> Scheduler<F> {
                     let a = s.active.as_mut().expect("busy slot");
                     let prompt = &a.job.req.prompt;
                     s.tokens.extend_from_slice(&prompt[next..end]);
+                    if end < prompt.len()
+                        && let Some(st) = s.state.as_ref()
+                    {
+                        // Before the capture, which waits for the device.
+                        let upto = (end + (end - next)).min(prompt.len());
+                        self.model.prefetch_next(st, &prompt[end..upto]);
+                    }
                     self.capture(slot);
                     let s = &mut self.slots[slot];
                     let a = s.active.as_mut().expect("busy slot");

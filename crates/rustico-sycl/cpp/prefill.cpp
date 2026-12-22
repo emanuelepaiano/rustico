@@ -815,37 +815,30 @@ int launch_qsa_flash_xmx(rsycl_ctx* c, const float* q, const float* kc, const fl
                             // Only the last block can be incomplete: its missing cells are not read.
                             while (kn > 0 && kv_ids[kn - 1] >= max_kv) --kn;
                         }
-                        // Cooperatively stage K[kv0..kv0+16] in VNNI B-layout for Q @ K^T (2 dim-tiles/thread).
-                        for (int dt = 0; dt < 2; ++dt) {
-                            const int d = lid * 2 + dt;
-                            const int dim0 = d * 16;
-                            esimd::simd<uint32_t, 128> b_u32(0u);
+                        // Cooperatively stage K[kv0..kv0+16] in VNNI B-layout for Q @ K^T and V for P @ V (1
+                        // barrier): 2 dim-tiles per thread, each row's 32 values in one read.
+                        {
+                            esimd::simd<uint32_t, 256> kb32(0u);
+                            esimd::simd<bf16, 512> v_vnni(bf16(0.f));
                             for (int tk = 0; tk < kn; ++tk) {
-                                const float* kp = kc + (size_t)(int)kv_ids[tk] * kv_stride + kv_col + dim0;
-                                esimd::simd<bf16, 16> kb = esimd::block_load<float, 16>(kp);
-                                const esimd::simd<uint32_t, 8> k32 = kb.template bit_cast_view<uint32_t>();
-                                b_u32.template select<8, 16>(tk) = k32;
+                                const size_t at = (size_t)(int)kv_ids[tk] * kv_stride + kv_col + (size_t)lid * 32;
+                                esimd::simd<bf16, 32> kr = esimd::block_load<float, 32>(kc + at);
+                                esimd::simd<uint32_t, 16> k32 = kr.template bit_cast_view<uint32_t>();
+                                kb32.template select<8, 16>(tk) = k32.template select<8, 1>(0);
+                                kb32.template select<8, 16>(128 + tk) = k32.template select<8, 1>(8);
+                                esimd::simd<bf16, 32> vr = esimd::block_load<float, 32>(vc + at);
+                                const int pair = (tk / 2) * 32 + (tk & 1);
+                                v_vnni.template select<16, 2>(pair) = vr.template select<16, 1>(0);
+                                v_vnni.template select<16, 2>(256 + pair) = vr.template select<16, 1>(16);
                             }
-                            esimd::slm_block_store<uint32_t, 128>((uint32_t)(d * 512), b_u32);
-                        }
-                        // Also stage V[kv0..kv0+16] in VNNI B-layout for P @ V into second 8 KB half (1 barrier!).
-                        for (int dt = 0; dt < 2; ++dt) {
-                            const int d = lid * 2 + dt;
-                            const int dim0 = d * 16;
-                            esimd::simd<bf16, 256> v_vnni(bf16(0.f));
-                            for (int kp = 0; kp < 8; ++kp) {
-                                const int tk0 = 2 * kp;
-                                const int tk1 = 2 * kp + 1;
-                                if (tk0 < kn) {
-                                    const float* vp0 = vc + (size_t)(int)kv_ids[tk0] * kv_stride + kv_col + dim0;
-                                    v_vnni.template select<16, 2>(kp * 32) = esimd::block_load<float, 16>(vp0);
-                                }
-                                if (tk1 < kn) {
-                                    const float* vp1 = vc + (size_t)(int)kv_ids[tk1] * kv_stride + kv_col + dim0;
-                                    v_vnni.template select<16, 2>(kp * 32 + 1) = esimd::block_load<float, 16>(vp1);
-                                }
-                            }
-                            esimd::slm_block_store<bf16, 256>(kKVSlm + (uint32_t)(d * 512), v_vnni);
+                            esimd::slm_block_store<uint32_t, 128>((uint32_t)(lid * 1024),
+                                                                  kb32.template select<128, 1>(0));
+                            esimd::slm_block_store<uint32_t, 128>((uint32_t)(lid * 1024 + 512),
+                                                                  kb32.template select<128, 1>(128));
+                            esimd::slm_block_store<bf16, 256>(kKVSlm + (uint32_t)(lid * 1024),
+                                                              v_vnni.template select<256, 1>(0));
+                            esimd::slm_block_store<bf16, 256>(kKVSlm + (uint32_t)(lid * 1024 + 512),
+                                                              v_vnni.template select<256, 1>(256));
                         }
                         esimd::barrier();
 

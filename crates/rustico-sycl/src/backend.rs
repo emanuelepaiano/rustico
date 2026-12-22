@@ -342,12 +342,6 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn bytes_f32(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// Shares the q8_1 copy of a block's input among its matvecs while alive (SyclDevice::keep_q8);
 /// released on drop, also when the block returns early with an error.
 struct KeptQ8<'a>(&'a SyclDevice);
@@ -446,11 +440,22 @@ impl SyclBackend {
     }
 
     fn read_f32(&self, b: &DeviceBuf, n: usize) -> Result<Vec<f32>> {
-        let mut bytes = vec![0u8; 4 * n];
-        if n > 0 {
-            b.read(&mut bytes)?;
+        let mut v = vec![0f32; n];
+        self.read_f32_into(b, 0, &mut v)?;
+        Ok(v)
+    }
+
+    /// `out.len()` f32 of `b` from the f32 at `from`, straight into `out`.
+    fn read_f32_into(&self, b: &DeviceBuf, from: usize, out: &mut [f32]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
         }
-        Ok(bytes_f32(&bytes))
+        // SAFETY: `out` is a live, exclusive slice of f32, seen as its bytes; any bytes are valid
+        // f32 (the device and the host are both little endian).
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), size_of_val(out))
+        };
+        Ok(b.read_at(4 * from, bytes)?)
     }
 
     /// Rows `from..to` (`width` f32 each) of a device buffer.
@@ -458,9 +463,9 @@ impl SyclBackend {
         if to <= from {
             return Ok(Vec::new());
         }
-        let mut bytes = vec![0u8; 4 * (to - from) * width];
-        b.read_at(4 * from * width, &mut bytes)?;
-        Ok(bytes_f32(&bytes))
+        let mut v = vec![0f32; (to - from) * width];
+        self.read_f32_into(b, from * width, &mut v)?;
+        Ok(v)
     }
 
     /// The first `n` f32 of `b` on the host (zero padded when the buffer is shorter).
@@ -3006,8 +3011,10 @@ impl Backend for SyclBackend {
 
     fn save_delta_net(&self, s: &SyclDeltaState) -> Result<Vec<f32>> {
         self.flush_delta_pending(s)?;
-        let mut v = self.read_f32(&s.conv, s.conv_len)?;
-        v.extend(self.read_f32(&s.ssm, s.ssm_len)?);
+        let mut v = vec![0f32; s.conv_len + s.ssm_len];
+        let (conv, ssm) = v.split_at_mut(s.conv_len);
+        self.read_f32_into(&s.conv, 0, conv)?;
+        self.read_f32_into(&s.ssm, 0, ssm)?;
         Ok(v)
     }
 
@@ -3147,15 +3154,23 @@ impl Backend for SyclBackend {
             )));
         }
         let tail = to % kp;
+        // (buffer, first row, rows, f32 per row), as little-endian bytes one after the other
         let parts = [
-            self.rows(&s.k, from, to, kvd)?,
-            self.rows(&s.v, from, to, kvd)?,
-            self.rows(&s.pooled, from / kp, to / kp, ihd)?,
-            self.rows(&s.raw, to - tail, to, ihd)?,
+            (&s.k, from, to - from, kvd),
+            (&s.v, from, to - from, kvd),
+            (&s.pooled, from / kp, to / kp - from / kp, ihd),
+            (&s.raw, to - tail, tail, ihd),
         ];
-        let mut out = Vec::new();
-        for p in parts {
-            out.extend(p.iter().flat_map(|x| x.to_le_bytes()));
+        let total: usize = parts.iter().map(|p| 4 * p.2 * p.3).sum();
+        let mut out = Vec::with_capacity(total + 4);
+        out.resize(total, 0);
+        let mut at = 0;
+        for (b, row, rows, width) in parts {
+            let len = 4 * rows * width;
+            if len > 0 {
+                b.read_at(4 * row * width, &mut out[at..at + len])?;
+            }
+            at += len;
         }
         out.extend((tail as u32).to_le_bytes());
         Ok(out)

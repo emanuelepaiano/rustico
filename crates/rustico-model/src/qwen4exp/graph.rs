@@ -422,6 +422,17 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
     }
 
+    /// Starts reading the Engram rows of `tokens`, which will follow the sequence's current
+    /// position (a hint: the pass that runs them reads whatever is missing).
+    pub fn prefetch_next(&self, st: &State<B>, tokens: &[u32]) -> Result<(), GraphError<B::Error>> {
+        if let (Some((_, p, w)), Some(es)) = (&self.engram, &st.engram) {
+            self.backend
+                .engram_prefetch(p, w, tokens, es)
+                .map_err(GraphError::Backend)?;
+        }
+        Ok(())
+    }
+
     /// Warms the Engram row cache from earlier runs' statistics; returns the rows loaded.
     pub fn engram_warm(&self, prior: &[(u32, u32)]) -> usize {
         match &self.engram {
