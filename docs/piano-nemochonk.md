@@ -42,8 +42,10 @@ struttura.
 
 - Gli esperti MXFP4 si copiano senza riquantizzarli (da verificare sull'header dei safetensors).
 - I pesi densi si quantizzano con gli encoder di `rustico-quant` (Q5_K/Q6_K, BF16).
-- `rustico quantize` oggi richiede un GGUF modello (`--template`): serve un percorso senza template
-  per `nemochonk` (nomi dei tensori, iperparametri da `params.json`, tokenizer da `tekken.json`).
+- Comando `rustico convert-nemochonk --src <cartella> --out <file.gguf>` (`--dense balanced|bf16`):
+  nomi dei tensori, iperparametri da `params.json`, tokenizer da `tekken.json`, senza template.
+- Nel rilascio i tensori degli esperti (e router, shared expert) stanno sotto il sottolayer del
+  mixer; il sottolayer `E` è vuoto. La FFN densa sta sotto il proprio sottolayer `-`.
 - Controllo: confronto con l'uscita del convertitore di llama.cpp (`conversion/nemochonk.py`) sugli
   stessi safetensors.
 

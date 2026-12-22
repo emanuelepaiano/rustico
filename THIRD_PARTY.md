@@ -93,3 +93,6 @@ it is not included in rustico.
 
 The crates from crates.io (`minijinja`, `minijinja-contrib`, `serde_json`, `memmap2`, `clap`, `thiserror`,
 `anyhow`, `hyper`, `hyper-util`, `http-body-util`, `toml`) are licensed MIT or Apache-2.0; the full list is in `Cargo.lock`.
+
+- `crates/rustico-cli/assets/nemochonk.jinja` e le regole di `crates/rustico-cli/src/convert_nemochonk.rs` vengono da llama.cpp
+  (`models/templates/mistralai-NemoChonk.jinja`, `conversion/nemochonk.py`, `gguf-py/gguf/vocab.py`), licenza MIT, commit 71cc0a444.

@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 2) — M21 F1-conv: safetensors di Mistral → GGUF (`feature/nemochonk`)
+- Scaricato il rilascio ufficiale (revisione `001e8a39`, 63,3 GB, SHA-256 verificati) in `~/models/NemoChonk-Nano-95B-A7B-Preview-safetensors`.
+- Nuovo `rustico convert-nemochonk` (`crates/rustico-cli/src/convert_nemochonk.rs`): 1048 tensori, 51,9 GB in 395 s, in
+  `~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-balanced.gguf`.
+- Verifiche: forme contro `NemoChonkConfig`; conteggi per tipo, parametri, dimensione dei dati e numero di merge uguali al GGUF di llama.cpp letto
+  in F0. **Non** confrontati i byte dei tensori né i token uno per uno con llama.cpp.
+
 ### 2026-12-22 — M21 NemoChonk: piano, F0, F1a, F1b (`feature/nemochonk`, non mergiato)
 - Piano `docs/piano-nemochonk.md`, milestone M21, decisione D-056.
 - F0: letti `nemochonk.cpp` di llama.cpp (71cc0a444) e i primi 32 MiB di `APEX-I-Balanced` e `APEX-I-Compact` (solo header).
