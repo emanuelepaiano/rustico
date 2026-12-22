@@ -213,7 +213,8 @@ pub fn load<'m, D: NemoDevice>(
                 .memory
                 .context("the device does not report its memory: give --vram-budget")?;
             let free = if free > 0 { free } else { total };
-            free.saturating_sub(RESERVE)
+            // `split` keeps the reserve out of it
+            free
         }
     };
     let plan = split(
@@ -254,7 +255,7 @@ pub fn load<'m, D: NemoDevice>(
     if seen.is_some() {
         eprintln!("nemochonk: keeping the experts used most in the previous runs");
     }
-    let kept = most_used_experts(seen.as_ref().unwrap_or(&Vec::new()), &counts);
+    let kept = most_used_experts(seen.as_ref().unwrap_or(&Vec::new()), &counts, n_expert);
     let mut net = NemoChonk::new(
         dev,
         cfg,

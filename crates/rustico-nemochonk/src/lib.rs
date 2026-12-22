@@ -245,25 +245,28 @@ pub fn first_experts(counts: &[usize]) -> Vec<Vec<u32>> {
     counts.iter().map(|&n| (0..n as u32).collect()).collect()
 }
 
-/// The `counts[il]` most used experts of every layer (ties to the lower id).
-pub fn most_used_experts(usage: &Usage, counts: &[usize]) -> Vec<Vec<u32>> {
-    counts
-        .iter()
-        .enumerate()
-        .map(|(il, &n)| {
-            let used = usage.get(il).map_or(&[][..], Vec::as_slice);
-            let mut ids: Vec<u32> = (0..used.len() as u32).collect();
-            ids.sort_by_key(|&e| std::cmp::Reverse(used[e as usize]));
-            ids.truncate(n);
-            ids.sort_unstable();
-            // no statistics for the layer: its first experts
-            if used.is_empty() {
-                (0..n as u32).collect()
-            } else {
-                ids
-            }
-        })
-        .collect()
+/// As many experts as `counts` holds, chosen over all its layers together: those used most, so
+/// that a layer whose router spreads its choices keeps more of them than one that repeats a few.
+/// Ties, and layers without statistics, go evenly over the layers.
+pub fn most_used_experts(usage: &Usage, counts: &[usize], n_expert: usize) -> Vec<Vec<u32>> {
+    let mut all = Vec::new();
+    for il in (0..counts.len()).filter(|&il| counts[il] > 0) {
+        let used = |e: u32| {
+            let layer = usage.get(il).and_then(|l| l.get(e as usize));
+            layer.copied().unwrap_or(0)
+        };
+        let mut ids: Vec<u32> = (0..n_expert as u32).collect();
+        ids.sort_by_key(|&e| std::cmp::Reverse(used(e)));
+        let ranked = ids.into_iter().enumerate();
+        all.extend(ranked.map(|(rank, e)| (std::cmp::Reverse(used(e)), rank, il, e)));
+    }
+    all.sort_unstable();
+    let mut kept = vec![Vec::new(); counts.len()];
+    for &(_, _, il, e) in all.iter().take(counts.iter().sum()) {
+        kept[il].push(e);
+    }
+    kept.iter_mut().for_each(|ids| ids.sort_unstable());
+    kept
 }
 
 pub struct NemoChonk<'m, D: NemoDevice> {
@@ -1261,7 +1264,24 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
 
 #[cfg(test)]
 mod tests {
-    use super::top_experts;
+    use super::{first_experts, most_used_experts, top_experts};
+
+    #[test]
+    fn residents_go_where_the_uses_are() {
+        // three layers of four experts, the second without a mixture
+        let usage = vec![vec![9, 0, 8, 7], vec![], vec![0, 30, 0, 1]];
+        let kept = most_used_experts(&usage, &[2, 0, 2], 4);
+        assert_eq!(kept, [vec![0, 2, 3], vec![], vec![1]]);
+        // the ties of the unused ones are shared out
+        let kept = most_used_experts(&usage, &[3, 0, 3], 4);
+        assert_eq!(kept, [vec![0, 2, 3], vec![], vec![0, 1, 3]]);
+        // without statistics: the first ones, evenly
+        let counts = [3, 0, 2];
+        assert_eq!(
+            most_used_experts(&Vec::new(), &counts, 4),
+            first_experts(&counts)
+        );
+    }
 
     #[test]
     fn top_experts_is_the_head_of_the_stable_sort() {

@@ -490,6 +490,7 @@ fn expert_usage_and_call_cost() {
     )
     .unwrap();
     let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
+    let n_expert = cfg.n_expert as usize;
     let dev = SyclDevice::new(0).unwrap();
     let mut net = NemoChonkSycl::new(
         dev,
@@ -512,7 +513,7 @@ fn expert_usage_and_call_cost() {
     net.usage = seen.iter().map(|u| vec![0; u.len()]).collect();
     net.reset(&mut st).unwrap();
     feed(&mut net, &mut st, &eval);
-    let chosen = most_used_experts(&seen, &counts);
+    let chosen = most_used_experts(&seen, &counts, n_expert);
     let first = first_experts(&counts);
     let covered = |set: &[Vec<u32>]| {
         let (mut on, mut all) = (0, 0);
@@ -619,4 +620,89 @@ fn long_context_matches_llama_cpp() {
     // Past `top_k` the integer activations (q8_1 against llama.cpp's Q8_K) show up to about
     // 6e-2 on the released model; 2e-2 with float matvecs.
     assert!(same * 10 >= last * 9 && worst < 1e-1);
+}
+
+/// Prompt and decode speed on real text, teacher forced: `RUSTICO_NEMOCHONK_LONG` gives the
+/// tokens, `RUSTICO_NEMOCHONK_USAGE` (a usage file of the CLI) the resident experts, and the
+/// logits go to `RUSTICO_NEMOCHONK_OUT` to compare two builds.
+#[test]
+#[ignore = "measurement, needs the released model and the GPU"]
+fn speed_on_real_text() {
+    let model = GgufModel::open(env("RUSTICO_NEMOCHONK_GGUF")).unwrap();
+    let cfg = NemoChonkConfig::from_header(model.header()).unwrap();
+    let dump = std::fs::read(env("RUSTICO_NEMOCHONK_LONG")).unwrap();
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let tokens: Vec<u32> = (0..word(&dump, 4) as usize)
+        .map(|i| word(&dump, 12 + 4 * i))
+        .collect();
+    let number = |k: &str, d: usize| std::env::var(k).map_or(d, |v| v.parse().unwrap());
+    let o = Options {
+        vram_budget: (number("RUSTICO_NEMOCHONK_VRAM_MIB", 22 << 10) as u64) << 20,
+        ram_budget: None,
+        ctx: 4096,
+        n_seq: 1,
+        reserve: 1 << 30,
+    };
+    let plan = split(model.tensors(), &cfg, &o).unwrap();
+    let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
+    let mut usage = Vec::new();
+    if let Some(p) = std::env::var_os("RUSTICO_NEMOCHONK_USAGE") {
+        let b = std::fs::read(p).unwrap();
+        let mut at = 8;
+        for _ in 0..word(&b, 4) {
+            let n = word(&b, at) as usize;
+            at += 4;
+            let layer = b[at..at + 8 * n].chunks_exact(8);
+            usage.push(
+                layer
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            );
+            at += 8 * n;
+        }
+    }
+    let n_expert = cfg.n_expert as usize;
+    let mut net = NemoChonkSycl::new(
+        SyclDevice::new(0).unwrap(),
+        cfg,
+        &model,
+        &most_used_experts(&usage, &counts, n_expert),
+        4096,
+        64,
+        ThreadPool::new(number("RUSTICO_NEMOCHONK_THREADS", 8), None),
+    )
+    .unwrap();
+    // short, so that a few passes show when the page cache and the clocks have settled
+    const PROMPT: usize = 64;
+    const DECODE: usize = 48;
+    let (n, mut logits) = (DECODE as f64, Vec::new());
+    for pass in 0..5 {
+        logits.clear();
+        let mut st = net.new_state().unwrap();
+        let start = Instant::now();
+        for part in tokens[..PROMPT].chunks(64) {
+            net.forward(&mut st, part, false, None, None).unwrap();
+        }
+        let pp = start.elapsed().as_secs_f64();
+        net.stats = Default::default();
+        let start = Instant::now();
+        for t in &tokens[PROMPT..PROMPT + DECODE] {
+            let row = net.forward(&mut st, &[*t], true, None, None).unwrap();
+            logits.extend(row.unwrap());
+        }
+        let ms = start.elapsed().as_secs_f64() * 1e3 / n;
+        let s = net.stats;
+        println!(
+            "pass {pass}: prompt {:.1} tok/s, decode {ms:.1} ms/token ({:.1} tok/s), CPU experts {:.1} ms, {:.1} device and {:.1} host experts a token",
+            PROMPT as f64 / pp,
+            1e3 / ms,
+            s.host_seconds * 1e3 / n,
+            s.device_experts as f64 / n,
+            s.host_experts as f64 / n,
+        );
+    }
+    if let Some(p) = std::env::var_os("RUSTICO_NEMOCHONK_OUT") {
+        let raw: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(p, raw).unwrap();
+    }
 }
