@@ -383,7 +383,7 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
     - [x] F4b `Forward` per il motore e caricamento in `serve`
     - [x] F4c Template Mistral: `[THINK]`, `[TOOL_CALLS]`, `reasoning_effort` low/high/max
     - [x] F4d Checkpoint, cache dei prefissi, salvataggio degli slot
-- [ ] F5 MTP e prestazioni
+- [x] F5 MTP e prestazioni
     - [x] F5a Esperti residenti scelti in base all'uso (conteggi in `~/.cache/rustico/nemochonk/`; decode +35–40%)
     - [x] F5b Contesti lunghi (oltre i 2048 token), confrontati con llama.cpp (3010 token: top-1 24/24)
     - [x] F5c Profilo e ottimizzazione degli esperti su CPU (kernel a 4 righe; il limite in decode è la banda RAM)
