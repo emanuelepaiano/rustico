@@ -18,6 +18,126 @@ const QK_EPS: f32 = 1e-6;
 /// Receives intermediate values: name (as llama.cpp's `cb`), layer, data.
 pub type Trace<'t> = dyn FnMut(&str, usize, &[f32]) + 't;
 
+/// Sizes of a GDP layer.
+#[derive(Clone, Copy, Debug)]
+pub struct GdpDims {
+    pub groups: usize,
+    /// Side of the recurrent state, also the width of a query and of a key.
+    pub state: usize,
+    /// Width of a value per group, at most `state`.
+    pub value: usize,
+    /// Delta-rule updates per token.
+    pub steps: usize,
+    pub kernel: usize,
+    pub decay_min: Option<f32>,
+    pub rms_eps: f32,
+}
+
+impl GdpDims {
+    /// Channels of the convolution: q, then k and v of every step.
+    pub fn channels(&self) -> usize {
+        self.groups * (self.state + self.steps * (self.state + self.value))
+    }
+}
+
+/// The projections of one token.
+pub struct GdpInputs<'a> {
+    /// q `[group][state]`, then k `[step][group][state]` and v `[step][group][value]`.
+    pub qkv: &'a [f32],
+    /// Decay per group, before softplus.
+    pub alpha: &'a [f32],
+    /// Step size `[step][group]`, before the sigmoid.
+    pub beta: &'a [f32],
+    /// Output gate `[group][value]`, before SiLU.
+    pub gate: &'a [f32],
+}
+
+pub struct GdpWeights<'a> {
+    pub conv: &'a [f32],
+    pub dt: &'a [f32],
+    pub a: &'a [f32],
+    pub norm: &'a [f32],
+}
+
+/// One token of a GDP layer up to the output projection: `[group][value]`. Updates the
+/// convolution history and the recurrent state (`groups × state × state`).
+pub fn gdp_token(
+    d: &GdpDims,
+    inp: &GdpInputs,
+    w: &GdpWeights,
+    conv_state: &mut [f32],
+    ssm: &mut [f32],
+) -> Vec<f32> {
+    let (groups, n, v) = (d.groups, d.state, d.value);
+    let beta: Vec<f32> = inp.beta.iter().copied().map(sigmoid).collect();
+    let decay: Vec<f32> = (0..groups)
+        .map(|h| {
+            let mut g = softplus(inp.alpha[h] + w.dt[h]) * w.a[h];
+            if let Some(min) = d.decay_min.filter(|&m| m < 0.0) {
+                g = g.clamp(min, 0.0);
+            }
+            g.exp()
+        })
+        .collect();
+
+    let mut mixed = vec![0.0; inp.qkv.len()];
+    conv_step(inp.qkv, w.conv, d.kernel, conv_state, &mut mixed);
+    for m in &mut mixed {
+        *m = silu(*m);
+    }
+
+    // q: [group][state]; k and v: [step][group][width]
+    let (q_all, rest) = mixed.split_at(groups * n);
+    let (k_all, v_all) = rest.split_at(groups * n * d.steps);
+    let scale = 1.0 / (n as f32).sqrt();
+    let mut out = vec![0.0; groups * v];
+    let mut delta = vec![0.0; n];
+    for h in 0..groups {
+        let mut q = q_all[h * n..(h + 1) * n].to_vec();
+        l2_norm(&mut q, QK_EPS);
+        // `s[j * n + i]` is row `i`, column `j` of the recurrent state.
+        let s = &mut ssm[h * n * n..(h + 1) * n * n];
+        // the token decays the state once, then applies `steps` delta-rule updates
+        for x in s.iter_mut() {
+            *x *= decay[h];
+        }
+        for step in 0..d.steps {
+            let at = step * groups + h;
+            let mut k = k_all[at * n..(at + 1) * n].to_vec();
+            l2_norm(&mut k, QK_EPS);
+            // narrower than the state: the rest of the value is zero
+            let value = &v_all[at * v..(at + 1) * v];
+            for (j, dj) in delta.iter_mut().enumerate() {
+                let row = &s[j * n..(j + 1) * n];
+                let dot: f32 = row.iter().zip(&k).map(|(a, b)| a * b).sum();
+                *dj = (value.get(j).copied().unwrap_or(0.0) - dot) * beta[at];
+            }
+            for (row, &dj) in s.chunks_mut(n).zip(&delta) {
+                for (x, &kk) in row.iter_mut().zip(&k) {
+                    *x += kk * dj;
+                }
+            }
+        }
+        for (j, o) in out[h * v..(h + 1) * v].iter_mut().enumerate() {
+            let dot: f32 = s[j * n..(j + 1) * n]
+                .iter()
+                .zip(&q)
+                .map(|(a, b)| a * b)
+                .sum();
+            *o = dot * scale;
+        }
+    }
+
+    for (o, &g) in out.iter_mut().zip(inp.gate) {
+        *o *= silu(g);
+    }
+    let mut y = vec![0.0; out.len()];
+    for ((o, y), w) in out.chunks(v).zip(y.chunks_mut(v)).zip(w.norm.chunks(v)) {
+        rms_norm(o, Some(w), d.rms_eps, y);
+    }
+    y
+}
+
 #[derive(Default)]
 struct LayerState {
     /// GDP: the last `conv_kernel - 1` inputs of every channel.
@@ -149,94 +269,34 @@ impl<'m> NemoChonk<'m> {
     fn gdp(&mut self, il: usize, x: &[f32]) -> Result<Vec<f32>, WeightError> {
         let p = |s: &str| format!("blk.{il}.{s}");
         let c = &self.cfg;
-        let (groups, n, v, steps) = (
-            c.ssm_groups as usize,
-            c.ssm_state as usize,
-            (c.ssm_inner / c.ssm_groups) as usize,
-            c.householder as usize,
-        );
-        let (kernel, decay_min, rms_eps) = (c.conv_kernel as usize, c.ssm_decay_min, c.rms_eps);
-
+        let d = GdpDims {
+            groups: c.ssm_groups as usize,
+            state: c.ssm_state as usize,
+            value: (c.ssm_inner / c.ssm_groups) as usize,
+            steps: c.householder as usize,
+            kernel: c.conv_kernel as usize,
+            decay_min: c.ssm_decay_min,
+            rms_eps: c.rms_eps,
+        };
         let mut qkv = self.mul(&p("attn_q.weight"), x)?;
         qkv.extend(self.mul(&p("attn_k.weight"), x)?);
         qkv.extend(self.mul(&p("attn_v.weight"), x)?);
-        let conv = self.vector(&p("ssm_conv1d.weight"))?;
-        let mut beta = self.mul(&p("ssm_beta.weight"), x)?;
-        for b in &mut beta {
-            *b = sigmoid(*b);
-        }
-        let alpha = self.mul(&p("ssm_alpha.weight"), x)?;
-        let dt = self.vector(&p("ssm_dt.bias"))?;
-        let a = self.vector(&p("ssm_a.weight"))?;
-        let decay: Vec<f32> = (0..groups)
-            .map(|h| {
-                let mut g = softplus(alpha[h] + dt[h]) * a[h];
-                if let Some(min) = decay_min.filter(|&m| m < 0.0) {
-                    g = g.clamp(min, 0.0);
-                }
-                g.exp()
-            })
-            .collect();
-
+        let inputs = GdpInputs {
+            qkv: &qkv,
+            alpha: &self.mul(&p("ssm_alpha.weight"), x)?,
+            beta: &self.mul(&p("ssm_beta.weight"), x)?,
+            gate: &self.mul(&p("attn_gate.weight"), x)?,
+        };
+        let weights = GdpWeights {
+            conv: &self.vector(&p("ssm_conv1d.weight"))?,
+            dt: &self.vector(&p("ssm_dt.bias"))?,
+            a: &self.vector(&p("ssm_a.weight"))?,
+            norm: &self.vector(&p("ssm_norm.weight"))?,
+        };
         let st = &mut self.state[il];
-        st.conv.resize(qkv.len() * (kernel - 1), 0.0);
-        st.ssm.resize(groups * n * n, 0.0);
-        let mut mixed = vec![0.0; qkv.len()];
-        conv_step(&qkv, &conv, kernel, &mut st.conv, &mut mixed);
-        for m in &mut mixed {
-            *m = silu(*m);
-        }
-
-        // q: [group][state]; k and v: [step][group][width]
-        let (q_all, rest) = mixed.split_at(groups * n);
-        let (k_all, v_all) = rest.split_at(groups * n * steps);
-        let scale = 1.0 / (n as f32).sqrt();
-        let mut out = vec![0.0; groups * v];
-        let mut delta = vec![0.0; n];
-        for h in 0..groups {
-            let mut q = q_all[h * n..(h + 1) * n].to_vec();
-            l2_norm(&mut q, QK_EPS);
-            // `s[j * n + i]` is row `i`, column `j` of the recurrent state.
-            let s = &mut st.ssm[h * n * n..(h + 1) * n * n];
-            // the token decays the state once, then applies `steps` delta-rule updates
-            for x in s.iter_mut() {
-                *x *= decay[h];
-            }
-            for step in 0..steps {
-                let at = step * groups + h;
-                let mut k = k_all[at * n..(at + 1) * n].to_vec();
-                l2_norm(&mut k, QK_EPS);
-                // narrower than the state: the rest of the value is zero
-                let value = &v_all[at * v..(at + 1) * v];
-                for (j, d) in delta.iter_mut().enumerate() {
-                    let row = &s[j * n..(j + 1) * n];
-                    let dot: f32 = row.iter().zip(&k).map(|(a, b)| a * b).sum();
-                    *d = (value.get(j).copied().unwrap_or(0.0) - dot) * beta[at];
-                }
-                for (row, &d) in s.chunks_mut(n).zip(&delta) {
-                    for (x, &kk) in row.iter_mut().zip(&k) {
-                        *x += kk * d;
-                    }
-                }
-            }
-            for (j, o) in out[h * v..(h + 1) * v].iter_mut().enumerate() {
-                let dot: f32 = s[j * n..(j + 1) * n]
-                    .iter()
-                    .zip(&q)
-                    .map(|(a, b)| a * b)
-                    .sum();
-                *o = dot * scale;
-            }
-        }
-
-        for (o, g) in out.iter_mut().zip(self.mul(&p("attn_gate.weight"), x)?) {
-            *o *= silu(g);
-        }
-        let norm = self.vector(&p("ssm_norm.weight"))?;
-        let mut y = vec![0.0; out.len()];
-        for ((o, y), w) in out.chunks(v).zip(y.chunks_mut(v)).zip(norm.chunks(v)) {
-            rms_norm(o, Some(w), rms_eps, y);
-        }
+        st.conv.resize(d.channels() * (d.kernel - 1), 0.0);
+        st.ssm.resize(d.groups * d.state * d.state, 0.0);
+        let y = gdp_token(&d, &inputs, &weights, &mut st.conv, &mut st.ssm);
         self.mul(&p("attn_output.weight"), &y)
     }
 

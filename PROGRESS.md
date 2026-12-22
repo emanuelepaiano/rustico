@@ -34,6 +34,12 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 8) — M21 F3c: livello GDP su SYCL (`feature/nemochonk`)
+- **Fatto**: il blocco GDP del riferimento CPU è ora la funzione `gdp_token` (con `GdpDims`, `GdpInputs`, `GdpWeights`); `rustico-sycl/cpp/gdp.cpp` e `src/gdp.rs` (`SyclDevice::gdp`, più token per chiamata); test e misura in `tests/gdp.rs`.
+- **Risultati**: scheda e CPU coincidono entro 5e-7 con qualunque divisione dei token; 47–71 µs a livello con un token, 24 µs a token con 64 o 512 (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`).
+- **Test**: `cargo test --release --workspace` 405 verdi, 0 falliti, 25 ignorati; `hc_fuse` (2 test) interrotto in quell'esecuzione per un errore di memoria preesistente (vedi Problemi noti), verde se rilanciato. Clippy pulito.
+- **Prossimo passo**: F3d, indexer e MQA su SYCL.
+
 ### 2026-12-22 (parte 7) — M21 F3a, F3b: scambi scheda–CPU ed esperti MXFP4 su SYCL (`feature/nemochonk`)
 - **Fatto**: F3 divisa in F3a–F3e. `rustico-sycl/cpp/mxfp4.cpp` e `src/mxfp4.rs` (`SyclDevice::mxfp4_experts`), test contro i kernel CPU e misura ignorata in `tests/mxfp4_experts.rs`. Nessun percorso di Qwen4 toccato.
 - **Risultati** (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`): scambio 12–28 µs (≈0,6 ms a token), il rischio Thunderbolt del piano non si presenta; esperti sulla B60 0,90 ms a livello (37,3 GB/s); scheda e CPU coincidono entro 2e-7.
@@ -2817,6 +2823,7 @@
   per non collidere con `feature/platform-multimodel-roadmap`. Piano: `docs/piano-nemochonk.md`.
 
 ## Problemi noti / domande aperte
+- [ ] **`rustico-sycl --test hc_fuse` si interrompe a volte** (2026-12-22, B60): abort `malloc(): unaligned tcache chunk detected` o segfault. 4 esecuzioni su 40 al commit 36e9a58 (prima di M21 F3), 1 su 40 con F3c: preesistente, causa non indagata.
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
   512 con 4 richieste uguali insieme. Contraddice l'identità bit per bit di `multi_seq` sul percorso SYCL: va

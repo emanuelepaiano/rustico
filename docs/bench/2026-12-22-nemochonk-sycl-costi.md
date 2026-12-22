@@ -21,3 +21,18 @@ Circa 0,6 ms a token su 28 scambi. Non misurato: CPU ed esperti sulla scheda in 
 10 esperti (latente 768, nascosto 4096) scelti a rotazione fra 64 residenti, un token:
 **0,90 ms a livello, 37,3 GB/s** di pesi (tre corse uguali), con una `wait` per livello. Coincide con il
 kernel CPU entro 2e-7. Non è stata provata una versione XMX/DPAS.
+
+## Livello GDP sulla scheda (`cpp/gdp.cpp`)
+
+Dimensioni del modello (24 gruppi, stato 128, valore 64, 3 passi, convoluzione 4), ingressi casuali,
+dalla convoluzione alla RMSNorm, senza le matvec di ingresso e uscita.
+`cargo test --release -p rustico-sycl --test gdp -- --ignored --nocapture`, tre corse, una `wait` a chiamata.
+
+| token per chiamata | ms a livello | µs a token |
+|---|---|---|
+| 1 | 0,071 / 0,062 / 0,047 | 71 / 62 / 47 |
+| 64 | 1,52 / 1,50 / 1,50 | 24 |
+| 512 | 12,4 / 12,3 / 12,4 | 24 |
+
+Sui 32 livelli GDP: 1,5–2,3 ms a token in decode, circa 0,77 ms a token nel prefill. Coincide con il
+riferimento CPU entro 5e-7 (uscita, stato ricorrente), con i token divisi in chiamate di ogni lunghezza.

@@ -271,6 +271,17 @@ int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float*
 int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* ids,
                         int n, const float* x, float* out, void* scratch, float limit);
 
+// NemoChonk's GDP layer (gdp.cpp). All buffers are f32 device memory.
+typedef struct {
+    int groups, state, value, steps, kernel;
+    float decay_min, rms_eps;
+} rsycl_gdp_dims;
+typedef struct {
+    const float *q, *k, *v, *alpha, *beta, *gate, *conv, *dt, *a, *norm;
+    float *conv_state, *ssm, *scratch, *out;
+} rsycl_gdp_buffers;
+int rsycl_gdp(rsycl_ctx* c, const rsycl_gdp_dims* dims, const rsycl_gdp_buffers* buf, int tokens);
+
 #ifdef __cplusplus
 }
 #endif
