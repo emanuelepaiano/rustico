@@ -502,7 +502,7 @@ fn expert_usage_and_call_cost() {
     )
     .unwrap();
     let mut st = net.new_state().unwrap();
-    let mut feed = |net: &mut NemoChonkSycl, st: &mut _, tokens: &[u32]| {
+    let feed = |net: &mut NemoChonkSycl, st: &mut _, tokens: &[u32]| {
         for part in tokens.chunks(64) {
             net.forward(st, part, false, None, None).unwrap();
         }
