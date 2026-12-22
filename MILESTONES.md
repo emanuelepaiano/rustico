@@ -378,7 +378,11 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
 - [x] F3c Kernel SYCL GDP
 - [x] F3d Kernel SYCL indexer e MQA
 - [x] F3e Forward completo sulla scheda con MoE divisa tra scheda e CPU
-- [ ] F4 Server: template, reasoning effort, tool call, checkpoint
+- [x] F4 Server: template, reasoning effort, tool call, checkpoint (`rustico serve --sycl N`)
+    - [x] F4a Forward a blocchi di token con lo stato della sequenza separato (anticipato da F5)
+    - [x] F4b `Forward` per il motore e caricamento in `serve`
+    - [x] F4c Template Mistral: `[THINK]`, `[TOOL_CALLS]`, `reasoning_effort` low/high/max
+    - [x] F4d Checkpoint, cache dei prefissi, salvataggio degli slot
 - [ ] F5 MTP e prestazioni
 
 ## Backlog (non pianificato)

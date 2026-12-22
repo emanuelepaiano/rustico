@@ -70,13 +70,44 @@ pub fn effort_alias(e: &str) -> &str {
     }
 }
 
-const OPEN: &str = "<think>";
-const CLOSE: &str = "</think>";
+/// The markers around the thinking text of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tags {
+    pub open: &'static str,
+    pub close: &'static str,
+}
+
+pub const THINK: Tags = Tags {
+    open: "<think>",
+    close: "</think>",
+};
+
+/// Mistral's control tokens.
+pub const MISTRAL_THINK: Tags = Tags {
+    open: "[THINK]",
+    close: "[/THINK]",
+};
+
+impl Default for Tags {
+    fn default() -> Self {
+        THINK
+    }
+}
+
+/// [`effort_alias`] for Mistral's templates, which know `low`, `high` and `max` only.
+pub fn mistral_effort(e: &str) -> &str {
+    match e {
+        "none" | "off" | "minimal" => "low",
+        "medium" => "high",
+        "xhigh" => "max",
+        e => e,
+    }
+}
 
 /// Whether the rendered prompt already opened the thinking block (templates that end the
 /// generation prompt with `<think>`): the answer then starts inside it.
-pub fn prompt_opens_thinking(prompt: &str) -> bool {
-    prompt.trim_end().ends_with(OPEN)
+pub fn prompt_opens_thinking(prompt: &str, tags: Tags) -> bool {
+    prompt.trim_end().ends_with(tags.open)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +124,7 @@ pub struct Splitter {
     held: String,
     /// The answer starts after the closing tag: its leading blanks are dropped.
     trim_content: bool,
+    tags: Tags,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +142,14 @@ impl Splitter {
             state: if open { State::Reasoning } else { State::Start },
             held: String::new(),
             trim_content: false,
+            tags: THINK,
         }
+    }
+
+    /// The same for a model with other markers.
+    pub fn with_tags(mut self, tags: Tags) -> Self {
+        self.tags = tags;
+        self
     }
 
     /// Splits `text`; the parts come in order and are never empty.
@@ -135,30 +174,31 @@ impl Splitter {
                 _ => out.push((p, s.to_owned())),
             }
         };
+        let Tags { open, close } = self.tags;
         loop {
             match self.state {
                 State::Start => {
                     let lead = self.held.trim_start();
-                    if let Some(rest) = lead.strip_prefix(OPEN) {
+                    if let Some(rest) = lead.strip_prefix(open) {
                         self.held = rest.trim_start_matches('\n').to_owned();
                         self.state = State::Reasoning;
-                    } else if !end && OPEN.starts_with(lead) {
+                    } else if !end && open.starts_with(lead) {
                         break; // maybe the start of the tag
                     } else {
                         self.state = State::Content;
                     }
                 }
                 State::Reasoning => {
-                    if let Some(i) = self.held.find(CLOSE) {
+                    if let Some(i) = self.held.find(close) {
                         emit(Part::Reasoning, &self.held[..i]);
-                        self.held = self.held[i + CLOSE.len()..].to_owned();
+                        self.held = self.held[i + close.len()..].to_owned();
                         self.state = State::Content;
                         self.trim_content = true;
                     } else {
                         let keep = if end {
                             0
                         } else {
-                            partial_suffix(&self.held, CLOSE)
+                            partial_suffix(&self.held, close)
                         };
                         let n = self.held.len() - keep;
                         emit(Part::Reasoning, &self.held[..n]);
@@ -202,6 +242,7 @@ pub(crate) fn partial_suffix(s: &str, tag: &str) -> usize {
 pub struct ThinkWatch {
     pub open: bool,
     tail: String,
+    tags: Tags,
 }
 
 impl ThinkWatch {
@@ -209,7 +250,13 @@ impl ThinkWatch {
         Self {
             open,
             tail: String::new(),
+            tags: THINK,
         }
+    }
+
+    pub fn with_tags(mut self, tags: Tags) -> Self {
+        self.tags = tags;
+        self
     }
 
     pub fn push(&mut self, text: &str) {
@@ -217,11 +264,11 @@ impl ThinkWatch {
             return;
         }
         self.tail.push_str(text);
-        if self.tail.contains(CLOSE) {
+        if self.tail.contains(self.tags.close) {
             self.open = false;
             self.tail.clear();
         } else {
-            let keep = partial_suffix(&self.tail, CLOSE);
+            let keep = partial_suffix(&self.tail, self.tags.close);
             let cut = self.tail.len() - keep;
             self.tail.drain(..cut);
         }
@@ -285,8 +332,34 @@ mod tests {
             w.push(t);
         }
         assert!(!w.open);
-        assert!(prompt_opens_thinking("<|im_start|>assistant\n<think>\n"));
-        assert!(!prompt_opens_thinking("<think></think>"));
+        assert!(prompt_opens_thinking(
+            "<|im_start|>assistant\n<think>\n",
+            THINK
+        ));
+        assert!(!prompt_opens_thinking("<think></think>", THINK));
+    }
+
+    #[test]
+    fn mistral_tags_and_efforts() {
+        let mut s = Splitter::new(false).with_tags(MISTRAL_THINK);
+        let mut got = (String::new(), String::new());
+        for ch in ["[THI", "NK]17*20", "=340[/TH", "INK]391"] {
+            for (p, t) in s.push(ch) {
+                match p {
+                    Part::Reasoning => got.0.push_str(&t),
+                    Part::Content => got.1.push_str(&t),
+                }
+            }
+        }
+        assert_eq!(got, ("17*20=340".into(), "391".into()));
+        let mut w = ThinkWatch::new(true).with_tags(MISTRAL_THINK);
+        w.push("x</think>");
+        assert!(w.open);
+        w.push("[/THINK]");
+        assert!(!w.open);
+        assert_eq!(mistral_effort("none"), "low");
+        assert_eq!(mistral_effort("medium"), "high");
+        assert_eq!(mistral_effort("xhigh"), "max");
     }
 
     #[test]

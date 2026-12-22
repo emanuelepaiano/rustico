@@ -183,6 +183,20 @@ impl AppState {
     }
 
     /// Sets the chat defaults (`--chat-template-kwargs`, `--reasoning-*`).
+    /// Whether the model's template speaks Mistral's syntax.
+    fn mistral(&self) -> bool {
+        self.chat.as_ref().is_some_and(|c| c.mistral())
+    }
+
+    /// The model's thinking markers.
+    fn tags(&self) -> reasoning::Tags {
+        if self.mistral() {
+            reasoning::MISTRAL_THINK
+        } else {
+            reasoning::THINK
+        }
+    }
+
     pub fn with_chat_defaults(mut self, d: reasoning::ChatDefaults) -> Self {
         self.chat_defaults = d;
         self
@@ -791,15 +805,19 @@ fn read_events(
     let mut first: Option<std::time::Instant> = None;
     let mut staged = false;
     // The thinking budget: tokens so far, whether the block is still open, the ids to continue from.
-    let mut watch = reasoning::ThinkWatch::new(budget.is_some());
+    let tags = st.tags();
+    let mut watch = reasoning::ThinkWatch::new(budget.is_some()).with_tags(tags);
     let mut think_tokens = 0usize;
     let mut ids: Vec<u32> = Vec::new();
     let mut h = h;
-    // `<think>` and `</think>` are tokens the detokenizer would hide: the split needs their text.
-    let think_ids: Vec<u32> = ["<think>", "</think>"]
-        .iter()
-        .filter_map(|t| tok.token_id(t))
-        .collect();
+    // The thinking and call markers are tokens the detokenizer would hide: the split and the
+    // call parser need their text.
+    let markers: &[&str] = if st.mistral() {
+        &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+    } else {
+        &["<think>", "</think>"]
+    };
+    let think_ids: Vec<u32> = markers.iter().filter_map(|t| tok.token_id(t)).collect();
     'stage: loop {
         let mut force: Option<String> = None;
         for ev in h.events.iter() {
@@ -869,7 +887,7 @@ fn read_events(
                         && pending.is_empty()
                         && think_tokens >= *b
                     {
-                        force = Some(format!("\n{msg}\n</think>\n\n"));
+                        force = Some(format!("\n{msg}\n{}\n\n", tags.close));
                         break;
                     }
                 }
@@ -1290,7 +1308,11 @@ async fn chat_completions(
         vars["enable_thinking"] = false.into();
     }
     if let Some(e) = &r.reasoning_effort {
-        vars["reasoning_effort"] = reasoning::effort_alias(e).into();
+        vars["reasoning_effort"] = if ct.mistral() {
+            reasoning::mistral_effort(e).into()
+        } else {
+            reasoning::effort_alias(e).into()
+        };
     }
     // Constrained output starts at the first token: with the thinking block open the grammar
     // would apply to the thoughts. Unless the request says how to think, it does not.
@@ -1312,7 +1334,7 @@ async fn chat_completions(
     let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-    let open = reasoning::prompt_opens_thinking(&text);
+    let open = reasoning::prompt_opens_thinking(&text, st.tags());
     let think = Think {
         open,
         split: format == reasoning::ReasoningFormat::Deepseek,
@@ -1321,6 +1343,13 @@ async fn chat_completions(
         message: d.budget_message.clone(),
     };
     let mut prompt = st.tokenizer.encode(&text, true, true);
+    // a template that writes the BOS itself, and a tokenizer that adds one
+    if let [a, b, ..] = prompt[..]
+        && a == b
+        && st.tokenizer.bos == Some(a)
+    {
+        prompt.remove(0);
+    }
     let mut media = Vec::new();
     if !encoded.is_empty() {
         let pad = st
@@ -1356,9 +1385,15 @@ async fn respond(
     p: GenParams,
 ) -> Result<Response, ApiError> {
     let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
-    let mut splitter =
-        (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
-    let mut tool_parser = (tools && kind == Kind::Chat).then(toolcalls::Parser::new);
+    let mut splitter = (think.split && kind == Kind::Chat)
+        .then(|| reasoning::Splitter::new(think.open).with_tags(st.tags()));
+    let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
+        if st.mistral() {
+            toolcalls::Parser::mistral()
+        } else {
+            toolcalls::Parser::new()
+        }
+    });
     let mut calls: Vec<(String, String)> = Vec::new();
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();

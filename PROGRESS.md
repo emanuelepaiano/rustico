@@ -34,6 +34,12 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 11) — M21 F4: NemoChonk nel server (`feature/nemochonk`)
+- **Fatto**: `NemoChonkSycl` prende fino a 64 token per chiamata, con `State` e `Checkpoint` separati dai pesi; `rustico-cli/src/nemochonk.rs` (`Forward`) e ramo dedicato in `serve`; in `rustico-server` i tag `[THINK]`, il parser `[TOOL_CALLS]nome[ARGS]{…}`, `reasoning_effort` low/high/max e il BOS non doppio. Il percorso Qwen4 non cambia (formato scelto dal template). La correzione di `hc_fuse` è portata anche su questo branch.
+- **Verifiche sul server, B60**: completamento, ragionamento separato in `reasoning_content`, tool call e turno con il risultato dello strumento, cache dei prefissi, slot salvato e ripristinato dopo un riavvio con la stessa risposta di una corsa da zero.
+- **Velocità**: decode circa 14 token/s a contesto corto con gli esperti in memoria (3–9 alle prime richieste), prompt di 256 token a blocchi 22 token/s: il limite sono gli esperti letti dalla RAM.
+- **Non fatto**: `rustico run` per questo modello; speculative, immagini.
+
 ### 2026-12-22 (parte 10) — M21 F3e: forward completo sulla B60 (`feature/nemochonk`)
 - **Fatto**: `rustico-sycl/src/nemochonk.rs` (`NemoChonkSycl`), `cpp/nemo.cpp` (flussi, ReLU², LayerNorm, somma); router, scelta delle celle ed esperti non residenti sulla CPU. Il generatore del modello giocattolo è in `rustico-cpu/tests/common/`. `rustico-sycl` dipende ora da `rustico-model` (configurazione); `rustico-moe` solo nei test.
 - **Risultati**: modello giocattolo uguale al riferimento CPU entro 1,5e-6 con 0, 7 e 16 esperti residenti; modello vero top-1 13/13 contro llama.cpp, KL ≤ 8,8e-3; **15,6–15,9 token/s** a contesto corto (7,05 alla prima corsa) (`docs/bench/2026-12-22-nemochonk-forward-b60.md`).

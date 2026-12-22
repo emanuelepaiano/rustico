@@ -14,6 +14,8 @@ mod gpu;
 mod hardware;
 mod inspect;
 mod load;
+#[cfg(feature = "sycl")]
+mod nemochonk;
 mod ngram_build;
 mod perplexity;
 mod profile;

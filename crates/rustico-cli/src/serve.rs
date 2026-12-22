@@ -372,6 +372,10 @@ fn session(
     sup: &Supervisor,
     t_load: Instant,
 ) -> Result<Vec<PathBuf>> {
+    #[cfg(feature = "sycl")]
+    if crate::nemochonk::is_nemochonk(&a.model) {
+        return session_nemochonk(a, sup, t_load);
+    }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
     if a.cpu {
@@ -431,6 +435,137 @@ fn session(
     }
     #[cfg(not(feature = "cuda"))]
     bail!("built without CUDA: use --cpu")
+}
+
+/// [`session`] for NemoChonk, which runs its own forward on a SYCL device: no speculation,
+/// vision or Qwen4 options.
+#[cfg(feature = "sycl")]
+fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    crate::nemochonk::refuse(&[
+        (!a.spec.is_empty(), "--spec"),
+        (a.drafter.is_some(), "--drafter"),
+        (a.mmproj.is_some(), "--mmproj"),
+        (a.cpu, "--cpu"),
+        (a.vulkan.is_some(), "--vulkan"),
+    ])?;
+    let Some(device) = a.sycl else {
+        bail!("nemochonk runs on SYCL: add --sycl N");
+    };
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    if a.batch == 0 {
+        bail!("--batch must be at least 1");
+    }
+    let n_slots = a.gpu.parallel.max(1);
+    let n_ctx = a.gpu.slot_ctx();
+    let threads = match a.threads {
+        Some(n) => n,
+        None => std::thread::available_parallelism()?.get(),
+    };
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let runner = crate::nemochonk::load(
+        &m,
+        &crate::nemochonk::LoadOptions {
+            device,
+            vram_budget: rustico_moe::parse_budget(&a.gpu.vram_budget)?,
+            ram_budget: a.gpu.ram_bytes()?,
+            ctx: n_ctx,
+            n_seq: n_slots,
+            chunk: a.batch,
+            threads,
+        },
+    )?;
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: a.batch.min(crate::nemochonk::MAX_CHUNK),
+            idle_chunk: 0,
+            prompt_checkpoints: !a.no_prompt_checkpoints,
+            max_queue: a.max_queue,
+        },
+    )?;
+    let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    if prefix_ram > 0 {
+        sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
+        if let Some(dir) = &a.kv_disk_cache {
+            let max = rustico_moe::parse_size(&a.kv_disk_max)?;
+            sched.enable_disk_cache(dir, disk_tag(a, true), max, a.kv_disk_zstd)?;
+        }
+    } else if a.kv_disk_cache.is_some() {
+        bail!("--kv-disk-cache needs --prefix-cache-ram");
+    }
+    if let Some(dir) = &a.slot_save_path {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        sched.enable_slot_files(disk_tag(a, false), a.kv_disk_zstd)?;
+    }
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            a.model
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device("sycl");
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on sycl; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
 }
 
 /// Prompt tokens per layer-major super-chunk on CUDA while nothing is generating (`K2.4`).
