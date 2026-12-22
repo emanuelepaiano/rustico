@@ -387,7 +387,7 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
     - [x] F5a Esperti residenti scelti in base all'uso (conteggi in `~/.cache/rustico/nemochonk/`; decode +35–40%)
     - [ ] F5b Contesti lunghi (oltre i 2048 token), confrontati con llama.cpp
     - [x] F5c Profilo e ottimizzazione degli esperti su CPU (kernel a 4 righe; il limite in decode è la banda RAM)
-    - [ ] F5d Profilo e ottimizzazione della lettura del prompt
+    - [x] F5d Profilo e ottimizzazione della lettura del prompt (CPU e scheda sovrapposte: +35–70%)
     - [ ] F5e Avvio a freddo
     - [ ] F5f MTP: decisione con misure
     - [ ] F5g `rustico run`

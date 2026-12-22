@@ -1158,6 +1158,13 @@ impl<'m> NemoChonkSycl<'m> {
                 }),
             }
         }
+        // read before the device starts: the queue runs in order, so a later read would wait
+        // for its experts and the two halves would not overlap
+        let x = if host_pairs.is_empty() {
+            Vec::new()
+        } else {
+            read_floats(&w.latent, t * latent)?
+        };
         if let Some((up, down)) = moe.experts.as_ref().filter(|_| !device_pairs.is_empty()) {
             self.dev.mxfp4_experts(
                 up,
@@ -1175,7 +1182,6 @@ impl<'m> NemoChonkSycl<'m> {
         }
         let mut host = vec![0.0; host_pairs.len() * latent];
         if !host_pairs.is_empty() {
-            let x = read_floats(&w.latent, t * latent)?;
             let l = Loader {
                 dev: &self.dev,
                 model: self.model,

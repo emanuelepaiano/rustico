@@ -43,3 +43,21 @@ La lettura sequenziale della RAM su questa macchina si ferma a circa 22 GB/s. Su
 CPU a token prima e dopo, 14,9–15,4 token/s: è limitata dalla banda della memoria. La lettura di un
 prompt di 256 token passa da 22,5 a 23–27 token/s (rumore compreso). Tenere svegli i thread
 (`RUSTICO_CPU_SPIN_US=300`) non cambia nulla.
+
+## Lettura del prompt: CPU e scheda insieme
+
+In `routed()` l'input degli esperti su CPU veniva letto dalla scheda **dopo** aver accodato gli
+esperti residenti: con la coda in ordine le due metà andavano in serie. Letto prima, si
+sovrappongono. Nello stesso passo il lavoro su CPU è raggruppato per esperto (ogni tile di righe
+serve tutti i token che usano quell'esperto, i pesi escono dalla RAM una volta).
+
+Profilo a blocchi da 64 token (512 token, più usati residenti): 30,7 → 23,4 ms/token, ora
+limitati dagli esperti sulla scheda. Blocchi fino a 512 non cambiano nulla.
+
+| | prima | solo raggruppamento | con sovrapposizione |
+|---|---|---|---|
+| Server, prompt 1000 token, cache calda | 29 tok/s | 31,5 tok/s | 42,7 tok/s |
+| Test modello vero, prompt 256 token | 23–27 tok/s | – | 42 tok/s |
+| Test modello vero, decode (primi N) | 15,1 tok/s | – | 17,8 tok/s |
+
+Top-1 uguale a llama.cpp su 13/13 posizioni.

@@ -79,4 +79,29 @@ fn latent_experts_throughput() {
             );
         }
     }
+    // a batch: 128 uses of `unique` experts, each use with its own token
+    for unique in [128usize, 32, 8] {
+        let run = LatentExperts::new(ThreadPool::new(8, None));
+        let xs: Vec<f32> = (0..128 * latent).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut out = vec![0.0; 128 * latent];
+        let calls = 6;
+        let mut next = 0u32;
+        let start = Instant::now();
+        for _ in 0..calls {
+            next += 131;
+            let pairs: Vec<Pair> = (0..128u32)
+                .map(|slot| Pair {
+                    expert: (next + slot % unique as u32) % n_expert as u32,
+                    token: slot,
+                    slot,
+                })
+                .collect();
+            run.run(&up, &down, 16.0, &xs, &pairs, &mut out);
+        }
+        let secs = start.elapsed().as_secs_f64();
+        println!(
+            "8 threads, 128 uses of {unique} experts: {:.1} GB/s of uses",
+            (calls * 128 * 2 * matrix) as f64 / secs / 1e9
+        );
+    }
 }

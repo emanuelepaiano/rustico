@@ -401,6 +401,13 @@ impl LatentExperts {
                 put(r, dot(&w[r * rb..(r + 1) * rb], q));
             }
         };
+        // The pairs of one expert go together: a thread takes a tile of its rows and runs it
+        // for every token that uses it, so the weights come from RAM once.
+        let mut order: Vec<usize> = (0..pairs.len()).collect();
+        order.sort_unstable_by_key(|&p| pairs[p].expert);
+        let groups: Vec<&[usize]> = order
+            .chunk_by(|&a, &b| pairs[a].expert == pairs[b].expert)
+            .collect();
         // every `(pair, tile of rows)` of one stage, on the pool
         let stage = |rows: usize, f: &(dyn Fn(usize, (usize, usize)) + Sync)| {
             let tiles = rows.div_ceil(TILE);
@@ -408,11 +415,13 @@ impl LatentExperts {
             self.pool.run(&|_, _| {
                 loop {
                     let t = next.fetch_add(1, Ordering::Relaxed);
-                    if t >= pairs.len() * tiles {
+                    if t >= groups.len() * tiles {
                         break;
                     }
                     let r0 = (t % tiles) * TILE;
-                    f(t / tiles, (r0, (r0 + TILE).min(rows)));
+                    for &p in groups[t / tiles] {
+                        f(p, (r0, (r0 + TILE).min(rows)));
+                    }
                 }
             });
         };
