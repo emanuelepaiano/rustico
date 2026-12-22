@@ -347,7 +347,24 @@ impl LatentExperts {
         pairs: &[Pair],
         out: &mut [f32],
     ) {
+        self.run_beside(up, down, relu_clamp, x, pairs, out, &mut || {});
+    }
+
+    /// [`Self::run`] with the calling thread going through `beside` (once) before it joins the
+    /// workers, already busy with the experts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_beside(
+        &self,
+        up: &ExpertTensor<'_>,
+        down: &ExpertTensor<'_>,
+        relu_clamp: f32,
+        x: &[f32],
+        pairs: &[Pair],
+        out: &mut [f32],
+        beside: &mut dyn FnMut(),
+    ) {
         if pairs.is_empty() {
+            beside();
             return;
         }
         let (latent, hidden) = (up.cols, up.rows);
@@ -409,25 +426,29 @@ impl LatentExperts {
             .chunk_by(|&a, &b| pairs[a].expert == pairs[b].expert)
             .collect();
         // every `(pair, tile of rows)` of one stage, on the pool
-        let stage = |rows: usize, f: &(dyn Fn(usize, (usize, usize)) + Sync)| {
-            let tiles = rows.div_ceil(TILE);
-            let next = AtomicUsize::new(0);
-            self.pool.run(&|_, _| {
-                loop {
-                    let t = next.fetch_add(1, Ordering::Relaxed);
-                    if t >= groups.len() * tiles {
-                        break;
-                    }
-                    let r0 = (t % tiles) * TILE;
-                    for &p in groups[t / tiles] {
-                        f(p, (r0, (r0 + TILE).min(rows)));
-                    }
-                }
-            });
-        };
+        let stage =
+            |rows: usize, beside: &mut dyn FnMut(), f: &(dyn Fn(usize, (usize, usize)) + Sync)| {
+                let tiles = rows.div_ceil(TILE);
+                let next = AtomicUsize::new(0);
+                self.pool.run_beside(
+                    &|_, _| {
+                        loop {
+                            let t = next.fetch_add(1, Ordering::Relaxed);
+                            if t >= groups.len() * tiles {
+                                break;
+                            }
+                            let r0 = (t % tiles) * TILE;
+                            for &p in groups[t / tiles] {
+                                f(p, (r0, (r0 + TILE).min(rows)));
+                            }
+                        }
+                    },
+                    beside,
+                );
+            };
 
         let hp = Out(h.as_mut_ptr());
-        stage(hidden, &|p, range| {
+        stage(hidden, beside, &|p, range| {
             let (w, t) = (expert(up, pairs[p].expert, rbu), pairs[p].token as usize);
             let q = &xq[t * bl..(t + 1) * bl];
             tile(
@@ -450,7 +471,7 @@ impl LatentExperts {
         hc.clear();
         hc.extend(hq.iter().map(correction));
         let out = Out(out.as_mut_ptr());
-        stage(latent, &|p, range| {
+        stage(latent, &mut || {}, &|p, range| {
             let w = expert(down, pairs[p].expert, rbd);
             let (q, c) = (&hq[p * bh..(p + 1) * bh], &hc[p * bh..(p + 1) * bh]);
             tile(w, rbd, latent, range, q, c, &mut |r, v| {

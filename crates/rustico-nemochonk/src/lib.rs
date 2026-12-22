@@ -233,6 +233,7 @@ impl Checkpoint {
 pub struct MoeStats {
     pub device_experts: u64,
     pub host_experts: u64,
+    /// Includes what the host enqueues for the device meanwhile.
     pub host_seconds: f64,
 }
 
@@ -281,6 +282,30 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     pub stats: MoeStats,
     /// Filled by every call.
     pub usage: Usage,
+}
+
+/// What the router chose in one layer.
+struct Route<'a, B> {
+    moe: &'a Moe<B>,
+    /// Every use, in the router's order: token, expert, weight.
+    uses: Vec<(usize, usize, f32)>,
+    /// `(slot, token)` of the uses of resident experts, in that order.
+    device_pairs: Vec<(u32, u32)>,
+    host_pairs: Vec<Pair>,
+    /// The experts' input, `tokens × latent`.
+    latent: Vec<f32>,
+}
+
+/// The `k` best scores, best first (ties to the lower index).
+fn top_experts(score: &[f32], k: usize) -> Vec<usize> {
+    let best = |&a: &usize, &b: &usize| score[b].total_cmp(&score[a]).then(a.cmp(&b));
+    let mut top: Vec<usize> = (0..score.len()).collect();
+    if (1..top.len()).contains(&k) {
+        top.select_nth_unstable_by(k - 1, best);
+    }
+    top.truncate(k);
+    top.sort_unstable_by(best);
+    top
 }
 
 fn bytes_of(v: &[f32]) -> Vec<u8> {
@@ -806,65 +831,90 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         for il in 0..self.layers.len() {
             let layer = &self.layers[il];
             self.read(&layer.attn.read, &layer.attn.norm, &self.w.x, t)?;
-            // read before the mixer writes: the router and the experts see the layer's input
-            if let Some(moe) = layer.ffn.as_ref().and_then(|f| f.moe.as_ref()) {
-                self.read(&moe.read, &moe.pre_norm, &self.w.routed, t)?;
-            }
-            if let Some(f) = &mut trace {
-                f("attn_norm", il, &read_floats(&self.dev, &self.w.x, n)?);
-            }
-            match (&layer.mixer, &st.layers[il]) {
-                (MixerWeights::Gdp(g), LayerState::Gdp { conv, ssm }) => {
-                    self.gdp(g, conv, ssm, t)?
+            // The router and the experts see the layer's input, not what the mixer leaves: they
+            // are read back first. Then this thread sends the device through the resident
+            // experts, the mixer and the shared feed-forward, while the pool starts on the
+            // experts of the host: enqueueing takes the thread longer than the device keeps it
+            // waiting.
+            let route = match layer.ffn.as_ref().and_then(|f| f.moe.as_ref()) {
+                Some(moe) => Some(self.route(moe, t)?),
+                None => None,
+            };
+            let mut enqueue = || -> Result<(), D::Error> {
+                if let Some(r) = &route {
+                    self.device_experts(r, t)?;
                 }
-                (
-                    MixerWeights::Attention(a),
-                    LayerState::Attention {
-                        keys,
-                        values,
-                        index,
-                    },
-                ) => {
-                    self.attention(a, [keys, values, index], st.pos, t)?;
-                    if let Some(f) = &mut trace {
-                        let width = self.cfg.n_head as usize * self.cfg.head_dim as usize;
-                        f(
-                            "kqv_out",
-                            il,
-                            &read_floats(&self.dev, &self.w.attn_out, t * width)?,
-                        );
+                if let Some(f) = &mut trace {
+                    f("attn_norm", il, &read_floats(&self.dev, &self.w.x, n)?);
+                }
+                match (&layer.mixer, &st.layers[il]) {
+                    (MixerWeights::Gdp(g), LayerState::Gdp { conv, ssm }) => {
+                        self.gdp(g, conv, ssm, t)?
                     }
+                    (
+                        MixerWeights::Attention(a),
+                        LayerState::Attention {
+                            keys,
+                            values,
+                            index,
+                        },
+                    ) => {
+                        self.attention(a, [keys, values, index], st.pos, t)?;
+                        if let Some(f) = &mut trace {
+                            let width = self.cfg.n_head as usize * self.cfg.head_dim as usize;
+                            f(
+                                "kqv_out",
+                                il,
+                                &read_floats(&self.dev, &self.w.attn_out, t * width)?,
+                            );
+                        }
+                    }
+                    _ => return Err(D::shape_error("state of another model".into())),
                 }
-                _ => return Err(D::shape_error("state of another model".into())),
-            }
-            self.write(&layer.attn, &self.w.mixed, t)?;
+                self.write(&layer.attn, &self.w.mixed, t)?;
+                if let Some(f) = &layer.ffn {
+                    self.read(&f.io.read, &f.io.norm, &self.w.x, t)?;
+                    self.mul(&f.up, &self.w.x, &self.w.hidden, t)?;
+                    self.dev
+                        .relu_sqr(&self.w.hidden, t * f.up.rows, self.cfg.relu_clamp)?;
+                    let down = if route.is_some() {
+                        &self.w.shared
+                    } else {
+                        &self.w.y
+                    };
+                    self.mul(&f.down, &self.w.hidden, down, t)?;
+                }
+                self.dev.kick()
+            };
             let mut stats = MoeStats::default();
-            let mut chosen = Vec::new();
+            let host = match &route {
+                Some(r) => {
+                    let mut enqueued = Ok(());
+                    let host = self.host_experts(r, &mut stats, &mut || enqueued = enqueue())?;
+                    enqueued?;
+                    host
+                }
+                None => {
+                    enqueue()?;
+                    Vec::new()
+                }
+            };
             if let Some(f) = &layer.ffn {
-                self.read(&f.io.read, &f.io.norm, &self.w.x, t)?;
-                if let Some(moe) = &f.moe {
-                    let sum = self.routed(moe, t, &mut stats, &mut chosen)?;
+                if let Some(r) = &route {
+                    let sum = self.combine(r, &host, t)?;
                     if let Some(f) = &mut trace {
                         f("ffn_moe_out", il, &sum);
                     }
-                }
-                self.mul(&f.up, &self.w.x, &self.w.hidden, t)?;
-                self.dev
-                    .relu_sqr(&self.w.hidden, t * f.up.rows, self.cfg.relu_clamp)?;
-                if f.moe.is_some() {
-                    self.mul(&f.down, &self.w.hidden, &self.w.shared, t)?;
                     self.dev
                         .add(&self.w.shared, &self.w.routed_out, &self.w.y, n)?;
-                } else {
-                    self.mul(&f.down, &self.w.hidden, &self.w.y, t)?;
                 }
                 self.write(&f.io, &self.w.y, t)?;
             }
             self.stats.device_experts += stats.device_experts;
             self.stats.host_experts += stats.host_experts;
             self.stats.host_seconds += stats.host_seconds;
-            for e in chosen {
-                self.usage[il][e] += 1;
+            for (_, e, _) in route.iter().flat_map(|r| &r.uses) {
+                self.usage[il][*e] += 1;
             }
             if let Some(f) = &mut trace {
                 f(
@@ -1052,37 +1102,28 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         self.mul(&a.out, &w.attn_out, &w.mixed, t)
     }
 
-    /// The routed half of a MoE layer for `t` tokens: leaves its contribution in `routed_out`,
-    /// adds the experts the router chose to `chosen` and returns their weighted sums, in the
-    /// latent space.
-    fn routed(
-        &self,
-        moe: &Moe<D::Buf>,
-        t: usize,
-        stats: &mut MoeStats,
-        chosen: &mut Vec<usize>,
-    ) -> Result<Vec<f32>, D::Error> {
+    /// The router's choices for `t` tokens, from the streams as they are.
+    fn route<'a>(&self, moe: &'a Moe<D::Buf>, t: usize) -> Result<Route<'a, D::Buf>, D::Error> {
         let w = &self.w;
         let c = &self.cfg;
-        let (latent, n_expert) = (c.latent_dim as usize, c.n_expert as usize);
+        let n_expert = c.n_expert as usize;
+        self.read(&moe.read, &moe.pre_norm, &w.routed, t)?;
         self.mul(&moe.gate, &w.routed, &w.logits, t)?;
         self.mul(&moe.latent_down, &w.routed, &w.latent, t)?;
         let logits = read_floats(&self.dev, &w.logits, t * n_expert)?;
+        let latent = read_floats(&self.dev, &w.latent, t * c.latent_dim as usize)?;
 
         // router, as in the reference: per use (token, expert, weight)
         let mut uses: Vec<(usize, usize, f32)> = Vec::with_capacity(t * c.n_expert_used as usize);
         for (token, logits) in logits.chunks(n_expert).enumerate() {
-            let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
-            let base = if c.router_bias_on_logits {
-                logits
-            } else {
-                &probs[..]
-            };
-            let score: Vec<f32> = base.iter().zip(&moe.bias).map(|(a, b)| a + b).collect();
-            let mut top: Vec<usize> = (0..score.len()).collect();
-            top.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
-            top.truncate(c.n_expert_used as usize);
-            let mut weights: Vec<f32> = top.iter().map(|&e| probs[e]).collect();
+            let prob = |v: f32| 1.0 / (1.0 + (-v).exp());
+            let score: Vec<f32> = logits
+                .iter()
+                .zip(&moe.bias)
+                .map(|(&v, b)| if c.router_bias_on_logits { v } else { prob(v) } + b)
+                .collect();
+            let top = top_experts(&score, c.n_expert_used as usize);
+            let mut weights: Vec<f32> = top.iter().map(|&e| prob(logits[e])).collect();
             if c.expert_norm {
                 let sum = weights.iter().sum::<f32>().max(MIN_WEIGHT_SUM);
                 weights.iter_mut().for_each(|w| *w /= sum);
@@ -1092,9 +1133,6 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             }
             uses.extend(top.iter().zip(weights).map(|(&e, w)| (token, e, w)));
         }
-        chosen.extend(uses.iter().map(|u| u.1));
-
-        // resident experts on the device (enqueued), the others on the host meanwhile
         let mut device_pairs = Vec::new();
         let mut host_pairs = Vec::new();
         for &(token, e, _) in &uses {
@@ -1107,67 +1145,96 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 }),
             }
         }
-        // read before the device starts: the queue runs in order, so a later read would wait
-        // for its experts and the two halves would not overlap
-        let x = if host_pairs.is_empty() {
-            Vec::new()
-        } else {
-            read_floats(&self.dev, &w.latent, t * latent)?
-        };
-        if let Some((up, down)) = moe.experts.as_ref().filter(|_| !device_pairs.is_empty()) {
+        Ok(Route {
+            moe,
+            uses,
+            device_pairs,
+            host_pairs,
+            latent,
+        })
+    }
+
+    /// Enqueues the resident experts of `r`; their results stay in `experts_out`.
+    fn device_experts(&self, r: &Route<'_, D::Buf>, t: usize) -> Result<(), D::Error> {
+        let w = &self.w;
+        let experts = r.moe.experts.as_ref();
+        if let Some((up, down)) = experts.filter(|_| !r.device_pairs.is_empty()) {
             self.dev.mxfp4_experts(
                 up,
                 down,
-                latent,
-                moe.hidden,
-                &device_pairs,
+                self.cfg.latent_dim as usize,
+                r.moe.hidden,
+                &r.device_pairs,
                 t,
                 &w.latent,
                 &w.experts_out,
                 &w.experts_pairs,
                 &w.experts_scratch,
-                c.relu_clamp,
+                self.cfg.relu_clamp,
             )?;
             self.dev.kick()?;
         }
-        let mut host = vec![0.0; host_pairs.len() * latent];
-        if !host_pairs.is_empty() {
-            let l = Loader {
-                dev: &self.dev,
-                model: self.model,
-            };
-            let tensor = |name: &str| -> Result<ExpertTensor<'m>, D::Error> {
-                let (dims, ty, data) = l.tensor(name)?;
-                Ok(ExpertTensor {
-                    ty,
-                    rows: dims[1] as usize,
-                    cols: dims[0] as usize,
-                    data,
-                })
-            };
-            let start = std::time::Instant::now();
-            self.experts.run(
-                &tensor(&moe.up_name)?,
-                &tensor(&moe.down_name)?,
-                c.relu_clamp,
-                &x,
-                &host_pairs,
-                &mut host,
-            );
-            stats.host_seconds += start.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// Runs the host's experts of `r`, with this thread going through `beside` (once) first.
+    /// Returns their results, one after the other.
+    fn host_experts(
+        &self,
+        r: &Route<'_, D::Buf>,
+        stats: &mut MoeStats,
+        beside: &mut dyn FnMut(),
+    ) -> Result<Vec<f32>, D::Error> {
+        stats.device_experts = r.device_pairs.len() as u64;
+        stats.host_experts = r.host_pairs.len() as u64;
+        if r.host_pairs.is_empty() {
+            beside();
+            return Ok(Vec::new());
         }
-        let device = if device_pairs.is_empty() {
+        let l = Loader {
+            dev: &self.dev,
+            model: self.model,
+        };
+        let tensor = |name: &str| -> Result<ExpertTensor<'m>, D::Error> {
+            let (dims, ty, data) = l.tensor(name)?;
+            Ok(ExpertTensor {
+                ty,
+                rows: dims[1] as usize,
+                cols: dims[0] as usize,
+                data,
+            })
+        };
+        let start = std::time::Instant::now();
+        let mut out = vec![0.0; r.host_pairs.len() * self.cfg.latent_dim as usize];
+        self.experts.run_beside(
+            &tensor(&r.moe.up_name)?,
+            &tensor(&r.moe.down_name)?,
+            self.cfg.relu_clamp,
+            &r.latent,
+            &r.host_pairs,
+            &mut out,
+            beside,
+        );
+        stats.host_seconds = start.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
+    /// Leaves the routed half of a MoE layer in `routed_out` from the results of its experts, and
+    /// returns their weighted sums, in the latent space.
+    fn combine(&self, r: &Route<'_, D::Buf>, host: &[f32], t: usize) -> Result<Vec<f32>, D::Error> {
+        let w = &self.w;
+        let moe = r.moe;
+        let latent = self.cfg.latent_dim as usize;
+        let device = if r.device_pairs.is_empty() {
             Vec::new()
         } else {
-            read_floats(&self.dev, &w.experts_out, device_pairs.len() * latent)?
+            read_floats(&self.dev, &w.experts_out, r.device_pairs.len() * latent)?
         };
-        stats.device_experts += device_pairs.len() as u64;
-        stats.host_experts += host_pairs.len() as u64;
 
         // summed in the router's order, as the reference
         let mut sum = vec![0.0; t * latent];
         let (mut d, mut h) = (device.chunks(latent), host.chunks(latent));
-        for &(token, e, weight) in &uses {
+        for &(token, e, weight) in &r.uses {
             let y = if moe.slot[e].is_some() {
                 d.next()
             } else {
@@ -1185,9 +1252,25 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             &w.routed_sum,
             t,
             latent,
-            c.rms_eps,
+            self.cfg.rms_eps,
         )?;
         self.mul(&moe.latent_up, &w.routed_sum, &w.routed_out, t)?;
         Ok(sum)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::top_experts;
+
+    #[test]
+    fn top_experts_is_the_head_of_the_stable_sort() {
+        // few distinct values: plenty of ties
+        let score: Vec<f32> = (0..512u32).map(|i| ((i * 7919) % 23) as f32).collect();
+        let mut want: Vec<usize> = (0..score.len()).collect();
+        want.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
+        for k in [0, 1, 10, 511, 512, 600] {
+            assert_eq!(top_experts(&score, k), want[..k.min(512)]);
+        }
     }
 }
