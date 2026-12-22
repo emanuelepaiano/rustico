@@ -13,6 +13,7 @@ rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-model = { path = "../rustico-model" }
+rustico-nemochonk = { path = "../rustico-nemochonk" }
 rustico-quant = { path = "../rustico-quant" }
 
 [features]

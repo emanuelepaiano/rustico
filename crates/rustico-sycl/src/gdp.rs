@@ -39,33 +39,8 @@ unsafe extern "C" {
     fn rsycl_gdp(c: *mut RawCtx, d: *const Dims, b: *const Buffers, tokens: c_int) -> c_int;
 }
 
-/// f32 buffers of one GDP layer. The inputs hold `tokens` rows, in the layout of
-/// `reference::nemochonk::GdpInputs` with q, k and v apart (as the three projections write them).
-pub struct GdpBuffers<'a> {
-    pub q: &'a DeviceBuf,
-    pub k: &'a DeviceBuf,
-    pub v: &'a DeviceBuf,
-    pub alpha: &'a DeviceBuf,
-    pub beta: &'a DeviceBuf,
-    pub gate: &'a DeviceBuf,
-    pub conv: &'a DeviceBuf,
-    pub dt: &'a DeviceBuf,
-    pub a: &'a DeviceBuf,
-    pub norm: &'a DeviceBuf,
-    /// The last `kernel − 1` inputs of every channel, zero at the start of a sequence.
-    pub conv_state: &'a DeviceBuf,
-    /// `groups × state × state`, zero at the start of a sequence.
-    pub ssm: &'a DeviceBuf,
-    /// [`gdp_scratch_len`] values.
-    pub scratch: &'a DeviceBuf,
-    /// `tokens × groups × value`.
-    pub out: &'a DeviceBuf,
-}
-
-/// f32 values of scratch [`SyclDevice::gdp`] needs.
-pub fn gdp_scratch_len(d: &GdpDims, tokens: usize) -> usize {
-    tokens * (d.channels() + d.groups * d.value)
-}
+pub type GdpBuffers<'a> = rustico_nemochonk::GdpBuffers<'a, DeviceBuf>;
+pub use rustico_nemochonk::gdp_scratch_len;
 
 impl SyclDevice {
     /// Runs `tokens` tokens of a GDP layer, from the input projections to the input of the

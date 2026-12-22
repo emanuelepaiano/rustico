@@ -811,6 +811,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustico-nemochonk"
+version = "0.3.7"
+dependencies = [
+ "rustico-cpu",
+ "rustico-gguf",
+ "rustico-model",
+]
+
+[[package]]
 name = "rustico-quant"
 version = "0.3.7"
 dependencies = [
@@ -856,6 +865,7 @@ dependencies = [
  "rustico-gguf",
  "rustico-model",
  "rustico-moe",
+ "rustico-nemochonk",
  "rustico-quant",
  "rustico-tokenizer",
  "rustico-vulkan",

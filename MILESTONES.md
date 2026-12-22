@@ -391,6 +391,10 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
     - [ ] F5e Avvio a freddo
     - [ ] F5f MTP: decisione con misure
     - [ ] F5g `rustico run`
+- [ ] F6 Forward condiviso: la logica in un solo posto, ogni backend fornisce le operazioni
+- [ ] F7 Vulkan (B60 e RTX 3060): kernel, test contro la CPU, `serve` e `run`
+- [ ] F8 CUDA (RTX 3060 6 GB): kernel, test contro la CPU, `serve` e `run` (gli esperti non stanno
+  nella RAM di questa macchina: velocità limitata dal disco, da misurare)
 
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII

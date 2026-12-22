@@ -132,3 +132,8 @@ Fuori ambito per ora: vision, CUDA, Vulkan.
 - La RAM libera di questa macchina (~30 GB) lascia poco margine: se non basta, si riducono contesto
   e buffer prima di toccare la quantizzazione.
 - L'MTP ha esperti propri e può non ripagarsi: la scheda del GGUF riporta risultati contrastanti.
+
+## Estensione del 2026-12-22: CUDA e Vulkan
+
+Su richiesta dell'utente entrano nel piano anche CUDA e Vulkan (prima fuori), sullo stesso branch e
+senza merge: MILESTONES.md F6–F8.
