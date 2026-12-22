@@ -489,6 +489,18 @@ unsafe extern "C" {
         nbmax: c_int,
         n: c_int,
     ) -> c_int;
+    fn rsycl_qsa_scores_prefill(
+        c: *mut RawCtx,
+        q: *const f32,
+        pooled: *const f32,
+        scores: *mut f32,
+        pos0: c_int,
+        idx_heads: c_int,
+        ihd: c_int,
+        kpool: c_int,
+        nbmax: c_int,
+        n: c_int,
+    ) -> c_int;
     fn rsycl_qsa_select(
         c: *mut RawCtx,
         scores: *mut f32,
@@ -1243,6 +1255,41 @@ impl SyclDevice {
         // SAFETY: sizes checked above.
         chk("qsa_scores", unsafe {
             rsycl_qsa_scores(
+                self.c(),
+                f(q),
+                f(pooled),
+                fm(scores),
+                ci(pos0),
+                ci(idx_heads),
+                ci(ihd),
+                ci(kpool),
+                ci(nbmax),
+                ci(n),
+            )
+        })
+    }
+
+    /// [`Self::qsa_scores`] for prefill (4 indexer heads of 128): the same f32 scores, many tokens per
+    /// read of the pooled keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_scores_prefill(
+        &self,
+        q: &DeviceBuf,
+        pooled: &DeviceBuf,
+        scores: &DeviceBuf,
+        pos0: usize,
+        idx_heads: usize,
+        ihd: usize,
+        kpool: usize,
+        nbmax: usize,
+        n: usize,
+    ) -> Result<()> {
+        need(q, n * idx_heads * ihd, "qsa_scores_pf q")?;
+        need(pooled, nbmax * ihd, "qsa_scores_pf pooled")?;
+        need(scores, n * nbmax, "qsa_scores_pf scores")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_scores_pf", unsafe {
+            rsycl_qsa_scores_prefill(
                 self.c(),
                 f(q),
                 f(pooled),

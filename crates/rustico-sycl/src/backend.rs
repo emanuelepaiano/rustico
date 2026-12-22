@@ -2435,17 +2435,31 @@ impl Backend for SyclBackend {
         let (cells, count) = (b(11, n * stride)?, b(12, n)?);
         if nbmax > 0 {
             let scores = b(13, n * nbmax)?;
-            self.dev.qsa_scores(
-                &iq,
-                &st.pooled,
-                &scores,
-                pos0,
-                d.idx_n_head,
-                ihd,
-                d.kpool,
-                nbmax,
-                n,
-            )?;
+            if xmx && d.idx_n_head == 4 && ihd == 128 {
+                self.dev.qsa_scores_prefill(
+                    &iq,
+                    &st.pooled,
+                    &scores,
+                    pos0,
+                    d.idx_n_head,
+                    ihd,
+                    d.kpool,
+                    nbmax,
+                    n,
+                )?;
+            } else {
+                self.dev.qsa_scores(
+                    &iq,
+                    &st.pooled,
+                    &scores,
+                    pos0,
+                    d.idx_n_head,
+                    ihd,
+                    d.kpool,
+                    nbmax,
+                    n,
+                )?;
+            }
             self.dev.qsa_select(
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, nbmax, stride, n,
             )?;

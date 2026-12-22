@@ -261,6 +261,8 @@ int rsycl_moe_dpas_dn_prefill(rsycl_ctx*, const void* h_bf16_in, const void* blo
                               size_t expert_stride, size_t dn_codes_off, size_t dn_scales_off);
 int rsycl_qsa_attend_dense_prefill(rsycl_ctx*, const float* q, const float* kc, const float* vc, const float* gate,
                                    float* o, int n_head, int n_kv, int hd, int n, int dense_pos0);
+int rsycl_qsa_scores_prefill(rsycl_ctx*, const float* q, const float* pooled, float* scores, int pos0, int idx_heads,
+                             int ihd, int kpool, int nbmax, int n);
 // Prefill over the selected cells (`rsycl_qsa_select`): the union of the KV blocks of each 8 tokens,
 // then the same XMX attention as the dense one over that union.
 int rsycl_qsa_union(rsycl_ctx*, const uint32_t* cells, const uint32_t* count, uint32_t* un, int pos0, int kpool,

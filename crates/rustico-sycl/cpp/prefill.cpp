@@ -19,6 +19,7 @@ int rsycl_hc_up_mix_dpas_prefill(rsycl_ctx*, const int8_t*, const float*, const 
 }
 int rsycl_swiglu_split(rsycl_ctx*, const float*, float*, int, int) { return 3; }
 int rsycl_qsa_union(rsycl_ctx*, const uint32_t*, const uint32_t*, uint32_t*, int, int, int, int, int) { return 3; }
+int rsycl_qsa_scores_prefill(rsycl_ctx*, const float*, const float*, float*, int, int, int, int, int, int) { return 3; }
 int rsycl_qsa_attend_sparse_prefill(rsycl_ctx*, const float*, const float*, const float*, const uint32_t*,
                                     const float*, float*, int, int, int, int, int, int, int) {
     return 3;
@@ -739,6 +740,7 @@ int launch_moe_dn_pf(rsycl_ctx* c, const uint16_t* h_bf16_in, const uint8_t* blo
 template <bool Sparse>
 class QsaFlashXmxK;
 class QsaUnionK;
+class QsaScoresPfK;
 
 template <bool Sparse>
 int launch_qsa_flash_xmx(rsycl_ctx* c, const float* q, const float* kc, const float* vc, const float* gate, float* o,
@@ -1180,6 +1182,77 @@ int rsycl_qsa_attend_dense_prefill(rsycl_ctx* c, const float* q, const float* kc
                                    float* o, int n_head, int n_kv, int hd, int n, int dense_pos0) {
     if (n <= 0 || n_head <= 0 || n_kv <= 0 || dense_pos0 < 0 || (n_head % n_kv) != 0) return 2;
     return launch_qsa_flash_xmx<false>(c, q, kc, vc, gate, o, n_head, n_kv, hd, n, dense_pos0, nullptr, 0, 0);
+}
+
+// `rsycl_qsa_scores` for many tokens, also f32: a thread keeps the queries of 4 tokens in registers and
+// walks a tile of the pooled keys; the 8 threads of a work-group (32 tokens) share the tile in L1.
+int rsycl_qsa_scores_prefill(rsycl_ctx* c, const float* q, const float* pooled, float* scores, int pos0, int idx_heads,
+                             int ihd, int kpool, int nbmax, int n) {
+    constexpr int kT = 4, kH = 4, kDim = 128, kTile = 128;
+    if (n <= 0 || nbmax <= 0 || idx_heads != kH || ihd != kDim || kpool <= 0) return 2;
+    const size_t groups = (size_t)(n + kT * 8 - 1) / (kT * 8);
+    const size_t tiles = (size_t)(nbmax + kTile - 1) / kTile;
+    const float wgt = 1.f / std::sqrt((float)kDim);
+    try {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for<QsaScoresPfK>(
+                sycl::nd_range<2>({tiles, groups * 8}, {1, 8}),
+                [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+                    const int b0 = (int)it.get_group(0) * kTile;
+                    const int t0 = (int)it.get_global_id(1) * kT;
+                    const int m = std::min(kT, n - t0);
+                    if (m <= 0) return;
+                    // blocks complete at the last of the 4 tokens; at token t: (pos0 + t + 1) / kpool
+                    const int b1 = std::min(std::min(b0 + kTile, nbmax), (pos0 + t0 + m) / kpool);
+                    if (b0 >= b1) return;
+                    esimd::simd<float, kT * kH * kDim> qr;
+                    for (int r = 0; r < m * kH; ++r)
+                        for (int p = 0; p < 2; ++p)
+                            qr.template select<64, 1>(r * kDim + p * 64) =
+                                esimd::block_load<float, 64>(q + ((size_t)t0 * kH + r) * kDim + p * 64);
+                    esimd::simd<float, kT * 16> out;
+                    for (int bb = b0; bb < b1; bb += 16) {
+                        const int bn = std::min(16, b1 - bb);
+                        for (int b = 0; b < bn; ++b) {
+                            esimd::simd<float, kDim> pk;
+                            pk.template select<64, 1>(0) =
+                                esimd::block_load<float, 64>(pooled + (size_t)(bb + b) * kDim);
+                            pk.template select<64, 1>(64) =
+                                esimd::block_load<float, 64>(pooled + (size_t)(bb + b) * kDim + 64);
+                            for (int t = 0; t < m; ++t) {
+                                esimd::simd<float, kH> d;
+#pragma unroll
+                                for (int hh = 0; hh < kH; ++hh) {
+                                    const int r = (t * kH + hh) * kDim;
+                                    esimd::simd<float, 32> a =
+                                        qr.template select<32, 1>(r) * pk.template select<32, 1>(0);
+                                    a += qr.template select<32, 1>(r + 32) * pk.template select<32, 1>(32);
+                                    a += qr.template select<32, 1>(r + 64) * pk.template select<32, 1>(64);
+                                    a += qr.template select<32, 1>(r + 96) * pk.template select<32, 1>(96);
+                                    d[hh] = esimd::reduce<float>(a, std::plus<>{});
+                                }
+                                d = esimd::max<float>(d, esimd::simd<float, kH>(0.f));
+                                out[t * 16 + b] = esimd::reduce<float>(d, std::plus<>{}) * wgt;
+                            }
+                        }
+                        for (int t = 0; t < m; ++t) {
+                            const int seen = std::min(bn, (pos0 + t0 + t + 1) / kpool - bb);
+                            float* dst = scores + (size_t)(t0 + t) * nbmax + bb;
+                            if (seen >= 16) {
+                                esimd::simd<float, 16> v = out.template select<16, 1>(t * 16);
+                                v.copy_to(dst);
+                            } else {
+                                for (int b = 0; b < seen; ++b)
+                                    esimd::block_store<float, 1>(dst + b, esimd::simd<float, 1>((float)out[t * 16 + b]));
+                            }
+                        }
+                    }
+                });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
 }
 
 // Union of the KV blocks chosen by each group of 8 tokens: a merge of their ascending lists.

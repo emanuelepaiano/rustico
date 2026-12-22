@@ -386,3 +386,39 @@ fn sparse_prefill_matches_the_reference() {
         }
     }
 }
+
+/// The tiled scores of prefill are those of the decode kernel (both f32), at every visible block.
+#[test]
+fn prefill_scores_match_the_decode_kernel() {
+    if is_stub() {
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let (heads, ihd) = (4usize, 128usize);
+    for (pos0, n) in [(0usize, 37usize), (2050, 16), (2559, 71)] {
+        let nbmax = (pos0 + n) / KPOOL;
+        let mut fill = |len: usize| {
+            (0..len)
+                .map(|_| rng.f32() * 2.0 - 1.0)
+                .collect::<Vec<f32>>()
+        };
+        let q = upload(&dev, &fill(n * heads * ihd));
+        let pooled = upload(&dev, &fill(nbmax * ihd));
+        let (a, b) = (
+            upload(&dev, &vec![-1.0; n * nbmax]),
+            upload(&dev, &vec![-1.0; n * nbmax]),
+        );
+        dev.qsa_scores(&q, &pooled, &a, pos0, heads, ihd, KPOOL, nbmax, n)
+            .unwrap();
+        dev.qsa_scores_prefill(&q, &pooled, &b, pos0, heads, ihd, KPOOL, nbmax, n)
+            .unwrap();
+        let (a, b) = (floats(&a, n * nbmax), floats(&b, n * nbmax));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert!(
+                (x - y).abs() < 2e-6 * x.abs().max(1.0),
+                "pos0 {pos0} at {i}: {x} {y}"
+            );
+        }
+    }
+}
