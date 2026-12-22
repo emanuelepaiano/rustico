@@ -6,19 +6,17 @@
 #include "rsycl.h"
 
 #ifdef RSYCL_STUB
-int rsycl_mxfp4_experts(rsycl_ctx*, const void*, const void*, int, int, const uint32_t*, int, const float*, float*,
-                        void*, float) {
+int rsycl_mxfp4_experts(rsycl_ctx*, const void*, const void*, int, int, const uint32_t*, int, int, const float*,
+                        float*, void*, float) {
     return 3;
 }
 #else
 
 #include "ctx.h"
 
-#include <array>
-
 namespace {
 
-constexpr int SG = 16, BLOCK = 32, BYTES = 17, MAX_EXPERTS = 16;
+constexpr int SG = 16, BLOCK = 32, BYTES = 17;
 
 #ifdef __SYCL_DEVICE_ONLY__
 extern "C" SYCL_EXTERNAL int __builtin_IB_dp4a_ss(int c, int a, int b, bool sat) __attribute__((const));
@@ -76,19 +74,21 @@ sycl::event quantize(sycl::queue& q, const float* x, int8_t* qs, float* d, int n
     });
 }
 
-// Row r of expert ids[p] against q8 vector `p * xstride`, for every p < n and r < rows.
+// Row r of the expert of pair p against a q8 vector, for every pair and row. `pairs` holds (expert,
+// token); the up projection reads the token's vector, the down one the pair's own.
 template <class Act>
-sycl::event matvec(sycl::queue& q, const uint8_t* w, const std::array<uint32_t, MAX_EXPERTS>& ids, int n, int rows,
-                   int blocks, const int8_t* qs, const float* d, int xstride, float* y, Act act) {
+sycl::event matvec(sycl::queue& q, const uint8_t* w, const uint32_t* pairs, int n, int rows, int blocks,
+                   const int8_t* qs, const float* d, bool per_pair, float* y, Act act) {
     const size_t row_bytes = (size_t)blocks * BYTES;
     return q.parallel_for(sycl::nd_range<1>((size_t)n * rows * SG, SG),
                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const size_t g = it.get_group(0);
         const int p = (int)(g / rows), r = (int)(g % rows), lane = (int)it.get_local_id(0);
-        const uint8_t* row = w + ((size_t)ids[p] * rows + r) * row_bytes;
+        const uint8_t* row = w + ((size_t)pairs[2 * p] * rows + r) * row_bytes;
+        const int x0 = (per_pair ? p : (int)pairs[2 * p + 1]) * blocks;
         float acc = 0.0f;
         for (int b = lane; b < blocks; b += SG) {
-            const int xb = p * xstride + b;
+            const int xb = x0 + b;
             acc += block_dot(row + (size_t)b * BYTES, reinterpret_cast<const int*>(qs + (size_t)xb * BLOCK), d[xb]);
         }
         const float s = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
@@ -98,27 +98,26 @@ sycl::event matvec(sycl::queue& q, const uint8_t* w, const std::array<uint32_t, 
 
 }  // namespace
 
-int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* ids,
-                        int n, const float* x, float* out, void* scratch, float limit) {
-    if (n < 1 || n > MAX_EXPERTS) return 2;
-    std::array<uint32_t, MAX_EXPERTS> e{};
-    for (int i = 0; i < n; i++) e[i] = ids[i];
+int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* pairs,
+                        int n, int tokens, const float* x, float* out, void* scratch, float limit) {
+    if (n < 1 || tokens < 1) return 2;
     const int bl = latent / BLOCK, bh = hidden / BLOCK;
-    // scratch: h (f32, n × hidden), scales of x and h, then their int8 values
+    // scratch: h (f32, n x hidden), scales of x and h, then their int8 values
     float* h = static_cast<float*>(scratch);
     float* xd = h + (size_t)n * hidden;
-    float* hd = xd + bl;
+    float* hd = xd + (size_t)tokens * bl;
     int8_t* xq = reinterpret_cast<int8_t*>(hd + (size_t)n * bh);
-    int8_t* hq = xq + (size_t)bl * BLOCK;
+    int8_t* hq = xq + (size_t)tokens * bl * BLOCK;
     try {
-        rsycl_rec(c, quantize(c->q, x, xq, xd, bl));
-        rsycl_rec(c, matvec(c->q, static_cast<const uint8_t*>(up), e, n, hidden, bl, xq, xd, 0, h, [=](float v) {
+        rsycl_rec(c, quantize(c->q, x, xq, xd, tokens * bl));
+        rsycl_rec(c, matvec(c->q, static_cast<const uint8_t*>(up), pairs, n, hidden, bl, xq, xd, false, h,
+                            [=](float v) {
             if (v <= 0.0f) return 0.0f;
             const float s = limit > 0.0f ? limit * sycl::tanh(v / limit) : v;
             return s * s;
         }));
         rsycl_rec(c, quantize(c->q, h, hq, hd, n * bh));
-        rsycl_rec(c, matvec(c->q, static_cast<const uint8_t*>(down), e, n, latent, bh, hq, hd, bh, out,
+        rsycl_rec(c, matvec(c->q, static_cast<const uint8_t*>(down), pairs, n, latent, bh, hq, hd, true, out,
                             [](float v) { return v; }));
     } catch (...) {
         return 1;

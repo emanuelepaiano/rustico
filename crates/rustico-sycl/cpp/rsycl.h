@@ -268,8 +268,9 @@ int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float*
 
 
 // NemoChonk's latent experts (mxfp4.cpp): out[i] = down[ids[i]] * relu^2(up[ids[i]] * x), MXFP4.
-int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* ids,
-                        int n, const float* x, float* out, void* scratch, float limit);
+// out[p] = down[e_p] * relu^2(up[e_p] * x[t_p]) for the n pairs (e_p, t_p) in device memory.
+int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* pairs,
+                        int n, int tokens, const float* x, float* out, void* scratch, float limit);
 
 // NemoChonk's GDP layer (gdp.cpp). All buffers are f32 device memory.
 typedef struct {
@@ -294,7 +295,8 @@ int rsycl_nc_stream_read(rsycl_ctx* c, const float* streams, const float* w, flo
 int rsycl_nc_stream_write(rsycl_ctx* c, float* streams, const float* mix, const float* write, const float* u, int n,
                           int ns);
 int rsycl_nc_relu_sqr(rsycl_ctx* c, float* x, int n, float limit);
-int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, float eps);
+int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, int rows,
+                        float eps);
 int rsycl_nc_add(rsycl_ctx* c, const float* a, const float* b, float* y, int n);
 
 #ifdef __cplusplus

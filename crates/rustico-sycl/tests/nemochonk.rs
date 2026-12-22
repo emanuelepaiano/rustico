@@ -11,7 +11,7 @@ use rustico_cpu::threads::ThreadPool;
 use rustico_gguf::GgufModel;
 use rustico_model::nemochonk::NemoChonkConfig;
 use rustico_moe::nemochonk::{Options, split};
-use rustico_sycl::nemochonk::NemoChonkSycl;
+use rustico_sycl::nemochonk::{Checkpoint, NemoChonkSycl, first_experts};
 use rustico_sycl::{SyclDevice, is_stub};
 
 #[path = "../../rustico-cpu/tests/common/nemochonk_toy.rs"]
@@ -70,27 +70,40 @@ fn toy_model_matches_the_cpu_reference_with_experts_on_both_sides() {
     }
     want.retain(|k, _| !k.starts_with("indexer_score"));
 
-    // none, some and all of the 16 experts on the device
-    for resident in [0, 7, 16] {
+    // none, some and all of the 16 experts on the device; one token or several at a time
+    for (resident, split) in [
+        (0, &[1usize; 12][..]),
+        (7, &[1; 12]),
+        (16, &[1; 12]),
+        (7, &[5, 1, 4, 2]),
+        (7, &[12]),
+    ] {
         let dev = SyclDevice::new(0).expect("device 0");
-        let layers = vec![resident; cfg.layers.len()];
+        // not the first ones: a slot is not the expert's id
+        let ids: Vec<u32> = (0..resident).map(|i| (i * 3 + 2) % 16).collect();
+        let layers = vec![ids; cfg.layers.len()];
         let mut net = NemoChonkSycl::new(
             dev,
             cfg.clone(),
             &model,
             &layers,
             32,
+            12,
             ThreadPool::new(4, None),
         )
         .unwrap();
+        let mut st = net.new_state().unwrap();
         // the second run checks that `reset` forgets the first
         for _ in 0..2 {
-            net.reset().unwrap();
+            net.reset(&mut st).unwrap();
             let mut got: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-            for &t in &TOKENS {
+            let mut at = 0;
+            for &n in split {
                 let logits = net
                     .forward(
-                        t,
+                        &mut st,
+                        &TOKENS[at..at + n],
+                        true,
                         Some(&mut |name, il, data| {
                             got.entry(key(name, il))
                                 .or_default()
@@ -98,22 +111,64 @@ fn toy_model_matches_the_cpu_reference_with_experts_on_both_sides() {
                         }),
                         None,
                     )
+                    .unwrap()
                     .unwrap();
+                at += n;
                 got.entry("logits".into()).or_default().extend(logits);
             }
             let mut worst = (0f32, String::new());
             for (name, w) in &want {
-                let e = worst_error(&got[name], w, TOKENS.len());
+                // the logits of a chunk are those after its last token
+                let e = if name == "logits" {
+                    let per = w.len() / TOKENS.len();
+                    let mut end = 0;
+                    let last: Vec<f32> = split
+                        .iter()
+                        .flat_map(|&n| {
+                            end += n;
+                            w[(end - 1) * per..end * per].to_vec()
+                        })
+                        .collect();
+                    worst_error(&got[name], &last, split.len())
+                } else {
+                    worst_error(&got[name], w, TOKENS.len())
+                };
                 if e > worst.0 {
                     worst = (e, name.clone());
                 }
             }
             eprintln!(
-                "{resident} resident: {} experts on the device, {} on the host, worst {} {:.1e}",
-                net.stats.device_experts, net.stats.host_experts, worst.1, worst.0
+                "{resident} resident, calls {split:?}: worst {} {:.1e}",
+                worst.1, worst.0
             );
             assert!(worst.0 <= 3e-2, "{worst:?}");
         }
+
+        // back to a checkpoint, and into another sequence through the exported rows
+        net.reset(&mut st).unwrap();
+        net.forward(&mut st, &TOKENS[..7], false, None, None)
+            .unwrap();
+        let cp = net.checkpoint(&st).unwrap();
+        let cp = Checkpoint::decode(&cp.encode()).unwrap();
+        let rows = net.export_rows(&st, 0, 7).unwrap();
+        let next = |net: &mut NemoChonkSycl, st: &mut _| {
+            net.forward(st, &TOKENS[7..9], true, None, None)
+                .unwrap()
+                .unwrap()
+        };
+        let first = next(&mut net, &mut st);
+        net.restore(&mut st, &cp).unwrap();
+        assert!(
+            first == next(&mut net, &mut st),
+            "rewind changes the logits"
+        );
+        let mut other = net.new_state().unwrap();
+        net.import_rows(&mut other, 0, &rows).unwrap();
+        net.restore(&mut other, &cp).unwrap();
+        assert!(
+            first == next(&mut net, &mut other),
+            "restore changes the logits"
+        );
     }
     std::fs::remove_file(&path).unwrap();
 }
@@ -176,7 +231,8 @@ fn released_model_matches_llama_cpp() {
         reserve: 1 << 30,
     };
     let plan = split(model.tensors(), &cfg, &o).unwrap();
-    let resident: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
+    let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
+    let resident = first_experts(&counts);
     let dev = SyclDevice::new(0).expect("device 0");
     let threads = number("RUSTICO_NEMOCHONK_THREADS", 8);
     let start = Instant::now();
@@ -186,6 +242,7 @@ fn released_model_matches_llama_cpp() {
         &model,
         &resident,
         ctx,
+        64,
         ThreadPool::new(threads, None),
     )
     .unwrap();
@@ -203,9 +260,12 @@ fn released_model_matches_llama_cpp() {
         .collect();
     let mut failures = Vec::new();
     let mut got: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut st = net.new_state().unwrap();
     for (i, &t) in tokens.iter().enumerate() {
         net.forward(
-            t,
+            &mut st,
+            &[t],
+            true,
             Some(&mut |name, il, data| {
                 got.entry(key(name, il))
                     .or_default()
@@ -245,10 +305,14 @@ fn released_model_matches_llama_cpp() {
     }
     assert!(failures.is_empty(), "layer by layer: {failures:?} differ");
 
-    net.reset().unwrap();
+    net.reset(&mut st).unwrap();
     let mut logits = Vec::new();
     for &t in &tokens {
-        logits.extend(net.forward(t, None, None).unwrap());
+        logits.extend(
+            net.forward(&mut st, &[t], true, None, None)
+                .unwrap()
+                .unwrap(),
+        );
     }
     let want = load(&dir.join("logits#0.bin"));
     assert_eq!(logits.len(), want.len());
@@ -262,26 +326,40 @@ fn released_model_matches_llama_cpp() {
     assert_eq!(agree, tokens.len(), "top-1 differs");
     assert!(max_kl < 2e-2, "KL {max_kl:.2e}");
 
-    // speed: greedy decode from the prompt
+    // speed: a long prompt in chunks, then greedy decode
     for run in 0..3 {
-        net.reset().unwrap();
+        net.reset(&mut st).unwrap();
+        net.stats = Default::default();
+        let prompt: Vec<u32> = tokens.iter().copied().cycle().take(256).collect();
+        let start = Instant::now();
         let mut next = 0;
-        for &t in &tokens {
-            next = argmax(&net.forward(t, None, None).unwrap()) as u32;
+        for part in prompt.chunks(64) {
+            next = argmax(
+                &net.forward(&mut st, part, true, None, None)
+                    .unwrap()
+                    .unwrap(),
+            ) as u32;
         }
+        let pp = start.elapsed().as_secs_f64();
         net.stats = Default::default();
         let n = 32;
         let start = Instant::now();
         let mut out = Vec::new();
         for _ in 0..n {
             out.push(next);
-            next = argmax(&net.forward(next, None, None).unwrap()) as u32;
+            next = argmax(
+                &net.forward(&mut st, &[next], true, None, None)
+                    .unwrap()
+                    .unwrap(),
+            ) as u32;
         }
         let secs = start.elapsed().as_secs_f64();
         let s = net.stats;
         println!(
-            "run {run}: {n} tokens in {secs:.2} s: {:.2} tok/s, CPU experts {:.0} ms/token, \
-             {:.0} on the device and {:.0} on the host a token; ids {out:?}",
+            "run {run}: prompt {:.1} tok/s ({} tokens), decode {:.2} tok/s, CPU experts {:.0} \
+             ms/token, {:.0} on the device and {:.0} on the host a token",
+            prompt.len() as f64 / pp,
+            prompt.len(),
             n as f64 / secs,
             s.host_seconds * 1e3 / n as f64,
             s.device_experts as f64 / n as f64,
@@ -339,15 +417,19 @@ fn released_model_in_float_matches_the_cpu_reference() {
         dev,
         cfg.clone(),
         &model,
-        &vec![0; n_layers],
+        &vec![Vec::new(); n_layers],
         64,
+        1,
         ThreadPool::new(8, None),
     )
     .unwrap();
     let mut got: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut st = net.new_state().unwrap();
     for (i, &t) in tokens.iter().enumerate() {
         net.forward(
-            t,
+            &mut st,
+            &[t],
+            false,
             Some(&mut |name, il, data| {
                 got.entry(key(name, il))
                     .or_default()

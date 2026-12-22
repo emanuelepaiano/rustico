@@ -1,6 +1,7 @@
-//! NemoChonk on the device, one token at a time: dense matrices, norms, GDP, sparse attention and
-//! the resident experts of every MoE layer run there; the router's choice, the indexer's cell
-//! selection and the other experts run on the host.
+//! NemoChonk on the device: dense matrices, norms, GDP, sparse attention and the resident
+//! experts of every MoE layer run there; the router's choice, the indexer's cell selection and
+//! the other experts run on the host. A call takes up to `chunk` tokens of one sequence, which
+//! go through each layer together. A sequence is a [`State`].
 
 use std::ffi::c_int;
 
@@ -53,6 +54,7 @@ unsafe extern "C" {
         b: *const f32,
         y: *mut f32,
         n: c_int,
+        rows: c_int,
         eps: f32,
     ) -> c_int;
     fn rsycl_nc_add(c: *mut RawCtx, a: *const f32, b: *const f32, y: *mut f32, n: c_int) -> c_int;
@@ -90,8 +92,6 @@ struct Gdp {
     dt: Weight,
     a: Weight,
     norm: Weight,
-    conv_state: DeviceBuf,
-    ssm: DeviceBuf,
 }
 
 struct Attention {
@@ -104,9 +104,6 @@ struct Attention {
     q_b: Weight,
     q_norm: Norm,
     proj: Weight,
-    keys: DeviceBuf,
-    values: DeviceBuf,
-    index: DeviceBuf,
 }
 
 enum MixerWeights {
@@ -122,9 +119,11 @@ struct Moe {
     latent_down: Weight,
     latent_up: Weight,
     routed_norm: Weight,
-    /// Experts `0..resident` of the layer, on the device (none: no buffers).
+    /// The resident experts on the device (none: no buffers), one after the other.
     experts: Option<(DeviceBuf, DeviceBuf)>,
-    resident: usize,
+    /// Where expert `e` is among the resident ones, if it is one.
+    slot: Vec<Option<u32>>,
+    hidden: usize,
     up_name: String,
     down_name: String,
 }
@@ -163,6 +162,10 @@ struct Work {
     gdp_scratch: DeviceBuf,
     gdp_out: DeviceBuf,
     // attention
+    q_one: DeviceBuf,
+    out_one: DeviceBuf,
+    iq_one: DeviceBuf,
+    weights_one: DeviceBuf,
     aq: DeviceBuf,
     ak: DeviceBuf,
     av: DeviceBuf,
@@ -179,13 +182,94 @@ struct Work {
     logits: DeviceBuf,
     latent: DeviceBuf,
     experts_out: DeviceBuf,
+    experts_pairs: DeviceBuf,
     experts_scratch: DeviceBuf,
     routed_sum: DeviceBuf,
     routed_out: DeviceBuf,
     out: DeviceBuf,
+    last: DeviceBuf,
 }
 
-/// Where the time of the MoE layers went since the last [`NemoChonkSycl::reset`].
+/// Sees an activation: name, layer, values.
+pub type Trace<'a> = &'a mut dyn FnMut(&str, usize, &[f32]);
+/// May replace the streams a layer leaves: layer, streams.
+pub type AfterLayer<'a> = &'a mut dyn FnMut(usize, &mut [f32]);
+
+/// What a layer remembers of a sequence.
+enum LayerState {
+    Gdp {
+        conv: DeviceBuf,
+        ssm: DeviceBuf,
+    },
+    /// Keys, values and indexer keys of every past token.
+    Attention {
+        keys: DeviceBuf,
+        values: DeviceBuf,
+        index: DeviceBuf,
+    },
+}
+
+/// One sequence.
+pub struct State {
+    layers: Vec<LayerState>,
+    pos: usize,
+}
+
+impl State {
+    /// Tokens seen.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+}
+
+/// A sequence at one position: the recurrent states, copied to the host. The attention caches
+/// are append-only, so their rows below `pos` are still in the [`State`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub pos: usize,
+    /// Convolution history and SSM of every GDP layer.
+    gdp: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Checkpoint {
+    pub fn bytes(&self) -> usize {
+        self.gdp.iter().map(|(a, b)| a.len() + b.len()).sum()
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.bytes() + 16 * self.gdp.len());
+        out.extend((self.pos as u64).to_le_bytes());
+        out.extend((self.gdp.len() as u64).to_le_bytes());
+        for part in self.gdp.iter().flat_map(|(a, b)| [a, b]) {
+            out.extend((part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    pub fn decode(mut bytes: &[u8]) -> Option<Self> {
+        fn number(b: &mut &[u8]) -> Option<usize> {
+            let (head, rest) = b.split_at_checked(8)?;
+            *b = rest;
+            usize::try_from(u64::from_le_bytes(head.try_into().ok()?)).ok()
+        }
+        fn part(b: &mut &[u8]) -> Option<Vec<u8>> {
+            let n = number(b)?;
+            let (head, rest) = b.split_at_checked(n)?;
+            *b = rest;
+            Some(head.to_vec())
+        }
+        let pos = number(&mut bytes)?;
+        let n = number(&mut bytes)?;
+        let mut gdp = Vec::new();
+        for _ in 0..n {
+            gdp.push((part(&mut bytes)?, part(&mut bytes)?));
+        }
+        bytes.is_empty().then_some(Self { pos, gdp })
+    }
+}
+
+/// Where the time of the MoE layers went.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeStats {
     pub device_experts: u64,
@@ -193,10 +277,34 @@ pub struct MoeStats {
     pub host_seconds: f64,
 }
 
-/// Sees an activation: name, layer, values.
-pub type Trace<'a> = &'a mut dyn FnMut(&str, usize, &[f32]);
-/// May replace the streams a layer leaves: layer, streams.
-pub type AfterLayer<'a> = &'a mut dyn FnMut(usize, &mut [f32]);
+/// How often the router chose every expert of every layer (empty for layers without experts).
+pub type Usage = Vec<Vec<u64>>;
+
+/// The first `n` experts of every layer, the resident set without usage statistics.
+pub fn first_experts(counts: &[usize]) -> Vec<Vec<u32>> {
+    counts.iter().map(|&n| (0..n as u32).collect()).collect()
+}
+
+/// The `counts[il]` most used experts of every layer (ties to the lower id).
+pub fn most_used_experts(usage: &Usage, counts: &[usize]) -> Vec<Vec<u32>> {
+    counts
+        .iter()
+        .enumerate()
+        .map(|(il, &n)| {
+            let used = usage.get(il).map_or(&[][..], Vec::as_slice);
+            let mut ids: Vec<u32> = (0..used.len() as u32).collect();
+            ids.sort_by_key(|&e| std::cmp::Reverse(used[e as usize]));
+            ids.truncate(n);
+            ids.sort_unstable();
+            // no statistics for the layer: its first experts
+            if used.is_empty() {
+                (0..n as u32).collect()
+            } else {
+                ids
+            }
+        })
+        .collect()
+}
 
 pub struct NemoChonkSycl<'m> {
     dev: SyclDevice,
@@ -210,8 +318,10 @@ pub struct NemoChonkSycl<'m> {
     experts: LatentExperts,
     dims: GdpDims,
     ctx: usize,
-    pos: usize,
+    chunk: usize,
     pub stats: MoeStats,
+    /// Filled by every call.
+    pub usage: Usage,
 }
 
 fn bytes_of(v: &[f32]) -> Vec<u8> {
@@ -294,13 +404,29 @@ impl<'m> Loader<'_, 'm> {
             .map_err(|e| weight_error(name, e))
     }
 
-    /// The first `n` experts of a stacked MXFP4 tensor.
-    fn experts(&self, name: &str, n: usize) -> Result<DeviceBuf> {
+    /// The experts `ids` of a stacked MXFP4 tensor, in that order.
+    fn experts(&self, name: &str, ids: &[u32]) -> Result<DeviceBuf> {
         let (dims, ty, data) = self.tensor(name)?;
         if ty != GgmlType::MXFP4 {
             return Err(weight_error(name, format!("{ty:?} experts, need MXFP4")));
         }
-        self.upload(&data[..n * (data.len() / dims[2] as usize)])
+        let size = data.len() / dims[2] as usize;
+        let buf = self.dev.alloc(ids.len() * size)?;
+        // contiguous runs go in one copy
+        let mut i = 0;
+        while i < ids.len() {
+            let mut n = 1;
+            while i + n < ids.len() && ids[i + n] == ids[i] + n as u32 {
+                n += 1;
+            }
+            let from = ids[i] as usize * size;
+            let bytes = data
+                .get(from..from + n * size)
+                .ok_or_else(|| weight_error(name, format!("no expert {}", ids[i])))?;
+            buf.write_at(i * size, bytes)?;
+            i += n;
+        }
+        Ok(buf)
     }
 
     fn streams(&self, il: usize, part: &str, norm: &str) -> Result<Streams> {
@@ -315,20 +441,22 @@ impl<'m> Loader<'_, 'm> {
 }
 
 impl<'m> NemoChonkSycl<'m> {
-    /// Loads the model: `resident[il]` experts of layer `il` go to the device (MXFP4 only), the
-    /// rest are read from the mapping by `pool`. `ctx` is the longest sequence.
+    /// Loads the weights: the experts `resident[il]` of layer `il` go to the device (MXFP4
+    /// only), the rest are read from the mapping by `pool`. `ctx` is the longest sequence,
+    /// `chunk` the most tokens of one call.
     pub fn new(
         dev: SyclDevice,
         cfg: NemoChonkConfig,
         model: &'m GgufModel,
-        resident: &[usize],
+        resident: &[Vec<u32>],
         ctx: usize,
+        chunk: usize,
         pool: ThreadPool,
     ) -> Result<Self> {
         let n_layers = cfg.layers.len();
-        if resident.len() != n_layers || ctx == 0 {
+        if resident.len() != n_layers || ctx == 0 || chunk == 0 {
             return Err(SyclError::Shape(format!(
-                "{} resident counts for {n_layers} layers, ctx {ctx}",
+                "{} resident lists for {n_layers} layers, ctx {ctx}, chunk {chunk}",
                 resident.len()
             )));
         }
@@ -349,7 +477,9 @@ impl<'m> NemoChonkSycl<'m> {
         };
         let (heads, dim) = (cfg.n_head as usize, cfg.head_dim as usize);
         let index_dim = cfg.indexer_head_dim as usize;
+        let n_expert = cfg.n_expert as usize;
         let mut layers = Vec::with_capacity(n_layers);
+        let mut usage = Vec::with_capacity(n_layers);
         let mut hidden = 0;
         for (il, layer) in cfg.layers.iter().enumerate() {
             let p = |s: &str| format!("blk.{il}.{s}");
@@ -367,8 +497,6 @@ impl<'m> NemoChonkSycl<'m> {
                     dt: w("ssm_dt.bias")?,
                     a: w("ssm_a.weight")?,
                     norm: w("ssm_norm.weight")?,
-                    conv_state: zeros(dims.channels() * (dims.kernel - 1))?,
-                    ssm: zeros(dims.groups * dims.state * dims.state)?,
                 })),
                 Mixer::Attention => MixerWeights::Attention(Box::new(Attention {
                     q: w("attn_q.weight")?,
@@ -380,23 +508,31 @@ impl<'m> NemoChonkSycl<'m> {
                     q_b: w("indexer.attn_q_b.weight")?,
                     q_norm: l.norm(&p("indexer.q_norm"))?,
                     proj: w("indexer.proj.weight")?,
-                    keys: zeros(ctx * dim)?,
-                    values: zeros(ctx * dim)?,
-                    index: zeros(ctx * index_dim)?,
                 })),
             };
+            usage.push(if matches!(layer.ffn, Ffn::Moe { .. }) {
+                vec![0; n_expert]
+            } else {
+                Vec::new()
+            });
             let ffn = match layer.ffn {
                 Ffn::None => None,
                 kind => {
                     let io = l.streams(il, "ffn", "ffn_norm.weight")?;
-                    let (up, down, moe) = if matches!(kind, Ffn::Moe { .. }) {
-                        let n = resident[il].min(cfg.n_expert as usize);
+                    let (up, down, moe) = if let Ffn::Moe { width } = kind {
+                        let ids = &resident[il];
                         let (up_name, down_name) =
                             (p("ffn_up_exps.weight"), p("ffn_down_exps.weight"));
-                        let experts = if n > 0 {
-                            Some((l.experts(&up_name, n)?, l.experts(&down_name, n)?))
-                        } else {
+                        let mut slot = vec![None; n_expert];
+                        for (i, &e) in ids.iter().enumerate() {
+                            *slot.get_mut(e as usize).ok_or_else(|| {
+                                weight_error(&up_name, format!("no expert {e}"))
+                            })? = Some(i as u32);
+                        }
+                        let experts = if ids.is_empty() {
                             None
+                        } else {
+                            Some((l.experts(&up_name, ids)?, l.experts(&down_name, ids)?))
                         };
                         let moe = Moe {
                             read: w("hc_moe_read.weight")?,
@@ -407,7 +543,8 @@ impl<'m> NemoChonkSycl<'m> {
                             latent_up: w("ffn_latent_up.weight")?,
                             routed_norm: w("ffn_routed_norm.weight")?,
                             experts,
-                            resident: n,
+                            slot,
+                            hidden: width as usize,
                             up_name,
                             down_name,
                         };
@@ -433,6 +570,7 @@ impl<'m> NemoChonkSycl<'m> {
         let output_norm = l.weight("output_norm.weight")?;
         let output = l.weight("output.weight")?;
 
+        let t = chunk;
         let n_embd = cfg.n_embd as usize;
         let (latent, n_used) = (cfg.latent_dim as usize, cfg.n_expert_used as usize);
         let expert_hidden = cfg
@@ -446,43 +584,52 @@ impl<'m> NemoChonkSycl<'m> {
             .unwrap_or(32);
         let z = |n: usize| zeros(n);
         let index_heads = cfg.indexer_heads as usize;
+        let attended = ctx.min(cfg.indexer_top_k as usize);
         let work = Work {
-            embd: z(n_embd)?,
-            streams: z(n_embd * cfg.streams as usize)?,
-            sum: z(n_embd)?,
-            x: z(n_embd)?,
-            routed: z(n_embd)?,
-            mixed: z(n_embd)?,
-            hidden: z(hidden)?,
-            y: z(n_embd)?,
-            shared: z(n_embd)?,
-            q: z(dims.groups * dims.state)?,
-            k: z(dims.groups * dims.steps * dims.state)?,
-            v: z(dims.groups * dims.steps * dims.value)?,
-            alpha: z(dims.groups)?,
-            beta: z(dims.groups * dims.steps)?,
-            gate: z(dims.groups * dims.value)?,
-            gdp_scratch: z(gdp_scratch_len(&dims, 1))?,
-            gdp_out: z(dims.groups * dims.value)?,
-            aq: z(heads * dim)?,
-            ak: z(dim)?,
-            av: z(dim)?,
-            index_raw: z(index_dim)?,
-            index_key: z(index_dim)?,
-            normed: z(n_embd)?,
-            iq: z(index_heads * index_dim)?,
-            weights: z(index_heads)?,
+            embd: z(t * n_embd)?,
+            streams: z(t * n_embd * cfg.streams as usize)?,
+            sum: z(t * n_embd)?,
+            x: z(t * n_embd)?,
+            routed: z(t * n_embd)?,
+            mixed: z(t * n_embd)?,
+            hidden: z(t * hidden)?,
+            y: z(t * n_embd)?,
+            shared: z(t * n_embd)?,
+            q: z(t * dims.groups * dims.state)?,
+            k: z(t * dims.groups * dims.steps * dims.state)?,
+            v: z(t * dims.groups * dims.steps * dims.value)?,
+            alpha: z(t * dims.groups)?,
+            beta: z(t * dims.groups * dims.steps)?,
+            gate: z(t * dims.groups * dims.value)?,
+            gdp_scratch: z(gdp_scratch_len(&dims, t))?,
+            gdp_out: z(t * dims.groups * dims.value)?,
+            q_one: z(heads * dim)?,
+            out_one: z(heads * dim)?,
+            iq_one: z(index_heads * index_dim)?,
+            weights_one: z(index_heads)?,
+            aq: z(t * heads * dim)?,
+            ak: z(t * dim)?,
+            av: z(t * dim)?,
+            index_raw: z(t * index_dim)?,
+            index_key: z(t * index_dim)?,
+            normed: z(t * n_embd)?,
+            iq: z(t * index_heads * index_dim)?,
+            weights: z(t * index_heads)?,
             score: z(ctx)?,
-            ids: z(ctx.min(cfg.indexer_top_k as usize))?,
-            attn_scratch: z(heads * ctx.min(cfg.indexer_top_k as usize))?,
-            attn_out: z(heads * dim)?,
-            logits: z(cfg.n_expert as usize)?,
-            latent: z(latent)?,
-            experts_out: z(n_used * latent)?,
-            experts_scratch: z(mxfp4_scratch_bytes(latent, expert_hidden, n_used).div_ceil(4))?,
-            routed_sum: z(latent)?,
-            routed_out: z(n_embd)?,
+            ids: z(attended)?,
+            attn_scratch: z(heads * attended)?,
+            attn_out: z(t * heads * dim)?,
+            logits: z(t * n_expert)?,
+            latent: z(t * latent)?,
+            experts_out: z(t * n_used * latent)?,
+            experts_pairs: z(2 * t * n_used)?,
+            experts_scratch: z(
+                mxfp4_scratch_bytes(latent, expert_hidden, t * n_used, t).div_ceil(4)
+            )?,
+            routed_sum: z(t * latent)?,
+            routed_out: z(t * n_embd)?,
             out: z(cfg.n_vocab as usize)?,
+            last: z(n_embd)?,
         };
         dev.wait()?;
         Ok(Self {
@@ -497,38 +644,187 @@ impl<'m> NemoChonkSycl<'m> {
             experts: LatentExperts::new(pool),
             dims,
             ctx,
-            pos: 0,
+            chunk,
             stats: MoeStats::default(),
+            usage,
         })
     }
 
+    pub fn ctx(&self) -> usize {
+        self.ctx
+    }
+
+    pub fn chunk(&self) -> usize {
+        self.chunk
+    }
+
+    /// An empty sequence.
+    pub fn new_state(&self) -> Result<State> {
+        let zeros = |values: usize| -> Result<DeviceBuf> {
+            let b = self.dev.alloc(4 * values)?;
+            self.dev.zero(&b)?;
+            Ok(b)
+        };
+        let d = &self.dims;
+        let (dim, index_dim) = (
+            self.cfg.head_dim as usize,
+            self.cfg.indexer_head_dim as usize,
+        );
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                Ok(match l.mixer {
+                    MixerWeights::Gdp(_) => LayerState::Gdp {
+                        conv: zeros(d.channels() * (d.kernel - 1))?,
+                        ssm: zeros(d.groups * d.state * d.state)?,
+                    },
+                    MixerWeights::Attention(_) => LayerState::Attention {
+                        keys: zeros(self.ctx * dim)?,
+                        values: zeros(self.ctx * dim)?,
+                        index: zeros(self.ctx * index_dim)?,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(State { layers, pos: 0 })
+    }
+
     /// Forgets the sequence.
-    pub fn reset(&mut self) -> Result<()> {
-        for layer in &self.layers {
-            if let MixerWeights::Gdp(g) = &layer.mixer {
-                self.dev.zero(&g.conv_state)?;
-                self.dev.zero(&g.ssm)?;
+    pub fn reset(&self, st: &mut State) -> Result<()> {
+        for layer in &st.layers {
+            if let LayerState::Gdp { conv, ssm } = layer {
+                self.dev.zero(conv)?;
+                self.dev.zero(ssm)?;
             }
         }
-        self.pos = 0;
-        self.stats = MoeStats::default();
+        st.pos = 0;
         Ok(())
     }
 
-    /// Runs one token and returns its logits. `trace(name, layer, values)` sees the tensors the
-    /// CPU reference traces (not the indexer's scores) and `after_layer` may replace the streams
-    /// each layer leaves; both read the device back, so pass `None` outside tests.
+    pub fn checkpoint(&self, st: &State) -> Result<Checkpoint> {
+        let bytes = |b: &DeviceBuf| -> Result<Vec<u8>> {
+            let mut v = vec![0; b.len()];
+            b.read(&mut v)?;
+            Ok(v)
+        };
+        let gdp = st
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                LayerState::Gdp { conv, ssm } => Some((bytes(conv), bytes(ssm))),
+                LayerState::Attention { .. } => None,
+            })
+            .map(|(c, s)| Ok((c?, s?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Checkpoint { pos: st.pos, gdp })
+    }
+
+    /// Back to `cp`. The attention rows below `cp.pos` must be in `st` (from the same sequence,
+    /// or from [`Self::import_rows`]).
+    pub fn restore(&self, st: &mut State, cp: &Checkpoint) -> Result<()> {
+        let mut gdp = cp.gdp.iter();
+        for layer in &st.layers {
+            if let LayerState::Gdp { conv, ssm } = layer {
+                let fits = gdp
+                    .next()
+                    .filter(|(c, s)| c.len() == conv.len() && s.len() == ssm.len());
+                let Some((c, s)) = fits else {
+                    return Err(SyclError::Shape("checkpoint of another model".into()));
+                };
+                conv.write(c)?;
+                ssm.write(s)?;
+            }
+        }
+        if gdp.next().is_some() || cp.pos > self.ctx {
+            return Err(SyclError::Shape("checkpoint of another model".into()));
+        }
+        st.pos = cp.pos;
+        Ok(())
+    }
+
+    /// Bytes of one attention row of one layer in [`Self::export_rows`], per table.
+    fn row_bytes(&self) -> [usize; 3] {
+        let dim = 4 * self.cfg.head_dim as usize;
+        [dim, dim, 4 * self.cfg.indexer_head_dim as usize]
+    }
+
+    /// The attention rows `from..to` of every layer.
+    pub fn export_rows(&self, st: &State, from: usize, to: usize) -> Result<Vec<u8>> {
+        if from > to || to > st.pos {
+            return Err(SyclError::Shape(format!("rows {from}..{to} of {}", st.pos)));
+        }
+        let mut out = Vec::new();
+        for layer in &st.layers {
+            if let LayerState::Attention {
+                keys,
+                values,
+                index,
+            } = layer
+            {
+                for (buf, row) in [keys, values, index].into_iter().zip(self.row_bytes()) {
+                    let at = out.len();
+                    out.resize(at + (to - from) * row, 0);
+                    buf.read_at(from * row, &mut out[at..])?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes rows from [`Self::export_rows`] at position `from`.
+    pub fn import_rows(&self, st: &mut State, from: usize, data: &[u8]) -> Result<()> {
+        let per_layer: usize = self.row_bytes().iter().sum();
+        let attention = st
+            .layers
+            .iter()
+            .filter(|l| matches!(l, LayerState::Attention { .. }))
+            .count();
+        let rows = data.len() / (per_layer * attention).max(1);
+        if rows * per_layer * attention != data.len() || from + rows > self.ctx {
+            return Err(SyclError::Shape("rows of another model".into()));
+        }
+        let mut at = 0;
+        for layer in &st.layers {
+            if let LayerState::Attention {
+                keys,
+                values,
+                index,
+            } = layer
+            {
+                for (buf, row) in [keys, values, index].into_iter().zip(self.row_bytes()) {
+                    buf.write_at(from * row, &data[at..at + rows * row])?;
+                    at += rows * row;
+                }
+            }
+        }
+        st.pos = from + rows;
+        Ok(())
+    }
+
+    /// Runs `tokens`, the next of `st` (at most [`Self::chunk`]), and returns the logits after
+    /// the last one if `logits`. `trace(name, layer, values)` sees the tensors the CPU
+    /// reference traces (not the indexer's scores), of every token one after the other, and
+    /// `after_layer` may replace the streams each layer leaves; both read the device back, so
+    /// pass `None` outside tests.
     pub fn forward(
         &mut self,
-        token: u32,
+        st: &mut State,
+        tokens: &[u32],
+        logits: bool,
         mut trace: Option<Trace<'_>>,
         mut after_layer: Option<AfterLayer<'_>>,
-    ) -> Result<Vec<f32>> {
-        if self.pos >= self.ctx {
-            return Err(SyclError::Shape(format!("context of {} is full", self.ctx)));
+    ) -> Result<Option<Vec<f32>>> {
+        let t = tokens.len();
+        if t == 0 || t > self.chunk || st.pos + t > self.ctx {
+            return Err(SyclError::Shape(format!(
+                "{t} tokens at {} (chunk {}, context {})",
+                st.pos, self.chunk, self.ctx
+            )));
         }
         let n_embd = self.cfg.n_embd as usize;
         let ns = self.cfg.streams as usize;
+        let n = t * n_embd;
         let name = "token_embd.weight";
         let l = Loader {
             dev: &self.dev,
@@ -537,104 +833,128 @@ impl<'m> NemoChonkSycl<'m> {
         let (dims, ty, data) = l.tensor(name)?;
         let embd = Matrix::new(ty, dims[0] as usize, dims[1] as usize, data)
             .map_err(|e| weight_error(name, e))?;
-        let mut e = vec![0.0; n_embd];
-        embd.row(token as usize, &mut e)
-            .map_err(|e| weight_error(name, e))?;
+        let mut e = vec![0.0; n];
+        for (&token, row) in tokens.iter().zip(e.chunks_mut(n_embd)) {
+            embd.row(token as usize, row)
+                .map_err(|e| weight_error(name, e))?;
+        }
         self.w.embd.write_async(&bytes_of(&e))?;
-        // SAFETY (here and in the helpers below): every buffer was allocated for these sizes in
-        // `new` and belongs to the device's context.
+        // SAFETY (here and in the helpers below): every buffer was allocated in `new` for
+        // `chunk` tokens of these sizes and belongs to the device's context.
         chk("stream_init", unsafe {
             rsycl_nc_stream_init(
                 self.dev.ctx.0,
                 ptr(&self.w.embd),
                 ptr_mut(&self.w.streams),
-                n_embd as c_int,
+                n as c_int,
                 ns as c_int,
             )
         })?;
 
         for il in 0..self.layers.len() {
             let layer = &self.layers[il];
-            self.read(&layer.attn.read, &layer.attn.norm, &self.w.x)?;
+            self.read(&layer.attn.read, &layer.attn.norm, &self.w.x, t)?;
             // read before the mixer writes: the router and the experts see the layer's input
             if let Some(moe) = layer.ffn.as_ref().and_then(|f| f.moe.as_ref()) {
-                self.read(&moe.read, &moe.pre_norm, &self.w.routed)?;
+                self.read(&moe.read, &moe.pre_norm, &self.w.routed, t)?;
             }
-            if let Some(t) = &mut trace {
-                t("attn_norm", il, &read_floats(&self.w.x, n_embd)?);
+            if let Some(f) = &mut trace {
+                f("attn_norm", il, &read_floats(&self.w.x, n)?);
             }
-            match &layer.mixer {
-                MixerWeights::Gdp(g) => self.gdp(g)?,
-                MixerWeights::Attention(a) => {
-                    self.attention(a)?;
-                    if let Some(t) = &mut trace {
-                        let n = self.cfg.n_head as usize * self.cfg.head_dim as usize;
-                        t("kqv_out", il, &read_floats(&self.w.attn_out, n)?);
+            match (&layer.mixer, &st.layers[il]) {
+                (MixerWeights::Gdp(g), LayerState::Gdp { conv, ssm }) => {
+                    self.gdp(g, conv, ssm, t)?
+                }
+                (
+                    MixerWeights::Attention(a),
+                    LayerState::Attention {
+                        keys,
+                        values,
+                        index,
+                    },
+                ) => {
+                    self.attention(a, [keys, values, index], st.pos, t)?;
+                    if let Some(f) = &mut trace {
+                        let width = self.cfg.n_head as usize * self.cfg.head_dim as usize;
+                        f("kqv_out", il, &read_floats(&self.w.attn_out, t * width)?);
                     }
                 }
+                _ => return Err(SyclError::Shape("state of another model".into())),
             }
-            self.write(&layer.attn, &self.w.mixed)?;
-            let mut moe_stats = MoeStats::default();
+            self.write(&layer.attn, &self.w.mixed, t)?;
+            let mut stats = MoeStats::default();
+            let mut chosen = Vec::new();
             if let Some(f) = &layer.ffn {
-                self.read(&f.io.read, &f.io.norm, &self.w.x)?;
+                self.read(&f.io.read, &f.io.norm, &self.w.x, t)?;
                 if let Some(moe) = &f.moe {
-                    let sum = self.routed(moe, &mut moe_stats)?;
-                    if let Some(t) = &mut trace {
-                        t("ffn_moe_out", il, &sum);
+                    let sum = self.routed(moe, t, &mut stats, &mut chosen)?;
+                    if let Some(f) = &mut trace {
+                        f("ffn_moe_out", il, &sum);
                     }
                 }
-                self.mul(&f.up, &self.w.x, &self.w.hidden)?;
+                self.mul(&f.up, &self.w.x, &self.w.hidden, t)?;
                 chk("relu_sqr", unsafe {
                     rsycl_nc_relu_sqr(
                         self.dev.ctx.0,
                         ptr_mut(&self.w.hidden),
-                        f.up.rows as c_int,
+                        (t * f.up.rows) as c_int,
                         self.cfg.relu_clamp,
                     )
                 })?;
                 if f.moe.is_some() {
-                    self.mul(&f.down, &self.w.hidden, &self.w.shared)?;
+                    self.mul(&f.down, &self.w.hidden, &self.w.shared, t)?;
                     chk("add", unsafe {
                         rsycl_nc_add(
                             self.dev.ctx.0,
                             ptr(&self.w.shared),
                             ptr(&self.w.routed_out),
                             ptr_mut(&self.w.y),
-                            n_embd as c_int,
+                            n as c_int,
                         )
                     })?;
                 } else {
-                    self.mul(&f.down, &self.w.hidden, &self.w.y)?;
+                    self.mul(&f.down, &self.w.hidden, &self.w.y, t)?;
                 }
-                self.write(&f.io, &self.w.y)?;
+                self.write(&f.io, &self.w.y, t)?;
             }
-            self.stats.device_experts += moe_stats.device_experts;
-            self.stats.host_experts += moe_stats.host_experts;
-            self.stats.host_seconds += moe_stats.host_seconds;
-            if let Some(t) = &mut trace {
-                t("l_out", il, &read_floats(&self.w.streams, n_embd * ns)?);
+            self.stats.device_experts += stats.device_experts;
+            self.stats.host_experts += stats.host_experts;
+            self.stats.host_seconds += stats.host_seconds;
+            for e in chosen {
+                self.usage[il][e] += 1;
+            }
+            if let Some(f) = &mut trace {
+                f("l_out", il, &read_floats(&self.w.streams, n * ns)?);
             }
             if let Some(after) = &mut after_layer {
-                let mut s = read_floats(&self.w.streams, n_embd * ns)?;
+                let mut s = read_floats(&self.w.streams, n * ns)?;
                 after(il, &mut s);
                 self.w.streams.write(&bytes_of(&s))?;
             }
         }
-        self.read(&self.head_read, &self.output_norm, &self.w.x)?;
-        if let Some(t) = &mut trace {
-            t("result_norm", 0, &read_floats(&self.w.x, n_embd)?);
+        st.pos += t;
+        if !logits && trace.is_none() {
+            return Ok(None);
         }
-        self.mul(&self.output, &self.w.x, &self.w.out)?;
-        self.pos += 1;
-        read_floats(&self.w.out, self.cfg.n_vocab as usize)
+        self.read(&self.head_read, &self.output_norm, &self.w.x, t)?;
+        if let Some(f) = &mut trace {
+            f("result_norm", 0, &read_floats(&self.w.x, n)?);
+        }
+        if !logits {
+            return Ok(None);
+        }
+        self.dev
+            .copy(&self.w.x, 4 * (n - n_embd), &self.w.last, 0, 4 * n_embd)?;
+        self.mul(&self.output, &self.w.last, &self.w.out, 1)?;
+        read_floats(&self.w.out, self.cfg.n_vocab as usize).map(Some)
     }
 
-    fn mul(&self, w: &Weight, x: &DeviceBuf, y: &DeviceBuf) -> Result<()> {
-        self.dev.matvec(w.ty, &w.buf, x, y, w.rows, w.cols, 1, None)
+    fn mul(&self, w: &Weight, x: &DeviceBuf, y: &DeviceBuf, t: usize) -> Result<()> {
+        self.dev.matvec(w.ty, &w.buf, x, y, w.rows, w.cols, t, None)
     }
 
     /// One value per dimension out of the streams, then RMS norm.
-    fn read(&self, weights: &Weight, norm: &Weight, x: &DeviceBuf) -> Result<()> {
+    fn read(&self, weights: &Weight, norm: &Weight, x: &DeviceBuf, t: usize) -> Result<()> {
         let n = self.cfg.n_embd as usize;
         chk("stream_read", unsafe {
             rsycl_nc_stream_read(
@@ -642,15 +962,15 @@ impl<'m> NemoChonkSycl<'m> {
                 ptr(&self.w.streams),
                 ptr(&weights.buf),
                 ptr_mut(&self.w.sum),
-                n as c_int,
+                (t * n) as c_int,
                 self.cfg.streams as c_int,
             )
         })?;
         self.dev
-            .rms_norm(&self.w.sum, Some((&norm.buf, 1)), x, 1, n, self.cfg.rms_eps)
+            .rms_norm(&self.w.sum, Some((&norm.buf, 1)), x, t, n, self.cfg.rms_eps)
     }
 
-    fn write(&self, io: &Streams, update: &DeviceBuf) -> Result<()> {
+    fn write(&self, io: &Streams, update: &DeviceBuf, t: usize) -> Result<()> {
         chk("stream_write", unsafe {
             rsycl_nc_stream_write(
                 self.dev.ctx.0,
@@ -658,13 +978,13 @@ impl<'m> NemoChonkSycl<'m> {
                 ptr(&io.mix.buf),
                 ptr(&io.write.buf),
                 ptr(update),
-                self.cfg.n_embd as c_int,
+                (t * self.cfg.n_embd as usize) as c_int,
                 self.cfg.streams as c_int,
             )
         })
     }
 
-    fn layer_norm(&self, x: &DeviceBuf, n: &Norm, y: &DeviceBuf) -> Result<()> {
+    fn layer_norm(&self, x: &DeviceBuf, n: &Norm, y: &DeviceBuf, rows: usize) -> Result<()> {
         chk("layer_norm", unsafe {
             rsycl_nc_layer_norm(
                 self.dev.ctx.0,
@@ -673,19 +993,20 @@ impl<'m> NemoChonkSycl<'m> {
                 ptr(&n.b.buf),
                 ptr_mut(y),
                 n.w.cols as c_int,
+                rows as c_int,
                 self.cfg.norm_eps,
             )
         })
     }
 
-    fn gdp(&self, g: &Gdp) -> Result<()> {
+    fn gdp(&self, g: &Gdp, conv_state: &DeviceBuf, ssm: &DeviceBuf, t: usize) -> Result<()> {
         let w = &self.w;
-        self.mul(&g.q, &w.x, &w.q)?;
-        self.mul(&g.k, &w.x, &w.k)?;
-        self.mul(&g.v, &w.x, &w.v)?;
-        self.mul(&g.alpha, &w.x, &w.alpha)?;
-        self.mul(&g.beta, &w.x, &w.beta)?;
-        self.mul(&g.gate, &w.x, &w.gate)?;
+        self.mul(&g.q, &w.x, &w.q, t)?;
+        self.mul(&g.k, &w.x, &w.k, t)?;
+        self.mul(&g.v, &w.x, &w.v, t)?;
+        self.mul(&g.alpha, &w.x, &w.alpha, t)?;
+        self.mul(&g.beta, &w.x, &w.beta, t)?;
+        self.mul(&g.gate, &w.x, &w.gate, t)?;
         let b = GdpBuffers {
             q: &w.q,
             k: &w.k,
@@ -697,123 +1018,164 @@ impl<'m> NemoChonkSycl<'m> {
             dt: &g.dt.buf,
             a: &g.a.buf,
             norm: &g.norm.buf,
-            conv_state: &g.conv_state,
-            ssm: &g.ssm,
+            conv_state,
+            ssm,
             scratch: &w.gdp_scratch,
             out: &w.gdp_out,
         };
-        self.dev.gdp(&self.dims, &b, 1)?;
-        self.mul(&g.out, &w.gdp_out, &w.mixed)
+        self.dev.gdp(&self.dims, &b, t)?;
+        self.mul(&g.out, &w.gdp_out, &w.mixed, t)
     }
 
-    fn attention(&self, a: &Attention) -> Result<()> {
+    /// `[keys, values, index]` are the layer's caches, `pos` the position of the first token.
+    fn attention(
+        &self,
+        a: &Attention,
+        [keys, values, index]: [&DeviceBuf; 3],
+        pos: usize,
+        t: usize,
+    ) -> Result<()> {
         let w = &self.w;
         let (heads, dim) = (self.cfg.n_head as usize, self.cfg.head_dim as usize);
         let index_dim = self.cfg.indexer_head_dim as usize;
-        self.mul(&a.q, &w.x, &w.aq)?;
-        self.mul(&a.k, &w.x, &w.ak)?;
-        self.mul(&a.v, &w.x, &w.av)?;
-        self.mul(&a.index_k, &w.x, &w.index_raw)?;
-        self.layer_norm(&w.index_raw, &a.index_norm, &w.index_key)?;
-        let at = 4 * self.pos * dim;
-        self.dev.copy(&w.ak, 0, &a.keys, at, 4 * dim)?;
-        self.dev.copy(&w.av, 0, &a.values, at, 4 * dim)?;
+        let top_k = self.cfg.indexer_top_k as usize;
+        let index_heads = self.cfg.indexer_heads as usize;
+        self.mul(&a.q, &w.x, &w.aq, t)?;
+        self.mul(&a.k, &w.x, &w.ak, t)?;
+        self.mul(&a.v, &w.x, &w.av, t)?;
+        self.mul(&a.index_k, &w.x, &w.index_raw, t)?;
+        self.layer_norm(&w.index_raw, &a.index_norm, &w.index_key, t)?;
+        self.dev.copy(&w.ak, 0, keys, 4 * pos * dim, 4 * t * dim)?;
+        self.dev
+            .copy(&w.av, 0, values, 4 * pos * dim, 4 * t * dim)?;
         self.dev.copy(
             &w.index_key,
             0,
-            &a.index,
-            4 * self.pos * index_dim,
-            4 * index_dim,
+            index,
+            4 * pos * index_dim,
+            4 * t * index_dim,
         )?;
-
-        let cells = self.pos + 1;
-        let top_k = self.cfg.indexer_top_k as usize;
-        let chosen: Vec<u32> = if cells <= top_k {
-            (0..cells as u32).collect()
-        } else {
-            let index_heads = self.cfg.indexer_heads as usize;
-            self.layer_norm(&w.x, &a.q_norm, &w.normed)?;
-            self.mul(&a.q_b, &w.normed, &w.iq)?;
-            self.mul(&a.proj, &w.x, &w.weights)?;
-            self.dev.indexer_scores(
-                &w.iq,
-                &w.weights,
-                &a.index,
-                &w.score,
-                index_heads,
-                index_dim,
-                cells,
+        if pos + t > top_k {
+            self.layer_norm(&w.x, &a.q_norm, &w.normed, t)?;
+            self.mul(&a.q_b, &w.normed, &w.iq, t)?;
+            self.mul(&a.proj, &w.x, &w.weights, t)?;
+        }
+        // every token sees the cells up to its own
+        for i in 0..t {
+            let cells = pos + i + 1;
+            let chosen: Vec<u32> = if cells <= top_k {
+                (0..cells as u32).collect()
+            } else {
+                let q = 4 * index_heads * index_dim;
+                self.dev.copy(&w.iq, i * q, &w.iq_one, 0, q)?;
+                let p = 4 * index_heads;
+                self.dev.copy(&w.weights, i * p, &w.weights_one, 0, p)?;
+                self.dev.indexer_scores(
+                    &w.iq_one,
+                    &w.weights_one,
+                    index,
+                    &w.score,
+                    index_heads,
+                    index_dim,
+                    cells,
+                )?;
+                top_cells(&read_floats(&w.score, cells)?, top_k)
+                    .iter()
+                    .map(|&c| c as u32)
+                    .collect()
+            };
+            let width = 4 * heads * dim;
+            self.dev.copy(&w.aq, i * width, &w.q_one, 0, width)?;
+            self.dev.mqa_attend(
+                &w.q_one,
+                keys,
+                values,
+                &chosen,
+                &w.ids,
+                &w.attn_scratch,
+                &w.out_one,
+                heads,
+                dim,
             )?;
-            top_cells(&read_floats(&w.score, cells)?, top_k)
-                .iter()
-                .map(|&c| c as u32)
-                .collect()
-        };
-        self.dev.mqa_attend(
-            &w.aq,
-            &a.keys,
-            &a.values,
-            &chosen,
-            &w.ids,
-            &w.attn_scratch,
-            &w.attn_out,
-            heads,
-            dim,
-        )?;
-        self.mul(&a.out, &w.attn_out, &w.mixed)
+            self.dev
+                .copy(&w.out_one, 0, &w.attn_out, i * width, width)?;
+        }
+        self.mul(&a.out, &w.attn_out, &w.mixed, t)
     }
 
-    /// The routed half of a MoE layer: leaves its contribution in `routed_out` and returns the
-    /// weighted sum of the experts, in the latent space.
-    fn routed(&self, moe: &Moe, stats: &mut MoeStats) -> Result<Vec<f32>> {
+    /// The routed half of a MoE layer for `t` tokens: leaves its contribution in `routed_out`,
+    /// adds the experts the router chose to `chosen` and returns their weighted sums, in the
+    /// latent space.
+    fn routed(
+        &self,
+        moe: &Moe,
+        t: usize,
+        stats: &mut MoeStats,
+        chosen: &mut Vec<usize>,
+    ) -> Result<Vec<f32>> {
         let w = &self.w;
         let c = &self.cfg;
-        let latent = c.latent_dim as usize;
-        self.mul(&moe.gate, &w.routed, &w.logits)?;
-        self.mul(&moe.latent_down, &w.routed, &w.latent)?;
-        let logits = read_floats(&w.logits, c.n_expert as usize)?;
+        let (latent, n_expert) = (c.latent_dim as usize, c.n_expert as usize);
+        self.mul(&moe.gate, &w.routed, &w.logits, t)?;
+        self.mul(&moe.latent_down, &w.routed, &w.latent, t)?;
+        let logits = read_floats(&w.logits, t * n_expert)?;
 
-        // router, as in the reference
-        let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
-        let base = if c.router_bias_on_logits {
-            &logits
-        } else {
-            &probs
-        };
-        let score: Vec<f32> = base.iter().zip(&moe.bias).map(|(a, b)| a + b).collect();
-        let mut top: Vec<usize> = (0..score.len()).collect();
-        top.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
-        top.truncate(c.n_expert_used as usize);
-        let mut weights: Vec<f32> = top.iter().map(|&e| probs[e]).collect();
-        if c.expert_norm {
-            let sum = weights.iter().sum::<f32>().max(MIN_WEIGHT_SUM);
-            weights.iter_mut().for_each(|w| *w /= sum);
+        // router, as in the reference: per use (token, expert, weight)
+        let mut uses: Vec<(usize, usize, f32)> = Vec::with_capacity(t * c.n_expert_used as usize);
+        for (token, logits) in logits.chunks(n_expert).enumerate() {
+            let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+            let base = if c.router_bias_on_logits {
+                logits
+            } else {
+                &probs[..]
+            };
+            let score: Vec<f32> = base.iter().zip(&moe.bias).map(|(a, b)| a + b).collect();
+            let mut top: Vec<usize> = (0..score.len()).collect();
+            top.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
+            top.truncate(c.n_expert_used as usize);
+            let mut weights: Vec<f32> = top.iter().map(|&e| probs[e]).collect();
+            if c.expert_norm {
+                let sum = weights.iter().sum::<f32>().max(MIN_WEIGHT_SUM);
+                weights.iter_mut().for_each(|w| *w /= sum);
+            }
+            if c.expert_scale != 0.0 {
+                weights.iter_mut().for_each(|w| *w *= c.expert_scale);
+            }
+            uses.extend(top.iter().zip(weights).map(|(&e, w)| (token, e, w)));
         }
-        if c.expert_scale != 0.0 {
-            weights.iter_mut().for_each(|w| *w *= c.expert_scale);
-        }
+        chosen.extend(uses.iter().map(|u| u.1));
 
         // resident experts on the device (enqueued), the others on the host meanwhile
-        let (on_device, on_host): (Vec<usize>, Vec<usize>) =
-            (0..top.len()).partition(|&i| top[i] < moe.resident);
-        if let Some((up, down)) = moe.experts.as_ref().filter(|_| !on_device.is_empty()) {
-            let ids: Vec<u32> = on_device.iter().map(|&i| top[i] as u32).collect();
-            let hidden = up.bytes / moe.resident / (latent / 32 * 17);
+        let mut device_pairs = Vec::new();
+        let mut host_pairs = Vec::new();
+        for &(token, e, _) in &uses {
+            match moe.slot[e] {
+                Some(s) => device_pairs.push((s, token as u32)),
+                None => host_pairs.push(Pair {
+                    expert: e as u32,
+                    token: token as u32,
+                    slot: host_pairs.len() as u32,
+                }),
+            }
+        }
+        if let Some((up, down)) = moe.experts.as_ref().filter(|_| !device_pairs.is_empty()) {
             self.dev.mxfp4_experts(
                 up,
                 down,
                 latent,
-                hidden,
-                &ids,
+                moe.hidden,
+                &device_pairs,
+                t,
                 &w.latent,
                 &w.experts_out,
+                &w.experts_pairs,
                 &w.experts_scratch,
                 c.relu_clamp,
             )?;
         }
-        let mut host = vec![0.0; on_host.len() * latent];
-        if !on_host.is_empty() {
-            let x = read_floats(&w.latent, latent)?;
+        let mut host = vec![0.0; host_pairs.len() * latent];
+        if !host_pairs.is_empty() {
+            let x = read_floats(&w.latent, t * latent)?;
             let l = Loader {
                 dev: &self.dev,
                 model: self.model,
@@ -827,44 +1189,36 @@ impl<'m> NemoChonkSycl<'m> {
                     data,
                 })
             };
-            let pairs: Vec<Pair> = on_host
-                .iter()
-                .enumerate()
-                .map(|(slot, &i)| Pair {
-                    expert: top[i] as u32,
-                    token: 0,
-                    slot: slot as u32,
-                })
-                .collect();
             let start = std::time::Instant::now();
             self.experts.run(
                 &tensor(&moe.up_name)?,
                 &tensor(&moe.down_name)?,
                 c.relu_clamp,
                 &x,
-                &pairs,
+                &host_pairs,
                 &mut host,
             );
             stats.host_seconds += start.elapsed().as_secs_f64();
         }
-        let device = if on_device.is_empty() {
+        let device = if device_pairs.is_empty() {
             Vec::new()
         } else {
-            read_floats(&w.experts_out, on_device.len() * latent)?
+            read_floats(&w.experts_out, device_pairs.len() * latent)?
         };
-        stats.device_experts += on_device.len() as u64;
-        stats.host_experts += on_host.len() as u64;
+        stats.device_experts += device_pairs.len() as u64;
+        stats.host_experts += host_pairs.len() as u64;
 
         // summed in the router's order, as the reference
-        let mut sum = vec![0.0; latent];
+        let mut sum = vec![0.0; t * latent];
         let (mut d, mut h) = (device.chunks(latent), host.chunks(latent));
-        for (i, &weight) in weights.iter().enumerate() {
-            let y = if top[i] < moe.resident {
+        for &(token, e, weight) in &uses {
+            let y = if moe.slot[e].is_some() {
                 d.next()
             } else {
                 h.next()
             };
-            for (s, y) in sum.iter_mut().zip(y.unwrap_or_default()) {
+            let into = &mut sum[token * latent..(token + 1) * latent];
+            for (s, y) in into.iter_mut().zip(y.unwrap_or_default()) {
                 *s += weight * y;
             }
         }
@@ -873,11 +1227,11 @@ impl<'m> NemoChonkSycl<'m> {
             &w.latent,
             Some((&moe.routed_norm.buf, 1)),
             &w.routed_sum,
-            1,
+            t,
             latent,
             c.rms_eps,
         )?;
-        self.mul(&moe.latent_up, &w.routed_sum, &w.routed_out)?;
+        self.mul(&moe.latent_up, &w.routed_sum, &w.routed_out, t)?;
         Ok(sum)
     }
 }

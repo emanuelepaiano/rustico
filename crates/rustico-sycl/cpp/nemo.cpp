@@ -8,7 +8,7 @@ int rsycl_nc_stream_read(rsycl_ctx*, const float*, const float*, float*, int, in
 int rsycl_nc_stream_write(rsycl_ctx*, float*, const float*, const float*, const float*, int, int) { return 3; }
 int rsycl_nc_stream_init(rsycl_ctx*, const float*, float*, int, int) { return 3; }
 int rsycl_nc_relu_sqr(rsycl_ctx*, float*, int, float) { return 3; }
-int rsycl_nc_layer_norm(rsycl_ctx*, const float*, const float*, const float*, float*, int, float) { return 3; }
+int rsycl_nc_layer_norm(rsycl_ctx*, const float*, const float*, const float*, float*, int, int, float) { return 3; }
 int rsycl_nc_add(rsycl_ctx*, const float*, const float*, float*, int) { return 3; }
 #else
 
@@ -67,21 +67,24 @@ int rsycl_nc_relu_sqr(rsycl_ctx* c, float* x, int n, float limit) {
     });
 }
 
-// (x - mean) / sqrt(var + eps) * w + b
-int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, float eps) {
+// (x - mean) / sqrt(var + eps) * w + b, row by row
+int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, int rows,
+                        float eps) {
     try {
-        rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>(WG, WG),
+        rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)rows * WG, WG),
                                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto group = it.get_group();
             const int lane = (int)it.get_local_id(0);
+            const float* xr = x + it.get_group(0) * n;
+            float* yr = y + it.get_group(0) * n;
             float sum = 0.0f;
-            for (int i = lane; i < n; i += WG) sum += x[i];
+            for (int i = lane; i < n; i += WG) sum += xr[i];
             const float mean = sycl::reduce_over_group(group, sum, sycl::plus<float>()) / (float)n;
             float sq = 0.0f;
-            for (int i = lane; i < n; i += WG) sq += (x[i] - mean) * (x[i] - mean);
+            for (int i = lane; i < n; i += WG) sq += (xr[i] - mean) * (xr[i] - mean);
             const float var = sycl::reduce_over_group(group, sq, sycl::plus<float>()) / (float)n;
             const float scale = sycl::rsqrt(var + eps);
-            for (int i = lane; i < n; i += WG) y[i] = (x[i] - mean) * scale * w[i] + b[i];
+            for (int i = lane; i < n; i += WG) yr[i] = (xr[i] - mean) * scale * w[i] + b[i];
         }));
     } catch (...) {
         return 1;

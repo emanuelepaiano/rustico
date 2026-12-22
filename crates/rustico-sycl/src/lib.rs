@@ -19,7 +19,7 @@ mod mqa;
 mod mxfp4;
 pub mod nemochonk;
 pub use gdp::{GdpBuffers, gdp_scratch_len};
-pub use mxfp4::{MXFP4_MAX_EXPERTS, mxfp4_scratch_bytes};
+pub use mxfp4::mxfp4_scratch_bytes;
 pub use vision::{VIT_MAX_TOKENS, VitDType, VitInput, VitSpec, VitSycl, VitWeights};
 
 #[repr(C)]

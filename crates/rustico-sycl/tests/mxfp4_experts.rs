@@ -54,10 +54,12 @@ fn experts_match_the_cpu_kernels() {
     let mut rng = Rng(0x4d58_4650_3421_0001);
     let up = mxfp4(&mut rng, n_expert * hidden * latent);
     let down = mxfp4(&mut rng, n_expert * hidden * latent);
-    let mut x = activations(&mut rng, latent);
+    let tokens = 3usize;
+    let mut x = activations(&mut rng, tokens * latent);
     // a zero block
     x[32..64].fill(0.0);
-    let ids = [3u32, 0, 2];
+    let ids = [3u32, 0, 2, 1, 3];
+    let of = [0u32, 0, 1, 2, 2];
 
     let tensor = |rows, cols, data| ExpertTensor {
         ty: GgmlType::MXFP4,
@@ -70,7 +72,7 @@ fn experts_match_the_cpu_kernels() {
         .enumerate()
         .map(|(slot, &expert)| Pair {
             expert,
-            token: 0,
+            token: of[slot],
             slot: slot as u32,
         })
         .collect();
@@ -89,19 +91,49 @@ fn experts_match_the_cpu_kernels() {
     let xb = upload(&dev, &bytes(&x));
     let out = dev.alloc(4 * ids.len() * latent).unwrap();
     let scratch = dev
-        .alloc(mxfp4_scratch_bytes(latent, hidden, ids.len()))
+        .alloc(mxfp4_scratch_bytes(latent, hidden, ids.len(), tokens))
         .unwrap();
-    dev.mxfp4_experts(&up, &down, latent, hidden, &ids, &xb, &out, &scratch, limit)
-        .unwrap();
+    let pair_buf = dev.alloc(8 * ids.len()).unwrap();
+    let list: Vec<(u32, u32)> = ids.iter().copied().zip(of).collect();
+    dev.mxfp4_experts(
+        &up, &down, latent, hidden, &list, tokens, &xb, &out, &pair_buf, &scratch, limit,
+    )
+    .unwrap();
     let got = floats(&out, ids.len() * latent);
+    // every pair alone, with only its token's vector: the same bits
+    for (i, &(e, t)) in list.iter().enumerate() {
+        let t = t as usize;
+        let one = upload(&dev, &bytes(&x[t * latent..(t + 1) * latent]));
+        let alone = dev.alloc(4 * latent).unwrap();
+        dev.mxfp4_experts(
+            &up,
+            &down,
+            latent,
+            hidden,
+            &[(e, 0)],
+            1,
+            &one,
+            &alone,
+            &pair_buf,
+            &scratch,
+            limit,
+        )
+        .unwrap();
+        let same = floats(&alone, latent)
+            .iter()
+            .zip(&got[i * latent..(i + 1) * latent])
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same, "pair {i} differs in a batch");
+    }
     for (i, (g, w)) in got.chunks(latent).zip(want.chunks(latent)).enumerate() {
         let scale = w.iter().fold(0f32, |m, v| m.max(v.abs()));
         let worst = g.iter().zip(w).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(g.iter().all(|v| v.is_finite()));
         eprintln!("expert {}: max |diff| / max {:.1e}", ids[i], worst / scale);
-        // the device's tanh can move an activation across a Q8 rounding boundary
+        // the float sums run in another order (and the device's tanh differs), so a hidden
+        // activation can round to the next Q8 step
         assert!(
-            worst <= 2e-3 * scale,
+            worst <= 5e-3 * scale,
             "expert {}: {worst} of {scale}",
             ids[i]
         );
@@ -178,16 +210,17 @@ fn costs_of_a_layer_split_between_device_and_host() {
     let down = upload(&dev, &mxfp4(&mut rng, n_expert * hidden * latent));
     let out = dev.alloc(4 * n_used * latent).unwrap();
     let scratch = dev
-        .alloc(mxfp4_scratch_bytes(latent, hidden, n_used))
+        .alloc(mxfp4_scratch_bytes(latent, hidden, n_used, 1))
         .unwrap();
+    let pair_buf = dev.alloc(8 * n_used).unwrap();
     let next = std::cell::Cell::new(0u32);
     let layer = || {
-        let ids: Vec<u32> = (0..n_used as u32)
-            .map(|i| (next.get() + i) % n_expert as u32)
+        let ids: Vec<(u32, u32)> = (0..n_used as u32)
+            .map(|i| ((next.get() + i) % n_expert as u32, 0))
             .collect();
         next.set(next.get() + n_used as u32);
         dev.mxfp4_experts(
-            &up, &down, latent, hidden, &ids, &back, &out, &scratch, 16.0,
+            &up, &down, latent, hidden, &ids, 1, &back, &out, &pair_buf, &scratch, 16.0,
         )
         .unwrap();
         dev.wait().unwrap();
