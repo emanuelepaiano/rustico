@@ -1,6 +1,7 @@
 //! MoE router, expert placement, VRAM expert cache and CPU/GPU split.
 
 pub mod cache;
+pub mod nemochonk;
 pub mod plan;
 pub mod threshold;
 

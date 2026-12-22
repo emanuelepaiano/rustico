@@ -115,7 +115,7 @@ struct Work {
 
 /// Software prefetch of the next row (`len` bytes at `p`) into the caches.
 #[inline]
-fn prefetch(p: &[u8]) {
+pub(super) fn prefetch(p: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     for off in (0..p.len()).step_by(64) {
         // SAFETY: prefetching only hints the cache; the address is inside `p`.
@@ -128,7 +128,7 @@ fn prefetch(p: &[u8]) {
 }
 
 /// Raw pointer shared by the threads of one stage, each writing disjoint indices.
-struct Out<T>(*mut T);
+pub(super) struct Out<T>(pub(super) *mut T);
 impl<T> Clone for Out<T> {
     fn clone(&self) -> Self {
         *self
@@ -144,7 +144,7 @@ unsafe impl<T> Sync for Out<T> {}
 impl<T> Out<T> {
     /// The pointer (a method, so closures capture the whole `Sync` wrapper).
     #[inline]
-    fn at(self, i: usize) -> *mut T {
+    pub(super) fn at(self, i: usize) -> *mut T {
         self.0.wrapping_add(i)
     }
 }

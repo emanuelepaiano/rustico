@@ -14,6 +14,7 @@
 mod avx2;
 mod avx512;
 pub mod experts;
+pub mod mxfp4;
 pub mod scalar;
 
 use rustico_gguf::GgmlType;

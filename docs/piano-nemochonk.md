@@ -64,6 +64,9 @@ prevista, **senza copie doppie**:
 La ripartizione la decide il planner in base a `--vram-budget`; le pagine mmap degli esperti
 caricati sulla scheda vanno rilasciate (`madvise`), altrimenti occupano RAM due volte.
 
+Misurato in F2 (`docs/bench/2026-12-22-nemochonk-esperti-cpu.md`): i kernel CPU leggono circa 12,6 GB/s
+su 8 thread, meno dei 19 ipotizzati qui sotto.
+
 Banda: 28 layer × 10 esperti × 3,19 MiB ≈ 936 MB di pesi per token. Con il ~62% in RAM a
 ~19 GB/s il solo lato CPU limita a circa 30 tok/s. È un conto, **non una misura**.
 

@@ -386,6 +386,9 @@ pub(crate) fn plan_kv(
 /// Prints the memory placement plan (APP.md §5.1) for `path` (all splits).
 pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     let m = GgufModel::open(path).with_context(|| format!("opening {}", path.display()))?;
+    if m.header().architecture() == Some("nemochonk") {
+        return plan_nemochonk(&m, a);
+    }
     let cfg = ModelConfig::from_header(m.header())?;
     let dims = rustico_model::qwen4exp::Dims::from_config(&cfg);
     let mut o = PlanOptions::new(crate::gpu::resolve_vram(&a.vram_budget)?, a.ctx);
@@ -398,6 +401,24 @@ pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     o.mtp = a.mtp;
     let p = plan_kv(&a.kv_offload, &m, &dims, &mut o)?;
     print!("{}", p.to_markdown());
+    Ok(())
+}
+
+/// Context and work buffers of the device runtime that will run NemoChonk (no backend yet).
+const NEMOCHONK_RESERVE: u64 = 1 << 30;
+
+fn plan_nemochonk(m: &GgufModel, a: &PlanArgs) -> Result<()> {
+    let cfg = rustico_model::nemochonk::NemoChonkConfig::from_header(m.header())?;
+    cfg.validate_tensors(m)?;
+    let o = rustico_moe::nemochonk::Options {
+        vram_budget: crate::gpu::resolve_vram(&a.vram_budget)?,
+        ram_budget: rustico_moe::parse_budget(&a.ram_budget)?,
+        ctx: a.ctx,
+        n_seq: a.seqs,
+        reserve: NEMOCHONK_RESERVE,
+    };
+    let split = rustico_moe::nemochonk::split(m.tensors(), &cfg, &o)?;
+    print!("{}", split.to_markdown(&cfg, &o));
     Ok(())
 }
 

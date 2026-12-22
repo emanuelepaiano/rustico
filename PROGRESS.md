@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 6) — M21 F2: piano di memoria e kernel CPU MXFP4 (`feature/nemochonk`)
+- **Fatto**: `rustico-cpu/src/kernels/mxfp4.rs` (Q8_0 come ggml; scalare, AVX2, AVX-512 VNNI **bit-identici**; `LatentExperts`); `rustico-moe/src/nemochonk.rs` (divisione scheda/RAM senza copie doppie); `inspect --vram-budget` e `bench-experts` riconoscono `nemochonk`.
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-esperti-cpu.md`): 8 thread 12,6 GB/s (74 ms per 280 esperti), limitato dalla memoria; con 22 GiB di scheda 5532 esperti residenti su 14336, 27,4 GiB in RAM.
+- **Errore di misura e rimedio**: una corsa `--pages huge` su 28 livelli chiedeva ~45 GiB di memoria anonima su 38 GB; l'app si è chiusa mentre girava. Ora il benchmark rifiuta copie che lascerebbero meno di 4 GiB liberi.
+- **Non fatto / non deciso**: quali esperti rendere residenti (serve una statistica d'uso), rilascio delle pagine mmap (arriva col backend), integrazione dei kernel nel forward.
+- **Prossimo passo**: F3, kernel SYCL e MoE divisa.
+
 ### 2026-12-22 (parte 5) — M21 F1e: modello vero contro llama.cpp (`feature/nemochonk`)
 - **Fatto**: test ignorato `matches_llama_cpp_on_the_released_model` (livello per livello e a corsa libera), `tools/nemochonk-toy/real.sh`, `forward_with` per sostituire lo stato dopo ogni livello; `act_dump` con `ACT_DUMP_NO_REPACK=1` (il repacking non sta in RAM).
 - **Bug trovato e corretto** (`ggml_round.rs`): un blocco di soli valori minuscoli (ReLU² → 1e-44) ha scala 0; ggml dà 0, l'emulazione calcolava `0 × ∞ = NaN`, che azzerava la MoE di un token. Riguarda l'emulazione dell'arrotondamento usata anche dai golden di qwen4exp. Il confronto ora fallisce sui NaN (prima `f32::max` li scartava).
