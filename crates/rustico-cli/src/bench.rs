@@ -125,7 +125,8 @@ pub fn run(a: &Args) -> Result<()> {
             check(a)?;
             let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
             let model = rustico_model::qwen4exp::Model::load(
-                rustico_sycl::SyclBackend::new(idx)?,
+                rustico_sycl::SyclBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
                 &m,
                 &cfg,
             )?;

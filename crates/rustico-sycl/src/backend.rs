@@ -16,7 +16,7 @@ use rustico_backend::blocks::{
 };
 use rustico_backend::{AttentionMark, Backend, EngramMark, QTensor};
 use rustico_cpu::CpuBackend;
-use rustico_cpu::reference::engram::{self, EngramWeights};
+use rustico_cpu::engram::EngramRows;
 use rustico_cpu::reference::moe::MoeWeights;
 use rustico_cpu::reference::{Matrix, WeightError};
 use rustico_gguf::GgmlType as G;
@@ -127,9 +127,10 @@ pub struct SyclAttnState {
     pos: Option<Vec<i32>>,
 }
 
-/// Engram weights: the table stays on the host (one row gathered per head and token).
+/// Engram weights: the table stays on the host (one row gathered per head and token), read from
+/// the mapped file ahead of its use and cached in RAM.
 pub struct SyclEngram<'m> {
-    host: EngramWeights<'m>,
+    rows: Mutex<EngramRows<'m>>,
     key: SyclMatrix<'m>,
     value: SyclMatrix<'m>,
     norm_key: DeviceBuf,
@@ -326,6 +327,15 @@ pub struct SyclBackend {
     /// Scratch buffers by slot, grown on demand (the queue is in order: no hazards).
     scratch: Mutex<Vec<Option<Arc<DeviceBuf>>>>,
     name: String,
+    /// Bytes of Engram table rows cached in RAM.
+    engram_cache: usize,
+}
+
+/// Default of [`SyclBackend::with_engram_cache`] (as on CUDA).
+const ENGRAM_CACHE: usize = 256 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -375,7 +385,14 @@ impl SyclBackend {
             tables,
             scratch: Mutex::new(Vec::new()),
             name,
+            engram_cache: ENGRAM_CACHE,
         })
+    }
+
+    /// Bytes of RAM for cached Engram table rows (0: every row is read from the mapping).
+    pub fn with_engram_cache(mut self, bytes: usize) -> Self {
+        self.engram_cache = bytes;
+        self
     }
 
     pub fn device(&self) -> &SyclDevice {
@@ -1306,14 +1323,20 @@ impl Backend for SyclBackend {
 
     fn prepare_engram<'m>(&self, p: &EngramParams, v: &EngramViews<'m>) -> Result<SyclEngram<'m>> {
         let host = self.cpu.prepare_engram(p, v)?;
+        let t = &v.table;
         Ok(SyclEngram {
+            rows: Mutex::new(EngramRows::new(
+                t.ty,
+                t.cols,
+                &t.data()[..t.rows * t.row_bytes()],
+                self.engram_cache,
+            )),
             key: self.prepare_matrix(&v.key)?,
             value: self.prepare_matrix(&v.value)?,
             norm_key: self.vec_buf(&host.norm_key)?,
             norm_query: self.vec_buf(&host.norm_query)?,
             norm_conv: self.vec_buf(&host.norm_conv)?,
             conv1d: self.vec_buf(&host.conv1d)?,
-            host,
         })
     }
 
@@ -2811,6 +2834,34 @@ impl Backend for SyclBackend {
         Ok(())
     }
 
+    fn engram_prefetch(
+        &self,
+        p: &EngramParams,
+        w: &SyclEngram<'_>,
+        tokens: &[u32],
+        st: &SyclEngramState,
+    ) -> Result<()> {
+        let mut prev = st.prev.clone();
+        let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
+        for &tok in tokens {
+            rows.extend(rustico_backend::host::hash_rows(p, tok, &prev));
+            prev.rotate_right(1);
+            if let Some(first) = prev.first_mut() {
+                *first = Some(tok);
+            }
+        }
+        lock(&w.rows).prefetch(&rows);
+        Ok(())
+    }
+
+    fn engram_hot_rows(&self, w: &SyclEngram<'_>, n: usize) -> Vec<(u32, u32)> {
+        lock(&w.rows).hot_rows(n)
+    }
+
+    fn engram_warm(&self, w: &SyclEngram<'_>, prior: &[(u32, u32)]) -> usize {
+        lock(&w.rows).warm(prior)
+    }
+
     fn engram(
         &self,
         p: &EngramParams,
@@ -2843,6 +2894,7 @@ impl Backend for SyclBackend {
         // hashing and the table rows on the host
         let emb_w = p.n_heads() * p.head_dim;
         let mut emb = vec![0.0; n * emb_w];
+        let mut table = lock(&w.rows);
         for (&tok, out) in tokens.iter().zip(emb.chunks_mut(emb_w)) {
             let rows = rustico_backend::host::hash_rows(p, tok, &st.prev);
             st.prev.rotate_right(1);
@@ -2854,8 +2906,11 @@ impl Backend for SyclBackend {
             {
                 sn.prev.push(st.prev.clone());
             }
-            engram::gather(&w.host, &rows, out)?;
+            for (&r, e) in rows.iter().zip(out.chunks_mut(p.head_dim)) {
+                table.read(r, e).map_err(other)?;
+            }
         }
+        drop(table);
         let b = |slot: usize, floats: usize| self.scratch(80 + slot, floats);
         let (embb, key, value, gate, gated, normed) = (
             b(0, n * emb_w)?,
