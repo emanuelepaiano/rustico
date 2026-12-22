@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 14) — M21 F5j: speculazione n-gram per NemoChonk (`feature/nemochonk`, non mergiato)
+- **Fatto**: `NemoChonk::{enable_verify, verify, keep}` nel forward condiviso, quindi su SYCL, Vulkan e CUDA; `--spec ngram` in `run` e `serve` (`mtp` e `dflash2` rifiutati). Dopo un rifiuto si riesegue solo la ricorrenza GDP dagli ingressi salvati. `serve` ora rifiuta `--ngram-cache` e `--ngram-static` con questo modello: prima li ignorava.
+- **Correttezza**: greedy identico a quello senza speculazione sul modello vero (tre backend) e bit per bit sul modello giocattolo. Bozze limitate a 14 token.
+- **Velocità, B60** (`docs/bench/2026-12-22-nemochonk-ngram.md`): codice 30,8 → 37,3 tok/s (45,5 con `--spec-force --draft-max 4`), riassunto 30,9 → 33,2 (37,5), solo se le statistiche d'uso conoscono quel tipo di testo; altrimenti nessun guadagno. Spenta se non richiesta.
+- **Test**: `cargo test --release --workspace` 420 verdi, 0 falliti, 36 ignorati; clippy pulito con e senza `sycl`/`vulkan`; server provato con tre richieste (greedy e campionata).
+- **Aperto**: una corsa interrotta a 280 s con esperti letti dal disco, non riprodotta e di causa non accertata; modello di costo automatico prudente; velocità su Vulkan e CUDA non misurata.
+
 ### 2026-12-22 (parte 13) — M21 F5h: revisione delle prestazioni di NemoChonk (`feature/nemochonk`, non mergiato)
 - **Causa principale trovata col profilo**: il kernel SYCL degli esperti (`cpp/mxfp4.cpp`) leggeva i blocchi da 17 byte un byte alla volta: circa 40 GB/s, 60% del tempo dei kernel in decode e 84% nel prompt. Ora legge parole allineate: 132–217 GB/s.
 - **Forward condiviso**: gli esperti su CPU partono mentre il thread chiamante accoda il lavoro della scheda (`ThreadPool::run_beside`, `LatentExperts::run_beside`); giova anche a Vulkan e CUDA. Il router ordina solo i 10 esperti che servono.
