@@ -179,6 +179,47 @@ impl<B> State<B> {
     pub fn pos(&self) -> usize {
         self.pos
     }
+
+    /// Convolution history and SSM of every GDP layer.
+    fn recurrent(&self) -> impl Iterator<Item = (&B, &B)> {
+        self.layers.iter().filter_map(|l| match l {
+            LayerState::Gdp { conv, ssm } => Some((conv, ssm)),
+            LayerState::Attention { .. } => None,
+        })
+    }
+}
+
+/// What takes a sequence back into the middle of its last [`NemoChonk::verify`] call: the
+/// recurrent states from before it and, per layer, what the recurrence read during it. The rest of
+/// a layer keeps nothing, so going back runs the recurrences alone.
+struct Undo<B> {
+    layers: Vec<UndoGdp<B>>,
+    /// The logits of every token.
+    logits: B,
+    max_tokens: usize,
+    /// Position before the call, and its tokens.
+    pos: usize,
+    tokens: usize,
+}
+
+struct UndoGdp<B> {
+    conv: B,
+    ssm: B,
+    q: B,
+    k: B,
+    v: B,
+    alpha: B,
+    beta: B,
+    gate: B,
+}
+
+/// Whose logits a call returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logits {
+    None,
+    Last,
+    /// Of every token, in a call that can be undone.
+    All,
 }
 
 /// A sequence at one position: the recurrent states, copied to the host. The attention caches
@@ -282,6 +323,7 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     dims: GdpDims,
     ctx: usize,
     chunk: usize,
+    undo: Option<Undo<D::Buf>>,
     pub stats: MoeStats,
     /// Filled by every call.
     pub usage: Usage,
@@ -624,6 +666,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             dims,
             ctx,
             chunk,
+            undo: None,
             stats: MoeStats::default(),
             usage,
         })
@@ -802,6 +845,118 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         st: &mut State<D::Buf>,
         tokens: &[u32],
         logits: bool,
+        trace: Option<Trace<'_>>,
+        after_layer: Option<AfterLayer<'_>>,
+    ) -> Result<Option<Vec<f32>>, D::Error> {
+        let logits = if logits { Logits::Last } else { Logits::None };
+        self.run(st, tokens, logits, trace, after_layer)
+    }
+
+    /// Makes room for [`Self::verify`] calls of up to `max_tokens` tokens.
+    pub fn enable_verify(&mut self, max_tokens: usize) -> Result<(), D::Error> {
+        let max_tokens = max_tokens.min(self.chunk);
+        let floats = |n: usize| self.dev.alloc(4 * n);
+        let d = &self.dims;
+        let layers = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                MixerWeights::Gdp(g) => Some(g),
+                MixerWeights::Attention(_) => None,
+            })
+            .map(|g| {
+                Ok(UndoGdp {
+                    conv: floats(d.channels() * (d.kernel - 1))?,
+                    ssm: floats(d.groups * d.state * d.state)?,
+                    q: floats(max_tokens * g.q.rows)?,
+                    k: floats(max_tokens * g.k.rows)?,
+                    v: floats(max_tokens * g.v.rows)?,
+                    alpha: floats(max_tokens * g.alpha.rows)?,
+                    beta: floats(max_tokens * g.beta.rows)?,
+                    gate: floats(max_tokens * g.gate.rows)?,
+                })
+            })
+            .collect::<Result<Vec<_>, D::Error>>()?;
+        self.undo = Some(Undo {
+            layers,
+            logits: floats(max_tokens * self.cfg.n_vocab as usize)?,
+            max_tokens,
+            pos: 0,
+            tokens: 0,
+        });
+        Ok(())
+    }
+
+    /// Like [`Self::forward`], with the logits after every token and a way back
+    /// ([`Self::keep`]). Needs [`Self::enable_verify`].
+    pub fn verify(&mut self, st: &mut State<D::Buf>, tokens: &[u32]) -> Result<Vec<f32>, D::Error> {
+        let copy = |from: &D::Buf, to: &D::Buf| {
+            let bytes = self.dev.buf_len(from);
+            self.dev.copy(from, 0, to, 0, bytes)
+        };
+        let Some(undo) = self.undo.as_ref().filter(|u| tokens.len() <= u.max_tokens) else {
+            return Err(D::shape_error(format!(
+                "no room to verify {}",
+                tokens.len()
+            )));
+        };
+        for (saved, (conv, ssm)) in undo.layers.iter().zip(st.recurrent()) {
+            copy(conv, &saved.conv)?;
+            copy(ssm, &saved.ssm)?;
+        }
+        if let Some(undo) = &mut self.undo {
+            (undo.pos, undo.tokens) = (st.pos, tokens.len());
+        }
+        let logits = self.run(st, tokens, Logits::All, None, None)?;
+        Ok(logits.unwrap_or_default())
+    }
+
+    /// Takes `st` back to where it was after the first `kept` tokens of the last
+    /// [`Self::verify`] call, which was on `st` with nothing run since: the same state, bit by
+    /// bit, as if only those had been run.
+    pub fn keep(&self, st: &mut State<D::Buf>, kept: usize) -> Result<(), D::Error> {
+        let fits = |u: &&Undo<D::Buf>| kept <= u.tokens && st.pos == u.pos + u.tokens;
+        let Some(undo) = self.undo.as_ref().filter(fits) else {
+            return Err(D::shape_error(format!("no call to keep {kept} tokens of")));
+        };
+        let gdp = self.layers.iter().filter_map(|l| match &l.mixer {
+            MixerWeights::Gdp(g) => Some(g),
+            MixerWeights::Attention(_) => None,
+        });
+        let w = &self.w;
+        for ((u, (conv, ssm)), g) in undo.layers.iter().zip(st.recurrent()).zip(gdp) {
+            self.dev.copy(&u.conv, 0, conv, 0, self.dev.buf_len(conv))?;
+            self.dev.copy(&u.ssm, 0, ssm, 0, self.dev.buf_len(ssm))?;
+            if kept == 0 {
+                continue;
+            }
+            let b = GdpBuffers {
+                q: &u.q,
+                k: &u.k,
+                v: &u.v,
+                alpha: &u.alpha,
+                beta: &u.beta,
+                gate: &u.gate,
+                conv: &g.conv.buf,
+                dt: &g.dt.buf,
+                a: &g.a.buf,
+                norm: &g.norm.buf,
+                conv_state: conv,
+                ssm,
+                scratch: &w.gdp_scratch,
+                out: &w.gdp_out,
+            };
+            self.dev.gdp(&self.dims, &b, kept)?;
+        }
+        st.pos = undo.pos + kept;
+        self.dev.kick()
+    }
+
+    fn run(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+        logits: Logits,
         mut trace: Option<Trace<'_>>,
         mut after_layer: Option<AfterLayer<'_>>,
     ) -> Result<Option<Vec<f32>>, D::Error> {
@@ -831,6 +986,9 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         self.dev.buf_write_async(&self.w.embd, &bytes_of(&e))?;
         self.dev.stream_init(&self.w.embd, &self.w.streams, n, ns)?;
 
+        // where the recurrent layers leave their inputs
+        let undo = self.undo.as_ref().filter(|_| logits == Logits::All);
+        let mut saved = undo.iter().flat_map(|u| &u.layers);
         for il in 0..self.layers.len() {
             let layer = &self.layers[il];
             self.read(&layer.attn.read, &layer.attn.norm, &self.w.x, t)?;
@@ -852,7 +1010,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 }
                 match (&layer.mixer, &st.layers[il]) {
                     (MixerWeights::Gdp(g), LayerState::Gdp { conv, ssm }) => {
-                        self.gdp(g, conv, ssm, t)?
+                        self.gdp(g, conv, ssm, saved.next(), t)?
                     }
                     (
                         MixerWeights::Attention(a),
@@ -933,20 +1091,35 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             }
         }
         st.pos += t;
-        if !logits && trace.is_none() {
+        if logits == Logits::None && trace.is_none() {
             return Ok(None);
         }
         self.read(&self.head_read, &self.output_norm, &self.w.x, t)?;
         if let Some(f) = &mut trace {
             f("result_norm", 0, &read_floats(&self.dev, &self.w.x, n)?);
         }
-        if !logits {
+        if logits == Logits::None {
             return Ok(None);
         }
-        self.dev
-            .copy(&self.w.x, 4 * (n - n_embd), &self.w.last, 0, 4 * n_embd)?;
-        self.mul(&self.output, &self.w.last, &self.w.out, 1)?;
-        read_floats(&self.dev, &self.w.out, self.cfg.n_vocab as usize).map(Some)
+        let n_vocab = self.cfg.n_vocab as usize;
+        // a row at a time, as in a call of one token
+        let head = |row: usize| {
+            let from = 4 * row * n_embd;
+            self.dev
+                .copy(&self.w.x, from, &self.w.last, 0, 4 * n_embd)?;
+            self.mul(&self.output, &self.w.last, &self.w.out, 1)
+        };
+        let Some(undo) = undo else {
+            head(t - 1)?;
+            return read_floats(&self.dev, &self.w.out, n_vocab).map(Some);
+        };
+        for row in 0..t {
+            head(row)?;
+            let to = 4 * row * n_vocab;
+            self.dev
+                .copy(&self.w.out, 0, &undo.logits, to, 4 * n_vocab)?;
+        }
+        read_floats(&self.dev, &undo.logits, t * n_vocab).map(Some)
     }
 
     fn mul(&self, w: &Weight<D::Buf>, x: &D::Buf, y: &D::Buf, t: usize) -> Result<(), D::Error> {
@@ -1000,6 +1173,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         g: &Gdp<D::Buf>,
         conv_state: &D::Buf,
         ssm: &D::Buf,
+        save: Option<&UndoGdp<D::Buf>>,
         t: usize,
     ) -> Result<(), D::Error> {
         let w = &self.w;
@@ -1009,6 +1183,18 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         self.mul(&g.alpha, &w.x, &w.alpha, t)?;
         self.mul(&g.beta, &w.x, &w.beta, t)?;
         self.mul(&g.gate, &w.x, &w.gate, t)?;
+        if let Some(u) = save {
+            for (from, to, rows) in [
+                (&w.q, &u.q, g.q.rows),
+                (&w.k, &u.k, g.k.rows),
+                (&w.v, &u.v, g.v.rows),
+                (&w.alpha, &u.alpha, g.alpha.rows),
+                (&w.beta, &u.beta, g.beta.rows),
+                (&w.gate, &u.gate, g.gate.rows),
+            ] {
+                self.dev.copy(from, 0, to, 0, 4 * t * rows)?;
+            }
+        }
         let b = GdpBuffers {
             q: &w.q,
             k: &w.k,

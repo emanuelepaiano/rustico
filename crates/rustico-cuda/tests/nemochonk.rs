@@ -169,6 +169,30 @@ fn toy_model_matches_the_cpu_reference_with_experts_on_both_sides() {
             first == next(&mut net, &mut other),
             "restore changes the logits"
         );
+
+        // a draft checked in one call: the logits of the calls of one token, and after keeping
+        // any part of it the sequence goes on as if the rest had never been run
+        net.enable_verify(5).unwrap();
+        let one = |net: &mut NemoChonkCuda, st: &mut _, t: usize| {
+            net.forward(st, &TOKENS[t..t + 1], true, None, None)
+                .unwrap()
+                .unwrap()
+        };
+        net.reset(&mut st).unwrap();
+        let alone: Vec<Vec<f32>> = (0..12).map(|t| one(&mut net, &mut st, t)).collect();
+        for kept in 0..=5 {
+            net.reset(&mut st).unwrap();
+            for t in 0..4 {
+                one(&mut net, &mut st, t);
+            }
+            let rows = net.verify(&mut st, &TOKENS[4..9]).unwrap();
+            assert!(rows == alone[4..9].concat(), "a draft changes the logits");
+            net.keep(&mut st, kept).unwrap();
+            for (t, alone) in alone.iter().enumerate().skip(4 + kept) {
+                let same = one(&mut net, &mut st, t) == *alone;
+                assert!(same, "token {t} after keeping {kept}");
+            }
+        }
     }
     std::fs::remove_file(&path).unwrap();
 }
