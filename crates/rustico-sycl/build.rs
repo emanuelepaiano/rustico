@@ -91,6 +91,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/mxfp4.cpp");
     println!("cargo:rerun-if-changed=cpp/gdp.cpp");
     println!("cargo:rerun-if-changed=cpp/mqa.cpp");
+    println!("cargo:rerun-if-changed=cpp/nemo.cpp");
     println!("cargo:rerun-if-changed=cpp/ctx.h");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
     println!("cargo:rerun-if-changed=cpp/dequant.h");
@@ -107,7 +108,7 @@ fn main() {
         let mut objs = Vec::new();
         for src in [
             "rsycl", "blocks", "gemm", "vision", "dpas", "moe_dpas", "lm_head", "prefill", "mxfp4",
-            "gdp", "mqa",
+            "gdp", "mqa", "nemo",
         ] {
             let obj = out.join(format!("{src}.o"));
             let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
@@ -236,6 +237,7 @@ fn main() {
             "cpp/mxfp4.cpp",
             "cpp/gdp.cpp",
             "cpp/mqa.cpp",
+            "cpp/nemo.cpp",
         ],
         false,
         &[],

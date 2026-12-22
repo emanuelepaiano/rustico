@@ -377,7 +377,7 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
 - [x] F3b Kernel SYCL degli esperti MXFP4
 - [x] F3c Kernel SYCL GDP
 - [x] F3d Kernel SYCL indexer e MQA
-- [ ] F3e Forward completo sulla scheda con MoE divisa tra scheda e CPU
+- [x] F3e Forward completo sulla scheda con MoE divisa tra scheda e CPU
 - [ ] F4 Server: template, reasoning effort, tool call, checkpoint
 - [ ] F5 MTP e prestazioni
 

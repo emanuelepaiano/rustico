@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 10) — M21 F3e: forward completo sulla B60 (`feature/nemochonk`)
+- **Fatto**: `rustico-sycl/src/nemochonk.rs` (`NemoChonkSycl`), `cpp/nemo.cpp` (flussi, ReLU², LayerNorm, somma); router, scelta delle celle ed esperti non residenti sulla CPU. Il generatore del modello giocattolo è in `rustico-cpu/tests/common/`. `rustico-sycl` dipende ora da `rustico-model` (configurazione); `rustico-moe` solo nei test.
+- **Risultati**: modello giocattolo uguale al riferimento CPU entro 1,5e-6 con 0, 7 e 16 esperti residenti; modello vero top-1 13/13 contro llama.cpp, KL ≤ 8,8e-3; **15,6–15,9 token/s** a contesto corto (7,05 alla prima corsa) (`docs/bench/2026-12-22-nemochonk-forward-b60.md`).
+- **Soglia cambiata**: nel confronto livello per livello `kqv_out` ha soglia 1e-1 invece di 3e-2 (massimo visto 6,3e-2): in f32 puro scheda e CPU coincidono entro 5e-6, quindi lo scarto è l'arrotondamento q8_1 contro Q8_K.
+- **Test**: `cargo test --release --workspace` 407 verdi, 0 falliti, 28 ignorati; `hc_fuse` interrotto dal crash già noto (corretto su `feature/hc-fuse-crash`), verde in serie. Clippy pulito.
+- **Aperto**: il prompt si legge un token alla volta; residenti i primi esperti di ogni livello (mancano statistiche d'uso); non ancora in CLI e server (F4).
+- **Prossimo passo**: F4, server, template e tool.
+
 ### 2026-12-22 (parte 9) — M21 F3d: indexer e attenzione su SYCL (`feature/nemochonk`)
 - **Fatto**: `indexer_scores`, `top_cells` e `mqa_attend` funzioni pubbliche del riferimento CPU; `rustico-sycl/cpp/mqa.cpp` e `src/mqa.rs` (`SyclDevice::{indexer_scores, mqa_attend}`), la scelta delle celle resta sulla CPU; test e misura in `tests/mqa.rs`.
 - **Risultati**: coincide con la CPU entro 3e-6; a livello 0,5 ms a 2048 celle, 0,65 a 8192, 1,3–1,6 a 32k (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`). Un token per chiamata: il prefill a blocchi non c'è.

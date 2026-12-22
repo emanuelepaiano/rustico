@@ -54,7 +54,7 @@ impl SyclDevice {
         dim: usize,
         cells: usize,
     ) -> Result<()> {
-        if heads == 0 || heads > 8 || dim % 16 != 0 || cells == 0 {
+        if heads == 0 || heads > 64 || dim % 16 != 0 || cells == 0 {
             return Err(SyclError::Shape(format!(
                 "indexer: {heads} heads of {dim}, {cells} cells"
             )));

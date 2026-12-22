@@ -21,7 +21,7 @@ constexpr int SG = 16;
 // score[c] = sum_h max(0, q_h . k_c) * w_h / sqrt(dim * heads)
 int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const float* index, float* score, int heads,
                          int dim, int cells) {
-    if (dim % SG != 0 || heads < 1 || heads > 8 || cells < 1) return 2;
+    if (dim % SG != 0 || heads < 1 || heads > 64 || cells < 1) return 2;
     try {
         rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)cells * SG, SG),
                                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {

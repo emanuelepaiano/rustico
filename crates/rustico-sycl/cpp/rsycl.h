@@ -288,6 +288,15 @@ int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const flo
 int rsycl_mqa_attend(rsycl_ctx* c, const float* q, const float* keys, const float* values, const uint32_t* ids,
                      float* scratch, float* out, int heads, int dim, int n);
 
+// NemoChonk's elementwise steps (nemo.cpp), one token, f32 device memory.
+int rsycl_nc_stream_init(rsycl_ctx* c, const float* x, float* streams, int n, int ns);
+int rsycl_nc_stream_read(rsycl_ctx* c, const float* streams, const float* w, float* x, int n, int ns);
+int rsycl_nc_stream_write(rsycl_ctx* c, float* streams, const float* mix, const float* write, const float* u, int n,
+                          int ns);
+int rsycl_nc_relu_sqr(rsycl_ctx* c, float* x, int n, float limit);
+int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, float eps);
+int rsycl_nc_add(rsycl_ctx* c, const float* a, const float* b, float* y, int n);
+
 #ifdef __cplusplus
 }
 #endif
