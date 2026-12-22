@@ -303,3 +303,86 @@ fn qsa_dense_mode_matches_reference_and_is_bit_identical_across_n() {
         }
     }
 }
+
+/// The prefill kernel (blocks shared by 8 tokens, bf16 on XMX) against the f64 reference: groups
+/// that are full and not, positions with and without an incomplete block, ties in the scores, and
+/// tokens that choose similar blocks or unrelated ones.
+#[test]
+fn sparse_prefill_matches_the_reference() {
+    if is_stub() {
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for (pos0, n, similar) in [(2040, 21, false), (2563, 16, true), (5001, 27, false)] {
+        let rows = pos0 + n;
+        let mut fill = |len: usize| (0..len).map(|_| rng.f32()).collect::<Vec<f32>>();
+        let (k, v) = (fill(rows * KVD), fill(rows * KVD));
+        let (q, gate) = (fill(n * N_HEAD * HD), fill(n * N_HEAD * HD));
+        let nbmax = rows / KPOOL;
+        let mut scores = scores_for(&mut rng, pos0, n, true);
+        if similar {
+            let first = scores[..nbmax].to_vec();
+            for (i, s) in scores.iter_mut().enumerate() {
+                *s = 0.1 * *s + first[i % nbmax];
+            }
+        }
+        let (exact, cells, count) = attend(&dev, &q, &k, &v, &gate, &scores, pos0, n);
+        let cb = dev.alloc(4 * cells.len()).unwrap();
+        cb.write(
+            &cells
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let nb = dev.alloc(4 * n).unwrap();
+        nb.write(
+            &count
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let us = SyclDevice::union_stride(STRIDE, KPOOL);
+        let un = dev.alloc(4 * n.div_ceil(8) * us).unwrap();
+        let o = dev.alloc(4 * n * N_HEAD * HD).unwrap();
+        let (qb, kb, vb, gb) = (
+            upload(&dev, &q),
+            upload(&dev, &k),
+            upload(&dev, &v),
+            upload(&dev, &gate),
+        );
+        dev.qsa_attend_sparse_prefill(
+            &qb, &kb, &vb, &cb, &nb, &un, &gb, &o, N_HEAD, N_KV, HD, STRIDE, KPOOL, n, pos0,
+        )
+        .unwrap();
+        // the lists: exactly the blocks of the 8 tokens' cells, ascending, each with its tokens
+        let lists = words(&un, n.div_ceil(8) * us);
+        for (g, list) in lists.chunks(us).enumerate() {
+            let mut want = std::collections::BTreeMap::new();
+            for t in 8 * g..(8 * g + 8).min(n) {
+                for &c in &cells[t * STRIDE..t * STRIDE + count[t] as usize] {
+                    *want.entry(c / KPOOL as u32).or_insert(0u32) |= 1 << (t % 8);
+                }
+            }
+            let want: Vec<u32> = want.iter().map(|(b, m)| b << 8 | m).collect();
+            assert_eq!(list[0] as usize, want.len(), "pos0 {pos0} group {g}");
+            assert_eq!(&list[1..1 + want.len()], &want[..], "pos0 {pos0} group {g}");
+        }
+        let got = floats(&o, n * N_HEAD * HD);
+        for t in 0..n {
+            let ct = &cells[t * STRIDE..t * STRIDE + count[t] as usize];
+            let want = reference_attention(&q, &k, &v, &gate, ct, t);
+            let err = |o: &[f32]| {
+                want.iter()
+                    .zip(&o[t * N_HEAD * HD..])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max)
+            };
+            assert!(err(&exact) < 1e-4, "f32 kernel, pos {}", pos0 + t);
+            let e = err(&got);
+            assert!(e < 4e-3, "pos {} err {e}", pos0 + t);
+        }
+    }
+}

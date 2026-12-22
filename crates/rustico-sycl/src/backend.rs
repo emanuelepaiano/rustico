@@ -2378,16 +2378,16 @@ impl Backend for SyclBackend {
         let stride = d.top_k + d.kpool;
         let nsplit = SyclDevice::attend_splits(stride, n);
         let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
+        let xmx = n >= PREFILL_XMX_MIN
+            && use_prefill_xmx()
+            && hd == 256
+            && d.n_head.is_multiple_of(d.n_head_kv)
+            && d.n_head / d.n_head_kv <= 8;
         // S2.2: when every token's causal prefix fits inside `top_k`, every past position is attended,
         // so skip `idx_q`, `rms_norm`, `rope`, `qsa_scores` and `qsa_select` (-5 launches/layer!).
         if !no_qsa_fuse && st.len <= d.top_k {
             drop(kept);
-            if n >= PREFILL_XMX_MIN
-                && use_prefill_xmx()
-                && hd == 256
-                && d.n_head % d.n_head_kv == 0
-                && d.n_head / d.n_head_kv <= 8
-            {
+            if xmx {
                 self.dev.qsa_attend_dense_prefill(
                     &q,
                     &st.k,
@@ -2455,6 +2455,30 @@ impl Backend for SyclBackend {
             self.dev.qsa_select(
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
+        }
+        if xmx && 16usize.is_multiple_of(d.kpool) {
+            let un = b(
+                16,
+                n.div_ceil(8) * SyclDevice::union_stride(stride, d.kpool),
+            )?;
+            self.dev.qsa_attend_sparse_prefill(
+                &q,
+                &st.k,
+                &st.v,
+                &cells,
+                &count,
+                &un,
+                &gate,
+                &o,
+                d.n_head,
+                d.n_head_kv,
+                hd,
+                stride,
+                d.kpool,
+                n,
+                pos0,
+            )?;
+            return self.matmul_raw(&w.o, &o, &y.buf, n);
         }
         self.dev.qsa_attend(
             &q,
