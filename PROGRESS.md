@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 4) — M21 F1d: forward NemoChonk f32 su CPU (`feature/nemochonk`)
+- **Fatto**: `rustico-cpu/src/reference/nemochonk.rs`, forward completo di un token (residuo a 3 stream, FFN densa ReLU², MoE latente, GDP, indexer, attenzione MQA). Confronto in `tests/golden_nemochonk.rs` con un modellino a pesi casuali costruito dal test (4 livelli, top-k 8, 24 token); riferimenti (284 KB) generati con llama.cpp 71cc0a444 su CPU da `tools/nemochonk-toy/build.sh`. `act_dump` accetta `ids:1,2,3` per modelli senza vocabolario.
+- **Risultati**: F32 ed esperti MXFP4: 12 tensori intermedi e logit con scarto massimo ≈ 1e-6 del valore massimo (soglia del test 1e-5). Workspace: 396 test verdi, 0 falliti, 22 ignorati; clippy `-D warnings` pulito.
+- **Pareggi nell'indexer**: una cella che nessuna testa "gradisce" ha punteggio esattamente 0; al top-k llama.cpp non garantisce quale prende fra quelle pari, rustico prende la più vecchia. Con 2 teste nel modellino succedeva spesso (ora 16). Il modello vero ha 4 teste: oltre 2048 token un confronto con llama.cpp può differire per questo.
+- **Non fatto**: nessuna esecuzione sul modello vero (F1e).
+- **Prossimo passo**: F1e, logit del modello vero contro llama.cpp.
+
 ### 2026-12-22 (parte 3) — M21 F1c: tokenizer `tekken-num3` (`feature/nemochonk`)
 - `split_tekken_num3` in `rustico-tokenizer`, tabella maiuscole/minuscole generata da `unicode-data.cpp` (le tabelle N/L/M sono rimaste identiche).
 - Golden `tests/golden/tokenizer/tekken/` da llama.cpp 71cc0a444 (compilato a parte, CPU): 3110 testi × 2, 133207 token, 0 differenze, attributi compresi
