@@ -11,7 +11,7 @@ use rustico_cpu::threads::ThreadPool;
 use rustico_gguf::GgufModel;
 use rustico_model::nemochonk::NemoChonkConfig;
 use rustico_moe::nemochonk::{Options, split};
-use rustico_sycl::nemochonk::{Checkpoint, NemoChonkSycl, first_experts};
+use rustico_sycl::nemochonk::{Checkpoint, NemoChonkSycl, first_experts, most_used_experts};
 use rustico_sycl::{SyclDevice, is_stub};
 
 #[path = "../../rustico-cpu/tests/common/nemochonk_toy.rs"]
@@ -456,4 +456,96 @@ fn released_model_in_float_matches_the_cpu_reference() {
         println!("{line}");
     }
     assert!(failures.is_empty(), "{failures:?} differ");
+}
+
+/// How much choosing the resident experts by use would keep on the device, and what a call of
+/// several tokens costs. `RUSTICO_NEMOCHONK_TRAIN_IDS` and `_EVAL_IDS`: files of token ids.
+#[test]
+#[ignore = "measurement, needs the released model and the GPU"]
+fn expert_usage_and_call_cost() {
+    let model = GgufModel::open(env("RUSTICO_NEMOCHONK_GGUF")).unwrap();
+    let cfg = NemoChonkConfig::from_header(model.header()).unwrap();
+    let ids = |k: &str| -> Vec<u32> {
+        std::fs::read_to_string(env(k))
+            .unwrap()
+            .split_whitespace()
+            .map(|t| t.parse().unwrap())
+            .collect()
+    };
+    let (train, eval) = (
+        ids("RUSTICO_NEMOCHONK_TRAIN_IDS"),
+        ids("RUSTICO_NEMOCHONK_EVAL_IDS"),
+    );
+    let ctx = 8192;
+    let plan = split(
+        model.tensors(),
+        &cfg,
+        &Options {
+            vram_budget: 22 << 30,
+            ram_budget: Some(28 << 30),
+            ctx,
+            n_seq: 1,
+            reserve: 1 << 30,
+        },
+    )
+    .unwrap();
+    let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
+    let dev = SyclDevice::new(0).unwrap();
+    let mut net = NemoChonkSycl::new(
+        dev,
+        cfg,
+        &model,
+        &first_experts(&counts),
+        ctx,
+        64,
+        ThreadPool::new(8, None),
+    )
+    .unwrap();
+    let mut st = net.new_state().unwrap();
+    let mut feed = |net: &mut NemoChonkSycl, st: &mut _, tokens: &[u32]| {
+        for part in tokens.chunks(64) {
+            net.forward(st, part, false, None, None).unwrap();
+        }
+    };
+    feed(&mut net, &mut st, &train);
+    let seen = std::mem::take(&mut net.usage);
+    net.usage = seen.iter().map(|u| vec![0; u.len()]).collect();
+    net.reset(&mut st).unwrap();
+    feed(&mut net, &mut st, &eval);
+    let chosen = most_used_experts(&seen, &counts);
+    let first = first_experts(&counts);
+    let covered = |set: &[Vec<u32>]| {
+        let (mut on, mut all) = (0, 0);
+        for (used, set) in net.usage.iter().zip(set) {
+            on += set
+                .iter()
+                .filter_map(|&e| used.get(e as usize))
+                .sum::<u64>();
+            all += used.iter().sum::<u64>();
+        }
+        100.0 * on as f64 / all as f64
+    };
+    println!(
+        "{} + {} tokens; resident {:.0}% of the experts; uses on the device: first {:.1}%, most \
+         used {:.1}%",
+        train.len(),
+        eval.len(),
+        100.0 * counts.iter().sum::<usize>() as f64 / (28.0 * 512.0),
+        covered(&first),
+        covered(&chosen)
+    );
+    // greedy-like calls of 1, 4 and 8 tokens, on tokens the experts are warm for
+    for n in [1usize, 4, 8, 1, 4, 8] {
+        let start = Instant::now();
+        let calls = 24;
+        for i in 0..calls {
+            let at = (i * n) % (eval.len() - n);
+            net.forward(&mut st, &eval[at..at + n], true, None, None)
+                .unwrap();
+        }
+        println!(
+            "{n} token(s) a call: {:.1} ms a call",
+            start.elapsed().as_secs_f64() * 1e3 / calls as f64
+        );
+    }
 }

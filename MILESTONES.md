@@ -384,6 +384,13 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
     - [x] F4c Template Mistral: `[THINK]`, `[TOOL_CALLS]`, `reasoning_effort` low/high/max
     - [x] F4d Checkpoint, cache dei prefissi, salvataggio degli slot
 - [ ] F5 MTP e prestazioni
+    - [x] F5a Esperti residenti scelti in base all'uso (conteggi in `~/.cache/rustico/nemochonk/`; decode +35–40%)
+    - [ ] F5b Contesti lunghi (oltre i 2048 token), confrontati con llama.cpp
+    - [ ] F5c Profilo e ottimizzazione degli esperti su CPU
+    - [ ] F5d Profilo e ottimizzazione della lettura del prompt
+    - [ ] F5e Avvio a freddo
+    - [ ] F5f MTP: decisione con misure
+    - [ ] F5g `rustico run`
 
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII

@@ -485,6 +485,7 @@ fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<
             n_seq: n_slots,
             chunk: a.batch,
             threads,
+            usage: Some(crate::nemochonk::usage_path(&a.model)),
         },
     )?;
     let mut sched = Scheduler::new(
