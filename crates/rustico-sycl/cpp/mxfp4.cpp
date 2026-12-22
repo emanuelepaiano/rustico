@@ -44,17 +44,23 @@ inline float half_scale(uint8_t e) {
     return sycl::bit_cast<float>(e < 2 ? 0x00200000u << e : (uint32_t)(e - 1) << 23);
 }
 
-// Dot product of one MXFP4 block with 32 int8 activations.
+// Dot product of one MXFP4 block with 32 int8 activations. A block starts at any byte: its 17 bytes
+// always fall within five aligned words, which load as one message where byte loads take sixteen.
 inline float block_dot(const uint8_t* w, const int* q, float d) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(w);
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(at & ~(uintptr_t)3);
+    const uint32_t shift = 8 * (uint32_t)(at & 3);
+    const uint32_t v[5] = {p[0], p[1], p[2], p[3], p[4]};
+    const int x[8] = {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]};
     int sum = 0;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        uint32_t b;
-        __builtin_memcpy(&b, w + 1 + 4 * i, 4);
-        sum = dp4a((int)values(b & 0x0F0F0F0Fu), q[i], sum);
-        sum = dp4a((int)values((b >> 4) & 0x0F0F0F0Fu), q[4 + i], sum);
+        // in two steps: together they can reach 32
+        const uint32_t b = ((v[i] >> shift) >> 8) | (v[i + 1] << (24 - shift));
+        sum = dp4a((int)values(b & 0x0F0F0F0Fu), x[i], sum);
+        sum = dp4a((int)values((b >> 4) & 0x0F0F0F0Fu), x[4 + i], sum);
     }
-    return (float)sum * (half_scale(w[0]) * d);
+    return (float)sum * (half_scale((uint8_t)(v[0] >> shift)) * d);
 }
 
 // Q8_0 of `n` blocks of 32 values.
