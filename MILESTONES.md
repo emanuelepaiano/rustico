@@ -371,7 +371,7 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
 - [x] F1-conv Convertitore safetensors ufficiali → GGUF, senza template
 - [x] F1c Tokenizer `tekken-num3`
 - [x] F1d Blocchi di riferimento f32 (residuo, FFN, MoE latente, GDP, indexer, MQA)
-- [ ] F1e Grafo completo, logit contro llama.cpp
+- [x] F1e Grafo completo, logit contro llama.cpp
 - [ ] F2 Planner scheda/RAM e kernel CPU MXFP4
 - [ ] F3 Kernel SYCL e MoE diviso
 - [ ] F4 Server: template, reasoning effort, tool call, checkpoint

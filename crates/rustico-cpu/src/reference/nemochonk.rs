@@ -322,6 +322,7 @@ impl<'m> NemoChonk<'m> {
                 }
             }
         }
+        trace("kqv_out", il, &out);
         self.mul(&p("attn_output.weight"), &out)
     }
 
@@ -383,6 +384,17 @@ impl<'m> NemoChonk<'m> {
 
     /// Runs one token and returns its logits.
     pub fn forward(&mut self, token: u32, trace: &mut Trace) -> Result<Vec<f32>, WeightError> {
+        self.forward_with(token, trace, &mut |_, _| {})
+    }
+
+    /// Like [`Self::forward`], with `after_layer` allowed to replace the streams each layer
+    /// leaves behind, so that a layer can be checked alone on another engine's input.
+    pub fn forward_with(
+        &mut self,
+        token: u32,
+        trace: &mut Trace,
+        after_layer: &mut dyn FnMut(usize, &mut [f32]),
+    ) -> Result<Vec<f32>, WeightError> {
         let embd = self.matrix("token_embd.weight")?;
         let mut e = vec![0.0; embd.cols];
         embd.row(token as usize, &mut e)?;
@@ -421,6 +433,7 @@ impl<'m> NemoChonk<'m> {
                 self.write(&mut streams, il, "ffn", &y)?;
             }
             trace("l_out", il, &streams);
+            after_layer(il, &mut streams);
         }
         let x = self.read(&streams, "hc_head_read.weight", "output_norm.weight")?;
         trace("result_norm", 0, &x);

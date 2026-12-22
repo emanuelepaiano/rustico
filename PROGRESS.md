@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-22 (parte 5) — M21 F1e: modello vero contro llama.cpp (`feature/nemochonk`)
+- **Fatto**: test ignorato `matches_llama_cpp_on_the_released_model` (livello per livello e a corsa libera), `tools/nemochonk-toy/real.sh`, `forward_with` per sostituire lo stato dopo ogni livello; `act_dump` con `ACT_DUMP_NO_REPACK=1` (il repacking non sta in RAM).
+- **Bug trovato e corretto** (`ggml_round.rs`): un blocco di soli valori minuscoli (ReLU² → 1e-44) ha scala 0; ggml dà 0, l'emulazione calcolava `0 × ∞ = NaN`, che azzerava la MoE di un token. Riguarda l'emulazione dell'arrotondamento usata anche dai golden di qwen4exp. Il confronto ora fallisce sui NaN (prima `f32::max` li scartava).
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-riferimento.md`): 13 token, top-1 13/13, KL ≤ 8,5e-3; livello per livello `l_out` ≤ 3,3e-3. Il modello completa "The capital of Italy is" con " Rome".
+- **Test**: workspace 397 verdi, 0 falliti, 23 ignorati; clippy `-D warnings` pulito; golden dei blocchi Qwen4 su CPU 9/9 (358 s), con l'emulazione corretta.
+- **Non verificato**: contesti oltre 2048 token (selezione dell'indexer sul modello vero), prompt diversi da questo.
+- **Prossimo passo**: F2, planner scheda/RAM e kernel CPU MXFP4.
+
 ### 2026-12-22 (parte 4) — M21 F1d: forward NemoChonk f32 su CPU (`feature/nemochonk`)
 - **Fatto**: `rustico-cpu/src/reference/nemochonk.rs`, forward completo di un token (residuo a 3 stream, FFN densa ReLU², MoE latente, GDP, indexer, attenzione MQA). Confronto in `tests/golden_nemochonk.rs` con un modellino a pesi casuali costruito dal test (4 livelli, top-k 8, 24 token); riferimenti (284 KB) generati con llama.cpp 71cc0a444 su CPU da `tools/nemochonk-toy/build.sh`. `act_dump` accetta `ids:1,2,3` per modelli senza vocabolario.
 - **Risultati**: F32 ed esperti MXFP4: 12 tensori intermedi e logit con scarto massimo ≈ 1e-6 del valore massimo (soglia del test 1e-5). Workspace: 396 test verdi, 0 falliti, 22 ignorati; clippy `-D warnings` pulito.
