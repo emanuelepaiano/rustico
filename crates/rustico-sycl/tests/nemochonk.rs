@@ -701,6 +701,28 @@ fn speed_on_real_text() {
             s.host_experts as f64 / n,
         );
     }
+    // what a call of several tokens costs (the verification of a draft), on the same text; the
+    // logits are those of the last token only
+    for pass in 0..3 {
+        let mut line = format!("calls, pass {pass}:");
+        for n in [1, 2, 3, 4, 8] {
+            let mut st = net.new_state().unwrap();
+            net.forward(&mut st, &tokens[..PROMPT], false, None, None)
+                .unwrap();
+            net.stats = Default::default();
+            let start = Instant::now();
+            for call in tokens[PROMPT..PROMPT + DECODE].chunks(n) {
+                net.forward(&mut st, call, true, None, None).unwrap();
+            }
+            let per_call = 1e3 / (DECODE / n) as f64;
+            line += &format!(
+                "  {n} tokens {:.1} ms (CPU experts {:.1})",
+                start.elapsed().as_secs_f64() * per_call,
+                net.stats.host_seconds * per_call
+            );
+        }
+        println!("{line}");
+    }
     if let Some(p) = std::env::var_os("RUSTICO_NEMOCHONK_OUT") {
         let raw: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(p, raw).unwrap();
