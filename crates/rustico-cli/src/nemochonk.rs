@@ -160,12 +160,15 @@ pub struct LoadOptions {
     pub n_seq: usize,
     pub chunk: usize,
     pub threads: usize,
+    /// Most tokens of a draft to verify in one call (0: no speculation).
+    pub max_draft: usize,
     /// Read at load and rewritten while serving (see [`usage_path`]).
     pub usage: Option<PathBuf>,
 }
 
 pub struct Runner<'m, D: NemoDevice> {
     net: NemoChonk<'m, D>,
+    speculate: bool,
     usage_path: Option<PathBuf>,
     unsaved: usize,
 }
@@ -269,8 +272,12 @@ pub fn load<'m, D: NemoDevice>(
         net.usage = seen;
     }
     warm_host_experts(model, &kept, n_expert, o.ram_budget);
+    if o.max_draft > 0 {
+        net.enable_verify(o.max_draft + 1)?;
+    }
     Ok(Runner {
         net,
+        speculate: o.max_draft > 0,
         usage_path: o.usage.clone(),
         unsaved: 0,
     })
@@ -323,6 +330,40 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
         self.net.restore(st, cp)
     }
 
+    fn spec_supported(&self) -> bool {
+        self.speculate
+    }
+
+    /// Nothing to do: [`NemoChonk::verify`] keeps what it needs to come back.
+    fn spec_begin(&mut self, _st: &mut Self::State) -> Result<(), D::Error> {
+        Ok(())
+    }
+
+    fn verify(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+        logits: &mut [f32],
+    ) -> Result<(), D::Error> {
+        logits.copy_from_slice(&self.net.verify(st, tokens)?);
+        self.unsaved += tokens.len();
+        Ok(())
+    }
+
+    fn spec_restore(
+        &mut self,
+        st: &mut Self::State,
+        _tokens: &[u32],
+        m: usize,
+    ) -> Result<bool, D::Error> {
+        self.net.keep(st, m + 1)?;
+        Ok(true)
+    }
+
+    fn spec_rollback(&mut self, st: &mut Self::State) -> Result<(), D::Error> {
+        self.net.keep(st, 0)
+    }
+
     fn prefix_cache_supported(&self) -> bool {
         true
     }
@@ -357,6 +398,24 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
     }
 }
 
+/// A draft and the token before it stay under the 16 (Vulkan) and 17 (CUDA) tokens from which they multiply
+/// matrices another way, with other roundings: greedy output would not be that of plain decoding.
+const MAX_DRAFT: usize = 14;
+
+/// Most tokens to draft (0: no speculation); n-grams are the only drafts of this model.
+pub fn max_draft(spec: &[String], draft_max: usize) -> Result<usize> {
+    if let Some(m) = spec.iter().find(|m| *m != "ngram") {
+        bail!("nemochonk does not support --spec {m} (only ngram)");
+    }
+    if spec.is_empty() {
+        return Ok(0);
+    }
+    if draft_max == 0 {
+        bail!("--draft-max must be at least 1");
+    }
+    Ok(draft_max.min(MAX_DRAFT))
+}
+
 /// The options of the server that do not apply to this model.
 pub fn refuse(flags: &[(bool, &str)]) -> Result<()> {
     if let Some((_, f)) = flags.iter().find(|(set, _)| *set) {
@@ -368,6 +427,16 @@ pub fn refuse(flags: &[(bool, &str)]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ngram_drafts_of_a_bounded_length() {
+        let spec = |s: &[&str]| s.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        assert_eq!(max_draft(&spec(&[]), 8).unwrap(), 0);
+        assert_eq!(max_draft(&spec(&["ngram"]), 8).unwrap(), 8);
+        assert_eq!(max_draft(&spec(&["ngram"]), 40).unwrap(), MAX_DRAFT);
+        assert!(max_draft(&spec(&["ngram"]), 0).is_err());
+        assert!(max_draft(&spec(&["ngram", "mtp"]), 8).is_err());
+    }
 
     #[test]
     fn usage_round_trip() {

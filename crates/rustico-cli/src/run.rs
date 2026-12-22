@@ -410,11 +410,7 @@ where
 /// `run` for NemoChonk, which has its own forward on a CUDA, SYCL or Vulkan device.
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn run_nemochonk(a: &Args, t_load: Instant, threads: usize) -> Result<()> {
-    crate::nemochonk::refuse(&[
-        (!a.spec.is_empty(), "--spec"),
-        (a.drafter.is_some(), "--drafter"),
-        (a.cpu, "--cpu"),
-    ])?;
+    crate::nemochonk::refuse(&[(a.drafter.is_some(), "--drafter"), (a.cpu, "--cpu")])?;
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
@@ -477,6 +473,7 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
         prompt_checkpoints: false,
         max_queue: 0,
     };
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
     let runner = crate::nemochonk::load(
         &m,
         &crate::nemochonk::LoadOptions {
@@ -487,11 +484,19 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             n_seq: n_slots,
             chunk: cfg.prefill_chunk,
             threads,
+            max_draft,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
         },
         dev,
     )?;
-    let sched = Scheduler::new(runner, cfg)?;
+    let mut sched = Scheduler::new(runner, cfg)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();

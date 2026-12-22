@@ -445,9 +445,10 @@ fn session(
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
     crate::nemochonk::refuse(&[
-        (!a.spec.is_empty(), "--spec"),
         (a.drafter.is_some(), "--drafter"),
         (a.mmproj.is_some(), "--mmproj"),
+        (a.ngram_cache.is_some(), "--ngram-cache"),
+        (a.ngram_static.is_some(), "--ngram-static"),
         (a.cpu, "--cpu"),
     ])?;
     if let Some(idx) = a.vulkan {
@@ -504,6 +505,8 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
     let chat_defaults = a.chat_opts.defaults()?;
+    let batch = a.batch.min(crate::nemochonk::MAX_CHUNK);
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max.min(batch - 1))?;
     let runner = crate::nemochonk::load(
         &m,
         &crate::nemochonk::LoadOptions {
@@ -512,8 +515,9 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
             ram_budget: a.gpu.ram_bytes()?,
             ctx: n_ctx,
             n_seq: n_slots,
-            chunk: a.batch,
+            chunk: batch,
             threads,
+            max_draft,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
         },
         dev,
@@ -523,12 +527,20 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
         SchedulerConfig {
             n_slots,
             n_ctx,
-            prefill_chunk: a.batch.min(crate::nemochonk::MAX_CHUNK),
+            prefill_chunk: batch,
             idle_chunk: 0,
             prompt_checkpoints: !a.no_prompt_checkpoints,
             max_queue: a.max_queue,
         },
     )?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
     if prefix_ram > 0 {
         sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
