@@ -952,6 +952,7 @@ fn read_events(
                     return;
                 }
                 Event::Error(e) => {
+                    tracing::error!("request {} failed: {e}", guard.live.id());
                     let _ = tx.send(Piece::Error(e));
                     return;
                 }
