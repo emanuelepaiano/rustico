@@ -18,9 +18,15 @@
 //! Mistral's templates have their own syntax ([`Parser::mistral`]): `[TOOL_CALLS]NAME[ARGS]{…}`,
 //! one after the other, the arguments a JSON object.
 //!
-//! Known limitations: the first </function> closes a call (a nested one inside the arguments stays
-//! in the argument text); `tool_choice` is not honoured — calls are parsed whenever the request
-//! carries `tools`.
+//! The arguments may quote the syntax itself (an agent editing this very file): a value ends at the
+//! `</parameter>` that another tag follows, and a call at the `</function>` outside its values.
+//! With the request's `tools` ([`Parser::with_tools`]) a call without its `<tool_call>` marker
+//! counts only if it names one of them, and the values take their declared types.
+//!
+//! Known limitations: a value quoting a whole call, closing tags included, ends there;
+//! `tool_choice` is not honoured — calls are parsed whenever the request carries `tools`.
+
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
@@ -36,6 +42,11 @@ pub enum Event {
 
 const OPEN: &str = "<function=";
 const CLOSE: &str = "</function>";
+/// The markers around a Qwen4 call: control tokens, shown to the parser by the server.
+pub const CALL_OPEN: &str = "<tool_call>";
+pub const CALL_CLOSE: &str = "</tool_call>";
+/// Longest function name waited for.
+const MAX_NAME: usize = 256;
 const MISTRAL_OPEN: &str = "[TOOL_CALLS]";
 const MISTRAL_ARGS: &str = "[ARGS]";
 const OPENP: &str = "<parameter=";
@@ -45,6 +56,8 @@ const CLOSEP: &str = "</parameter>";
 enum State {
     /// Scanning for the start of a call.
     Scan,
+    /// After `<tool_call>`: a function tag should follow.
+    Marked,
     /// After the opening tag, before the `>` that ends the name.
     Name,
     /// After the name: accumulating arguments until the closing tag.
@@ -57,6 +70,13 @@ pub struct Parser {
     state: State,
     held: String,
     mistral: bool,
+    /// Nothing but blanks since the start of the answer or the last call: blanks and stray
+    /// closing tags are dropped here.
+    lead: bool,
+    /// The current call came after `<tool_call>`.
+    marked: bool,
+    /// Per tool of the request, the schemas of its parameters; empty: unknown.
+    tools: HashMap<String, Value>,
 }
 
 impl Default for Parser {
@@ -71,7 +91,23 @@ impl Parser {
             state: State::Scan,
             held: String::new(),
             mistral: false,
+            lead: true,
+            marked: false,
+            tools: HashMap::new(),
         }
+    }
+
+    /// Tells the parser the request's `tools` (the OpenAI array).
+    pub fn with_tools(mut self, tools: &Value) -> Self {
+        for t in tools.as_array().into_iter().flatten() {
+            let f = t.get("function").unwrap_or(t);
+            if let Some(name) = f.get("name").and_then(Value::as_str) {
+                let params = f.pointer("/parameters/properties").cloned();
+                self.tools
+                    .insert(name.to_owned(), params.unwrap_or_default());
+            }
+        }
+        self
     }
 
     /// The parser of `[TOOL_CALLS]NAME[ARGS]{…}`.
@@ -85,6 +121,10 @@ impl Parser {
     /// Parses `text`; the events come in order and are never empty.
     pub fn push(&mut self, text: &str) -> Vec<Event> {
         self.held.push_str(text);
+        // Inside a call only a complete tag can change anything.
+        if !self.mistral && matches!(self.state, State::Args { .. }) && !text.contains('>') {
+            return Vec::new();
+        }
         self.drain(false)
     }
 
@@ -98,6 +138,7 @@ impl Parser {
         let mut out: Vec<Event> = Vec::new();
         loop {
             match std::mem::replace(&mut self.state, State::Scan) {
+                State::Marked => unreachable!("not a Mistral state"),
                 State::Scan => {
                     if let Some(i) = self.held.find(MISTRAL_OPEN) {
                         if i > 0 {
@@ -170,54 +211,112 @@ impl Parser {
         }
         let mut out: Vec<Event> = Vec::new();
         loop {
-            let state = std::mem::replace(&mut self.state, State::Scan);
-            match state {
+            match std::mem::replace(&mut self.state, State::Scan) {
                 State::Scan => {
-                    if let Some(i) = self.held.find(OPEN) {
-                        if i > 0 {
-                            out.push(Event::Content(self.held[..i].to_owned()));
+                    if self.lead {
+                        let t = self.held.trim_start();
+                        if let Some(tag) = [CLOSE, CALL_CLOSE].iter().find(|c| t.starts_with(**c)) {
+                            // The end of the call's marker, or a closing tag too many.
+                            let cut = self.held.len() - t.len() + tag.len();
+                            self.held.drain(..cut);
+                            continue;
                         }
-                        self.held.drain(..i + OPEN.len());
-                        self.state = State::Name;
+                        if t.is_empty() && end {
+                            self.held.clear();
+                            break;
+                        }
+                        let tags = [CLOSE, CALL_CLOSE, CALL_OPEN, OPEN];
+                        if !end && tags.iter().any(|c| c.starts_with(t)) {
+                            break; // blanks, or maybe the start of a tag
+                        }
+                        if t.starts_with(CALL_OPEN) || t.starts_with(OPEN) {
+                            let blanks = self.held.len() - t.len();
+                            self.held.drain(..blanks);
+                        }
+                    }
+                    let open = self.held.find(OPEN).map(|i| (i, OPEN, State::Name));
+                    let mark = self
+                        .held
+                        .find(CALL_OPEN)
+                        .map(|i| (i, CALL_OPEN, State::Marked));
+                    let first = [open, mark].into_iter().flatten().min_by_key(|t| t.0);
+                    if let Some((i, tag, next)) = first {
+                        self.text(&mut out, i);
+                        self.held.drain(..tag.len());
+                        self.marked = tag == CALL_OPEN;
+                        self.state = next;
                         continue;
                     }
                     let keep = if end {
                         0
                     } else {
                         crate::reasoning::partial_suffix(&self.held, OPEN)
+                            .max(crate::reasoning::partial_suffix(&self.held, CALL_OPEN))
                     };
-                    let n = self.held.len() - keep;
-                    if n > 0 {
-                        out.push(Event::Content(self.held[..n].to_owned()));
-                        self.held.drain(..n);
-                    }
+                    self.text(&mut out, self.held.len() - keep);
                     break;
                 }
-                State::Name => {
-                    if let Some(i) = self.held.find('>') {
-                        let name = self.held[..i].trim().to_owned();
-                        self.held.drain(..i + 1);
-                        self.state = State::Args { name };
+                State::Marked => {
+                    let t = self.held.trim_start();
+                    if let Some(rest) = t.strip_prefix(OPEN) {
+                        self.held = rest.to_owned();
+                        self.state = State::Name;
                         continue;
                     }
-                    if end {
-                        // Never completed: the raw text stays visible as content.
-                        out.push(Event::Content(format!("{OPEN}{}", self.held)));
-                        self.held.clear();
-                    } else {
-                        self.state = State::Name;
+                    if !end && [OPEN, CLOSE, CALL_CLOSE].iter().any(|c| c.starts_with(t)) {
+                        self.state = State::Marked;
+                        break;
                     }
-                    break;
+                    if t.is_empty() || t.starts_with(CLOSE) || t.starts_with(CALL_CLOSE) {
+                        self.lead = true; // an empty call
+                    } else {
+                        self.lead = false;
+                        out.push(Event::Content(CALL_OPEN.to_owned()));
+                    }
+                }
+                State::Name => {
+                    // A missing `>`: the name ends with its line.
+                    let Some(i) = self.held.find(['>', '\n']) else {
+                        if end || self.held.len() > MAX_NAME {
+                            out.push(Event::Content(OPEN.to_owned()));
+                            self.lead = false;
+                            continue;
+                        }
+                        self.state = State::Name;
+                        break;
+                    };
+                    let name = self.held[..i].trim().to_owned();
+                    let known = self.tools.is_empty() || self.tools.contains_key(&name);
+                    if name.is_empty() || !(self.marked || known) {
+                        // Text that quotes the syntax, not a call.
+                        out.push(Event::Content(OPEN.to_owned()));
+                        self.lead = false;
+                        continue;
+                    }
+                    self.held.drain(..i + 1);
+                    self.state = State::Args { name };
                 }
                 State::Args { name } => {
-                    if let Some(i) = self.held.find(CLOSE) {
-                        let args = arguments_to_json(&self.held[..i]);
-                        self.held.drain(..i + CLOSE.len());
-                        out.push(Event::Call {
-                            name,
-                            arguments: args,
-                        });
-                        self.state = State::Scan;
+                    let schema = self.tools.get(&name);
+                    let found = match split_args(&self.held) {
+                        // The end of the answer: a value may have lost its closing tag.
+                        None if end => self.held.rfind(CLOSE).map(|i| {
+                            let args = arguments_to_json(&self.held[..i]);
+                            (args, i + CLOSE.len())
+                        }),
+                        found => found.map(|(params, at, next)| {
+                            let args = if params.is_empty() {
+                                arguments_to_json(&self.held[..at])
+                            } else {
+                                params_to_json(&params, schema)
+                            };
+                            (args, next)
+                        }),
+                    };
+                    if let Some((arguments, next)) = found {
+                        self.held.drain(..next);
+                        out.push(Event::Call { name, arguments });
+                        self.lead = true;
                         continue;
                     }
                     if end {
@@ -232,6 +331,113 @@ impl Parser {
         }
         merge(out)
     }
+
+    /// Releases the first `n` held bytes as text.
+    fn text(&mut self, out: &mut Vec<Event>, n: usize) {
+        if n > 0 {
+            out.push(Event::Content(self.held.drain(..n).collect()));
+            self.lead = false;
+        }
+    }
+}
+
+/// The parameters of a call (name, raw value).
+type Params<'a> = Vec<(&'a str, &'a str)>;
+
+/// Splits the text after a function tag into its parameters; also where the arguments end and
+/// where the text after the call starts. `None`: the end is not there yet.
+fn split_args(s: &str) -> Option<(Params<'_>, usize, usize)> {
+    let mut params = Vec::new();
+    if s.trim_start().starts_with('{') {
+        // JSON arguments: a closing tag inside a string leaves the object incomplete.
+        return s.match_indices(CLOSE).find_map(|(i, _)| {
+            let cut = serde_json::from_str::<Value>(s[..i].trim()).is_err_and(|e| e.is_eof());
+            (!cut).then(|| (Vec::new(), i, i + CLOSE.len()))
+        });
+    }
+    let mut at = 0;
+    loop {
+        let (i, tag) = first_tag(&s[at..], &[OPENP, CLOSE, CALL_CLOSE])?;
+        let i = at + i;
+        if tag == CLOSE {
+            return Some((params, i, i + CLOSE.len()));
+        }
+        if tag == CALL_CLOSE {
+            return Some((params, i, i));
+        }
+        let name = i + OPENP.len();
+        let value = name + s[name..].find('>')? + 1;
+        let mut from = value;
+        let stop = loop {
+            let (k, tag) = first_tag(&s[from..], &[CLOSEP, CLOSE])?;
+            let (k, next) = (from + k, from + k + tag.len());
+            let rest = s[next..].trim_start();
+            if tag == CLOSE {
+                // Quoted, unless the call's marker closes too: then `</parameter>` is missing.
+                if rest.starts_with(CALL_CLOSE) {
+                    params.push((s[name..value - 1].trim(), &s[value..k]));
+                    return Some((params, k, next));
+                }
+            } else {
+                let (skip, after) = first_tag(rest, &[CLOSEP, OPENP, CLOSE, CALL_CLOSE])?;
+                // Text may follow a closing tag placed as the opening one is (on a line of its
+                // own or not); another `</parameter>` first means this one was quoted.
+                let placed = !s[value..].starts_with('\n') || s[..k].ends_with('\n');
+                if after != CLOSEP && (skip == 0 || placed) {
+                    at = next;
+                    break k;
+                }
+            }
+            from = next;
+        };
+        params.push((s[name..value - 1].trim(), &s[value..stop]));
+    }
+}
+
+/// The first of `tags` in `s`, and where it is.
+fn first_tag<'t>(s: &str, tags: &[&'t str]) -> Option<(usize, &'t str)> {
+    tags.iter()
+        .filter_map(|&t| s.find(t).map(|i| (i, t)))
+        .min_by_key(|t| t.0)
+}
+
+/// The parameters as a JSON object string (a repeated name keeps the last value). The template
+/// puts each value on lines of its own: only those two line breaks go, the value's blanks stay.
+/// `schema`: the parameters' schemas; a value whose type is declared becomes that type if it
+/// reads as one, and stays text if it is a string.
+fn params_to_json(params: &Params<'_>, schema: Option<&Value>) -> String {
+    let mut map = serde_json::Map::new();
+    for &(name, raw) in params {
+        if name.is_empty() {
+            continue;
+        }
+        let v = raw.strip_prefix('\n').unwrap_or(raw);
+        let v = v.strip_suffix('\n').unwrap_or(v);
+        let declared = schema.and_then(|s| s.get(name)).and_then(|p| p.get("type"));
+        let is = |t: &str| match declared {
+            Some(Value::String(d)) => d == t,
+            Some(Value::Array(ds)) => ds.iter().any(|d| d == t),
+            _ => false,
+        };
+        let text = || Value::String(v.to_owned());
+        let val = match serde_json::from_str::<Value>(v.trim()) {
+            _ if is("string") => text(),
+            Ok(j) if declared.is_none() && (j.is_object() || j.is_array()) => j,
+            Ok(j)
+                if (j.is_object() && is("object"))
+                    || (j.is_array() && is("array"))
+                    || (j.is_boolean() && is("boolean"))
+                    || (j.is_null() && is("null"))
+                    || (j.is_number() && is("number"))
+                    || ((j.is_i64() || j.is_u64()) && is("integer")) =>
+            {
+                j
+            }
+            _ => text(),
+        };
+        map.insert(name.to_owned(), val);
+    }
+    Value::Object(map).to_string()
 }
 
 /// The argument text of a call as a JSON object string. Qwen4 writes the parameters as
@@ -551,9 +757,14 @@ trailing text
 
     #[test]
     fn parameter_value_cut_at_the_function_close_keeps_what_there_is() {
+        // Without `</parameter>` or `</tool_call>` the tag may be part of the value: decided at the end.
         let mut p = Parser::new();
+        assert!(
+            p.push(r#"<function=f><parameter=a>1</function>"#)
+                .is_empty()
+        );
         assert_eq!(
-            p.push(r#"<function=f><parameter=a>1</function>"#),
+            p.finish(),
             vec![Event::Call {
                 name: "f".into(),
                 arguments: r#"{"a":"1"}"#.into(),
@@ -665,5 +876,141 @@ trailing text
             }]
         );
         assert!(p.finish().is_empty());
+    }
+
+    /// Every way of cutting the stream gives the same events (texts joined).
+    fn parse(tools: &Value, raw: &str) -> Vec<Event> {
+        let run = |n: usize| {
+            let mut p = Parser::new().with_tools(tools);
+            let chars: Vec<char> = raw.chars().collect();
+            let mut ev: Vec<Event> = Vec::new();
+            for c in chars.chunks(n) {
+                ev.extend(p.push(&c.iter().collect::<String>()));
+            }
+            ev.extend(p.finish());
+            merge(ev)
+        };
+        let whole = run(usize::MAX);
+        for n in [1, 2, 3, 7, 20] {
+            assert_eq!(run(n), whole, "pieces of {n} characters");
+        }
+        whole
+    }
+
+    fn tools() -> Value {
+        json!([
+            {"type": "function", "function": {"name": "write", "parameters": {"properties": {
+                "path": {"type": "string"}, "content": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "wait", "parameters": {"properties": {
+                "seconds": {"type": "integer"}, "quiet": {"type": ["boolean", "null"]}}}}}
+        ])
+    }
+
+    fn call(name: &str, args: Value) -> Event {
+        Event::Call {
+            name: name.into(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_value_may_quote_the_call_syntax() {
+        let content = "re.compile(r\"<function=([^>]*)>(.*?)</function>\")\n# <parameter=x>1</parameter> and\n</function>\nend";
+        let raw = format!(
+            "Ok.\n\n<tool_call>\n<function=write>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\n{content}\n</parameter>\n</function>\n</tool_call>"
+        );
+        assert_eq!(
+            parse(&tools(), &raw),
+            [
+                Event::Content("Ok.\n\n".into()),
+                call("write", json!({"path": "a.py", "content": content})),
+            ]
+        );
+    }
+
+    #[test]
+    fn stray_closing_tags_and_blanks_around_calls_are_dropped() {
+        let one =
+            "<tool_call>\n<function=wait>\n<parameter=seconds>\n5\n</parameter>\n</function>\n";
+        let raw = format!("\n{one}</function>\n</tool_call>\n{one}</tool_call>\n");
+        let c = call("wait", json!({"seconds": 5}));
+        assert_eq!(parse(&tools(), &raw), [c.clone(), c]);
+        assert_eq!(parse(&tools(), "</function>\n"), []);
+        assert_eq!(parse(&tools(), "</function>\n\nYes."), content("\n\nYes."));
+        assert_eq!(
+            parse(&tools(), "<tool_call>\n</function>\n</tool_call>"),
+            []
+        );
+        // in the middle of a text they are the text's
+        let text = "Close it with </function> here.";
+        assert_eq!(parse(&tools(), text), content(text));
+    }
+
+    #[test]
+    fn quoted_syntax_is_not_a_call_unless_it_names_a_tool() {
+        let text = "Write `<function=x>` then `</function>`.";
+        assert_eq!(parse(&tools(), text), content(text));
+        assert_eq!(
+            parse(&tools(), "<function=wait>\n</function>"),
+            [call("wait", json!({}))]
+        );
+        // with its marker an unknown name reaches the client, which can answer with an error
+        assert_eq!(
+            parse(
+                &tools(),
+                "<tool_call>\n<function=nope>\n</function>\n</tool_call>"
+            ),
+            [call("nope", json!({}))]
+        );
+    }
+
+    #[test]
+    fn values_keep_their_blanks_and_take_the_declared_types() {
+        let wrap =
+            |f: &str, p: &str| format!("<tool_call>\n<function={f}>\n{p}</function>\n</tool_call>");
+        let raw = wrap(
+            "write",
+            "<parameter=path>\np.json\n</parameter>\n<parameter=content>\n    {\"a\": 1}\n\n</parameter>\n",
+        );
+        assert_eq!(
+            parse(&tools(), &raw),
+            [call(
+                "write",
+                json!({"path": "p.json", "content": "    {\"a\": 1}\n"})
+            )]
+        );
+        let raw = wrap(
+            "wait",
+            "<parameter=seconds>\n20\n</parameter>\n<parameter=quiet>\ntrue\n</parameter>\n",
+        );
+        assert_eq!(
+            parse(&tools(), &raw),
+            [call("wait", json!({"seconds": 20, "quiet": true}))]
+        );
+        let raw = wrap("wait", "<parameter=seconds>\nsoon\n</parameter>\n");
+        assert_eq!(
+            parse(&tools(), &raw),
+            [call("wait", json!({"seconds": "soon"}))]
+        );
+    }
+
+    #[test]
+    fn a_missing_parameter_close_ends_with_the_call_marker() {
+        let raw = "<tool_call>\n<function=write>\n<parameter=path>\na\n</function>\n</tool_call>\n<tool_call>\n<function=wait>\n</function>\n</tool_call>";
+        assert_eq!(
+            parse(&tools(), raw),
+            [call("write", json!({"path": "a"})), call("wait", json!({}))]
+        );
+    }
+
+    #[test]
+    fn json_arguments_may_quote_the_closing_tag() {
+        assert_eq!(
+            parse(
+                &tools(),
+                "<function=write>{\"content\": \"</function> x\"}</function>"
+            ),
+            [call("write", json!({"content": "</function> x"}))]
+        );
     }
 }
