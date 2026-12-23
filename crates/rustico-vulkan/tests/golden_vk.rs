@@ -17,6 +17,9 @@ use rustico_vulkan::VulkanBackend;
 const LAYERS: usize = 4;
 
 fn model() -> GgufModel {
+    if let Ok(p) = std::env::var("RUSTICO_TEST_MODEL") {
+        return GgufModel::open(Path::new(&p)).unwrap();
+    }
     let dir = std::env::var("RUSTICO_MODELS").expect("RUSTICO_MODELS not set");
     let p = format!("{dir}/Qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
     GgufModel::open(Path::new(&p)).unwrap()
@@ -139,4 +142,71 @@ fn check(sparse: bool) {
         got.len()
     );
     rustico_cpu::reference::set_threads(1);
+}
+
+/// Verification passes of 8 tokens of which some are kept: the sequence must go on like one that
+/// ran only the kept tokens. Prints what a pass and going back cost (`RUSTICO_TEST_LAYERS` layers).
+#[test]
+#[ignore = "needs the model in $RUSTICO_MODELS and a Vulkan GPU"]
+fn going_back_into_a_verification_pass_matches_a_rerun() {
+    const N: usize = 8;
+    let index = std::env::var("RUSTICO_VK_DEVICE").map_or(0, |v| v.parse().unwrap());
+    let layers = std::env::var("RUSTICO_TEST_LAYERS").map_or(LAYERS, |v| v.parse().unwrap());
+    let m = model();
+    let cfg = ModelConfig::from_header(m.header()).unwrap();
+    let mut v = qwen4exp::load(&m, &cfg).unwrap();
+    v.layers.truncate(layers);
+    v.dims.layers.truncate(layers);
+    let g = Model::new(VulkanBackend::new(index).unwrap(), &v).unwrap();
+    let mut ws = g.workspace(64).unwrap();
+    let toks: Vec<u32> = (0..512u32).map(|i| 2000 + 41 * i).collect();
+    let (mut a, mut b) = (g.new_state().unwrap(), g.new_state().unwrap());
+    let mut last = vec![0.0f32; g.dims.n_vocab];
+    let mut one = |st: &mut _, ws: &mut _, t: &[u32]| {
+        g.forward(st, ws, t, Logits::Last, &mut last).unwrap();
+        last.clone()
+    };
+    one(&mut a, &mut ws, &toks[..50]);
+    one(&mut b, &mut ws, &toks[..50]);
+    let (mut at, mut verify, mut back) = (50, Vec::new(), Vec::new());
+    for round in 0..40 {
+        let kept = 1 + round % (N - 1);
+        let mut ids = [0.0f32; N];
+        let t = Instant::now();
+        g.spec_begin(&mut a).unwrap();
+        let on = g.spec_capture(&mut a, N, true).unwrap();
+        let pass = &toks[at..at + N];
+        g.forward(&mut a, &mut ws, pass, Logits::Argmax, &mut ids)
+            .unwrap();
+        if on {
+            g.spec_capture(&mut a, N, false).unwrap();
+        }
+        verify.push(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        if !g.spec_restore(&mut a, kept - 1).unwrap() {
+            g.spec_rollback(&mut a).unwrap();
+            one(&mut a, &mut ws, &toks[at..at + kept]);
+        }
+        g.backend().synchronize().unwrap();
+        back.push(t.elapsed().as_secs_f64() * 1e3);
+        one(&mut b, &mut ws, &toks[at..at + kept]);
+        at += kept;
+        let (x, y) = (
+            one(&mut a, &mut ws, &toks[at..=at]),
+            one(&mut b, &mut ws, &toks[at..=at]),
+        );
+        at += 1;
+        let scale = y.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = x
+            .iter()
+            .zip(&y)
+            .fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        assert!(worst <= 1e-3 * scale, "round {round}: {worst} of {scale}");
+    }
+    verify[1..].sort_by(f64::total_cmp);
+    back[1..].sort_by(f64::total_cmp);
+    eprintln!(
+        "{layers} layers: verify {N} tokens {:.2} ms, go back {:.2} ms (medians)",
+        verify[20], back[20]
+    );
 }

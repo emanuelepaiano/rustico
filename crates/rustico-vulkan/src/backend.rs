@@ -108,6 +108,21 @@ pub struct VkEngramState {
     prev: Vec<Option<u32>>,
     conv: Buffer,
     conv_len: usize,
+    capture: bool,
+    snap: Option<EngramSnap>,
+}
+
+/// What it takes to go back into the last captured pass of the Engram.
+struct EngramSnap {
+    /// Tokens `x` has room for.
+    cap: usize,
+    /// The convolution's inputs in that pass.
+    x: Buffer,
+    /// Its history before the pass.
+    before: Buffer,
+    /// Previous tokens, after each token.
+    prev: Vec<Vec<Option<u32>>>,
+    width: usize,
 }
 
 /// One hyper-connection mixer on the device.
@@ -123,9 +138,7 @@ pub struct VkDeltaNet<'m> {
     qkvz: VkMatrix<'m>,
     beta_alpha: VkMatrix<'m>,
     out: VkMatrix<'m>,
-    conv1d: Buffer,
-    dt_bias: Buffer,
-    a: Buffer,
+    rule: Arc<DeltaRule>,
     norm: Buffer,
 }
 
@@ -135,6 +148,30 @@ pub struct VkDeltaState {
     ssm: Buffer,
     conv_len: usize,
     ssm_len: usize,
+    capture: bool,
+    snap: Option<DeltaSnap>,
+}
+
+/// The recurrent part of a DeltaNet layer.
+struct DeltaRule {
+    conv1d: Buffer,
+    dt_bias: Buffer,
+    a: Buffer,
+    dims: DeltaNetDims,
+}
+
+/// What it takes to go back into the last captured pass of a DeltaNet layer: the state before it
+/// and the inputs of the recurrence, to run that alone again.
+struct DeltaSnap {
+    /// Tokens the logs have room for.
+    cap: usize,
+    /// Tokens of the pass.
+    n: usize,
+    qkvz: Buffer,
+    ba: Buffer,
+    conv: Buffer,
+    ssm: Buffer,
+    rule: Arc<DeltaRule>,
 }
 
 /// Stacked expert matrices on the device (`n` matrices of `rows × cols`, one tensor).
@@ -620,6 +657,53 @@ impl VulkanBackend {
         Ok(())
     }
 
+    /// The recurrence of a DeltaNet layer over `n` tokens (`input`: qkvz, beta/alpha), from the
+    /// state (convolution, matrices) `from` to `to`, which may be the same buffers.
+    fn delta_rule(
+        &self,
+        w: &DeltaRule,
+        input: [&Buffer; 2],
+        from: [&Buffer; 2],
+        to: [&Buffer; 2],
+        o: &Buffer,
+        n: usize,
+    ) -> Result<()> {
+        let d = &w.dims;
+        let (ch, nv, hd) = (d.conv_channels(), d.n_v_heads, d.head_dim);
+        let conv = self.scratch(22, 4 * n * ch)?;
+        let u = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        self.pipe("dn_conv", 5, 16)?.dispatch(
+            &[input[0], &w.conv1d, from[0], &conv, to[0]],
+            &u(&[
+                n as u32,
+                ch as u32,
+                (ch + d.v_dim()) as u32,
+                d.conv_kernel as u32,
+            ]),
+            [(ch as u32).div_ceil(64), 1, 1],
+        )?;
+        let mut push = u(&[(2 * d.n_k_heads) as u32, hd as u32, ch as u32]);
+        push.extend_from_slice(&d.eps.to_le_bytes());
+        self.pipe("dn_l2", 1, 16)?.dispatch(
+            &[&conv],
+            &push,
+            [(2 * d.n_k_heads) as u32, n as u32, 1],
+        )?;
+        self.pipe("dn_delta", 7, 24)?.dispatch(
+            &[&conv, input[1], &w.dt_bias, &w.a, from[1], o, to[1]],
+            &u(&[
+                n as u32,
+                nv as u32,
+                d.n_k_heads as u32,
+                hd as u32,
+                ch as u32,
+                d.qk_dim() as u32,
+            ]),
+            [(nv * hd / 4) as u32, 1, 1],
+        )?;
+        Ok(())
+    }
+
     fn swiglu(&self, g: &Buffer, u: &Buffer, o: &Buffer, n: usize) -> Result<()> {
         self.pipe("swiglu", 3, 4)?.dispatch(
             &[g, u, o],
@@ -817,9 +901,12 @@ impl Backend for VulkanBackend {
             qkvz: self.prepare_matrix(&v.qkvz)?,
             beta_alpha: self.prepare_matrix(&v.beta_alpha)?,
             out: self.prepare_matrix(&v.out)?,
-            conv1d: self.vec_buf(&h.conv1d)?,
-            dt_bias: self.vec_buf(&h.dt_bias)?,
-            a: self.vec_buf(&h.a)?,
+            rule: Arc::new(DeltaRule {
+                conv1d: self.vec_buf(&h.conv1d)?,
+                dt_bias: self.vec_buf(&h.dt_bias)?,
+                a: self.vec_buf(&h.a)?,
+                dims: *d,
+            }),
             norm: self.vec_buf(&h.norm)?,
         })
     }
@@ -923,6 +1010,8 @@ impl Backend for VulkanBackend {
             ssm: self.vec_buf(&vec![0.0; ssm_len])?,
             conv_len,
             ssm_len,
+            capture: false,
+            snap: None,
         };
         Ok(st)
     }
@@ -950,6 +1039,8 @@ impl Backend for VulkanBackend {
             prev: vec![None; p.ngram_size - 1],
             conv: self.vec_buf(&vec![0.0; conv_len])?,
             conv_len,
+            capture: false,
+            snap: None,
         })
     }
 
@@ -1001,6 +1092,39 @@ impl Backend for VulkanBackend {
                 self.put(&yh, y)
             }
         }
+    }
+
+    fn top_k_rows(
+        &self,
+        x: &VkBuf,
+        rows: usize,
+        cols: usize,
+        k: usize,
+        out: &mut [Vec<(u32, f32)>],
+    ) -> Result<()> {
+        if rows * cols > x.len {
+            return Err(VkBackendError::Other("top_k_rows out of range".into()));
+        }
+        if k != 1 || rows == 0 || cols == 0 || cols >= 1 << 24 {
+            let v = self.read_f32(&x.buf, rows * cols)?;
+            for (o, row) in out.iter_mut().zip(v.chunks(cols.max(1))) {
+                *o = rustico_backend::host::top_k(row, k);
+            }
+            return Ok(());
+        }
+        let best = self.scratch(100, 8 * rows)?;
+        self.pipe("argmax", 2, 4)?.dispatch(
+            &[&x.buf, &best],
+            &(cols as u32).to_le_bytes(),
+            [rows as u32, 1, 1],
+        )?;
+        let mut raw = vec![0u8; 8 * rows];
+        self.dev.read(&best, 0, &mut raw)?;
+        for (o, b) in out.iter_mut().zip(raw.chunks_exact(8)) {
+            let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            *o = vec![(id, f32::from_le_bytes([b[4], b[5], b[6], b[7]]))];
+        }
+        Ok(())
     }
 
     fn rms_norm(
@@ -1112,40 +1236,41 @@ impl Backend for VulkanBackend {
             )));
         }
         let b = |slot: usize, floats: usize| self.scratch(20 + slot, 4 * floats);
-        let (qkvz, ba, conv, o, normed) = (
+        let (qkvz, ba, o, normed) = (
             b(0, n * stride)?,
             b(1, n * 2 * nv)?,
-            b(2, n * ch)?,
             b(3, n * vd)?,
             b(4, n * vd)?,
         );
         let u = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        self.matmul_raw(&w.qkvz, &x.buf, &qkvz, n)?;
-        self.matmul_raw(&w.beta_alpha, &x.buf, &ba, n)?;
-        self.pipe("dn_conv", 4, 16)?.dispatch(
-            &[&qkvz, &w.conv1d, &state.conv, &conv],
-            &u(&[n as u32, ch as u32, stride as u32, d.conv_kernel as u32]),
-            [(ch as u32).div_ceil(64), 1, 1],
-        )?;
-        let mut push = u(&[(2 * d.n_k_heads) as u32, hd as u32, ch as u32]);
-        push.extend_from_slice(&d.eps.to_le_bytes());
-        self.pipe("dn_l2", 1, 16)?.dispatch(
-            &[&conv],
-            &push,
-            [(2 * d.n_k_heads) as u32, n as u32, 1],
-        )?;
-        self.pipe("dn_delta", 6, 24)?.dispatch(
-            &[&conv, &ba, &w.dt_bias, &w.a, &state.ssm, &o],
-            &u(&[
-                n as u32,
-                nv as u32,
-                d.n_k_heads as u32,
-                hd as u32,
-                ch as u32,
-                d.qk_dim() as u32,
-            ]),
-            [(nv * hd / 4) as u32, 1, 1],
-        )?;
+        if state.capture {
+            // The pass reads the state before it and writes the other pair of buffers.
+            if state.snap.as_ref().is_none_or(|s| s.cap < n) {
+                let floats = |k: usize| self.dev.alloc_device(4 * k as u64);
+                state.snap = Some(DeltaSnap {
+                    cap: n,
+                    n: 0,
+                    qkvz: floats(n * stride)?,
+                    ba: floats(n * 2 * nv)?,
+                    conv: floats(state.conv_len)?,
+                    ssm: floats(state.ssm_len)?,
+                    rule: w.rule.clone(),
+                });
+            }
+            let sn = state.snap.as_mut().expect("made above");
+            std::mem::swap(&mut sn.conv, &mut state.conv);
+            std::mem::swap(&mut sn.ssm, &mut state.ssm);
+            sn.n = n;
+            sn.rule = w.rule.clone();
+        }
+        let (qkvz, ba, conv0, ssm0) = match &state.snap {
+            Some(sn) if state.capture => (&sn.qkvz, &sn.ba, &sn.conv, &sn.ssm),
+            _ => (&*qkvz, &*ba, &state.conv, &state.ssm),
+        };
+        self.matmul_raw(&w.qkvz, &x.buf, qkvz, n)?;
+        self.matmul_raw(&w.beta_alpha, &x.buf, ba, n)?;
+        let from = [conv0, ssm0];
+        self.delta_rule(&w.rule, [qkvz, ba], from, [&state.conv, &state.ssm], &o, n)?;
         let mut push = 1u32.to_le_bytes().to_vec();
         push.extend_from_slice(&(hd as u32).to_le_bytes());
         push.extend_from_slice(&d.eps.to_le_bytes());
@@ -1155,7 +1280,7 @@ impl Backend for VulkanBackend {
             [(n * nv) as u32, 1, 1],
         )?;
         self.pipe("dn_gate", 2, 16)?.dispatch(
-            &[&normed, &qkvz],
+            &[&normed, qkvz],
             &u(&[n as u32, vd as u32, stride as u32, ch as u32]),
             [((n * vd) as u32).div_ceil(256), 1, 1],
         )?;
@@ -1469,11 +1594,15 @@ impl Backend for VulkanBackend {
         let emb_w = p.n_heads() * p.head_dim;
         let mut emb = vec![0.0; n * emb_w];
         let mut table = lock(&w.rows);
+        let mut prevs = Vec::new();
         for (&tok, out) in tokens.iter().zip(emb.chunks_mut(emb_w)) {
             let rows = rustico_backend::host::hash_rows(p, tok, &st.prev);
             st.prev.rotate_right(1);
             if let Some(first) = st.prev.first_mut() {
                 *first = Some(tok);
+            }
+            if st.capture {
+                prevs.push(st.prev.clone());
             }
             for (&r, e) in rows.iter().zip(out.chunks_mut(p.head_dim)) {
                 table.read(r, e).map_err(VkBackendError::Other)?;
@@ -1514,6 +1643,26 @@ impl Backend for VulkanBackend {
             &push,
             [(n * p.count) as u32, 1, 1],
         )?;
+        if st.capture {
+            let floats = |k: usize| self.dev.alloc_device(4 * k.max(4) as u64);
+            if st.snap.as_ref().is_none_or(|s| s.cap < n) {
+                st.snap = Some(EngramSnap {
+                    cap: n,
+                    x: floats(n * width)?,
+                    before: floats(st.conv_len)?,
+                    prev: Vec::new(),
+                    width,
+                });
+            }
+            let sn = st.snap.as_mut().expect("made above");
+            sn.prev = prevs;
+            if st.conv_len > 0 {
+                self.dev
+                    .copy(&normed, 0, &sn.x, 0, 4 * (n * width) as u64)?;
+                self.dev
+                    .copy(&st.conv, 0, &sn.before, 0, 4 * st.conv_len as u64)?;
+            }
+        }
         self.pipe("eg_conv", 5, 20)?.dispatch(
             &[&normed, &gated, &w.conv1d, &st.conv, &res.buf],
             &u(&[
@@ -1526,6 +1675,64 @@ impl Backend for VulkanBackend {
             [(width as u32).div_ceil(64), 1, 1],
         )?;
         Ok(())
+    }
+
+    fn snapshots_supported(&self) -> bool {
+        true
+    }
+
+    fn delta_net_capture(&self, s: &mut VkDeltaState, on: bool) -> Result<()> {
+        s.capture = on;
+        Ok(())
+    }
+
+    fn delta_net_restore(&self, s: &mut VkDeltaState, j: usize) -> Result<bool> {
+        let Some(sn) = s.snap.as_mut().filter(|sn| j < sn.n) else {
+            return Ok(false);
+        };
+        if j + 1 < sn.n {
+            let d = &sn.rule.dims;
+            let o = self.scratch(23, 4 * (j + 1) * d.v_dim())?;
+            let (input, from) = ([&sn.qkvz, &sn.ba], [&sn.conv, &sn.ssm]);
+            self.delta_rule(&sn.rule, input, from, [&s.conv, &s.ssm], &o, j + 1)?;
+        }
+        sn.n = 0;
+        Ok(true)
+    }
+
+    fn engram_capture(&self, s: &mut VkEngramState, on: bool) -> Result<()> {
+        s.capture = on;
+        Ok(())
+    }
+
+    fn engram_restore(&self, s: &mut VkEngramState, j: usize) -> Result<bool> {
+        let Some(sn) = s.snap.as_mut().filter(|sn| j < sn.prev.len()) else {
+            return Ok(false);
+        };
+        if s.conv_len > 0 && j + 1 < sn.prev.len() {
+            let push = [j + 1, sn.width, s.conv_len / sn.width];
+            let push: Vec<u8> = push
+                .iter()
+                .flat_map(|&v| (v as u32).to_le_bytes())
+                .collect();
+            self.pipe("hist_at", 3, 12)?.dispatch(
+                &[&sn.x, &sn.before, &s.conv],
+                &push,
+                [(sn.width as u32).div_ceil(256), 1, 1],
+            )?;
+        }
+        s.prev = sn.prev.swap_remove(j);
+        sn.prev.clear();
+        Ok(true)
+    }
+
+    /// The raw indexer keys of every position stay on the device: only the length changes.
+    fn truncate_attention(&self, _d: &QsaDims, s: &mut VkAttnState, len: usize) -> Result<bool> {
+        if len > s.len {
+            return Ok(false);
+        }
+        s.len = len;
+        Ok(true)
     }
 
     fn save_delta_net(&self, s: &VkDeltaState) -> Result<Vec<f32>> {

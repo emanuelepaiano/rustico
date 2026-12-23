@@ -494,6 +494,25 @@ pub struct SpecCosts {
     verifies_since_decode: u32,
 }
 
+/// Tokens of the request's own text that must match before a prompt-lookup draft may be longer than
+/// [`LOOKUP_SHORT_DRAFT`].
+const LOOKUP_LONG_MATCH: usize = 8;
+const LOOKUP_SHORT_DRAFT: usize = 4;
+
+/// The length of the next prompt-lookup draft of a request, after one of `k` tokens with `m`
+/// accepted under the limit `limit`: it follows how far the request copies its text without a
+/// change, as a long wrong draft costs more than it can save.
+fn next_lookup_k(limit: usize, m: usize, k: usize, max: usize) -> usize {
+    let next = if m < k {
+        (limit + m) / 2
+    } else if k >= limit {
+        limit + limit / 2
+    } else {
+        limit
+    };
+    next.min(max).max(LOOKUP_SHORT_DRAFT)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DraftSource {
     Ngram,
@@ -753,6 +772,8 @@ struct Active {
     ctx_cache: NgramCache,
     ctx_observed: usize,
     spec_k: usize,
+    /// Longest prompt-lookup draft after a long match (see [`next_lookup_k`]).
+    lookup_k: usize,
     spec_skip: u32,
 }
 
@@ -2251,6 +2272,7 @@ impl<F: Forward> Scheduler<F> {
                 ctx_cache: NgramCache::new(self.spec.map_or(1, |c| c.ngram_n)),
                 ctx_observed: 0,
                 spec_k: self.spec.map_or(0, |c| c.max_draft.div_ceil(2)),
+                lookup_k: 2 * LOOKUP_SHORT_DRAFT,
                 spec_skip: 0,
                 job,
             });
@@ -2448,8 +2470,21 @@ impl<F: Forward> Scheduler<F> {
             } else {
                 cfg.prompt_lookup_min_n
             };
-            let cap_lookup = cfg.max_draft.min(cap).min(4);
-            let pl = rustico_spec::ngram::prompt_lookup(&ctx, cap_lookup, min_n, 6, 4096);
+            let cap_lookup = cfg.max_draft.min(cap);
+            let (mut pl, matched) = rustico_spec::ngram::prompt_lookup_matched(
+                &ctx,
+                cap_lookup,
+                min_n,
+                6,
+                4096,
+                LOOKUP_LONG_MATCH,
+            );
+            // A few equal tokens happen by chance; many mean the text is being copied.
+            pl.truncate(if matched < LOOKUP_LONG_MATCH {
+                LOOKUP_SHORT_DRAFT
+            } else {
+                a.lookup_k
+            });
             if pl.len() >= 2 {
                 *draft = pl;
                 draft_dists.clear();
@@ -2663,6 +2698,11 @@ impl<F: Forward> Scheduler<F> {
         self.stats.spec_kept[m.min(SPEC_KEPT_BUCKETS - 1)] += 1;
         self.spec_costs.record_accept(src, m, k);
         let slot = &mut self.slots[i];
+        if src == DraftSource::Ngram
+            && let Some(a) = slot.active.as_mut()
+        {
+            a.lookup_k = next_lookup_k(a.lookup_k, m, k, cfg.max_draft);
+        }
         // `emit` may have finished a multimodal request and called `slot.reset()` (dropping
         // `slot.state` so image KV rows cannot leak into a subsequent prompt). Nothing to roll
         // back or advance once the slot has already been reset.

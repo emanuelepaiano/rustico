@@ -34,6 +34,15 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 5) — Bozze lunghe e speculazione su Vulkan (`feature/sycl-qwen4-b60-perf`)
+- **Merge**: il branch fino a 2448397 è in `develop` (3f1bbef, solo locale), con la modifica di NemoChonk, per decisione dell'utente. Quanto segue non è ancora in `develop`.
+- **Bozze** (`rustico-spec/src/ngram.rs`, `scheduler.rs`): con MTP, la bozza presa dal testo della richiesta può superare i 4 token dopo 8 uguali, con lunghezza adattiva. Riscritture sulla 12 GB 107 → 202 tok/s (IQ3_S) e 92 → 144 (Q4_K_M) con `--draft-max 48`; il resto invariato entro il 4%.
+- **Vulkan** (`backend.rs`, `argmax.comp`, `hist_at.comp`): `snapshots_supported`, `truncate_attention`, argmax sulla scheda. Ritorno indietro 43–49 → 2,4 ms su 12 layer, verifica −17%.
+- **Misure**: `docs/bench/2026-12-23-bozze-lunghe-e-vulkan.md`.
+- **Test**: workspace senza CUDA/SYCL 361 verdi, `rustico-cuda` 41, Vulkan `snapshots` 4 (nuovi) e golden 3 (1 nuovo) sulla 3060; clippy pulito (CUDA, Vulkan, solo CPU).
+- **Non provato**: Vulkan col modello intero e suite SYCL (B60 scollegata); SYCL usa anch'esso le bozze lunghe.
+- **Aperto**: su Vulkan gli esperti che non entrano nella scheda non hanno un percorso veloce sulla CPU, come invece su CUDA.
+
 ### 2026-12-23 (parte 4) — Qwen4 sulla RTX 3060 12 GB (`feature/sycl-qwen4-b60-perf`)
 - **Fatto**: binario e test copiati su un server con la 12 GB; nessuna modifica al codice.
 - **Misure** (`docs/bench/2026-12-23-qwen4-cuda-12gb.md`): IQ3_S 73–74 tok/s con MTP e prompt lungo a ~1.110 tok/s (62% degli esperti sulla scheda); UD-Q4_K_M 58 tok/s, 60,6 con `--cpu-threads 14`.
