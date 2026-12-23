@@ -2312,11 +2312,9 @@ impl Backend for CudaBackend {
         }
         self.pool.trim();
         self.device.synchronize()?;
-        let st = self.pool.refresh_limit()?;
-        if st.room() >= bytes {
-            // Nothing to give, but on a shared device the failure may have been the cached
-            // blocks just released.
-            return Ok(st.shared());
+        if self.pool.refresh_limit()?.room() >= bytes {
+            // The cached blocks just released were what was missing.
+            return Ok(true);
         }
         match &self.cache {
             Some(cache) => Ok(self.lend(&mut lock(cache), bytes)? > 0),

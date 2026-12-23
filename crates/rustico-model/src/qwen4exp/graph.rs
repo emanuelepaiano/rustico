@@ -551,13 +551,20 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
-    /// Brings `st` back to `cp`, taken earlier from the same sequence (`cp.pos ≤ st.pos`).
+    /// Brings `st` back to `cp`, taken earlier from the same sequence (`cp.pos ≤ st.pos`), also
+    /// after a pass that failed half-way.
     pub fn rewind(&self, st: &mut State<B>, cp: &Checkpoint) -> Result<(), GraphError<B::Error>> {
         if cp.pos > st.pos || cp.layers.len() != st.layers.len() {
             return Err(GraphError::Usage(format!(
                 "checkpoint at {} for a sequence at {}",
                 cp.pos, st.pos
             )));
+        }
+        // A verification pass that failed left its capture on.
+        self.spec_capture(st, 0, false)?;
+        if let Some(spec) = st.spec.as_mut() {
+            spec.armed = false;
+            spec.snap_n = 0;
         }
         let b = &self.backend;
         let be = GraphError::Backend;

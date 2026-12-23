@@ -15,6 +15,7 @@ mod hardware;
 mod inspect;
 mod load;
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+mod log;
 mod nemochonk;
 mod ngram_build;
 mod perplexity;
@@ -180,6 +181,7 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    log::init();
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.cmd {
