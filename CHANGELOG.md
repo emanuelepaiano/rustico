@@ -10,7 +10,8 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 
 - CUDA: when another program takes part of the GPU's memory, the server gives up cached experts and starts the prompt again, instead of answering "out of memory" to every request.
 - Playground: it no longer shows generations started by other clients.
-- Log: failed requests are recorded with their error.
+- A reply that runs out of device memory half-way goes on from where it was: the client only sees a pause.
+- Log: internal warnings and errors, failed requests included, are written to stderr and so to `/api/logs`.
 
 ## [0.3.7] — 2026-12-21
 
