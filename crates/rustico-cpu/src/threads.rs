@@ -137,9 +137,11 @@ impl ThreadPool {
             *self.shared.job.get() = Some(p);
         }
         self.shared.pending.store(n_workers, Ordering::Relaxed);
-        self.shared.generation.fetch_add(1, Ordering::Release);
+        // SeqCst with the worker's `parked` store and `generation` load: either it sees the new job
+        // or it is seen here as parked (else it would sleep through the job until its timeout).
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         for (w_idx, p) in self.shared.parked.iter().enumerate() {
-            if p.load(Ordering::Acquire) {
+            if p.load(Ordering::SeqCst) {
                 self.workers[w_idx].thread().unpark();
             }
         }
@@ -162,9 +164,9 @@ fn worker(sh: &Shared, w_idx: usize, tid: usize, n: usize) {
             }
             spins = spins.wrapping_add(1);
             if (spins & 1023) == 0 && start.elapsed() > sh.spin {
-                sh.parked[w_idx].store(true, Ordering::Release);
+                sh.parked[w_idx].store(true, Ordering::SeqCst);
                 // Re-check after announcing: `run` unparks only threads marked parked.
-                if sh.generation.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Relaxed)
+                if sh.generation.load(Ordering::SeqCst) == seen && !sh.stop.load(Ordering::Relaxed)
                 {
                     std::thread::park_timeout(Duration::from_millis(50));
                 }
