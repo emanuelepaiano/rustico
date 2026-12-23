@@ -22,6 +22,17 @@ for start, flags in ranges[:-1]:
     if not out_ranges or out_ranges[-1][1] != f:
         out_ranges.append((start, f))
 
+# Letter case, with llama.cpp's precedence (llama-vocab-regex.cpp): 1 = only lower (Ll),
+# 2 = only upper (Lu, Lt); everything else (Lm, Lo, marks) is 0.
+LOWERCASE, UPPERCASE, TITLECASE = 0x0200, 0x0400, 0x1000
+case_ranges = []
+for start, flags in ranges[:-1]:
+    c = 0
+    if flags & LETTER:
+        c = 2 if flags & UPPERCASE else 1 if flags & LOWERCASE else 2 if flags & TITLECASE else 0
+    if not case_ranges or case_ranges[-1][1] != c:
+        case_ranges.append((start, c))
+
 ws = sorted(int(x, 16) for x in re.search(r"unicode_set_whitespace = \{(.*?)\};", src, re.S).group(1).replace("0x", " ").split(",") if x.strip())
 
 lines = [
@@ -34,6 +45,10 @@ lines = [
 ]
 for i in range(0, len(out_ranges), 8):
     lines.append("    " + " ".join(f"(0x{a:05X}, {f})," for a, f in out_ranges[i:i + 8]))
+lines += ["];", "", "/// 1: \\p{Ll}, 2: \\p{Lu} or \\p{Lt}, 0: anything else. Same layout as above.",
+          f"pub static CASE_RANGES: [(u32, u8); {len(case_ranges)}] = ["]
+for i in range(0, len(case_ranges), 8):
+    lines.append("    " + " ".join(f"(0x{a:05X}, {f})," for a, f in case_ranges[i:i + 8]))
 lines += ["];", "", f"pub static WHITESPACE: [u32; {len(ws)}] = [",
           "    " + ", ".join(f"0x{c:04X}" for c in ws) + ",", "];", ""]
 open("crates/rustico-tokenizer/src/unicode_tables.rs", "w").write("\n".join(lines))

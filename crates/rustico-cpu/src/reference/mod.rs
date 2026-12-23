@@ -14,6 +14,7 @@ pub mod hc;
 pub mod model;
 pub mod moe;
 pub mod mtp;
+pub mod nemochonk;
 pub mod qsa;
 
 use rustico_gguf::{GgmlType, GgufModel};

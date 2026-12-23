@@ -338,6 +338,11 @@ where
         self.model.mtp_advance(st, &mut self.ws, tokens)
     }
 
+    fn prefetch_next(&mut self, st: &State<B>, tokens: &[u32]) {
+        // A failed hint changes nothing: the pass reads the rows itself.
+        let _ = self.model.prefetch_next(st, tokens);
+    }
+
     fn checkpoint(&mut self, st: &State<B>) -> Result<Checkpoint, Self::Error> {
         self.model.checkpoint(st)
     }

@@ -8,6 +8,7 @@
 // converted to f32. A prompt "@file" is read from that file. The KV cache is f32 and flash
 // attention is off, so the reference can be compared without f16 rounding. Logits are written
 // for every token of prompts up to 256 tokens, else for the last one only.
+// A prompt "ids:1,2,3" gives the token ids themselves.
 // tokens.bin: "RXT1", u32 n, i32 tokens[n].
 #include "llama.h"
 #include <sys/stat.h>
@@ -92,6 +93,8 @@ int main(int argc, char ** argv) {
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     mp.load_mtp = mtp;
+    // repacked copies of the weights do not fit in RAM for models close to its size
+    if (getenv("ACT_DUMP_NO_REPACK")) mp.use_extra_bufts = false;
     llama_model * model = llama_model_load_from_file(argv[1], mp);
     if (!model) return 1;
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -106,10 +109,22 @@ int main(int argc, char ** argv) {
         while ((r = fread(tmp, 1, sizeof(tmp), pf)) > 0) prompt.append(tmp, r);
         fclose(pf);
     }
-    std::vector<llama_token> toks(prompt.size() + 8);
-    const int n = llama_tokenize(vocab, prompt.data(), (int32_t) prompt.size(), toks.data(), (int32_t) toks.size(), true, true);
-    if (n < 0) return 1;
-    toks.resize(n);
+    std::vector<llama_token> toks;
+    int n = 0;
+    if (prompt.rfind("ids:", 0) == 0) {
+        // token ids as given, for models without a vocabulary
+        for (size_t at = 4; at < prompt.size();) {
+            toks.push_back(std::stoi(prompt.substr(at)));
+            const size_t comma = prompt.find(',', at);
+            at = comma == std::string::npos ? prompt.size() : comma + 1;
+        }
+        n = (int) toks.size();
+    } else {
+        toks.resize(prompt.size() + 8);
+        n = llama_tokenize(vocab, prompt.data(), (int32_t) prompt.size(), toks.data(), (int32_t) toks.size(), true, true);
+        if (n < 0) return 1;
+        toks.resize(n);
+    }
 
     auto cp = llama_context_default_params();
     // one ubatch for the whole prompt, so every dumped tensor covers all tokens

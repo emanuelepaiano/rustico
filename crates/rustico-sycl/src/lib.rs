@@ -14,6 +14,12 @@ mod kernels;
 mod vision;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
 pub use kernels::gemm_ok;
+mod gdp;
+mod mqa;
+mod mxfp4;
+pub mod nemochonk;
+pub use gdp::{GdpBuffers, gdp_scratch_len};
+pub use mxfp4::mxfp4_scratch_bytes;
 pub use vision::{VIT_MAX_TOKENS, VitDType, VitInput, VitSpec, VitSycl, VitWeights};
 
 #[repr(C)]

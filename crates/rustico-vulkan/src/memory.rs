@@ -167,6 +167,42 @@ impl VkDevice {
         Ok(())
     }
 
+    /// Records a small write of `data` (offset and length multiples of 4) into the current
+    /// batch: the bytes travel in the command buffer, so nothing is waited for.
+    pub(crate) fn update(&self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<()> {
+        if offset + data.len() as u64 > dst.size || offset % 4 != 0 || data.len() % 4 != 0 {
+            return Err(VkError::Other("unaligned or out of range update".into()));
+        }
+        let d = &self.inner.device;
+        for (i, part) in data.chunks(65536).enumerate() {
+            self.record_cmd(|cb| {
+                // SAFETY: `cb` is recording and copies `part` (at most 64 KiB, aligned as
+                // checked above) now; the buffer flushes the batch before it is destroyed.
+                unsafe {
+                    d.cmd_update_buffer(cb, dst.buf, offset + (i * 65536) as u64, part);
+                    let barrier = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::SHADER_WRITE
+                                | vk::AccessFlags::TRANSFER_READ
+                                | vk::AccessFlags::TRANSFER_WRITE,
+                        )];
+                    d.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &barrier,
+                        &[],
+                        &[],
+                    );
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Copies `out.len()` bytes from `src` at `offset`.
     pub fn read(&self, src: &Buffer, offset: u64, out: &mut [u8]) -> Result<()> {
         if offset + out.len() as u64 > src.size {

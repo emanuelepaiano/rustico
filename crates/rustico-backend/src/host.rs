@@ -66,6 +66,21 @@ pub fn hash_rows(p: &EngramParams, tok: u32, prev: &[Option<u32>]) -> Vec<u32> {
     rows
 }
 
+/// Table rows that `tokens` will read after `prev` (as in [`hash_rows`]), in reading order: what
+/// `Backend::engram_prefetch` asks for ahead of time. `prev` itself does not advance.
+pub fn hash_rows_ahead(p: &EngramParams, tokens: &[u32], prev: &[Option<u32>]) -> Vec<u32> {
+    let mut prev = prev.to_vec();
+    let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
+    for &tok in tokens {
+        rows.extend(hash_rows(p, tok, &prev));
+        prev.rotate_right(1);
+        if let Some(first) = prev.first_mut() {
+            *first = Some(tok);
+        }
+    }
+    rows
+}
+
 /// The `k` best of `row` as `(index, value)`, best first; ties go to the lower index.
 pub fn top_k(row: &[f32], k: usize) -> Vec<(u32, f32)> {
     let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
@@ -137,5 +152,39 @@ mod topk_tests {
                 "{cols} columns, {parts} parts, k {k}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    #[test]
+    fn rows_ahead_are_the_rows_of_each_token_in_order() {
+        let p = EngramParams {
+            n_embd: 4,
+            count: 1,
+            eps: 1e-6,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            head_dim: 2,
+            conv_kernel: 2,
+            eos: 0,
+            multipliers: vec![3, 5, 7],
+            offsets: vec![0, 101, 204, 311],
+            vocab_sizes: vec![101, 103, 107, 109],
+        };
+        // The end-of-text token in the middle cuts the window of the tokens after it.
+        let tokens = [11, 12, 0, 13, 14, 15];
+        let start = [Some(9), None];
+        let mut prev = start.to_vec();
+        let mut want = Vec::new();
+        for &t in &tokens {
+            want.extend(hash_rows(&p, t, &prev));
+            prev = vec![Some(t), prev[0]];
+        }
+        assert_eq!(hash_rows_ahead(&p, &tokens, &start), want);
+        assert_eq!(want.len(), tokens.len() * p.n_heads());
+        assert!(hash_rows_ahead(&p, &[], &start).is_empty());
     }
 }

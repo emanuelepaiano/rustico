@@ -16,7 +16,7 @@ use rustico_backend::blocks::{
 };
 use rustico_backend::{AttentionMark, Backend, DeviceReport, EngramMark, QTensor};
 use rustico_cpu::CpuBackend;
-use rustico_cpu::reference::engram::{self, EngramWeights};
+use rustico_cpu::engram::EngramRows;
 use rustico_cpu::reference::moe::MoeWeights;
 use rustico_cpu::reference::{Matrix, WeightError};
 use rustico_gguf::GgmlType;
@@ -91,9 +91,10 @@ pub struct VkAttnState {
     pos: Option<Vec<i32>>,
 }
 
-/// Engram weights: the table stays on the host (one row gathered per head and token).
+/// Engram weights: the table stays on the host (one row gathered per head and token), read from
+/// the mapped file ahead of its use and cached in RAM.
 pub struct VkEngram<'m> {
-    host: EngramWeights<'m>,
+    rows: Mutex<EngramRows<'m>>,
     key: VkMatrix<'m>,
     value: VkMatrix<'m>,
     norm_key: Buffer,
@@ -228,15 +229,24 @@ pub struct VulkanBackend {
     /// Weight bytes placed on the device and the most that may be: what does not fit stays on
     /// the host (dense matrices through the CPU backend, whole MoE layers on the CPU).
     weights: (AtomicU64, u64),
+    /// Bytes of Engram table rows cached in RAM.
+    engram_cache: usize,
+}
+
+/// Default of [`VulkanBackend::with_engram_cache`] (as on CUDA).
+const ENGRAM_CACHE: usize = 256 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Batches of at least this many tokens use the tiled GEMM instead of one matvec per token.
-const GEMM_MIN_TOKENS: usize = 16;
+pub(crate) const GEMM_MIN_TOKENS: usize = 16;
 /// ... and only when they fill at least this many workgroups.
-const GEMM_MIN_TILES: usize = 64;
+pub(crate) const GEMM_MIN_TILES: usize = 64;
 
 /// The GEMM shader of a matvec shader, for the types that have one.
-fn gemm_of(shader: &str) -> Option<&'static str> {
+pub(crate) fn gemm_of(shader: &str) -> Option<&'static str> {
     Some(match shader {
         "matvec_f32" => "gemm_f32",
         "matvec_f16" => "gemm_f16",
@@ -303,7 +313,14 @@ impl VulkanBackend {
             scratch: Mutex::new(Vec::new()),
             stage: (dev2.alloc_host(STAGE_BYTES as u64)?, Mutex::new((0, 0))),
             weights: (AtomicU64::new(0), budget),
+            engram_cache: ENGRAM_CACHE,
         })
+    }
+
+    /// Bytes of RAM for cached Engram table rows (0: every row is read from the mapping).
+    pub fn with_engram_cache(mut self, bytes: usize) -> Self {
+        self.engram_cache = bytes;
+        self
     }
 
     pub fn device(&self) -> &VkDevice {
@@ -881,14 +898,20 @@ impl Backend for VulkanBackend {
 
     fn prepare_engram<'m>(&self, p: &EngramParams, v: &EngramViews<'m>) -> Result<VkEngram<'m>> {
         let host = self.cpu.prepare_engram(p, v)?;
+        let t = &v.table;
         Ok(VkEngram {
+            rows: Mutex::new(EngramRows::new(
+                t.ty,
+                t.cols,
+                &t.data()[..t.rows * t.row_bytes()],
+                self.engram_cache,
+            )),
             key: self.prepare_matrix(&v.key)?,
             value: self.prepare_matrix(&v.value)?,
             norm_key: self.vec_buf(&host.norm_key)?,
             norm_query: self.vec_buf(&host.norm_query)?,
             norm_conv: self.vec_buf(&host.norm_conv)?,
             conv1d: self.vec_buf(&host.conv1d)?,
-            host,
         })
     }
 
@@ -1410,6 +1433,25 @@ impl Backend for VulkanBackend {
         Ok(())
     }
 
+    fn engram_prefetch(
+        &self,
+        p: &EngramParams,
+        w: &VkEngram<'_>,
+        tokens: &[u32],
+        st: &VkEngramState,
+    ) -> Result<()> {
+        lock(&w.rows).prefetch(&rustico_backend::host::hash_rows_ahead(p, tokens, &st.prev));
+        Ok(())
+    }
+
+    fn engram_hot_rows(&self, w: &VkEngram<'_>, n: usize) -> Vec<(u32, u32)> {
+        lock(&w.rows).hot_rows(n)
+    }
+
+    fn engram_warm(&self, w: &VkEngram<'_>, prior: &[(u32, u32)]) -> usize {
+        lock(&w.rows).warm(prior)
+    }
+
     fn engram(
         &self,
         p: &EngramParams,
@@ -1426,14 +1468,18 @@ impl Backend for VulkanBackend {
         // hashing and the table rows on the host
         let emb_w = p.n_heads() * p.head_dim;
         let mut emb = vec![0.0; n * emb_w];
+        let mut table = lock(&w.rows);
         for (&tok, out) in tokens.iter().zip(emb.chunks_mut(emb_w)) {
             let rows = rustico_backend::host::hash_rows(p, tok, &st.prev);
             st.prev.rotate_right(1);
             if let Some(first) = st.prev.first_mut() {
                 *first = Some(tok);
             }
-            engram::gather(&w.host, &rows, out)?;
+            for (&r, e) in rows.iter().zip(out.chunks_mut(p.head_dim)) {
+                table.read(r, e).map_err(VkBackendError::Other)?;
+            }
         }
+        drop(table);
         let b = |slot: usize, floats: usize| self.scratch(80 + slot, 4 * floats);
         let (embb, key, value, gate, gated, normed) = (
             b(0, n * emb_w)?,

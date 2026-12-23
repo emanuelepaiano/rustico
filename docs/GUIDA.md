@@ -594,7 +594,7 @@ Status: the image builds (verified); starting with a GPU still has to be confirm
 | `--ctx` | only as much as needed: the KV grows with context and takes space from the expert cache | long context = less VRAM for experts |
 | `--cache-type-k/-v` | `q8_0` (default) is the compromise; `q4_0` halves the KV; `f16` only if you have VRAM to spare | quality vs VRAM |
 | `--kv-offload ram` | contexts beyond VRAM (decode reads the KV over PCIe) | slower decode, context limited by RAM |
-| `--expert-cache` | limits the expert cache (default: everything the plan leaves) | use it to reserve VRAM for something else |
+| `--expert-cache` | limits the expert cache (default: every expert in VRAM if they all fit, else everything the plan leaves) | use it to reserve VRAM for something else |
 | `--cpu-threads` | default calibrated at startup; try 6–8 if RAM bandwidth saturates with few threads | too many threads = thermal throttling with no gain |
 | `--expert-stats FILE` | always, on a machine that restarts: starts with the cache already "warm" | a small file |
 | `--hugepages` | plenty of RAM and a kernel with THP: fewer TLB misses on experts | extra anonymous memory (copy from the GGUF) |

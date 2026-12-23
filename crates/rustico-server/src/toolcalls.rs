@@ -15,6 +15,9 @@
 //! Arguments the model already wrote as JSON pass through (re-serialised compactly); argument
 //! text that is neither is kept as it stands.
 //!
+//! Mistral's templates have their own syntax ([`Parser::mistral`]): `[TOOL_CALLS]NAME[ARGS]{…}`,
+//! one after the other, the arguments a JSON object.
+//!
 //! Known limitations: the first </function> closes a call (a nested one inside the arguments stays
 //! in the argument text); `tool_choice` is not honoured — calls are parsed whenever the request
 //! carries `tools`.
@@ -33,6 +36,8 @@ pub enum Event {
 
 const OPEN: &str = "<function=";
 const CLOSE: &str = "</function>";
+const MISTRAL_OPEN: &str = "[TOOL_CALLS]";
+const MISTRAL_ARGS: &str = "[ARGS]";
 const OPENP: &str = "<parameter=";
 const CLOSEP: &str = "</parameter>";
 
@@ -51,6 +56,7 @@ enum State {
 pub struct Parser {
     state: State,
     held: String,
+    mistral: bool,
 }
 
 impl Default for Parser {
@@ -64,6 +70,15 @@ impl Parser {
         Self {
             state: State::Scan,
             held: String::new(),
+            mistral: false,
+        }
+    }
+
+    /// The parser of `[TOOL_CALLS]NAME[ARGS]{…}`.
+    pub fn mistral() -> Self {
+        Self {
+            mistral: true,
+            ..Self::new()
         }
     }
 
@@ -78,7 +93,81 @@ impl Parser {
         self.drain(true)
     }
 
+    /// The Mistral form: a call ends where its JSON object does.
+    fn drain_mistral(&mut self, end: bool) -> Vec<Event> {
+        let mut out: Vec<Event> = Vec::new();
+        loop {
+            match std::mem::replace(&mut self.state, State::Scan) {
+                State::Scan => {
+                    if let Some(i) = self.held.find(MISTRAL_OPEN) {
+                        if i > 0 {
+                            out.push(Event::Content(self.held[..i].to_owned()));
+                        }
+                        self.held.drain(..i + MISTRAL_OPEN.len());
+                        self.state = State::Name;
+                        continue;
+                    }
+                    let keep = if end {
+                        0
+                    } else {
+                        crate::reasoning::partial_suffix(&self.held, MISTRAL_OPEN)
+                    };
+                    let n = self.held.len() - keep;
+                    if n > 0 {
+                        out.push(Event::Content(self.held[..n].to_owned()));
+                        self.held.drain(..n);
+                    }
+                }
+                State::Name => {
+                    if let Some(i) = self.held.find(MISTRAL_ARGS) {
+                        let name = self.held[..i].trim().to_owned();
+                        self.held.drain(..i + MISTRAL_ARGS.len());
+                        self.state = State::Args { name };
+                        continue;
+                    }
+                    if end {
+                        out.push(Event::Content(format!("{MISTRAL_OPEN}{}", self.held)));
+                        self.held.clear();
+                    } else {
+                        self.state = State::Name;
+                    }
+                }
+                State::Args { name } => {
+                    let mut values =
+                        serde_json::Deserializer::from_str(&self.held).into_iter::<Value>();
+                    match values.next() {
+                        Some(Ok(v)) if v.is_object() => {
+                            let used = values.byte_offset();
+                            self.held.drain(..used);
+                            out.push(Event::Call {
+                                name,
+                                arguments: v.to_string(),
+                            });
+                            continue;
+                        }
+                        // the object is not complete yet
+                        Some(Err(e)) if e.is_eof() && !end => self.state = State::Args { name },
+                        None if !end => self.state = State::Args { name },
+                        // not an object: the raw text stays visible
+                        _ => {
+                            out.push(Event::Content(format!(
+                                "{MISTRAL_OPEN}{name}{MISTRAL_ARGS}{}",
+                                self.held
+                            )));
+                            self.held.clear();
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        merge(out)
+    }
+
     fn drain(&mut self, end: bool) -> Vec<Event> {
+        if self.mistral {
+            return self.drain_mistral(end);
+        }
         let mut out: Vec<Event> = Vec::new();
         loop {
             let state = std::mem::replace(&mut self.state, State::Scan);
@@ -276,6 +365,41 @@ pub fn normalize_tool_arguments(messages: &mut [Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mistral_calls_across_chunks() {
+        let mut p = Parser::mistral();
+        let mut events = Vec::new();
+        for ch in [
+            "Sure. [TOOL_",
+            "CALLS]get_weather[AR",
+            "GS]{\"city\": \"Ro",
+            "me\"}[TOOL_CALLS]now[ARGS]{}",
+        ] {
+            events.extend(p.push(ch));
+        }
+        events.extend(p.finish());
+        let call = |n: &str, a: &str| Event::Call {
+            name: n.into(),
+            arguments: a.into(),
+        };
+        assert_eq!(
+            events,
+            [
+                Event::Content("Sure. ".into()),
+                call("get_weather", r#"{"city":"Rome"}"#),
+                call("now", "{}"),
+            ]
+        );
+        // an unfinished call stays as text
+        let mut p = Parser::mistral();
+        let mut events = p.push("[TOOL_CALLS]f[ARGS]{\"a\":");
+        events.extend(p.finish());
+        assert_eq!(
+            events,
+            [Event::Content("[TOOL_CALLS]f[ARGS]{\"a\":".into())]
+        );
+    }
 
     fn content(s: &str) -> Vec<Event> {
         vec![Event::Content(s.to_owned())]

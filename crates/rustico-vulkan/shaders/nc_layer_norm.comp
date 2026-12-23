@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// (x - mean) / sqrt(var + eps) * w + b, a workgroup per row
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer B { float b[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; float eps; } p;
+void main() {
+    const uint base = gl_WorkGroupID.x * p.n, lane = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    for (uint i = lane; i < p.n; i += 256u) sum += x[base + i];
+    const float mean = block_sum(sum) / float(p.n);
+    float sq = 0.0;
+    for (uint i = lane; i < p.n; i += 256u) sq += (x[base + i] - mean) * (x[base + i] - mean);
+    const float scale = inversesqrt(block_sum(sq) / float(p.n) + p.eps);
+    for (uint i = lane; i < p.n; i += 256u) y[base + i] = (x[base + i] - mean) * scale * w[i] + b[i];
+}

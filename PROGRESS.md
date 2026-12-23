@@ -34,6 +34,139 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 2) — CUDA: tutti gli esperti in VRAM quando ci stanno (`feature/sycl-qwen4-b60-perf`)
+- **Planner** (`crates/rustico-moe/src/plan.rs`): `PlanOptions::experts_vram`, con la memoria di una passata riservata (`pass_scratch`: senza cache non ci sono slot da prestare).
+- **CLI** (`gpu.rs`, `inspect.rs`, `serve.rs`): `ExpertPlacement::Vram` se il piano ci sta, altrimenti ibrida come prima; `--expert-cache` forza l'ibrida; `serve` sceglie il batch a riposo più grande che entra. `inspect` mostra la scelta.
+- **Misure** (`docs/bench/2026-12-23-engram-vulkan-e-cuda-12gb.md` §4), 8 layer sulla 6 GB: a regime uguale all'ibrida; prima richiesta +27% (batch 512) e +42% (2048); RAM del piano da 12,8 a 1,2 GB. **Modello intero, e avvio dalla CLI in questa modalità, non provati**: serve una scheda da 16 GB o più.
+- **6 GB**: resta ibrida, 49–52 tok/s con MTP.
+- **Test**: workspace 354 verdi, `rustico-cuda` 41, golden CUDA 7/7 (nuovo `tests/resident.rs`); clippy pulito (CUDA, solo CPU, SYCL).
+- **Prossimo passo**: 12 GB (§5 del bench).
+
+### 2026-12-23 — Righe Engram in anticipo anche su Vulkan, analisi CUDA per 12 GB e oltre (`feature/sycl-qwen4-b60-perf`)
+- **Vulkan** (`crates/rustico-vulkan/src/backend.rs`): cache di righe `EngramRows`, `engram_prefetch`/`hot_rows`/`warm`, `--engram-cache` rispettato in `run`, `serve` e `bench`. Calcolo delle righe comune ai tre backend in `rustico_backend::host::hash_rows_ahead` (test nuovo).
+- **Misure** (`docs/bench/2026-12-23-engram-vulkan-e-cuda-12gb.md`): B60 Vulkan, prompt nuovi 138 → 160 tok/s (1.704 token) e 140 → 151 (3.178), testo identico; decode invariato. CUDA 6 GB a freddo: prima richiesta da 8.798 token 43,6 s, con `--pre-fault` 10,9 s.
+- **Test**: workspace senza CUDA/SYCL 353 verdi; `rustico-cuda` 41; `rustico-sycl` **non rieseguito sulla B60**, scollegata dopo il riavvio (il 22/12 29 verdi; da allora in SYCL è cambiato solo il calcolo delle righe da chiedere in anticipo, ora in `hash_rows_ahead`); golden Vulkan sulla B60 2/2; clippy pulito.
+- **Nota**: un decode a 10 tok/s segnalato sulla 3060 dipendeva da Sunshine attivo sulla stessa GPU, non da rustico (stesso comando: 38–42 tok/s, con la CPU a 94–97 °C).
+- **Prossimo passo** (proposto, non iniziato): `ExpertPlacement::Vram` dalla CLI quando il piano tiene tutti gli esperti in VRAM (16 GB e oltre); per i 12 GB, cache piena già all'avvio e più caricamenti per layer.
+
+### 2026-12-22 — Qwen4 su B60: prefill di testo vero e prompt lunghi (`feature/sycl-qwen4-b60-perf`)
+- **Richiesta**: margine di prefill e decode con `serve --sycl 0 --ctx 200000 --spec mtp --spec-force`. Branch staccato da `feature/nemochonk`, non mergiato.
+- **Causa principale**: `SyclBackend` non anticipava le righe Engram; ogni pagina della tabella era un page fault sincrono con la GPU ferma. `rustico bench` non lo mostrava (token uguali a ogni esecuzione, page cache calda).
+- **Fatto**: `EngramRows` nel backend SYCL (`backend.rs`), con `--engram-cache` ora rispettato; attenzione sparsa XMX per il prefill (`qsa_union`, `qsa_attend_sparse_prefill`) e punteggi a tessere (`qsa_scores_prefill`) in `cpp/prefill.cpp`; `Forward::prefetch_next` chiamato dallo scheduler dopo un pezzo di prompt; letture di stati e KV senza doppie copie. I kernel di decode e verifica non sono cambiati.
+- **Risultati** (`docs/bench/2026-12-22-sycl-qwen4-prefill-lungo.md`): prefill 562 → 1.186 tok/s (2,5k token), 614 → 1.202 (11k), 596 → 1.088 (46k); decode +10–23% alla prima richiesta, +2–4% a caldo, invariato dopo 46k.
+- **Qualità**: a 8192 token top-1 95,31% col riferimento f32 come prima, KL 0,0144 contro 0,0132. Oltre 2048 token il testo greedy può differire da prima (bf16 nel prefill); `RUSTICO_SYCL_NO_SPARSE_XMX=1` torna al kernel f32.
+- **Test**: `rustico-sycl` 29 verdi (2 nuovi, più `long_prefill` golden), workspace 422 verdi, 0 falliti, 36 ignorati; clippy pulito anche con le feature `sycl`, `vulkan`, `golden`.
+- **Aperto**: Vulkan ha lo stesso difetto (`VkBackend` non implementa `engram_prefetch`); con `--idle-batch` maggiore di `--prefix-block` la cache dei prefissi non salva blocchi.
+
+### 2026-12-22 (parte 14) — M21 F5j: speculazione n-gram per NemoChonk (`feature/nemochonk`, non mergiato)
+- **Fatto**: `NemoChonk::{enable_verify, verify, keep}` nel forward condiviso, quindi su SYCL, Vulkan e CUDA; `--spec ngram` in `run` e `serve` (`mtp` e `dflash2` rifiutati). Dopo un rifiuto si riesegue solo la ricorrenza GDP dagli ingressi salvati. `serve` ora rifiuta `--ngram-cache` e `--ngram-static` con questo modello: prima li ignorava.
+- **Correttezza**: greedy identico a quello senza speculazione sul modello vero (tre backend) e bit per bit sul modello giocattolo. Bozze limitate a 14 token.
+- **Velocità, B60** (`docs/bench/2026-12-22-nemochonk-ngram.md`): codice 30,8 → 37,3 tok/s (45,5 con `--spec-force --draft-max 4`), riassunto 30,9 → 33,2 (37,5), solo se le statistiche d'uso conoscono quel tipo di testo; altrimenti nessun guadagno. Spenta se non richiesta.
+- **Test**: `cargo test --release --workspace` 420 verdi, 0 falliti, 36 ignorati; clippy pulito con e senza `sycl`/`vulkan`; server provato con tre richieste (greedy e campionata).
+- **Aperto**: una corsa interrotta a 280 s con esperti letti dal disco, non riprodotta e di causa non accertata; modello di costo automatico prudente; velocità su Vulkan e CUDA non misurata.
+
+### 2026-12-22 (parte 13) — M21 F5h: revisione delle prestazioni di NemoChonk (`feature/nemochonk`, non mergiato)
+- **Causa principale trovata col profilo**: il kernel SYCL degli esperti (`cpp/mxfp4.cpp`) leggeva i blocchi da 17 byte un byte alla volta: circa 40 GB/s, 60% del tempo dei kernel in decode e 84% nel prompt. Ora legge parole allineate: 132–217 GB/s.
+- **Forward condiviso**: gli esperti su CPU partono mentre il thread chiamante accoda il lavoro della scheda (`ThreadPool::run_beside`, `LatentExperts::run_beside`); giova anche a Vulkan e CUDA. Il router ordina solo i 10 esperti che servono.
+- **Residenti**: scelti per uso su tutti gli strati insieme (`most_used_experts`); corretta la riserva di 1 GiB sottratta due volte dalla CLI col budget automatico.
+- **Risultati, B60 SYCL** (`docs/bench/2026-12-22-nemochonk-revisione.md`): stesso test, decode 22–24 → 42 tok/s, prompt 39–42 → 97–106 tok/s; `rustico run` 26–31 tok/s (17–22 nelle misure precedenti). Vulkan 12 → 15–17, CUDA 12,5 → 14–15 con gli esperti in page cache.
+- **Correttezza**: kernel e accodamento danno logit identici bit per bit su 48 posizioni; contro llama.cpp 24/24 sul contesto lungo e test sul modello vero verdi su SYCL, Vulkan e CUDA.
+- **Test**: `cargo test --release --workspace` 419 verdi, 0 falliti, 36 ignorati; clippy pulito con e senza `sycl`/`vulkan`.
+- **MTP rimisurato (F5i)**: un passo da 4 token costa ora 2,1 volte quello da 1 (era 2,7); guadagno atteso sotto il 20% fino all'80% di accettazione (accettazione non misurata, costo della bozza stimato): resta non implementato.
+- **Aperto**: server non rimisurato; la prima corsa della CLI resta lenta (19,4 s per il primo prompt).
+
+### 2026-12-22 (parte 12) — M21 F5–F8: prestazioni, Vulkan e CUDA (`feature/nemochonk`, non mergiato)
+- **Fatto**: esperti residenti scelti per uso; kernel CPU MXFP4 a 4 righe (AVX-512) e sovrapposizione con la scheda; forward spostato nel crate `rustico-nemochonk` dietro il trait `NemoDevice`; backend Vulkan (`shaders/`, `src/nemochonk.rs`, `VkDevice::kick`) e CUDA (`kernels/nemochonk.cu`, `src/nemochonk.rs`); `rustico run` e `serve` su CUDA, SYCL e Vulkan; esperti su host letti in anticipo.
+- **Correttezza**: su tutti e tre i backend top-1 13/13 sul modello vero e 24/24 su 3010 token contro llama.cpp (KL massima: SYCL 6,2e-2, Vulkan 3,0e-2, CUDA 4,7e-2); modello giocattolo entro 3e-6 dal riferimento CPU.
+- **Velocità**: B60 SYCL decode 18 tok/s (17–22 con `run`), Vulkan 12; RTX 3060 (esperti dal disco) CUDA 6,5–7 tok/s a freddo, 12,5 con gli esperti in page cache, Vulkan 2,2 (`docs/bench/2026-12-22-nemochonk-*.md`).
+- **Decisioni**: niente MTP (un passo da 4 token costa 2,7 volte quello da 1); un `--ram-budget` troppo piccolo non rifiuta più NemoChonk, gli esperti si leggono dal disco con un avviso.
+- **Test**: `cargo test --release --workspace` 415 verdi, 0 falliti; clippy pulito con e senza `sycl`/`vulkan`; golden Vulkan verdi su B60 e RTX 3060 (con il Qwen4 Q4_K al posto del modello mancante).
+- **Aperto**: caricamento di circa 65 s sulla B60; Vulkan più lento di SYCL (matvec in f32); nessuna decodifica speculativa né immagini. Il merge in `develop` aspetta il via dell'utente.
+
+### 2026-12-22 (parte 11) — M21 F4: NemoChonk nel server (`feature/nemochonk`)
+- **Fatto**: `NemoChonkSycl` prende fino a 64 token per chiamata, con `State` e `Checkpoint` separati dai pesi; `rustico-cli/src/nemochonk.rs` (`Forward`) e ramo dedicato in `serve`; in `rustico-server` i tag `[THINK]`, il parser `[TOOL_CALLS]nome[ARGS]{…}`, `reasoning_effort` low/high/max e il BOS non doppio. Il percorso Qwen4 non cambia (formato scelto dal template). La correzione di `hc_fuse` è portata anche su questo branch.
+- **Verifiche sul server, B60**: completamento, ragionamento separato in `reasoning_content`, tool call e turno con il risultato dello strumento, cache dei prefissi, slot salvato e ripristinato dopo un riavvio con la stessa risposta di una corsa da zero.
+- **Velocità**: decode circa 14 token/s a contesto corto con gli esperti in memoria (3–9 alle prime richieste), prompt di 256 token a blocchi 22 token/s: il limite sono gli esperti letti dalla RAM.
+- **Non fatto**: `rustico run` per questo modello; speculative, immagini.
+
+### 2026-12-22 (parte 10) — M21 F3e: forward completo sulla B60 (`feature/nemochonk`)
+- **Fatto**: `rustico-sycl/src/nemochonk.rs` (`NemoChonkSycl`), `cpp/nemo.cpp` (flussi, ReLU², LayerNorm, somma); router, scelta delle celle ed esperti non residenti sulla CPU. Il generatore del modello giocattolo è in `rustico-cpu/tests/common/`. `rustico-sycl` dipende ora da `rustico-model` (configurazione); `rustico-moe` solo nei test.
+- **Risultati**: modello giocattolo uguale al riferimento CPU entro 1,5e-6 con 0, 7 e 16 esperti residenti; modello vero top-1 13/13 contro llama.cpp, KL ≤ 8,8e-3; **15,6–15,9 token/s** a contesto corto (7,05 alla prima corsa) (`docs/bench/2026-12-22-nemochonk-forward-b60.md`).
+- **Soglia cambiata**: nel confronto livello per livello `kqv_out` ha soglia 1e-1 invece di 3e-2 (massimo visto 6,3e-2): in f32 puro scheda e CPU coincidono entro 5e-6, quindi lo scarto è l'arrotondamento q8_1 contro Q8_K.
+- **Test**: `cargo test --release --workspace` 407 verdi, 0 falliti, 28 ignorati; `hc_fuse` interrotto dal crash già noto (corretto su `feature/hc-fuse-crash`), verde in serie. Clippy pulito.
+- **Aperto**: il prompt si legge un token alla volta; residenti i primi esperti di ogni livello (mancano statistiche d'uso); non ancora in CLI e server (F4).
+- **Prossimo passo**: F4, server, template e tool.
+
+### 2026-12-22 (parte 9) — M21 F3d: indexer e attenzione su SYCL (`feature/nemochonk`)
+- **Fatto**: `indexer_scores`, `top_cells` e `mqa_attend` funzioni pubbliche del riferimento CPU; `rustico-sycl/cpp/mqa.cpp` e `src/mqa.rs` (`SyclDevice::{indexer_scores, mqa_attend}`), la scelta delle celle resta sulla CPU; test e misura in `tests/mqa.rs`.
+- **Risultati**: coincide con la CPU entro 3e-6; a livello 0,5 ms a 2048 celle, 0,65 a 8192, 1,3–1,6 a 32k (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`). Un token per chiamata: il prefill a blocchi non c'è.
+- **Test**: `cargo test --release --workspace` 406 verdi, 0 falliti, 26 ignorati; `hc_fuse` interrotto dal crash già noto (corretto su `feature/hc-fuse-crash`), verde in serie. Clippy pulito.
+- **Prossimo passo**: F3e, forward completo (norme, flussi, router, aggiunta alla cache) con la MoE divisa.
+
+### 2026-12-22 (parte 8) — M21 F3c: livello GDP su SYCL (`feature/nemochonk`)
+- **Fatto**: il blocco GDP del riferimento CPU è ora la funzione `gdp_token` (con `GdpDims`, `GdpInputs`, `GdpWeights`); `rustico-sycl/cpp/gdp.cpp` e `src/gdp.rs` (`SyclDevice::gdp`, più token per chiamata); test e misura in `tests/gdp.rs`.
+- **Risultati**: scheda e CPU coincidono entro 5e-7 con qualunque divisione dei token; 47–71 µs a livello con un token, 24 µs a token con 64 o 512 (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`).
+- **Test**: `cargo test --release --workspace` 405 verdi, 0 falliti, 25 ignorati; `hc_fuse` (2 test) interrotto in quell'esecuzione per un errore di memoria preesistente (vedi Problemi noti), verde se rilanciato. Clippy pulito.
+- **Prossimo passo**: F3d, indexer e MQA su SYCL.
+
+### 2026-12-22 (parte 7) — M21 F3a, F3b: scambi scheda–CPU ed esperti MXFP4 su SYCL (`feature/nemochonk`)
+- **Fatto**: F3 divisa in F3a–F3e. `rustico-sycl/cpp/mxfp4.cpp` e `src/mxfp4.rs` (`SyclDevice::mxfp4_experts`), test contro i kernel CPU e misura ignorata in `tests/mxfp4_experts.rs`. Nessun percorso di Qwen4 toccato.
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`): scambio 12–28 µs (≈0,6 ms a token), il rischio Thunderbolt del piano non si presenta; esperti sulla B60 0,90 ms a livello (37,3 GB/s); scheda e CPU coincidono entro 2e-7.
+- **Prossimo passo**: F3c, GDP su SYCL.
+
+### 2026-12-22 (parte 6) — M21 F2: piano di memoria e kernel CPU MXFP4 (`feature/nemochonk`)
+- **Fatto**: `rustico-cpu/src/kernels/mxfp4.rs` (Q8_0 come ggml; scalare, AVX2, AVX-512 VNNI **bit-identici**; `LatentExperts`); `rustico-moe/src/nemochonk.rs` (divisione scheda/RAM senza copie doppie); `inspect --vram-budget` e `bench-experts` riconoscono `nemochonk`.
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-esperti-cpu.md`): 8 thread 12,6 GB/s (74 ms per 280 esperti), limitato dalla memoria; con 22 GiB di scheda 5532 esperti residenti su 14336, 27,4 GiB in RAM.
+- **Errore di misura e rimedio**: una corsa `--pages huge` su 28 livelli chiedeva ~45 GiB di memoria anonima su 38 GB; l'app si è chiusa mentre girava. Ora il benchmark rifiuta copie che lascerebbero meno di 4 GiB liberi.
+- **Non fatto / non deciso**: quali esperti rendere residenti (serve una statistica d'uso), rilascio delle pagine mmap (arriva col backend), integrazione dei kernel nel forward.
+- **Prossimo passo**: F3, kernel SYCL e MoE divisa.
+
+### 2026-12-22 (parte 5) — M21 F1e: modello vero contro llama.cpp (`feature/nemochonk`)
+- **Fatto**: test ignorato `matches_llama_cpp_on_the_released_model` (livello per livello e a corsa libera), `tools/nemochonk-toy/real.sh`, `forward_with` per sostituire lo stato dopo ogni livello; `act_dump` con `ACT_DUMP_NO_REPACK=1` (il repacking non sta in RAM).
+- **Bug trovato e corretto** (`ggml_round.rs`): un blocco di soli valori minuscoli (ReLU² → 1e-44) ha scala 0; ggml dà 0, l'emulazione calcolava `0 × ∞ = NaN`, che azzerava la MoE di un token. Riguarda l'emulazione dell'arrotondamento usata anche dai golden di qwen4exp. Il confronto ora fallisce sui NaN (prima `f32::max` li scartava).
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-riferimento.md`): 13 token, top-1 13/13, KL ≤ 8,5e-3; livello per livello `l_out` ≤ 3,3e-3. Il modello completa "The capital of Italy is" con " Rome".
+- **Test**: workspace 397 verdi, 0 falliti, 23 ignorati; clippy `-D warnings` pulito; golden dei blocchi Qwen4 su CPU 9/9 (358 s), con l'emulazione corretta.
+- **Non verificato**: contesti oltre 2048 token (selezione dell'indexer sul modello vero), prompt diversi da questo.
+- **Prossimo passo**: F2, planner scheda/RAM e kernel CPU MXFP4.
+
+### 2026-12-22 (parte 4) — M21 F1d: forward NemoChonk f32 su CPU (`feature/nemochonk`)
+- **Fatto**: `rustico-cpu/src/reference/nemochonk.rs`, forward completo di un token (residuo a 3 stream, FFN densa ReLU², MoE latente, GDP, indexer, attenzione MQA). Confronto in `tests/golden_nemochonk.rs` con un modellino a pesi casuali costruito dal test (4 livelli, top-k 8, 24 token); riferimenti (284 KB) generati con llama.cpp 71cc0a444 su CPU da `tools/nemochonk-toy/build.sh`. `act_dump` accetta `ids:1,2,3` per modelli senza vocabolario.
+- **Risultati**: F32 ed esperti MXFP4: 12 tensori intermedi e logit con scarto massimo ≈ 1e-6 del valore massimo (soglia del test 1e-5). Workspace: 396 test verdi, 0 falliti, 22 ignorati; clippy `-D warnings` pulito.
+- **Pareggi nell'indexer**: una cella che nessuna testa "gradisce" ha punteggio esattamente 0; al top-k llama.cpp non garantisce quale prende fra quelle pari, rustico prende la più vecchia. Con 2 teste nel modellino succedeva spesso (ora 16). Il modello vero ha 4 teste: oltre 2048 token un confronto con llama.cpp può differire per questo.
+- **Non fatto**: nessuna esecuzione sul modello vero (F1e).
+- **Prossimo passo**: F1e, logit del modello vero contro llama.cpp.
+
+### 2026-12-22 (parte 3) — M21 F1c: tokenizer `tekken-num3` (`feature/nemochonk`)
+- `split_tekken_num3` in `rustico-tokenizer`, tabella maiuscole/minuscole generata da `unicode-data.cpp` (le tabelle N/L/M sono rimaste identiche).
+- Golden `tests/golden/tokenizer/tekken/` da llama.cpp 71cc0a444 (compilato a parte, CPU): 3110 testi × 2, 133207 token, 0 differenze, attributi compresi
+  (`RUSTICO_NEMOCHONK_GGUF=… cargo test -p rustico-tokenizer --features golden tekken -- --ignored`).
+- Template di chat non ancora verificato (F4).
+
+### 2026-12-22 (parte 2) — M21 F1-conv: safetensors di Mistral → GGUF (`feature/nemochonk`)
+- Scaricato il rilascio ufficiale (revisione `001e8a39`, 63,3 GB, SHA-256 verificati) in `~/models/NemoChonk-Nano-95B-A7B-Preview-safetensors`.
+- Nuovo `rustico convert-nemochonk` (`crates/rustico-cli/src/convert_nemochonk.rs`): 1048 tensori, 51,9 GB in 395 s, in
+  `~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-balanced.gguf`.
+- Verifiche: forme contro `NemoChonkConfig`; conteggi per tipo, parametri, dimensione dei dati e numero di merge uguali al GGUF di llama.cpp letto
+  in F0.
+- Con il permesso dell'utente riscaricato l'header (32 MiB) di `APEX-I-Balanced`: tutte le chiavi comuni sono identiche (token, merge, tipi,
+  template, iperparametri); stessi 1048 tensori con stesse forme e tipi. Mancano solo chiavi descrittive (`general.tags`, `languages`,
+  `size_label`, `quantize.imatrix.*`). **Non** confrontati i byte dei tensori.
+
+### 2026-12-22 — M21 NemoChonk: piano, F0, F1a, F1b (`feature/nemochonk`, non mergiato)
+- Piano `docs/piano-nemochonk.md`, milestone M21, decisione D-056.
+- F0: letti `nemochonk.cpp` di llama.cpp (71cc0a444) e i primi 32 MiB di `APEX-I-Balanced` e `APEX-I-Compact` (solo header).
+- F1a: dequantizzazione MXFP4 in `rustico-quant`, golden da ggml (`tests/golden/dequant/mxfp4.bin`).
+- F1b: `crates/rustico-model/src/nemochonk/` (config e forme dei tensori); su entrambi gli header le forme coincidono e il numero di tensori pure
+  (test ignorato `matches_the_published_gguf`, `RUSTICO_NEMOCHONK_GGUF`). In `config.rs` solo visibilità di `Meta` a `pub(crate)`.
+- Test: `cargo test --workspace --release --no-fail-fast` 368 passati, 0 falliti, 17 ignorati; clippy -D warnings ok. **Le suite `rustico-sycl`
+  non girano**: abort del driver (`drm_neo.cpp:1693`), anche `sycl-ls` abortisce; B60 in D3cold.
+- Prossimo passo: F1c (tokenizer `tekken-num3`, serve compilare llama.cpp aggiornato per i golden). Per F1-conv e F1e servono i safetensors ufficiali (63,3 GB).
+
+### 2026-12-22 — Crash intermittente di `hc_fuse` (`feature/hc-fuse-crash`)
+- **Causa**: `gpus()` in `rustico-sycl/cpp/rsycl.cpp` chiamava `sycl::device::get_devices` a ogni uso; con due `SyclBackend::new` in parallelo lo heap si corrompeva in libsycl (backtrace con `gdb-oneapi`). Con `--test-threads=1` o un test per volta non succedeva (0 su 200 ciascuno).
+- **Correzione**: elenco dei dispositivi (e dei nomi) costruito una sola volta con un'inizializzazione statica thread-safe.
+- **Verifica**: prima 16 crash su 300, dopo 0 su 371; clippy pulito, `cargo test --release --workspace` 388 verdi, 0 falliti, 20 ignorati.
+
 ### 2026-12-20 (parte 12) — Tuning Playground `temp=0,7`, `--pre-fault` e tenuta termica CPU (`docs/bench/2026-12-20-cuda-playground-thermal.md`)
 - Diagnosticato dal server live (`/api/stats`) il calo progressivo su generazioni lunghe da Playground: `ThreadPool::spin = 1500 µs` bruciava 400–700% CPU continui durante i gap GPU spingendo il laptop a `90 °C / 1,6 GHz` (`15,5 tok/s`); inoltre `mtp_draft_sampled` usava `cum_q < 0,25` (69% rollback su 6 GB) e `SpecCosts::decode_ms` restava congelato sul picco cold-start (`41 ms`).
 - **Fix applicati**:
@@ -2758,7 +2891,13 @@
   preset esistenti (DQ-X2). — Il GPTQ simmetrico int4 g128 è esattamente `(q−8)·scala`: nessuna riquantizzazione, nessun tipo nuovo, kernel
   Q4_0 minimo. — Scartati: lettura diretta dei safetensors (APP.md; non più veloce, avvio più lento), tipo da 66 byte/128 (rimandato, serve un kernel).
 - **D-053 (2026-12-19)** — `APP.md` aggiornato su richiesta esplicita dell'utente (nuova §14 e ritocchi a §4.1, §8.1, §9, §11, §12): backend SYCL/Vulkan, tool calling, quantize, distribuzione con `scripts/package-release.sh` e `release.yml`. Il branch `website` (GitHub Pages) non va mai cancellato (AGENTS.md §9).
+- **D-056 (2026-12-21)** — Porting di `nemochonk` (NemoChonk Nano) con target **Arc Pro B60 + 25–32 GB di RAM**, scelta dell'utente, su
+  `feature/nemochonk`, **senza merge finché non lo chiede**. Riapre il rinvio delle nuove architetture; si estende per aggiunta e `qwen4exp` resta
+  invariato. NemoChonk è esentato dal requisito di girare sulla RTX 3060 (AGENTS.md §7). GGUF prodotto in locale dai safetensors ufficiali di Mistral, non da quantizzazioni di terzi (correzione dell'utente, 2026-12-22). Numeri D-056/M21
+  per non collidere con `feature/platform-multimodel-roadmap`. Piano: `docs/piano-nemochonk.md`.
+
 ## Problemi noti / domande aperte
+- [x] **`rustico-sycl --test hc_fuse` si interrompeva a volte** (2026-12-22, B60, circa 5% delle esecuzioni: abort `malloc(): unaligned tcache chunk detected` o segfault): due thread che chiamano `sycl::device::get_devices` insieme corrompono lo heap dentro libsycl (oneAPI 2026.3, `detail::parseAllowList`). `rustico-sycl` ora enumera i dispositivi una volta sola.
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
   512 con 4 richieste uguali insieme. Contraddice l'identità bit per bit di `multi_seq` sul percorso SYCL: va

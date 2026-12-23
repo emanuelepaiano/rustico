@@ -96,7 +96,13 @@ pub fn q8_0(x: &[f32]) -> Vec<f32> {
     for b in x.chunks(32) {
         let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = f16_round(amax / 127.0);
-        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+        // a scale that rounds to zero zeroes the block: ggml multiplies integers by it, while
+        // here `127 / amax` can overflow and turn a zero value into NaN
+        if d == 0.0 {
+            out.extend(std::iter::repeat_n(0.0, b.len()));
+            continue;
+        }
+        let id = 127.0 / amax;
         out.extend(b.iter().map(|&v| (v * id).round_ties_even() * d));
     }
     out
@@ -118,6 +124,11 @@ pub fn q8_k(x: &[f32]) -> Vec<f32> {
             continue;
         }
         let iscale = -127.0 / max;
+        // as in `q8_0`: the scale of a block of tiny values is zero
+        if !iscale.is_finite() {
+            out.extend(std::iter::repeat_n(0.0, b.len()));
+            continue;
+        }
         let d = 1.0 / iscale;
         // nearest_int in ggml rounds half to even (magic-number trick).
         out.extend(
@@ -147,6 +158,16 @@ mod tests {
             }
         }
         assert_eq!(f32_to_f16(1e6), 0x7c00);
+    }
+
+    #[test]
+    fn q8_blocks_of_tiny_values_are_zero() {
+        // squared ReLU leaves subnormals next to zeros
+        let mut x = vec![0.0f32; 256];
+        x[1] = 1e-44;
+        for y in [q8_0(&x), q8_k(&x)] {
+            assert_eq!(y, vec![0.0; 256]);
+        }
     }
 
     #[test]

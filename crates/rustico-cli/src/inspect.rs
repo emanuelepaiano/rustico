@@ -383,9 +383,42 @@ pub(crate) fn plan_kv(
     }
 }
 
+/// Prompt batches tried for the plan with every expert in VRAM, largest first: more rows per
+/// pass read faster, but nothing can be evicted to make room for them.
+pub(crate) const RESIDENT_BATCHES: [usize; 5] = [8192, 4096, 2048, 1024, 512];
+
+/// The plan with every routed expert in VRAM, for the first of `rows` (prompt tokens per pass)
+/// that fits; `None`: the experts need the hybrid cache. An explicit `--expert-cache` or K/V rows
+/// in RAM ask for that cache. On success `o` holds the options of the plan.
+pub(crate) fn resident_plan(
+    kv: &str,
+    m: &rustico_gguf::GgufModel,
+    d: &rustico_model::qwen4exp::Dims,
+    o: &mut PlanOptions,
+    rows: &[usize],
+) -> Option<rustico_moe::Plan> {
+    if o.expert_cache.is_some() || kv.eq_ignore_ascii_case("ram") {
+        return None;
+    }
+    rows.iter().find_map(|&max_batch| {
+        let t = PlanOptions {
+            max_batch,
+            experts_vram: true,
+            kv_ram: false,
+            ..o.clone()
+        };
+        let p = rustico_moe::plan(m.tensors(), d, &t).ok()?;
+        *o = t;
+        Some(p)
+    })
+}
+
 /// Prints the memory placement plan (APP.md §5.1) for `path` (all splits).
 pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     let m = GgufModel::open(path).with_context(|| format!("opening {}", path.display()))?;
+    if m.header().architecture() == Some("nemochonk") {
+        return plan_nemochonk(&m, a);
+    }
     let cfg = ModelConfig::from_header(m.header())?;
     let dims = rustico_model::qwen4exp::Dims::from_config(&cfg);
     let mut o = PlanOptions::new(crate::gpu::resolve_vram(&a.vram_budget)?, a.ctx);
@@ -396,8 +429,34 @@ pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     o.max_batch = a.batch;
     o.n_seq = a.seqs;
     o.mtp = a.mtp;
-    let p = plan_kv(&a.kv_offload, &m, &dims, &mut o)?;
+    let rows: Vec<usize> = RESIDENT_BATCHES
+        .into_iter()
+        .filter(|&r| r > a.batch)
+        .chain([a.batch])
+        .collect();
+    let p = match resident_plan(&a.kv_offload, &m, &dims, &mut o, &rows) {
+        Some(p) => p,
+        None => plan_kv(&a.kv_offload, &m, &dims, &mut o)?,
+    };
     print!("{}", p.to_markdown());
+    Ok(())
+}
+
+/// Context and work buffers of the device runtime that will run NemoChonk (no backend yet).
+const NEMOCHONK_RESERVE: u64 = 1 << 30;
+
+fn plan_nemochonk(m: &GgufModel, a: &PlanArgs) -> Result<()> {
+    let cfg = rustico_model::nemochonk::NemoChonkConfig::from_header(m.header())?;
+    cfg.validate_tensors(m)?;
+    let o = rustico_moe::nemochonk::Options {
+        vram_budget: crate::gpu::resolve_vram(&a.vram_budget)?,
+        ram_budget: rustico_moe::parse_budget(&a.ram_budget)?,
+        ctx: a.ctx,
+        n_seq: a.seqs,
+        reserve: NEMOCHONK_RESERVE,
+    };
+    let split = rustico_moe::nemochonk::split(m.tensors(), &cfg, &o)?;
+    print!("{}", split.to_markdown(&cfg, &o));
     Ok(())
 }
 
