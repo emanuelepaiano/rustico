@@ -355,6 +355,17 @@ fn drain(s: &mut Scheduler<Fake>) {
 }
 
 #[test]
+fn lookup_drafts_grow_while_accepted_and_shrink_on_a_miss() {
+    assert_eq!(next_lookup_k(8, 8, 8, 48), 12);
+    // At the end of the text the draft was shorter than the limit: nothing learnt.
+    assert_eq!(next_lookup_k(8, 4, 4, 48), 8);
+    assert_eq!(next_lookup_k(40, 40, 40, 48), 48);
+    assert_eq!(next_lookup_k(48, 20, 48, 48), 34);
+    assert_eq!(next_lookup_k(8, 0, 8, 48), LOOKUP_SHORT_DRAFT);
+    assert_eq!(next_lookup_k(5, 0, 5, 48), LOOKUP_SHORT_DRAFT);
+}
+
+#[test]
 fn matches_sequential_generation() {
     let mut s = sched(3, 256, 5);
     let c = s.client();
