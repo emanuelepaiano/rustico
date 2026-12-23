@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 4) — Qwen4 sulla RTX 3060 12 GB (`feature/sycl-qwen4-b60-perf`)
+- **Fatto**: binario e test copiati su un server con la 12 GB; nessuna modifica al codice.
+- **Misure** (`docs/bench/2026-12-23-qwen4-cuda-12gb.md`): IQ3_S 73–74 tok/s con MTP e prompt lungo a ~1.110 tok/s (62% degli esperti sulla scheda); UD-Q4_K_M 58 tok/s, 60,6 con `--cpu-threads 14`.
+- **`RUSTICO_MAX_UPLOADS` 2 e 4**: nessun effetto, il predefinito resta 1. Chiude il punto aperto sui 12 GB.
+- **Test**: `rustico-cuda` 41 verdi sulla 12 GB; golden non eseguiti lì.
+- **Non provato**: NemoChonk sulla 12 GB (52 GB di file, 35 GB liberi sul disco).
+- **Prossimo passo**: B60, suite `rustico-sycl` e misura di NemoChonk, poi merge in `develop`.
+
 ### 2026-12-23 (parte 3) — NemoChonk: esperti che non stanno tutti in RAM (`feature/sycl-qwen4-b60-perf`)
 - **Merge**: questo branch (fino a 8794d19, con NemoChonk) è in `develop` (1e04bf6, solo locale). Quanto segue non è ancora in `develop`.
 - **Causa**: con esperti più grandi della RAM l'avvio non ne leggeva nessuno; la prima risposta leggeva 19 GiB dal disco.
