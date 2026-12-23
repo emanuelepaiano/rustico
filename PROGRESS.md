@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 8) — Tag delle chiamate agli strumenti nel testo (`feature/tool-call-parser`)
+- **Segnalazione**: un `</function>` visibile nella risposta, con un client ad agente e Qwen4.
+- **Causa** (`rustico-server/src/toolcalls.rs`): il parser chiudeva la chiamata al primo `</function>`, anche se faceva parte di un argomento, e lasciava passare come testo ogni tag di chiusura in più. Riprodotto col modello vero chiedendo un file che contiene quei tag: contenuto troncato, resto nel testo e chiamate inventate. L'uscita grezza del caso segnalato non c'è: quale delle due vie l'abbia prodotto non è confermato.
+- **Correzione**: un valore finisce al `</parameter>` seguito da un altro tag; i tag di chiusura isolati all'inizio della risposta o dopo una chiamata si scartano; `<tool_call>` arriva al parser; senza quel marcatore vale solo il nome di uno strumento della richiesta. I valori tengono rientri e righe vuote e prendono il tipo dichiarato nello schema (prima numeri e booleani restavano stringhe).
+- **Test**: `rustico-server` 93, `rustico-cli` 48 (1 ignorato), clippy pulito; col modello vero (IQ3_XXS, CUDA 6 GB) gli stessi casi danno chiamate intere e nessun tag nel testo, anche in streaming.
+- **Limite**: un valore che cita una chiamata intera, chiusure comprese, finisce lì. La sintassi Mistral non è cambiata.
+- **Prossimo passo**: merge in `develop` e nuova immagine Docker, su decisione dell'utente.
+
 ### 2026-12-23 (parte 6) — CUDA: meno attese della GPU in decode (`feature/sycl-qwen4-b60-perf`)
 - **Merge** della parte 5 in `develop` (452c522, solo locale). Quanto segue è solo nel branch.
 - **Profilo** `nsys` sul server vero (`seldon`, 12 GB): GPU al lavoro per ~70% del tempo.

@@ -722,6 +722,7 @@ async fn start(
     think: &Think,
     p: &GenParams,
     kind: &'static str,
+    tools: bool,
 ) -> Result<UnboundedReceiver<Piece>, ApiError> {
     let n_vocab = st.tokenizer.n_vocab();
     if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab) {
@@ -776,7 +777,7 @@ async fn start(
     let stops = p.stop.clone();
     let watch = think.budget.map(|b| (b, think.message.clone()));
     tokio::task::spawn_blocking(move || {
-        read_events(&st, h, req, n_prompt, stops, watch, tx, guard)
+        read_events(&st, h, req, n_prompt, stops, watch, tools, tx, guard)
     });
     Ok(rx)
 }
@@ -791,6 +792,7 @@ fn read_events(
     n_prompt: usize,
     stops: Vec<String>,
     budget: Option<(usize, String)>,
+    tools: bool,
     tx: UnboundedSender<Piece>,
     guard: inflight::Guard,
 ) {
@@ -814,6 +816,13 @@ fn read_events(
     // call parser need their text.
     let markers: &[&str] = if st.mistral() {
         &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+    } else if tools {
+        &[
+            "<think>",
+            "</think>",
+            toolcalls::CALL_OPEN,
+            toolcalls::CALL_CLOSE,
+        ]
     } else {
         &["<think>", "</think>"]
     };
@@ -1234,7 +1243,7 @@ async fn completions(
         prompt,
         Vec::new(),
         Think::off(),
-        false,
+        None,
         p,
     )
     .await
@@ -1297,7 +1306,7 @@ async fn chat_completions(
         None => d.budget,
     };
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
-    let has_tools = r.tools.is_some();
+    let tools = r.tools.clone();
     if let Some(t) = r.tools {
         vars["tools"] = t;
     }
@@ -1371,7 +1380,7 @@ async fn chat_completions(
             })
             .collect();
     }
-    respond(st, Kind::Chat, prompt, media, think, has_tools, p).await
+    respond(st, Kind::Chat, prompt, media, think, tools, p).await
 }
 
 async fn respond(
@@ -1381,17 +1390,17 @@ async fn respond(
     media: Vec<rustico_engine::scheduler::Media>,
     think: Think,
     // The request carried `tools`: parse the model's native call syntax out of the answer.
-    tools: bool,
+    tools: Option<Value>,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
+    let mut rx = start(&st, prompt, media, &think, &p, kind.name(), tools.is_some()).await?;
     let mut splitter = (think.split && kind == Kind::Chat)
         .then(|| reasoning::Splitter::new(think.open).with_tags(st.tags()));
-    let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
+    let mut tool_parser = tools.filter(|_| kind == Kind::Chat).map(|t| {
         if st.mistral() {
             toolcalls::Parser::mistral()
         } else {
-            toolcalls::Parser::new()
+            toolcalls::Parser::new().with_tools(&t)
         }
     });
     let mut calls: Vec<(String, String)> = Vec::new();
