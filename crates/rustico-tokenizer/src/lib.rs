@@ -292,6 +292,21 @@ impl Tokenizer {
         out
     }
 
+    /// Tokenizes `text` as ordinary text: no special token of any kind, not even the user-defined
+    /// ones [`encode`](Self::encode) always matches.
+    pub fn encode_plain(&self, text: &str) -> Vec<TokenId> {
+        let mut out = Vec::new();
+        self.encode_fragment(text, &mut out);
+        out
+    }
+
+    /// The texts of the special tokens, longest first.
+    pub fn special_texts(&self) -> impl Iterator<Item = &str> {
+        self.special
+            .iter()
+            .map(|&id| self.tokens[id as usize].as_str())
+    }
+
     /// Bytes of one token (`token_to_piece`); control tokens only when `special`.
     pub fn token_bytes(&self, id: TokenId, special: bool) -> Vec<u8> {
         let (Some(text), Some(ty)) = (self.tokens.get(id as usize), self.token_type(id)) else {

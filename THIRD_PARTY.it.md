@@ -65,6 +65,7 @@ Strata (checkout locale `../Strata`), licenza MIT.
 
 | Dove in rustico | Cosa deriva da Strata |
 |-----------------|-----------------------|
+| `crates/rustico-server/src/{toolcalls,quote}.rs` | Regole (non codice) per leggere le chiamate malformate e per i token di controllo citati, da `terminal/serve/frontend.py` |
 | `crates/rustico-cpu/src/kernels/avx512.rs` | calcolo delle maschere di segno IQ a 7 bit con `avx512vpopcntdq` (`sign_mask_from_idx`), decodifica indici `IQ3_S` con `mask_add`, e schema AVX-512 multi-token decode-once (`engine/src/kernels/cpu/iq_avx512.cpp`) |
 
 ## Drafter DFlash 2 per Qwen4-35B-A3B (RadixArk) — Apache License 2.0

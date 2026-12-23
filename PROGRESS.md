@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 9) — Caccia ai difetti delle chiamate agli strumenti (`feature/tool-call-hunt`)
+- **Metodo**: confronto con Strata (`terminal/serve/frontend.py`, MIT), poi prova di ogni sospetto sul parser della parte 8.
+- **Difetti corretti** (`rustico-server/src/{toolcalls,quote,lib}.rs`, `rustico-tokenizer/src/lib.rs`): esempio in un blocco di codice preso per una chiamata vera; valore che cita una chiamata intera troncato; id `call_0` uguali a ogni risposta; argomenti troncati nella cronologia → 400 su tutta la conversazione; token di controllo citati nei messaggi letti come veri; chiamata scritta nel ragionamento persa; `tool_choice` ignorato; tipi `anyOf`, `True`/`False` e `null` lasciati come stringhe; nomi quasi giusti (`tools.write`, `mcp_pg_nav`) non riconosciuti; chiamata in JSON lasciata come testo; `</think>` isolato visibile; `finish_reason` `tool_calls` su risposte tagliate dal limite.
+- **Test cambiato**: `leaves_non_object_and_unparseable_arguments` fissava il vecchio comportamento (argomenti lasciati com'erano, il template dava errore); ora è `arguments_that_are_no_object_are_kept_under_a_name`.
+- **Verifiche**: `rustico-server` 104 test, `rustico-tokenizer` 11, clippy pulito; sette casi più lo streaming col modello vero (IQ3_XXS, CUDA 6 GB). Non provato: dsh, `seldon`, Mistral col modello vero. La chiamata nel ragionamento è coperta solo dai test: il modello non l'ha mai prodotta.
+- **Limite**: una chiamata lunga arriva al client solo quando è completa.
+- **Prossimo passo**: merge in `develop`, su decisione dell'utente.
+
 ### 2026-12-23 (parte 8) — Tag delle chiamate agli strumenti nel testo (`feature/tool-call-parser`)
 - **Segnalazione**: un `</function>` visibile nella risposta, con un client ad agente e Qwen4.
 - **Causa** (`rustico-server/src/toolcalls.rs`): il parser chiudeva la chiamata al primo `</function>`, anche se faceva parte di un argomento, e lasciava passare come testo ogni tag di chiusura in più. Riprodotto col modello vero chiedendo un file che contiene quei tag: contenuto troncato, resto nel testo e chiamate inventate. L'uscita grezza del caso segnalato non c'è: quale delle due vie l'abbia prodotto non è confermato.
