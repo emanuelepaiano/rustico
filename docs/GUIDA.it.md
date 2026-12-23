@@ -573,7 +573,15 @@ RUSTICO_SPLIT=/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
 
 `RUSTICO_SPLIT` (percorso *nel container*) serve solo se il secondo file ha un nome non standard; `RUSTICO_API_KEY`
 imposta la chiave. Altre variabili: `PORT`, `CTX`, `CUDA_ARCHS`, `FALLBACK_MODEL` (con `--profile router`).
-Lo stato: l'immagine si costruisce (verificato); l'avvio con GPU va ancora confermato da `docker run --gpus all` (vedi PROGRESS.md, M10).
+
+**Qwen4 su una scheda da 12 GB**, con le opzioni più veloci misurate (MTP, `--draft-max 48`, 128k di contesto):
+
+```bash
+cp docker/.env.qwen4.example docker/.env.qwen4        # poi metti i tuoi percorsi
+docker compose -f docker/compose.qwen4.yaml --env-file docker/.env.qwen4 up -d --build
+```
+
+Fermalo con lo stesso comando e `stop`: il compose manda SIGINT, con cui rustico salva le statistiche degli esperti.
 
 ## 7. Setup e tuning su hardware diverso
 

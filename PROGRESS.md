@@ -34,6 +34,12 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 7) — Compose per Qwen4 su 12 GB (`feature/docker-qwen4-compose`)
+- **Merge** della parte 6 in `develop` (57180fe, solo locale); il branch parte da lì.
+- **Nuovi**: `docker/compose.qwen4.yaml` e `docker/.env.qwen4.example`. Statistiche in una cartella montata (rustico sostituisce i file), utente `PUID:PGID`, `stop_signal: SIGINT` (con SIGTERM non le salverebbe).
+- **Provato** sul portatile (6 GB, IQ3_XXS, `CTX=16000`): immagine da 5,63 GB costruita in 4 minuti, pronto in 17 s con la GPU, risposta corretta, arresto in 2 s con statistiche salvate. Chiude il punto aperto sull'avvio del container con GPU.
+- **Non provato**: avvio su `seldon` con IQ3_S e 128k (lì Docker richiede `sudo`).
+
 ### 2026-12-23 (parte 6) — CUDA: meno attese della GPU in decode (`feature/sycl-qwen4-b60-perf`)
 - **Merge** della parte 5 in `develop` (452c522, solo locale). Quanto segue è solo nel branch.
 - **Profilo** `nsys` sul server vero (`seldon`, 12 GB): GPU al lavoro per ~70% del tempo.

@@ -573,7 +573,15 @@ RUSTICO_SPLIT=/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
 
 `RUSTICO_SPLIT` (path *inside the container*) is only needed if the second file has a non-standard name; `RUSTICO_API_KEY`
 sets the key. Other variables: `PORT`, `CTX`, `CUDA_ARCHS`, `FALLBACK_MODEL` (with `--profile router`).
-Status: the image builds (verified); starting with a GPU still has to be confirmed with `docker run --gpus all` (see PROGRESS.md, M10).
+
+**Qwen4 on a 12 GB card**, with the fastest options measured (MTP, `--draft-max 48`, 128k context):
+
+```bash
+cp docker/.env.qwen4.example docker/.env.qwen4        # then set your paths
+docker compose -f docker/compose.qwen4.yaml --env-file docker/.env.qwen4 up -d --build
+```
+
+Stop it with the same command and `stop`: the compose sends SIGINT, on which rustico saves the expert statistics.
 
 ## 7. Setup and tuning on different hardware
 
