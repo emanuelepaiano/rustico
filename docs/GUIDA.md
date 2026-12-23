@@ -416,13 +416,13 @@ The answer comes back as:
 
 ```json
 {"role": "assistant", "content": "Sure!",
- "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+ "tool_calls": [{"index": 0, "id": "x3k9q0a7c", "type": "function",
                  "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
 ```
 
 Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
 
-Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are converted from the native <parameter=name>value</parameter> blocks to a JSON object string; malformed argument text passes through, so tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
+`tool_choice` takes `auto`, `none` (the tools stay out of the prompt), `required` or a named function: for the last two the server writes the start of the call itself and turns the thinking off (not together with a grammar). Values take the types the tool's schema declares; a slightly misspelt tool name is corrected when only one tool fits. An example of the syntax in a code block or between backticks stays text. An answer cut by `max_tokens` ends with `length` even if it holds calls; an unclosed call stays literal text in `content`. Control tokens quoted in a message (`<|im_end|>`, `<tool_call>`, …) are read as text. `/v1/completions` never parses tools. (ADR-007)
 
 ## 4b. Usage profiles (`--profile`)
 

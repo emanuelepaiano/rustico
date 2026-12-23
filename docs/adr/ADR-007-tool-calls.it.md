@@ -45,3 +45,7 @@ sulle chiamate (lo smoke test dell'eval executive-assistant falliva proprio per 
   prompt/template devono indurre la chiamata; il server non ne forza mai una.
 - Il playground della dashboard mostra le tool call come testo del content finché non arriva M16c
   («tool call come schede»).
+
+## Aggiornamento 2026-12-23
+
+`tool_choice` è onorato, gli id sono unici in tutta la conversazione (erano `call_0…` a ogni risposta) e gli argomenti della cronologia che non sono un oggetto JSON non fanno più fallire la richiesta. I limiti v1 qui sopra che dicono il contrario sono superati; il comportamento attuale è in `docs/GUIDA.it.md`.
