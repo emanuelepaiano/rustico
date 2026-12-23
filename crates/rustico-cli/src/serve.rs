@@ -161,7 +161,8 @@ pub struct Args {
     /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
     #[arg(long)]
     drafter: Option<PathBuf>,
-    /// Most tokens drafted per verification pass.
+    /// Most tokens drafted per verification pass. With `mtp`, long drafts are only used where the
+    /// answer copies the text of the request: 48 suits editing and rewriting.
     #[arg(long, default_value_t = 8)]
     draft_max: usize,
     /// Draft even when the measured cost of a verification pass says plain decoding is faster
