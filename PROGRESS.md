@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-23 — Righe Engram in anticipo anche su Vulkan, analisi CUDA per 12 GB e oltre (`feature/sycl-qwen4-b60-perf`)
+- **Vulkan** (`crates/rustico-vulkan/src/backend.rs`): cache di righe `EngramRows`, `engram_prefetch`/`hot_rows`/`warm`, `--engram-cache` rispettato in `run`, `serve` e `bench`. Calcolo delle righe comune ai tre backend in `rustico_backend::host::hash_rows_ahead` (test nuovo).
+- **Misure** (`docs/bench/2026-12-23-engram-vulkan-e-cuda-12gb.md`): B60 Vulkan, prompt nuovi 138 → 160 tok/s (1.704 token) e 140 → 151 (3.178), testo identico; decode invariato. CUDA 6 GB a freddo: prima richiesta da 8.798 token 43,6 s, con `--pre-fault` 10,9 s.
+- **Test**: workspace senza CUDA/SYCL 353 verdi; `rustico-cuda` 41; `rustico-sycl` **non rieseguito sulla B60**, scollegata dopo il riavvio (il 22/12 29 verdi; da allora in SYCL è cambiato solo il calcolo delle righe da chiedere in anticipo, ora in `hash_rows_ahead`); golden Vulkan sulla B60 2/2; clippy pulito.
+- **Nota**: un decode a 10 tok/s segnalato sulla 3060 dipendeva da Sunshine attivo sulla stessa GPU, non da rustico (stesso comando: 38–42 tok/s, con la CPU a 94–97 °C).
+- **Prossimo passo** (proposto, non iniziato): `ExpertPlacement::Vram` dalla CLI quando il piano tiene tutti gli esperti in VRAM (16 GB e oltre); per i 12 GB, cache piena già all'avvio e più caricamenti per layer.
+
 ### 2026-12-22 — Qwen4 su B60: prefill di testo vero e prompt lunghi (`feature/sycl-qwen4-b60-perf`)
 - **Richiesta**: margine di prefill e decode con `serve --sycl 0 --ctx 200000 --spec mtp --spec-force`. Branch staccato da `feature/nemochonk`, non mergiato.
 - **Causa principale**: `SyclBackend` non anticipava le righe Engram; ogni pagina della tabella era un page fault sincrono con la GPU ferma. `rustico bench` non lo mostrava (token uguali a ogni esecuzione, page cache calda).

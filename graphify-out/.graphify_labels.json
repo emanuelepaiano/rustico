@@ -29,7 +29,6 @@
   "74": "Backend trait (no CUDA types outside rustico-cuda)",
   "76": "logs.rs",
   "83": "Voci in ordine di priorità",
-  "87": "inspect.rs",
   "95": "threads.rs",
   "97": "monitor.rs",
   "109": "Sampler Ref Build",
