@@ -34,6 +34,24 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 4) — Qwen4 sulla RTX 3060 12 GB (`feature/sycl-qwen4-b60-perf`)
+- **Fatto**: binario e test copiati su un server con la 12 GB; nessuna modifica al codice.
+- **Misure** (`docs/bench/2026-12-23-qwen4-cuda-12gb.md`): IQ3_S 73–74 tok/s con MTP e prompt lungo a ~1.110 tok/s (62% degli esperti sulla scheda); UD-Q4_K_M 58 tok/s, 60,6 con `--cpu-threads 14`.
+- **`RUSTICO_MAX_UPLOADS` 2 e 4**: nessun effetto, il predefinito resta 1. Chiude il punto aperto sui 12 GB.
+- **Speculazione** (stesso bench): MTP +29% (IQ3_S) e +36% (Q4_K_M); lunghezza delle bozze e soglia nel rumore, predefiniti invariati. n-gram + MTP: circa +14% sulle riscritture, −13% circa sul codice nuovo.
+- **Idea aperta**: usare la bozza n-gram solo quando la corrispondenza è lunga, altrimenti l'MTP.
+- **Test**: `rustico-cuda` 41 verdi sulla 12 GB; golden non eseguiti lì.
+- **Non provato**: NemoChonk sulla 12 GB (52 GB di file, 35 GB liberi sul disco).
+- **Prossimo passo**: B60, suite `rustico-sycl` e misura di NemoChonk, poi merge in `develop`.
+
+### 2026-12-23 (parte 3) — NemoChonk: esperti che non stanno tutti in RAM (`feature/sycl-qwen4-b60-perf`)
+- **Merge**: questo branch (fino a 8794d19, con NemoChonk) è in `develop` (1e04bf6, solo locale). Quanto segue non è ancora in `develop`.
+- **Causa**: con esperti più grandi della RAM l'avvio non ne leggeva nessuno; la prima risposta leggeva 19 GiB dal disco.
+- **Fatto**: `warm_host_experts` (`rustico-cli/src/nemochonk.rs`) legge i più usati lasciando 3 GiB liberi, con 8 lettori; `NemoChonk::read_ahead` (`rustico-nemochonk`) chiede al disco gli esperti di un layer appena il router li sceglie; `read_ahead` comune in `rustico_cpu::engram`.
+- **Misure** (`docs/bench/2026-12-23-nemochonk-esperti-dal-disco.md`), CUDA 6 GB a freddo: primo token 14,3 → 4,9 s, prime due risposte 5,9 → 8,7 e 7,4 → 10,9 tok/s, testo identico. Avvio 7 → 20–27 s. A regime invariato (14–15 tok/s).
+- **Test**: workspace senza CUDA/SYCL 355 verdi (1 nuovo), `rustico-cuda` 41; clippy pulito (CUDA, SYCL+Vulkan). **B60 scollegata**: suite SYCL non eseguita e nessuna misura lì. Golden di NemoChonk contro llama.cpp non rieseguiti.
+- **Prossimo passo**: alla riconnessione della B60, suite `rustico-sycl` e misura di NemoChonk.
+
 ### 2026-12-23 (parte 2) — CUDA: tutti gli esperti in VRAM quando ci stanno (`feature/sycl-qwen4-b60-perf`)
 - **Planner** (`crates/rustico-moe/src/plan.rs`): `PlanOptions::experts_vram`, con la memoria di una passata riservata (`pass_scratch`: senza cache non ci sono slot da prestare).
 - **CLI** (`gpu.rs`, `inspect.rs`, `serve.rs`): `ExpertPlacement::Vram` se il piano ci sta, altrimenti ibrida come prima; `--expert-cache` forza l'ibrida; `serve` sceglie il batch a riposo più grande che entra. `inspect` mostra la scelta.

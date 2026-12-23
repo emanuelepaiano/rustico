@@ -195,6 +195,12 @@ impl<'m> EngramRows<'m> {
     }
 }
 
+/// Asks for the whole of a mapped slice at once: by page faults alone the kernel sees several
+/// threads at different offsets, gives up on read-ahead and reads 4 KiB at a time.
+pub fn read_ahead(b: &[u8]) {
+    advise(b, libc::MADV_WILLNEED);
+}
+
 /// `madvise` on the pages that contain `b` (advice only: errors are ignored).
 fn advise(b: &[u8], advice: libc::c_int) {
     if b.is_empty() {
