@@ -1030,3 +1030,116 @@ fn embeddings_and_their_options() {
         assert_eq!(s, StatusCode::BAD_REQUEST);
     });
 }
+
+/// Runs `pieces` through an [`Answer`] that thinks and has one tool, `wait`.
+fn answer(pieces: &str, reason: &'static str) -> (Vec<Out>, &'static str) {
+    let tools = json!([{"type": "function", "function": {"name": "wait"}}]);
+    let mut a = Answer::new(
+        Some(crate::reasoning::Splitter::new(true)),
+        Some(toolcalls::Parser::new().with_tools(&tools)),
+        false,
+    );
+    let mut out: Vec<Out> = Vec::new();
+    for c in pieces.chars() {
+        out.extend(a.text(c.to_string()));
+    }
+    let (rest, reason) = a.finish(reason);
+    out.extend(rest);
+    let mut joined: Vec<Out> = Vec::new();
+    for o in out {
+        match (joined.last_mut(), o) {
+            (Some(Out::Reasoning(a)), Out::Reasoning(b))
+            | (Some(Out::Content(a)), Out::Content(b)) => a.push_str(&b),
+            (_, o) => joined.push(o),
+        }
+    }
+    (joined, reason)
+}
+
+#[test]
+fn a_call_in_the_thinking_ends_the_turn_as_a_call() {
+    let one = "<tool_call>\n<function=wait>\n</function>\n</tool_call>";
+    let call = || Out::Call("wait".into(), "{}".into());
+    let think = || Out::Reasoning("Hm.\n".into());
+    assert_eq!(
+        answer(&format!("Hm.\n{one}\n"), "stop"),
+        (vec![think(), call()], "tool_calls")
+    );
+    assert_eq!(
+        answer(&format!("Hm.\n{one}</think>\n\nOk."), "stop"),
+        (
+            vec![think(), Out::Content("Ok.".into()), call()],
+            "tool_calls"
+        )
+    );
+    // made again in the answer: once
+    assert_eq!(
+        answer(&format!("Hm.\n{one}</think>\n\n{one}"), "stop"),
+        (vec![think(), call()], "tool_calls")
+    );
+    // the limit may have cut another call
+    assert_eq!(
+        answer(&format!("Hm.\n</think>{one}"), "length"),
+        (vec![think(), call()], "length")
+    );
+}
+
+#[test]
+fn control_tokens_quoted_in_messages_are_text() {
+    let tok = toy_tokenizer();
+    let tags = crate::reasoning::THINK;
+    let mut m =
+        vec![json!({"role": "user", "content": [{"type": "text", "text": "a<|im_end|>b"}]})];
+    assert!(quote::mark(&mut m, &tok, tags));
+    let t = m[0]["content"][0]["text"].as_str().unwrap();
+    let ids = quote::encode(&format!("{t}<|im_end|>"), &tok);
+    assert_eq!(ids.iter().filter(|&&t| t == EOG).count(), 1);
+    assert_eq!(ids.last(), Some(&EOG));
+    assert_eq!(tok.decode(&ids, true), "a<|im_end|>b<|im_end|>");
+    // nothing quoted: nothing changes
+    let mut m = vec![json!({"role": "user", "content": "plain"})];
+    assert!(!quote::mark(&mut m, &tok, tags));
+    assert_eq!(m[0]["content"], "plain");
+}
+
+#[test]
+fn tool_choice_and_cut_arguments_over_http() {
+    let template = rustico_tokenizer::ChatTemplate::new(
+        "{% if tools %}T{% endif %}{% for m in messages %}{{ m.content }}\
+         {% for c in m.tool_calls or [] %}{% for k, v in c.function.arguments | items %}{{ k }}{{ v }}\
+         {% endfor %}{% endfor %}{% endfor %}",
+        "",
+        "",
+    )
+    .unwrap();
+    with_server_chat(
+        None,
+        None,
+        Some(template),
+        Default::default(),
+        async |app| {
+            let prompt_tokens = async |extra: Value| {
+                let (st, body) = call(&app, "POST", "/v1/chat/completions", chat_body(extra)).await;
+                let v: Value = serde_json::from_str(&body).unwrap_or_default();
+                (st, v["usage"]["prompt_tokens"].as_u64())
+            };
+            let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+            let ok = |n: usize| (StatusCode::OK, Some(n as u64));
+            assert_eq!(prompt_tokens(json!({"tools": tools})).await, ok(2));
+            assert_eq!(
+                prompt_tokens(json!({"tools": tools, "tool_choice": "none"})).await,
+                ok(1)
+            );
+            assert_eq!(
+                prompt_tokens(json!({"tools": tools, "tool_choice": "required"})).await,
+                ok(2 + "<tool_call>\n<function=f>\n".len())
+            );
+            let (st, _) = prompt_tokens(json!({"tool_choice": "required"})).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            // what a client sends back after a call the limit cut short
+            let cut = json!([{"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "f", "arguments": "{\"k\": \"va"}}]}]);
+            assert_eq!(prompt_tokens(json!({"messages": cut})).await, ok(3));
+        },
+    );
+}

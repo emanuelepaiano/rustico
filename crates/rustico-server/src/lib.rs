@@ -17,6 +17,7 @@ mod inflight;
 pub mod lifecycle;
 pub mod logs;
 mod monitor;
+mod quote;
 pub mod reasoning;
 pub mod router;
 pub mod toolcalls;
@@ -722,6 +723,7 @@ async fn start(
     think: &Think,
     p: &GenParams,
     kind: &'static str,
+    tools: bool,
 ) -> Result<UnboundedReceiver<Piece>, ApiError> {
     let n_vocab = st.tokenizer.n_vocab();
     if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab) {
@@ -776,7 +778,7 @@ async fn start(
     let stops = p.stop.clone();
     let watch = think.budget.map(|b| (b, think.message.clone()));
     tokio::task::spawn_blocking(move || {
-        read_events(&st, h, req, n_prompt, stops, watch, tx, guard)
+        read_events(&st, h, req, n_prompt, stops, watch, tools, tx, guard)
     });
     Ok(rx)
 }
@@ -791,6 +793,7 @@ fn read_events(
     n_prompt: usize,
     stops: Vec<String>,
     budget: Option<(usize, String)>,
+    tools: bool,
     tx: UnboundedSender<Piece>,
     guard: inflight::Guard,
 ) {
@@ -814,6 +817,13 @@ fn read_events(
     // call parser need their text.
     let markers: &[&str] = if st.mistral() {
         &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+    } else if tools {
+        &[
+            "<think>",
+            "</think>",
+            toolcalls::CALL_OPEN,
+            toolcalls::CALL_CLOSE,
+        ]
     } else {
         &["<think>", "</think>"]
     };
@@ -1234,7 +1244,7 @@ async fn completions(
         prompt,
         Vec::new(),
         Think::off(),
-        false,
+        None,
         p,
     )
     .await
@@ -1265,6 +1275,8 @@ async fn chat_completions(
         });
     }
     toolcalls::normalize_tool_arguments(&mut messages);
+    let choice =
+        toolcalls::choice(r.tool_choice.as_ref(), r.tools.as_ref()).map_err(ApiError::bad)?;
     let encoded = if images.is_empty() {
         Vec::new()
     } else {
@@ -1296,10 +1308,11 @@ async fn chat_completions(
         Some(b) => reasoning::budget_from(b),
         None => d.budget,
     };
+    let quoted = quote::mark(&mut messages, &st.tokenizer, st.tags());
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
-    let has_tools = r.tools.is_some();
-    if let Some(t) = r.tools {
-        vars["tools"] = t;
+    let tools = r.tools.filter(|_| choice != toolcalls::Choice::None);
+    if let Some(t) = &tools {
+        vars["tools"] = t.clone();
     }
     for (k, v) in &d.kwargs {
         vars[k] = v.clone();
@@ -1331,9 +1344,24 @@ async fn chat_completions(
     for (k, v) in r.chat_template_kwargs.into_iter().flatten() {
         vars[k] = v;
     }
-    let text = ct
+    // A call the request demands: the server writes its start, the model goes on from there. A
+    // grammar has its own first token.
+    let opening = toolcalls::opening(&choice, st.mistral()).filter(|_| p.grammar.is_none());
+    if opening.is_some() {
+        vars["enable_thinking"] = false.into();
+        if let Some(v) = vars.as_object_mut() {
+            v.remove("reasoning_effort");
+        }
+    }
+    let mut text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
+    if let Some(o) = &opening {
+        if reasoning::prompt_opens_thinking(&text, st.tags()) {
+            text.push_str(st.tags().close);
+        }
+        text.push_str(o);
+    }
     let open = reasoning::prompt_opens_thinking(&text, st.tags());
     let think = Think {
         open,
@@ -1342,7 +1370,11 @@ async fn chat_completions(
         budget: budget.filter(|&b| b > 0 && open),
         message: d.budget_message.clone(),
     };
-    let mut prompt = st.tokenizer.encode(&text, true, true);
+    let mut prompt = if quoted {
+        quote::encode(&text, &st.tokenizer)
+    } else {
+        st.tokenizer.encode(&text, true, true)
+    };
     // a template that writes the BOS itself, and a tokenizer that adds one
     if let [a, b, ..] = prompt[..]
         && a == b
@@ -1371,7 +1403,15 @@ async fn chat_completions(
             })
             .collect();
     }
-    respond(st, Kind::Chat, prompt, media, think, has_tools, p).await
+    let tools = tools.map(|declared| Tools { declared, opening });
+    respond(st, Kind::Chat, prompt, media, think, tools, p).await
+}
+
+/// The tools of a chat request.
+struct Tools {
+    declared: Value,
+    /// The start of a call the server wrote into the prompt.
+    opening: Option<String>,
 }
 
 async fn respond(
@@ -1381,69 +1421,56 @@ async fn respond(
     media: Vec<rustico_engine::scheduler::Media>,
     think: Think,
     // The request carried `tools`: parse the model's native call syntax out of the answer.
-    tools: bool,
+    tools: Option<Tools>,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
-    let mut splitter = (think.split && kind == Kind::Chat)
+    let mut rx = start(&st, prompt, media, &think, &p, kind.name(), tools.is_some()).await?;
+    let splitter = (think.split && kind == Kind::Chat)
         .then(|| reasoning::Splitter::new(think.open).with_tags(st.tags()));
-    let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
+    let opening = tools.as_ref().and_then(|t| t.opening.clone());
+    let parser = tools.map(|t| {
         if st.mistral() {
             toolcalls::Parser::mistral()
         } else {
-            toolcalls::Parser::new()
+            toolcalls::Parser::new().with_tools(&t.declared)
         }
     });
-    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut answer = Answer::new(splitter, parser, st.mistral());
+    if let Some(o) = opening {
+        answer.text(o);
+    }
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
     if !p.stream {
         let mut text = String::new();
         let mut thinking = String::new();
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let mut take = |outs: Vec<Out>| {
+            for o in outs {
+                match o {
+                    Out::Reasoning(t) => thinking.push_str(&t),
+                    Out::Content(t) => text.push_str(&t),
+                    Out::Call(name, args) => calls.push((name, args)),
+                }
+            }
+        };
         while let Some(piece) = rx.recv().await {
             match piece {
-                Piece::Text(t) => {
-                    let parts = match &mut splitter {
-                        Some(sp) => sp.push(&t),
-                        None => vec![(reasoning::Part::Content, t)],
-                    };
-                    route(
-                        parts,
-                        &mut thinking,
-                        &mut text,
-                        &mut calls,
-                        &mut tool_parser,
-                    );
-                }
+                Piece::Text(t) => take(answer.text(t)),
                 Piece::Probs { .. } => {}
                 Piece::Done {
                     reason,
                     usage,
                     timings,
                 } => {
-                    if let Some(sp) = &mut splitter {
-                        route(
-                            sp.finish(),
-                            &mut thinking,
-                            &mut text,
-                            &mut calls,
-                            &mut tool_parser,
-                        );
-                    }
-                    if let Some(tp) = &mut tool_parser {
-                        tool_events(tp.finish(), &mut text, &mut calls);
-                    }
-                    let reason = if calls.is_empty() {
-                        reason
-                    } else {
-                        "tool_calls"
-                    };
+                    let (rest, reason) = answer.finish(reason);
+                    take(rest);
                     let mut v = kind.full(&id, &model, text, reason, usage, timings);
                     if !calls.is_empty() {
                         v["choices"][0]["message"]["tool_calls"] =
                             toolcalls::tool_calls(calls).into();
                     }
-                    if splitter.is_some() && !thinking.is_empty() {
+                    if think.split && !thinking.is_empty() {
                         v["choices"][0]["message"]["reasoning_content"] = thinking.trim().into();
                     }
                     return Ok(Json(v).into_response());
@@ -1471,32 +1498,29 @@ async fn respond(
         if kind == Kind::Chat && !send(kind.chunk(&id, &model, None, None)) {
             return;
         }
+        let mut n_calls = 0;
+        let mut emit = |outs: Vec<Out>| {
+            outs.into_iter().all(|o| {
+                let mut c = kind.chunk(&id, &model, None, None);
+                match o {
+                    Out::Content(t) => c = kind.chunk(&id, &model, Some(&t), None),
+                    Out::Reasoning(t) => {
+                        c["choices"][0]["delta"] = json!({"reasoning_content": t});
+                    }
+                    Out::Call(name, args) => {
+                        let tc = toolcalls::delta_call(n_calls, &name, &args);
+                        n_calls += 1;
+                        c["choices"][0]["delta"] = json!({"tool_calls": [tc]});
+                    }
+                }
+                send(c)
+            })
+        };
         while let Some(piece) = rx.recv().await {
             match piece {
                 Piece::Text(t) => {
-                    let parts = match &mut splitter {
-                        Some(sp) => sp.push(&t),
-                        None => vec![(reasoning::Part::Content, t)],
-                    };
-                    for (part, t) in parts {
-                        if part == reasoning::Part::Reasoning {
-                            let mut c = kind.chunk(&id, &model, Some(&t), None);
-                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
-                            if !send(c) {
-                                return;
-                            }
-                        } else if let Some(tp) = &mut tool_parser {
-                            for ev in tp.push(&t) {
-                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
-                                    return;
-                                }
-                            }
-                        } else {
-                            let c = kind.chunk(&id, &model, Some(&t), None);
-                            if !send(c) {
-                                return;
-                            }
-                        }
+                    if !emit(answer.text(t)) {
+                        return;
                     }
                 }
                 Piece::Probs {
@@ -1518,39 +1542,10 @@ async fn respond(
                     usage,
                     timings,
                 } => {
-                    let parts = splitter.as_mut().map(|s| s.finish()).unwrap_or_default();
-                    for (part, t) in parts {
-                        if part == reasoning::Part::Reasoning {
-                            let mut c = kind.chunk(&id, &model, Some(&t), None);
-                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
-                            if !send(c) {
-                                return;
-                            }
-                        } else if let Some(tp) = &mut tool_parser {
-                            for ev in tp.push(&t) {
-                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
-                                    return;
-                                }
-                            }
-                        } else {
-                            let c = kind.chunk(&id, &model, Some(&t), None);
-                            if !send(c) {
-                                return;
-                            }
-                        }
+                    let (rest, reason) = answer.finish(reason);
+                    if !emit(rest) {
+                        return;
                     }
-                    if let Some(tp) = &mut tool_parser {
-                        for ev in tp.finish() {
-                            if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
-                                return;
-                            }
-                        }
-                    }
-                    let reason = if calls.is_empty() {
-                        reason
-                    } else {
-                        "tool_calls"
-                    };
                     let mut last = kind.chunk(&id, &model, None, Some(reason));
                     last["timings"] = json!(timings);
                     if !send(last) {
@@ -1579,53 +1574,119 @@ async fn respond(
         .into_response())
 }
 
-/// Routes think-split parts into the accumulators, through the tool parser when there is one.
-fn route(
-    parts: Vec<(reasoning::Part, String)>,
-    thinking: &mut String,
-    text: &mut String,
-    calls: &mut Vec<(String, String)>,
-    tp: &mut Option<toolcalls::Parser>,
-) {
-    for (part, s) in parts {
-        match part {
-            reasoning::Part::Reasoning => thinking.push_str(&s),
-            reasoning::Part::Content => match tp {
-                Some(p) => tool_events(p.push(&s), text, calls),
-                None => text.push_str(&s),
-            },
-        }
-    }
+/// What a piece of generated text turned out to be.
+#[derive(Debug, PartialEq)]
+enum Out {
+    Reasoning(String),
+    Content(String),
+    /// The name and the arguments, a JSON object string.
+    Call(String, String),
 }
 
-/// Routes tool-parser events into the accumulators (non-streaming path).
-fn tool_events(ves: Vec<toolcalls::Event>, text: &mut String, calls: &mut Vec<(String, String)>) {
-    for ev in ves {
-        match ev {
-            toolcalls::Event::Content(c) => text.push_str(&c),
-            toolcalls::Event::Call { name, arguments } => calls.push((name, arguments)),
-        }
-    }
+/// Splits the generated text into thinking, answer and tool calls.
+struct Answer {
+    splitter: Option<reasoning::Splitter>,
+    parser: Option<toolcalls::Parser>,
+    /// The thinking not over yet, watched for calls.
+    thoughts: Option<toolcalls::ThoughtCalls>,
+    /// Calls made in the thinking, for the end of an answer that makes none.
+    thought: Vec<toolcalls::Event>,
+    called: bool,
 }
 
-/// Emits one tool-parser event as an SSE chunk (streaming path). `false` = the client is gone.
-fn emit_one(
-    send: &dyn Fn(Value) -> bool,
-    kind: Kind,
-    id: &str,
-    model: &str,
-    ev: toolcalls::Event,
-    calls: &mut Vec<(String, String)>,
-) -> bool {
-    match ev {
-        toolcalls::Event::Content(c) => send(kind.chunk(id, model, Some(&c), None)),
-        toolcalls::Event::Call { name, arguments } => {
-            calls.push((name.clone(), arguments.clone()));
-            let tc = toolcalls::delta_call(calls.len() - 1, &name, &arguments);
-            let mut ch = kind.chunk(id, model, None, None);
-            ch["choices"][0]["delta"] = json!({"tool_calls": [tc]});
-            send(ch)
+impl Answer {
+    fn new(
+        splitter: Option<reasoning::Splitter>,
+        parser: Option<toolcalls::Parser>,
+        mistral: bool,
+    ) -> Self {
+        let thoughts = parser
+            .clone()
+            .filter(|_| splitter.is_some() && !mistral)
+            .map(toolcalls::ThoughtCalls::new);
+        Self {
+            splitter,
+            parser,
+            thoughts,
+            thought: Vec::new(),
+            called: false,
         }
+    }
+
+    fn text(&mut self, t: String) -> Vec<Out> {
+        let parts = match &mut self.splitter {
+            Some(sp) => sp.push(&t),
+            None => vec![(reasoning::Part::Content, t)],
+        };
+        self.parts(parts)
+    }
+
+    fn parts(&mut self, parts: Vec<(reasoning::Part, String)>) -> Vec<Out> {
+        let mut out = Vec::new();
+        for (part, t) in parts {
+            if part == reasoning::Part::Reasoning {
+                let t = match &mut self.thoughts {
+                    Some(th) => th.push(&t),
+                    None => t,
+                };
+                if !t.is_empty() {
+                    out.push(Out::Reasoning(t));
+                }
+                continue;
+            }
+            self.end_thoughts(false, &mut out);
+            match &mut self.parser {
+                Some(p) => {
+                    let events = p.push(&t);
+                    self.events(events, &mut out);
+                }
+                None => out.push(Out::Content(t)),
+            }
+        }
+        out
+    }
+
+    fn end_thoughts(&mut self, cut: bool, out: &mut Vec<Out>) {
+        if let Some(mut th) = self.thoughts.take() {
+            let (rest, calls) = th.finish(cut);
+            if !rest.is_empty() {
+                out.push(Out::Reasoning(rest));
+            }
+            self.thought = calls;
+        }
+    }
+
+    fn events(&mut self, events: Vec<toolcalls::Event>, out: &mut Vec<Out>) {
+        for ev in events {
+            out.push(match ev {
+                toolcalls::Event::Content(c) => Out::Content(c),
+                toolcalls::Event::Call { name, arguments } => {
+                    self.called = true;
+                    Out::Call(name, arguments)
+                }
+            });
+        }
+    }
+
+    /// The end of the output: what was held, and the finish reason to report. An answer the
+    /// limit cut short says so even if it made calls: the last one may be missing.
+    fn finish(&mut self, reason: &'static str) -> (Vec<Out>, &'static str) {
+        let parts = self.splitter.as_mut().map(|s| s.finish());
+        let mut out = self.parts(parts.unwrap_or_default());
+        self.end_thoughts(reason != "stop", &mut out);
+        if let Some(p) = &mut self.parser {
+            let events = p.finish();
+            self.events(events, &mut out);
+        }
+        if !self.called {
+            let calls = std::mem::take(&mut self.thought);
+            self.events(calls, &mut out);
+        }
+        let reason = match reason {
+            "stop" if self.called => "tool_calls",
+            r => r,
+        };
+        (out, reason)
     }
 }
 
