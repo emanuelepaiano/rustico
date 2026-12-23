@@ -4,8 +4,10 @@
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Q { float qkvz[]; };
 layout(std430, binding = 1) readonly buffer W { float w[]; };
-layout(std430, binding = 2) buffer S { float st[]; };
+layout(std430, binding = 2) readonly buffer S { float st[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
+// the state after the pass; may be S
+layout(std430, binding = 4) writeonly buffer N { float st_next[]; };
 layout(push_constant) uniform P { uint n; uint ch; uint stride; uint k; } p;
 void main() {
     const uint c = gl_GlobalInvocationID.x;
@@ -23,5 +25,5 @@ void main() {
         for (uint i = 0u; i + 1u < k1; i++) s[i] = s[i + 1u];
         s[k1 - 1u] = x;
     }
-    for (uint i = 0u; i < k1; i++) st[c * k1 + i] = s[i];
+    for (uint i = 0u; i < k1; i++) st_next[c * k1 + i] = s[i];
 }
