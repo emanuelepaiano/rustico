@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 6) — CUDA: meno attese della GPU in decode (`feature/sycl-qwen4-b60-perf`)
+- **Merge** della parte 5 in `develop` (452c522, solo locale). Quanto segue è solo nel branch.
+- **Profilo** `nsys` sul server vero (`seldon`, 12 GB): GPU al lavoro per ~70% del tempo.
+- **Modifiche** (`rustico-cuda/src/{backend,hostio}.rs`, `rustico-moe/src/cache.rs`, `rustico-cpu/src/kernels/experts.rs`, `rustico-backend/src/host.rs`): shared expert durante il routing, esperti CPU avviati accanto ai lanci GPU, meno interrogazioni al driver, primi 8 esperti senza ordinare tutto.
+- **Risultati**: testo nuovo 56 → 61 tok/s (Q4_K_M) e 67 → 75 (IQ3_S). `docs/bench/2026-12-23-cuda-attese-decode.md`.
+- **Corretto** in `rustico-cpu/src/threads.rs`: un thread che si addormentava mentre arrivava un lavoro poteva non vedere la sveglia (fino a 50 ms persi).
+- **Non provato**: guadagno sul portatile da 6 GB; suite SYCL (usa lo stesso `host::route`), B60 scollegata.
+
 ### 2026-12-23 (parte 5) — Bozze lunghe e speculazione su Vulkan (`feature/sycl-qwen4-b60-perf`)
 - **Merge**: il branch fino a 2448397 è in `develop` (3f1bbef, solo locale), con la modifica di NemoChonk, per decisione dell'utente. Quanto segue non è ancora in `develop`.
 - **Bozze** (`rustico-spec/src/ngram.rs`, `scheduler.rs`): con MTP, la bozza presa dal testo della richiesta può superare i 4 token dopo 8 uguali, con lunghezza adattiva. Riscritture sulla 12 GB 107 → 202 tok/s (IQ3_S) e 92 → 144 (Q4_K_M) con `--draft-max 48`; il resto invariato entro il 4%.

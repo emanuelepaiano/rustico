@@ -20,9 +20,15 @@ pub fn softmax(x: &[f32]) -> Vec<f32> {
 
 /// The `n_used` experts with the highest probability (decreasing) and their normalized weights.
 pub fn route(d: &MoeDims, probs: &[f32]) -> (Vec<usize>, Vec<f32>) {
+    // A strict order (ties by index), so picking the first ones and sorting only them gives what
+    // a full sort would: this runs per token and layer while the GPU waits.
+    let by_prob = |&a: &usize, &b: &usize| probs[b].total_cmp(&probs[a]).then(a.cmp(&b));
     let mut order: Vec<usize> = (0..probs.len()).collect();
-    order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+    if 0 < d.n_used && d.n_used < order.len() {
+        order.select_nth_unstable_by(d.n_used - 1, by_prob);
+    }
     order.truncate(d.n_used);
+    order.sort_unstable_by(by_prob);
     let sel: Vec<f32> = order.iter().map(|&e| probs[e]).collect();
     let sum = (sel.iter().map(|&v| v as f64).sum::<f64>() as f32).max(WEIGHT_SUM_MIN);
     (order, sel.iter().map(|&v| v / sum).collect())
@@ -186,5 +192,36 @@ mod hash_tests {
         assert_eq!(hash_rows_ahead(&p, &tokens, &start), want);
         assert_eq!(want.len(), tokens.len() * p.n_heads());
         assert!(hash_rows_ahead(&p, &[], &start).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_picks_what_a_full_sort_would() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for (ne, nu) in [(256, 8), (64, 8), (8, 8), (5, 1), (16, 15)] {
+            for _ in 0..50 {
+                // few distinct values: many ties
+                let logits: Vec<f32> = (0..ne)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        (seed % 23) as f32 * 0.25
+                    })
+                    .collect();
+                let p = softmax(&logits);
+                let mut order: Vec<usize> = (0..ne).collect();
+                order.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+                let d = MoeDims {
+                    n_expert: ne,
+                    n_used: nu,
+                };
+                assert_eq!(route(&d, &p).0, order[..nu]);
+            }
+        }
     }
 }
