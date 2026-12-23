@@ -38,6 +38,8 @@
 - **Fatto**: binario e test copiati su un server con la 12 GB; nessuna modifica al codice.
 - **Misure** (`docs/bench/2026-12-23-qwen4-cuda-12gb.md`): IQ3_S 73–74 tok/s con MTP e prompt lungo a ~1.110 tok/s (62% degli esperti sulla scheda); UD-Q4_K_M 58 tok/s, 60,6 con `--cpu-threads 14`.
 - **`RUSTICO_MAX_UPLOADS` 2 e 4**: nessun effetto, il predefinito resta 1. Chiude il punto aperto sui 12 GB.
+- **Speculazione** (stesso bench): MTP +29% (IQ3_S) e +36% (Q4_K_M); lunghezza delle bozze e soglia nel rumore, predefiniti invariati. n-gram + MTP: circa +14% sulle riscritture, −13% circa sul codice nuovo.
+- **Idea aperta**: usare la bozza n-gram solo quando la corrispondenza è lunga, altrimenti l'MTP.
 - **Test**: `rustico-cuda` 41 verdi sulla 12 GB; golden non eseguiti lì.
 - **Non provato**: NemoChonk sulla 12 GB (52 GB di file, 35 GB liberi sul disco).
 - **Prossimo passo**: B60, suite `rustico-sycl` e misura di NemoChonk, poi merge in `develop`.
