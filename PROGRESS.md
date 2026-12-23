@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 2) — CUDA: tutti gli esperti in VRAM quando ci stanno (`feature/sycl-qwen4-b60-perf`)
+- **Planner** (`crates/rustico-moe/src/plan.rs`): `PlanOptions::experts_vram`, con la memoria di una passata riservata (`pass_scratch`: senza cache non ci sono slot da prestare).
+- **CLI** (`gpu.rs`, `inspect.rs`, `serve.rs`): `ExpertPlacement::Vram` se il piano ci sta, altrimenti ibrida come prima; `--expert-cache` forza l'ibrida; `serve` sceglie il batch a riposo più grande che entra. `inspect` mostra la scelta.
+- **Misure** (`docs/bench/2026-12-23-engram-vulkan-e-cuda-12gb.md` §4), 8 layer sulla 6 GB: a regime uguale all'ibrida; prima richiesta +27% (batch 512) e +42% (2048); RAM del piano da 12,8 a 1,2 GB. **Modello intero, e avvio dalla CLI in questa modalità, non provati**: serve una scheda da 16 GB o più.
+- **6 GB**: resta ibrida, 49–52 tok/s con MTP.
+- **Test**: workspace 354 verdi, `rustico-cuda` 41, golden CUDA 7/7 (nuovo `tests/resident.rs`); clippy pulito (CUDA, solo CPU, SYCL).
+- **Prossimo passo**: 12 GB (§5 del bench).
+
 ### 2026-12-23 — Righe Engram in anticipo anche su Vulkan, analisi CUDA per 12 GB e oltre (`feature/sycl-qwen4-b60-perf`)
 - **Vulkan** (`crates/rustico-vulkan/src/backend.rs`): cache di righe `EngramRows`, `engram_prefetch`/`hot_rows`/`warm`, `--engram-cache` rispettato in `run`, `serve` e `bench`. Calcolo delle righe comune ai tre backend in `rustico_backend::host::hash_rows_ahead` (test nuovo).
 - **Misure** (`docs/bench/2026-12-23-engram-vulkan-e-cuda-12gb.md`): B60 Vulkan, prompt nuovi 138 → 160 tok/s (1.704 token) e 140 → 151 (3.178), testo identico; decode invariato. CUDA 6 GB a freddo: prima richiesta da 8.798 token 43,6 s, con `--pre-fault` 10,9 s.

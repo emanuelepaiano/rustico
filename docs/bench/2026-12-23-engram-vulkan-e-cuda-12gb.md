@@ -44,16 +44,48 @@ Uscita di `rustico inspect --vram-budget … --ctx 32768` (KV q8_0). **Sono pian
 
 RAM richiesta: circa 12,8 GB con IQ3_XXS, 18,5 GB con Q4_0.
 
-Dal codice:
+Dal codice, prima di oggi: la CLI sceglieva sempre `ExpertPlacement::Hybrid`, anche con il piano al 100%.
+Vedi §4.
 
-- La CLI sceglie sempre `ExpertPlacement::Hybrid` (`crates/rustico-cli/src/gpu.rs`), anche quando il piano dice 100%.
-  `ExpertPlacement::Vram` esiste nel backend ma la CLI non lo usa mai.
-- Con `Hybrid` e tutto in VRAM restano costi inutili: la cache parte vuota senza `--expert-stats` e in decode si
-  riempie di un esperto per layer a passo; le attivazioni tornano all'host a ogni layer; il modello resta anche in RAM.
+## 4. CUDA: tutti gli esperti in VRAM
 
-Da fare, in ordine:
+`run`, `serve` e `bench` usano `ExpertPlacement::Vram` quando il piano ci sta (`PlanOptions::experts_vram`),
+altrimenti la cache ibrida come prima. Con `--expert-cache` o `--kv-offload ram` si resta sull'ibrida.
+Senza cache non ci sono slot da prestare ai prompt grandi: il piano riserva la memoria di una passata, e `serve`
+prende il batch a riposo più grande che entra (8192, 4096, 2048, 1024 o 512).
 
-1. **16 GB e oltre**: usare `Vram` quando il piano arriva al 100%. Correttezza verificabile qui su un modello troncato;
-   la velocità solo su una scheda adatta.
-2. **12 GB**: riempire la cache all'avvio anche senza `--expert-stats`, e provare `max_uploads_per_layer` > 1
-   (`RUSTICO_MAX_UPLOADS`), poi rimisurare MTP: con più esperti in VRAM la verifica costa meno.
+Piani, KV q8_0 (**non misure**):
+
+| Budget VRAM | Modello | Contesto | Esito | VRAM | RAM |
+|---|---|---|---|--:|--:|
+| 15,4G | IQ3_XXS | 32k | solo GPU, batch 4096 | 15.709 MiB | 1.226 MiB |
+| 15,4G | IQ3_XXS + MTP | 32k | solo GPU, batch 2048 | 15.661 MiB | 1.226 MiB |
+| 15,4G | IQ3_XXS + MTP | 64k | ibrida | — | 13.206 MiB |
+| 23,4G | IQ3_XXS + MTP | 64k | solo GPU, batch 8192 | 17.589 MiB | 1.226 MiB |
+| 23,4G | Q4_0 + MTP | 64k | solo GPU, batch 8192 | 23.289 MiB | 1.226 MiB |
+| 5,6G e 11,4G | entrambi | 32k e 64k | ibrida | | |
+
+Misure sulla 6 GB, **primi 8 layer** del modello IQ3_XXS (`crates/rustico-cuda/tests/resident.rs`), budget uguale al
+piano, 4096 token di prefill e 48 passi, media di 3 esecuzioni:
+
+| | Solo GPU | Ibrida, cache piena |
+|---|--:|--:|
+| prefill a freddo, batch 512 | 3.622 tok/s | 2.847 tok/s |
+| prefill a freddo, batch 2048 | 4.749 tok/s | 3.345 tok/s |
+| prefill a regime, batch 512 / 2048 | 4.058 / 5.039 | 4.035 / 4.898 |
+| decode a regime | 5,01–5,14 ms a passo | 5,04–5,18 ms a passo |
+| picco VRAM / budget, batch 2048 | 3.104 / 3.392 MiB | |
+
+- **A regime le due modalità vanno uguali.** Il vantaggio è alla prima richiesta (+27% e +42%), nella RAM, e nel non
+  avere mai esperti calcolati su CPU.
+- Logit identici bit per bit nei batch da 8 e nei passi singoli. Nei prefill grandi le due modalità differiscono
+  quanto due esecuzioni della stessa (somme in ordine non fisso).
+- Modello intero, e avvio dalla CLI in questa modalità, non provati: serve una scheda da 16 GB o più.
+
+6 GB, modello intero, `--ctx 64000 --cache-type-k q4_0 --pre-fault --spec mtp --spec-force`: resta ibrida, 49–52 tok/s
+su risposte da 300 token, prompt da 8.796 token a 801–867 tok/s.
+
+## 5. Da fare per i 12 GB
+
+Riempire la cache all'avvio anche senza `--expert-stats`, provare più caricamenti per layer (`RUSTICO_MAX_UPLOADS`)
+e rimisurare MTP. Gli effetti vanno misurati su una scheda da 12 GB.
