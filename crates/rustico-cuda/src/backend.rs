@@ -4866,16 +4866,7 @@ impl Backend for CudaBackend {
         tokens: &[u32],
         state: &EngramState,
     ) -> Result<()> {
-        let mut prev = state.prev.clone();
-        let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
-        for &tok in tokens {
-            rows.extend(host::hash_rows(p, tok, &prev));
-            prev.rotate_right(1);
-            if let Some(first) = prev.first_mut() {
-                *first = Some(tok);
-            }
-        }
-        lock(&w.rows).prefetch(&rows);
+        lock(&w.rows).prefetch(&host::hash_rows_ahead(p, tokens, &state.prev));
         Ok(())
     }
 

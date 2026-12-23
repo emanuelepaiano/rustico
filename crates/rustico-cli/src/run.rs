@@ -134,7 +134,12 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
                 &need,
                 crate::gpu::device_memory(false, Some(idx), None),
             )?;
-            let model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
+            let model = Model::load(
+                rustico_vulkan::VulkanBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
             return generate(a, &m, &model, t_load);
         }
         #[cfg(not(feature = "vulkan"))]

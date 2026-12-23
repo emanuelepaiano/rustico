@@ -2890,16 +2890,7 @@ impl Backend for SyclBackend {
         tokens: &[u32],
         st: &SyclEngramState,
     ) -> Result<()> {
-        let mut prev = st.prev.clone();
-        let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
-        for &tok in tokens {
-            rows.extend(rustico_backend::host::hash_rows(p, tok, &prev));
-            prev.rotate_right(1);
-            if let Some(first) = prev.first_mut() {
-                *first = Some(tok);
-            }
-        }
-        lock(&w.rows).prefetch(&rows);
+        lock(&w.rows).prefetch(&rustico_backend::host::hash_rows_ahead(p, tokens, &st.prev));
         Ok(())
     }
 

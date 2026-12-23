@@ -395,7 +395,12 @@ fn session(
             let mtp = a.spec.iter().any(|s| s == "mtp");
             let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
             let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
-            let mut model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
+            let mut model = Model::load(
+                rustico_vulkan::VulkanBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
             if mtp {
                 model.load_mtp(&m)?;
             }
