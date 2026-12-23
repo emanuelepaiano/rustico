@@ -386,7 +386,15 @@ fn session(
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        serve(a, &m, &model, t_load, a.gpu.ram_bytes()?, false, sup)?;
+        serve(
+            a,
+            &m,
+            &model,
+            t_load,
+            a.gpu.ram_bytes()?,
+            Placement::default(),
+            sup,
+        )?;
         return Ok(files);
     }
     if let Some(idx) = a.vulkan {
@@ -404,7 +412,7 @@ fn session(
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, false, sup)?;
+            serve(a, &m, &model, t_load, ram_left, Placement::default(), sup)?;
             return Ok(files);
         }
         #[cfg(not(feature = "vulkan"))]
@@ -425,7 +433,7 @@ fn session(
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, false, sup)?;
+            serve(a, &m, &model, t_load, ram_left, Placement::default(), sup)?;
             return Ok(files);
         }
         #[cfg(not(feature = "sycl"))]
@@ -434,14 +442,36 @@ fn session(
     #[cfg(feature = "cuda")]
     {
         let mtp = a.spec.iter().any(|s| s == "mtp");
-        let (model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp)?;
+        let rows: Vec<usize> = match a.idle_batch {
+            Some(i) => vec![a.batch.max(i)],
+            None => crate::inspect::RESIDENT_BATCHES
+                .into_iter()
+                .filter(|&r| r > a.batch)
+                .chain([a.batch])
+                .collect(),
+        };
+        let (model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp, &rows)?;
+        // With every expert in VRAM no cached one gives way to a big batch: the plan's size.
+        let idle = if plan.options.experts_vram {
+            plan.options.max_batch
+        } else {
+            IDLE_BATCH_CUDA
+        };
         // What the plan keeps in RAM (experts, embedding, K/V, Engram rows) comes off the budget.
         let ram_left = a
             .gpu
             .ram_bytes()?
             .map(|b| b.saturating_sub(plan.bytes_in(rustico_moe::Place::Ram)));
         let hybrid = plan.slots_per_layer() < cfg.moe.n_expert as usize;
-        let r = serve(a, &m, &model, t_load, ram_left, hybrid, sup);
+        let r = serve(
+            a,
+            &m,
+            &model,
+            t_load,
+            ram_left,
+            Placement { hybrid, idle },
+            sup,
+        );
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r?;
         Ok(files)
@@ -622,7 +652,17 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
 }
 
 /// Prompt tokens per layer-major super-chunk on CUDA while nothing is generating (`K2.4`).
+#[cfg(feature = "cuda")]
 const IDLE_BATCH_CUDA: usize = 8192;
+
+/// What the memory plan of a CUDA model decides for the server.
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    /// Some experts run on the CPU.
+    hybrid: bool,
+    /// `--idle-batch` when not given.
+    idle: usize,
+}
 
 fn serve<B: Backend>(
     a: &Args,
@@ -630,7 +670,7 @@ fn serve<B: Backend>(
     model: &Model<'_, B>,
     t_load: Instant,
     ram_left: Option<u64>,
-    hybrid: bool,
+    placed: Placement,
     sup: &Supervisor,
 ) -> Result<()>
 where
@@ -642,10 +682,7 @@ where
     if a.batch == 0 {
         bail!("--batch must be at least 1");
     }
-    let cuda = !a.cpu && a.vulkan.is_none() && a.sycl.is_none();
-    let mut idle = a
-        .idle_batch
-        .unwrap_or(if cuda { IDLE_BATCH_CUDA } else { 0 });
+    let mut idle = a.idle_batch.unwrap_or(placed.idle);
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
     let chat_defaults = a.chat_opts.defaults()?;
@@ -759,7 +796,9 @@ where
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
-            mtp_min_p: a.spec_min_p.unwrap_or(if hybrid { 0.5 } else { 0.0 }),
+            mtp_min_p: a
+                .spec_min_p
+                .unwrap_or(if placed.hybrid { 0.5 } else { 0.0 }),
             ..Default::default()
         })?;
     }

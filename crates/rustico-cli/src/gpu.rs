@@ -20,7 +20,8 @@ pub struct GpuArgs {
     /// Sequences served at the same time; they share `--ctx` (each gets ctx / parallel).
     #[arg(long, default_value_t = 1)]
     pub parallel: usize,
-    /// Cap of the VRAM expert cache (default: all that the plan leaves).
+    /// Cap of the VRAM expert cache (default: every expert stays in VRAM if the plan has room
+    /// for all of them, otherwise the cache takes all that the plan leaves).
     #[arg(long, value_name = "SIZE")]
     pub expert_cache: Option<String>,
     /// CPU threads for the missed experts (default: calibrated at start-up).
@@ -359,22 +360,26 @@ mod imp {
         Ok(d.free_mem as u64)
     }
 
-    /// The plan, then the model on the hybrid CUDA backend, warmed up from the statistics.
+    /// The plan, then the model on the CUDA backend: every expert in VRAM if they fit, else the
+    /// hybrid cache warmed up from the statistics. `rows`: the largest batch of tokens.
     pub fn load<'m>(
         a: &GpuArgs,
         m: &'m GgufModel,
         cfg: &ModelConfig,
+        rows: usize,
     ) -> Result<(Model<'m, CudaBackend>, Plan)> {
-        load_with_mtp(a, m, cfg, false)
+        load_with_mtp(a, m, cfg, false, &[rows])
     }
 
     /// Like [`load`], budgeting and loading the optional MTP block (`blk.{n_layer}`) before
-    /// warming up the expert cache so MTP experts get VRAM slots too.
+    /// warming up the expert cache so MTP experts get VRAM slots too. `rows`: batch sizes tried,
+    /// in order, for the plan with every expert in VRAM (`plan.options.max_batch`: the one taken).
     pub fn load_with_mtp<'m>(
         a: &GpuArgs,
         m: &'m GgufModel,
         cfg: &ModelConfig,
         mtp: bool,
+        rows: &[usize],
     ) -> Result<(Model<'m, CudaBackend>, Plan)> {
         let d = Dims::from_config(cfg);
         let mut po = PlanOptions::new(a.vram_bytes()?, a.slot_ctx());
@@ -386,6 +391,25 @@ mod imp {
         po.cache_v = crate::inspect::cache_type(&a.cache_type_v)?;
         po.kv_cache_blocks = a.kv_cache_blocks;
         po.mtp = mtp;
+        if let Some(plan) = crate::inspect::resident_plan(&a.kv_offload, m, &d, &mut po, rows) {
+            let mut o = CudaOptions::new((po.vram_budget - po.reserve) as usize);
+            o.experts = ExpertPlacement::Vram;
+            (o.cache_k, o.cache_v, o.max_ctx) = (po.cache_k, po.cache_v, a.slot_ctx());
+            o.engram_cache = plan.options.engram_cache as usize;
+            o.paged_kv = !a.no_paged_kv;
+            let mut model = Model::load(CudaBackend::with_options(0, o)?, m, cfg)?;
+            if mtp {
+                model.load_mtp(m)?;
+            }
+            eprintln!(
+                "plan: every expert in VRAM ({:.0} MiB), prompt batches up to {}; {:.2} GB in the \
+                 VRAM pool",
+                plan.experts.total as f64 / (1 << 20) as f64,
+                po.max_batch,
+                model.backend().pool_stats().in_use as f64 / 1e9
+            );
+            return Ok((model, plan));
+        }
         let plan = crate::inspect::plan_kv(&a.kv_offload, m, &d, &mut po)?;
         let slots = plan.slots_per_layer();
         let layers = sample_layers(m, cfg)?;

@@ -352,8 +352,8 @@ enum KvRows {
 /// (`K2.1`), per-row scratch is ~51 KiB (`res + x + y + xq`), plus a ~224 MiB fixed margin for
 /// sub-chunk mixer scratch, prefill ring, and group MMQ buffers.
 const LEND_MIN_ROWS: usize = 600;
-const LEND_BYTES_PER_ROW: usize = 68 << 10;
-const LEND_MARGIN: usize = 288 << 20;
+const LEND_BYTES_PER_ROW: usize = rustico_moe::PASS_BYTES_PER_ROW;
+const LEND_MARGIN: usize = rustico_moe::PASS_MARGIN;
 /// Size class of a small pass for its scratch reserve: ≤ 16, ≤ 64, ≤ 256, more rows.
 fn reserve_bucket(rows: usize) -> usize {
     match rows {

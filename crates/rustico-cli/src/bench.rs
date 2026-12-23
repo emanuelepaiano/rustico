@@ -161,7 +161,7 @@ pub fn run(a: &Args) -> Result<()> {
     {
         check(a)?;
         let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
-        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg, a.batch)?;
         measure(
             a,
             &model,

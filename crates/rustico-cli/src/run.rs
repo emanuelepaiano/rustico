@@ -167,7 +167,7 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     }
     #[cfg(feature = "cuda")]
     {
-        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg, PROMPT_BATCH)?;
         let r = generate(a, &m, &model, t_load);
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r

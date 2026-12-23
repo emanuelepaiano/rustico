@@ -383,6 +383,36 @@ pub(crate) fn plan_kv(
     }
 }
 
+/// Prompt batches tried for the plan with every expert in VRAM, largest first: more rows per
+/// pass read faster, but nothing can be evicted to make room for them.
+pub(crate) const RESIDENT_BATCHES: [usize; 5] = [8192, 4096, 2048, 1024, 512];
+
+/// The plan with every routed expert in VRAM, for the first of `rows` (prompt tokens per pass)
+/// that fits; `None`: the experts need the hybrid cache. An explicit `--expert-cache` or K/V rows
+/// in RAM ask for that cache. On success `o` holds the options of the plan.
+pub(crate) fn resident_plan(
+    kv: &str,
+    m: &rustico_gguf::GgufModel,
+    d: &rustico_model::qwen4exp::Dims,
+    o: &mut PlanOptions,
+    rows: &[usize],
+) -> Option<rustico_moe::Plan> {
+    if o.expert_cache.is_some() || kv.eq_ignore_ascii_case("ram") {
+        return None;
+    }
+    rows.iter().find_map(|&max_batch| {
+        let t = PlanOptions {
+            max_batch,
+            experts_vram: true,
+            kv_ram: false,
+            ..o.clone()
+        };
+        let p = rustico_moe::plan(m.tensors(), d, &t).ok()?;
+        *o = t;
+        Some(p)
+    })
+}
+
 /// Prints the memory placement plan (APP.md §5.1) for `path` (all splits).
 pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     let m = GgufModel::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -399,7 +429,15 @@ pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     o.max_batch = a.batch;
     o.n_seq = a.seqs;
     o.mtp = a.mtp;
-    let p = plan_kv(&a.kv_offload, &m, &dims, &mut o)?;
+    let rows: Vec<usize> = RESIDENT_BATCHES
+        .into_iter()
+        .filter(|&r| r > a.batch)
+        .chain([a.batch])
+        .collect();
+    let p = match resident_plan(&a.kv_offload, &m, &dims, &mut o, &rows) {
+        Some(p) => p,
+        None => plan_kv(&a.kv_offload, &m, &dims, &mut o)?,
+    };
     print!("{}", p.to_markdown());
     Ok(())
 }
