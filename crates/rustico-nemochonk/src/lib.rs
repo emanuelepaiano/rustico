@@ -327,6 +327,10 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     pub stats: MoeStats,
     /// Filled by every call.
     pub usage: Usage,
+    /// Ask the disk for the host's experts of a layer as soon as the router has chosen them, all
+    /// together: for experts that do not all fit in RAM (a wasted system call per expert
+    /// otherwise).
+    pub read_ahead: bool,
 }
 
 /// What the router chose in one layer.
@@ -669,6 +673,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             undo: None,
             stats: MoeStats::default(),
             usage,
+            read_ahead: false,
         })
     }
 
@@ -1394,10 +1399,23 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             })
         };
         let start = std::time::Instant::now();
+        let (up, down) = (tensor(&r.moe.up_name)?, tensor(&r.moe.down_name)?);
+        if self.read_ahead {
+            let mut ids: Vec<usize> = r.host_pairs.iter().map(|p| p.expert as usize).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let n_expert = self.cfg.n_expert as usize;
+            for t in [&up, &down] {
+                let size = t.data.len() / n_expert;
+                for &e in &ids {
+                    rustico_cpu::engram::read_ahead(&t.data[e * size..(e + 1) * size]);
+                }
+            }
+        }
         let mut out = vec![0.0; r.host_pairs.len() * self.cfg.latent_dim as usize];
         self.experts.run_beside(
-            &tensor(&r.moe.up_name)?,
-            &tensor(&r.moe.down_name)?,
+            &up,
+            &down,
             self.cfg.relu_clamp,
             &r.latent,
             &r.host_pairs,

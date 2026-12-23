@@ -20,7 +20,9 @@ const RESERVE: u64 = 1 << 30;
 
 /// Tokens between two writes of the usage file.
 const SAVE_EVERY: usize = 256;
-const WARM_THREADS: usize = 4;
+const WARM_THREADS: usize = 8;
+/// RAM left free when the host's experts do not all fit: the sequences, the server, the system.
+const WARM_MARGIN: u64 = 3 << 30;
 const USAGE_MAGIC: &[u8; 4] = b"NCU1";
 
 /// Where the router's choices for `model` are counted across runs: the next load keeps the most
@@ -72,74 +74,104 @@ fn decode_usage(bytes: &[u8], layers: usize, n_expert: usize) -> Option<Usage> {
     b.is_empty().then_some(usage)
 }
 
+/// The experts on the host (`bytes[il]` each) to read into RAM: all of them if they fit in
+/// `room`, else those used most in the previous runs. In file order.
+fn host_experts_for_ram(
+    usage: &Usage,
+    resident: &[Vec<u32>],
+    bytes: &[u64],
+    n_expert: usize,
+    room: u64,
+) -> Vec<(usize, usize)> {
+    let mut all = Vec::new();
+    for (il, ids) in resident.iter().enumerate().filter(|&(il, _)| bytes[il] > 0) {
+        let mut on_device = vec![false; n_expert];
+        ids.iter().for_each(|&e| on_device[e as usize] = true);
+        let used = |e: usize| usage.get(il).and_then(|l| l.get(e)).copied().unwrap_or(0);
+        let host = (0..n_expert).filter(|&e| !on_device[e]);
+        all.extend(host.map(|e| (std::cmp::Reverse(used(e)), e, il)));
+    }
+    all.sort_unstable();
+    let mut left = room;
+    let mut picked: Vec<(usize, usize)> = all
+        .into_iter()
+        .map_while(|(_, e, il)| {
+            left = left.checked_sub(bytes[il])?;
+            Some((il, e))
+        })
+        .collect();
+    picked.sort_unstable();
+    picked
+}
+
 /// Reads the experts that stay in RAM into the page cache, in file order: the first requests
-/// would otherwise fetch them from disk one by one, at random. Skipped when they do not fit in
-/// the memory available.
+/// would otherwise fetch them from disk one by one, at random. Returns whether all of them fit.
 fn warm_host_experts(
     model: &GgufModel,
+    usage: &Usage,
     resident: &[Vec<u32>],
     n_expert: usize,
     ram_budget: Option<u64>,
-) {
-    let mut slices = Vec::new();
-    for (il, ids) in resident.iter().enumerate() {
-        let mut on_device = vec![false; n_expert];
-        ids.iter().for_each(|&e| on_device[e as usize] = true);
-        for name in ["ffn_down_exps", "ffn_up_exps"] {
-            let Some(data) = model.tensor_data(&format!("blk.{il}.{name}.weight")) else {
-                continue;
-            };
-            let host = data.chunks_exact(data.len() / n_expert).zip(&on_device);
-            slices.extend(host.filter(|(_, on)| !**on).map(|(e, _)| e));
-        }
-    }
-    let bytes: u64 = slices.iter().map(|s| s.len() as u64).sum();
-    let gib = bytes as f64 / (1u64 << 30) as f64;
+) -> bool {
+    let tensors: Vec<[&[u8]; 2]> = (0..resident.len())
+        .map(|il| {
+            ["ffn_down_exps", "ffn_up_exps"].map(|name| {
+                let data = model.tensor_data(&format!("blk.{il}.{name}.weight"));
+                data.unwrap_or_default()
+            })
+        })
+        .collect();
+    let bytes: Vec<u64> = tensors
+        .iter()
+        .map(|t| t.iter().map(|d| (d.len() / n_expert) as u64).sum())
+        .collect();
+    let on_host = |il: usize| (n_expert - resident[il].len()) as u64;
+    let total: u64 = (0..bytes.len()).map(|il| bytes[il] * on_host(il)).sum();
     let available = crate::profile::mem_available();
-    if bytes > ram_budget.map_or(available, |b| b.min(available)) {
-        eprintln!("nemochonk: {gib:.1} GiB of experts do not fit in the free RAM, not read ahead");
-        return;
-    }
+    let room = ram_budget.map_or(available, |b| b.min(available));
+    let fit = total <= room;
+    let room = if fit {
+        room
+    } else {
+        room.saturating_sub(WARM_MARGIN)
+    };
+    let picked = host_experts_for_ram(usage, resident, &bytes, n_expert, room);
+    let slices: Vec<&[u8]> = picked
+        .iter()
+        .flat_map(|&(il, e)| {
+            tensors[il].map(|d| {
+                let size = d.len() / n_expert;
+                &d[e * size..(e + 1) * size]
+            })
+        })
+        .collect();
+    let read: u64 = slices.iter().map(|s| s.len() as u64).sum();
     let start = std::time::Instant::now();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..WARM_THREADS {
             scope.spawn(|| {
                 while let Some(slice) = slices.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    read_ahead(slice);
+                    rustico_cpu::engram::read_ahead(slice);
                     let sum = slice.iter().step_by(4096).fold(0u8, |a, &b| a ^ b);
                     std::hint::black_box(sum);
                 }
             });
         }
     });
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     eprintln!(
-        "nemochonk: {gib:.1} GiB of host experts in RAM in {:.1} s",
-        start.elapsed().as_secs_f64()
-    );
-}
-
-/// Asks for the whole of a mapped slice at once: by page faults alone the kernel sees several
-/// threads at different offsets, gives up on read-ahead and reads 4 KiB at a time.
-fn read_ahead(slice: &[u8]) {
-    #[cfg(unix)]
-    {
-        // SAFETY: sysconf has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-        let start = slice.as_ptr() as usize;
-        let from = start - start % page;
-        // SAFETY: the range starts on the page holding the slice's first byte and ends with the
-        // slice, so it is mapped; WILLNEED changes no content.
-        unsafe {
-            libc::madvise(
-                from as *mut libc::c_void,
-                start - from + slice.len(),
-                libc::MADV_WILLNEED,
-            );
+        "nemochonk: {:.1} of {:.1} GiB of host experts in RAM in {:.1} s{}",
+        gib(read),
+        gib(total),
+        start.elapsed().as_secs_f64(),
+        if fit {
+            ""
+        } else {
+            "; the others are read from disk when used"
         }
-    }
-    #[cfg(not(unix))]
-    let _ = slice;
+    );
+    fit
 }
 
 /// Whether the model file is a NemoChonk (the other commands expect a Qwen4).
@@ -271,7 +303,7 @@ pub fn load<'m, D: NemoDevice>(
     if let Some(seen) = seen {
         net.usage = seen;
     }
-    warm_host_experts(model, &kept, n_expert, o.ram_budget);
+    net.read_ahead = !warm_host_experts(model, &net.usage, &kept, n_expert, o.ram_budget);
     if o.max_draft > 0 {
         net.enable_verify(o.max_draft + 1)?;
     }
@@ -436,6 +468,20 @@ mod tests {
         assert_eq!(max_draft(&spec(&["ngram"]), 40).unwrap(), MAX_DRAFT);
         assert!(max_draft(&spec(&["ngram"]), 0).is_err());
         assert!(max_draft(&spec(&["ngram", "mtp"]), 8).is_err());
+    }
+
+    #[test]
+    fn ram_goes_to_the_host_experts_used_most() {
+        let usage: Usage = vec![Vec::new(), vec![5, 9, 0, 7], vec![6, 0, 8, 1]];
+        // Layer 0 has no experts; expert 1 of layer 1 is on the device.
+        let resident = [vec![], vec![1], vec![]];
+        let pick = |room| host_experts_for_ram(&usage, &resident, &[0, 10, 10], 4, room);
+        assert_eq!(pick(0), []);
+        assert_eq!(pick(29), [(1, 3), (2, 2)]);
+        assert_eq!(pick(40), [(1, 0), (1, 3), (2, 0), (2, 2)]);
+        assert_eq!(pick(1000).len(), 7);
+        let none = host_experts_for_ram(&Vec::new(), &resident, &[0, 10, 10], 4, 30);
+        assert_eq!(none.len(), 3);
     }
 
     #[test]
