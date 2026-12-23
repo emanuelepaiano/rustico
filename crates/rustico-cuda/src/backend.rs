@@ -759,7 +759,9 @@ impl CudaBackend {
                 ops::fill_f32(&self.k, &mut src, i as f32, 256, s)?;
                 let t0 = std::time::Instant::now();
                 if spin {
-                    self.read_router(&src, &mut lg, None)?;
+                    let mut rb = lock(&self.readback);
+                    self.start_read(&mut rb, (&src, 256), None)?;
+                    self.finish_read(&rb, &mut lg, None)?;
                 } else {
                     src.download(&mut lg, s)?;
                 }
@@ -823,47 +825,152 @@ impl CudaBackend {
         b.upload(v, s)
     }
 
-    /// The router logits (`logits`, n × ne) and, for the CPU experts, the tokens (`x`, n ×
-    /// width) on the host: one wait per layer, spinning on mapped memory.
-    fn read_router(
+    /// Queues the copy to the host of the router logits (`logits`, n × ne) and, for the CPU
+    /// experts, of the tokens (`x`, n × width). Work queued after it overlaps the host's wait
+    /// (`finish_read`).
+    fn start_read(
         &self,
-        logits: &DeviceBuf,
-        lg: &mut [f32],
-        x: Option<(&DeviceBuf, &mut [f32])>,
+        rb: &mut Option<Readback>,
+        logits: (&DeviceBuf, usize),
+        x: Option<(&DeviceBuf, usize)>,
     ) -> Result<()> {
         let s = &self.stream;
-        let xb = x.as_ref().map_or(0, |(_, v)| 4 * v.len());
-        let need = 4 * lg.len() + xb + 32;
-        let mut rb = lock(&self.readback);
+        let mut srcs = vec![(logits.0.dptr(s), 4 * logits.1)];
+        srcs.extend(x.map(|(d, len)| (d.dptr(s), 4 * len)));
+        let need = srcs.iter().map(|r| r.1 + 16).sum::<usize>();
         if rb.as_ref().is_none_or(|r| r.capacity() < need) {
             *rb = None;
             *rb = Some(Readback::new(&self.device, need.max(1 << 20))?);
         }
-        let rb = rb.as_mut().expect("made above");
-        let mut srcs = vec![(logits.dptr(s), 4 * lg.len())];
-        if let Some((xd, _)) = &x {
-            srcs.push((xd.dptr(s), xb));
-        }
         let f = self.f("signal_flag")?;
-        let data = rb.fetch(&srcs, s, |flag, v| {
+        rb.as_mut().expect("made above").start(&srcs, s, |flag, v| {
             let mut b = s.inner.launch_builder(&f);
             b.arg(&flag).arg(&v);
             // SAFETY: matches `signal_flag(volatile uint*, uint)`; `flag` is the device address
             // of the readback's mapped memory (its first word).
             unsafe { b.launch(LaunchConfig::for_num_elems(1)) }?;
             Ok(())
-        })?;
-        let lb = 4 * lg.len();
-        // SAFETY: f32 has no invalid bit patterns; the source ranges are whole f32 rows.
-        let as_f32 = |b: &[u8], out: &mut [f32]| unsafe {
-            std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr() as *mut u8, 4 * out.len())
+        })
+    }
+
+    /// Waits for `start_read` and copies out what it read: the logits, then the tokens.
+    fn finish_read(
+        &self,
+        rb: &Option<Readback>,
+        lg: &mut [f32],
+        x: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let data = rb.as_ref().expect("started").wait(&self.stream)?;
+        let as_f32 = |b: &[u8], out: &mut [f32]| {
+            assert_eq!(b.len(), 4 * out.len());
+            // SAFETY: f32 has no invalid bit patterns and the lengths match.
+            unsafe {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr() as *mut u8, b.len())
+            }
         };
+        let lb = 4 * lg.len();
         as_f32(&data[..lb], lg);
-        if let Some((_, xv)) = x {
+        if let Some(xv) = x {
             let o = lb.next_multiple_of(16);
-            as_f32(&data[o..o + xb], xv);
+            as_f32(&data[o..o + 4 * xv.len()], xv);
         }
         Ok(())
+    }
+
+    /// The shared expert's output (n × width) and its gate logits (n); `xq`: `x` as q8_1.
+    fn shared_expert(
+        &self,
+        sw: &SharedExpertWeights,
+        x: &DeviceBuf,
+        xq: Option<&DeviceBuf>,
+        n: usize,
+        width: usize,
+    ) -> Result<(DeviceBuf, DeviceBuf)> {
+        let s = &self.stream;
+        let sff = sw.up.rows;
+        let mut so = self.scratch(n * width)?;
+        if !self.opts.exact_matvec
+            && n < quant::SGEMM_MIN_BATCH
+            && sff % 256 == 0
+            && quant::has_mmvq(sw.down.ty)
+        {
+            let mut sgu = self.scratch(2 * n * sff)?;
+            {
+                let gm = sgu.raw_mut();
+                let (mut sg_v, mut su_v) = gm.split_at_mut(n * sff * 4);
+                let mut blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(q) = xq {
+                    quant::matmul_view_q8(
+                        &self.k,
+                        &mut blas,
+                        &mut sg_v,
+                        &sw.gate.view(),
+                        &x.raw().slice(..),
+                        &q.raw().slice(..),
+                        n,
+                        s,
+                    )?;
+                    quant::matmul_view_q8(
+                        &self.k,
+                        &mut blas,
+                        &mut su_v,
+                        &sw.up.view(),
+                        &x.raw().slice(..),
+                        &q.raw().slice(..),
+                        n,
+                        s,
+                    )?;
+                } else {
+                    quant::matmul_view(
+                        &self.k,
+                        &mut blas,
+                        &mut sg_v,
+                        &sw.gate.view(),
+                        &x.raw().slice(..),
+                        n,
+                        s,
+                    )?;
+                    quant::matmul_view(
+                        &self.k,
+                        &mut blas,
+                        &mut su_v,
+                        &sw.up.view(),
+                        &x.raw().slice(..),
+                        n,
+                        s,
+                    )?;
+                }
+            }
+            let mut saq = self.pool.alloc(n * sff / 32 * quant::Q8_1_BYTES, s)?;
+            quant::swiglu_q8_1(
+                &self.k,
+                &mut saq.raw_mut().slice_mut(..),
+                &sgu.raw().slice(..),
+                n * sff,
+                s,
+            )?;
+            let mut blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
+            quant::matmul_view_q8(
+                &self.k,
+                &mut blas,
+                &mut so.raw_mut().slice_mut(..),
+                &sw.down.view(),
+                &sgu.raw().slice(..n * sff * 4),
+                &saq.raw().slice(..),
+                n,
+                s,
+            )?;
+        } else {
+            let (mut su, mut sg) = (self.scratch(n * sff)?, self.scratch(n * sff)?);
+            self.mm_q8(&sw.up, x, xq, &mut su, n)?;
+            self.mm_q8(&sw.gate, x, xq, &mut sg, n)?;
+            let mut sa = self.scratch(n * sff)?;
+            ops::swiglu_f32(&self.k, &mut sa, &sg, &su, n * sff, s)?;
+            self.mm(&sw.down, &sa, &mut so, n)?;
+        }
+        let mut gl = self.scratch(n)?;
+        self.mm(&sw.gate_inp, x, &mut gl, n)?;
+        Ok((so, gl))
     }
 
     fn vector(&self, t: &QTensor<'_>) -> Result<DeviceBuf> {
@@ -3799,6 +3906,7 @@ impl Backend for CudaBackend {
         let hybrid = matches!(w.routed, Routed::Host(_));
         // GPU routing for prefill batches (n >= 16): eliminates ~27 ms/layer single-thread CPU
         // softmax+sort stall and shrinks router D2H 16× (4–7.5 MB → 260–470 KB).
+        let (mut early, mut xq_shared) = (None, None);
         let (sel_flat, wts, mut xh) = if n >= 16 && ne <= 256 && nu <= 32 && nu <= ne {
             let t0 = std::time::Instant::now();
             let (ids_u32, wts) = self.route_logits_gpu(&logits, n, ne, nu)?;
@@ -3812,19 +3920,22 @@ impl Backend for CudaBackend {
             };
             (ids_u32, wts, xh)
         } else {
+            // The shared expert does not depend on the routing: queued behind the copies, it
+            // keeps the GPU busy while the host waits, routes and builds the experts' tables.
             let mut lg = vec![0.0f32; n * ne];
-            // Blocking copies: 9.5 µs round trip against 21.6 for the spinning readback through
-            // mapped memory (`readback_round_trip`; the driver already spins on small copies).
+            let mut xh =
+                (hybrid && n < self.opts.prefill_gpu_min_tokens).then(|| vec![0.0f32; n * width]);
+            let mut rb = lock(&self.readback);
+            let xs = xh.as_ref().map(|v| (x, v.len()));
+            self.start_read(&mut rb, (&logits, lg.len()), xs)?;
+            xq_shared = self.maybe_quantize_q8(x, n, width)?;
+            if let Some(sw) = &w.shared {
+                early = Some(self.shared_expert(sw, x, xq_shared.as_ref(), n, width)?);
+            }
             let t0 = std::time::Instant::now();
-            logits.download(&mut lg, s)?;
+            self.finish_read(&rb, &mut lg, xh.as_deref_mut())?;
+            drop(rb);
             self.tick(0, t0);
-            let xh = if hybrid && n < self.opts.prefill_gpu_min_tokens {
-                let mut v = vec![0.0f32; n * width];
-                x.download(&mut v, s)?;
-                Some(v)
-            } else {
-                None
-            };
             let mut ids_u32 = Vec::with_capacity(n * nu);
             let mut wts = vec![0.0f32; n * nu];
             for t in 0..n {
@@ -4343,7 +4454,9 @@ impl Backend for CudaBackend {
         // Share a single `q8_1` quantization of `x` (`n` rows, not `n * nu`) across routed
         // `mmvq_grouped_multi` AND `shared.up` / `shared.gate` (K4.3, eliminates `gather_rows_f32`
         // + 2 redundant `quantize_q8_1` launches per layer).
-        let xq_shared = self.maybe_quantize_q8(x, n, width)?;
+        if xq_shared.is_none() {
+            xq_shared = self.maybe_quantize_q8(x, n, width)?;
+        }
 
         // GPU experts (enqueued first, so they overlap the CPU ones).
         if n_gpu > 0 {
@@ -4679,94 +4792,10 @@ impl Backend for CudaBackend {
                 }
             }
         }
-        let shared = match &w.shared {
-            Some(sw) => {
-                let sff = sw.up.rows;
-                let mut so = self.scratch(n * width)?;
-                if !self.opts.exact_matvec
-                    && n < quant::SGEMM_MIN_BATCH
-                    && sff % 256 == 0
-                    && quant::has_mmvq(sw.down.ty)
-                {
-                    let mut sgu = self.scratch(2 * n * sff)?;
-                    {
-                        let gm = sgu.raw_mut();
-                        let (mut sg_v, mut su_v) = gm.split_at_mut(n * sff * 4);
-                        let mut blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(q) = xq_shared.as_ref() {
-                            quant::matmul_view_q8(
-                                &self.k,
-                                &mut blas,
-                                &mut sg_v,
-                                &sw.gate.view(),
-                                &x.raw().slice(..),
-                                &q.raw().slice(..),
-                                n,
-                                s,
-                            )?;
-                            quant::matmul_view_q8(
-                                &self.k,
-                                &mut blas,
-                                &mut su_v,
-                                &sw.up.view(),
-                                &x.raw().slice(..),
-                                &q.raw().slice(..),
-                                n,
-                                s,
-                            )?;
-                        } else {
-                            quant::matmul_view(
-                                &self.k,
-                                &mut blas,
-                                &mut sg_v,
-                                &sw.gate.view(),
-                                &x.raw().slice(..),
-                                n,
-                                s,
-                            )?;
-                            quant::matmul_view(
-                                &self.k,
-                                &mut blas,
-                                &mut su_v,
-                                &sw.up.view(),
-                                &x.raw().slice(..),
-                                n,
-                                s,
-                            )?;
-                        }
-                    }
-                    let mut saq = self.pool.alloc(n * sff / 32 * quant::Q8_1_BYTES, s)?;
-                    quant::swiglu_q8_1(
-                        &self.k,
-                        &mut saq.raw_mut().slice_mut(..),
-                        &sgu.raw().slice(..),
-                        n * sff,
-                        s,
-                    )?;
-                    let mut blas = self.blas.lock().unwrap_or_else(|e| e.into_inner());
-                    quant::matmul_view_q8(
-                        &self.k,
-                        &mut blas,
-                        &mut so.raw_mut().slice_mut(..),
-                        &sw.down.view(),
-                        &sgu.raw().slice(..n * sff * 4),
-                        &saq.raw().slice(..),
-                        n,
-                        s,
-                    )?;
-                } else {
-                    let (mut su, mut sg) = (self.scratch(n * sff)?, self.scratch(n * sff)?);
-                    self.mm_q8(&sw.up, x, xq_shared.as_ref(), &mut su, n)?;
-                    self.mm_q8(&sw.gate, x, xq_shared.as_ref(), &mut sg, n)?;
-                    let mut sa = self.scratch(n * sff)?;
-                    ops::swiglu_f32(&self.k, &mut sa, &sg, &su, n * sff, s)?;
-                    self.mm(&sw.down, &sa, &mut so, n)?;
-                }
-                let mut gl = self.scratch(n)?;
-                self.mm(&sw.gate_inp, x, &mut gl, n)?;
-                Some((so, gl))
-            }
-            None => None,
+        let shared = match (&w.shared, early) {
+            (_, Some(done)) => Some(done),
+            (Some(sw), None) => Some(self.shared_expert(sw, x, xq_shared.as_ref(), n, width)?),
+            (None, None) => None,
         };
 
         // CPU experts, while the GPU works; their outputs go to the last rows of `eo`.
