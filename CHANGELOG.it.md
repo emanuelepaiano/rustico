@@ -10,7 +10,8 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 - CUDA: se un altro programma occupa parte della memoria della GPU, il server cede esperti in cache e ricomincia il prompt, invece di rispondere "out of memory" a ogni richiesta.
 - Playground: non mostra più le generazioni avviate da altri client.
-- Log: le richieste fallite sono registrate con il loro errore.
+- Una risposta interrotta a metà per mancanza di memoria del dispositivo riprende dal punto in cui era: il client vede solo una pausa.
+- Log: gli avvisi e gli errori interni, comprese le richieste fallite, sono scritti su stderr e quindi in `/api/logs`.
 
 ## [0.3.7] — 2026-12-21
 

@@ -734,6 +734,7 @@ dependencies = [
  "rustico-vision",
  "rustico-vulkan",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

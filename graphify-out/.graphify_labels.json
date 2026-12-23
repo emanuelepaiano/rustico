@@ -14,7 +14,6 @@
   "36": "reasoning.rs",
   "37": "preprocess.rs",
   "40": "gpu.rs",
-  "42": "Scheduler Tests",
   "46": "DeviceBuf",
   "47": "backend_ops.rs",
   "48": "logs.rs",

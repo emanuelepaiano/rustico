@@ -34,6 +34,17 @@
 
 ## Log sessioni
 
+### 2026-12-24 — Ripresa a metà risposta dopo un "out of memory" (`feature/resume-after-oom`)
+- **Scheduler** (`rustico-engine/src/scheduler.rs`): se un passaggio fallisce per memoria durante il decode, lo slot torna al checkpoint del prompt (o a uno stato vuoto, se manca o se ci sono immagini), rivaluta i token già generati e continua dal token già campionato. Il campionatore non si muove. Limite: 2 riprese senza almeno 64 token nuovi in mezzo.
+- **Corretti due difetti della parte 10**: in un passaggio con più richieste veniva ripresa solo la prima; `make_room` rinunciava quando bastava la memoria appena liberata dal pool.
+- **Corretta un'affermazione della parte 10**: gli errori non finivano nel log, perché nessun `Subscriber` di `tracing` era installato. Ora lo fa `rustico-cli/src/log.rs` (avvisi ed errori su stderr). Dipendenza: `tracing` in `rustico-cli`, già nel grafo.
+- **`Model::rewind`** ora azzera anche la cattura di una verifica speculativa interrotta.
+- **Test**: ogni operazione del modello finto fallisce a turno, da sola e insieme alla successiva, in 8 configurazioni (semplice, campionata, n-gram, MTP, a blocchi, senza checkpoint, immagini): stesso testo. Con MTP campionato si controlla solo la lunghezza.
+- **Modello vero** (RTX 3060 6 GB, IQ3_XXS, MTP): 5 guasti iniettati nel pool con una patch non salvata, sequenza di numeri identica, pause fino a 1,4 s; GPU riempita da un altro processo a metà risposta: sequenza esatta.
+- **Velocità, GPU libera**, binario di prima della parte 10 contro il nuovo, percorsi fissati: decode mediano 39,8 e 37,1 contro 46,8, 38,0 e 35,8 tok/s. Portatile a 68-72 °C, dispersione ampia: nessun rallentamento visibile, non un benchmark.
+- **Non provato**: `seldon`, immagini e più richieste insieme col modello vero.
+- **Prossimo passo**: merge in `develop` e aggiornamento di `seldon`, su decisione dell'utente.
+
 ### 2026-12-23 (parte 10) — GPU condivisa e playground (`feature/shared-gpu-and-playground`)
 - **Segnalazioni**: lo streaming di client esterni compariva nel playground; "CUDA out of memory" in un client ad agente.
 - **Playground** (`web/js/playground.js`): `followRunning()` si agganciava a qualunque richiesta in streaming. Tolto; l'endpoint `/api/requests/{id}/live` resta.
