@@ -776,6 +776,7 @@ dependencies = [
  "rustico-spec",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

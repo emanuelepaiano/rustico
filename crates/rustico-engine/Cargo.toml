@@ -10,6 +10,7 @@ rustico-backend = { path = "../rustico-backend" }
 rustico-kv = { path = "../rustico-kv" }
 rustico-model = { path = "../rustico-model" }
 rustico-spec = { path = "../rustico-spec" }
+tracing = "0.1"
 thiserror.workspace = true
 # preserve_order: the properties of a schema are written in the order the schema lists them
 serde_json = { version = "1.0.157", features = ["preserve_order"] }

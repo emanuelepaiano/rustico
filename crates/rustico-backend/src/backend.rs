@@ -110,6 +110,12 @@ pub trait Backend {
         Ok(())
     }
 
+    /// Called between passes after an allocation failed: frees memory the backend can spare until
+    /// `bytes` more fit. Whether trying again makes sense (default: no).
+    fn make_room(&self, _bytes: usize) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Memory and cache gauges (default: nothing).
     fn report(&self) -> DeviceReport {
         DeviceReport::default()

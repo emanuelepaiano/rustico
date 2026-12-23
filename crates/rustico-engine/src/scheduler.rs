@@ -49,6 +49,11 @@ pub trait Forward {
     fn max_batch(&self) -> usize;
     /// An empty sequence.
     fn new_state(&mut self) -> Result<Self::State, Self::Error>;
+    /// Called between passes after one failed: frees `bytes` of memory the model can spare.
+    /// Whether trying again makes sense (default: no).
+    fn make_room(&mut self, _bytes: usize) -> bool {
+        false
+    }
     /// Runs `tokens` (the next positions of `st`); with `logits`, writes the last token's logits
     /// (`n_vocab`) into it.
     fn forward(
@@ -738,7 +743,12 @@ struct Job {
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
     submitted: Instant,
+    /// Times its prompt was started again after a failure.
+    retries: u32,
 }
+
+/// A prompt that fails is started again at most this often, with more memory freed each time.
+const PREFILL_RETRIES: u32 = 2;
 
 impl Job {
     fn cancelled(&self) -> bool {
@@ -1038,6 +1048,7 @@ impl Client {
             events,
             cancel: cancel.clone(),
             submitted: Instant::now(),
+            retries: 0,
         };
         let h = RequestHandle {
             id,
@@ -2814,9 +2825,21 @@ impl<F: Forward> Scheduler<F> {
 
     /// A forward pass failed: the state may be inconsistent, so it is dropped.
     fn fail(&mut self, i: usize, msg: String) {
-        let a = self.slots[i].active.take().expect("busy slot");
+        let mut a = self.slots[i].active.take().expect("busy slot");
         self.order.retain(|&j| j != i);
         self.slots[i].reset();
+        // Nothing was generated yet: if it was memory (another program took some of the
+        // device's), the prompt can start over.
+        if matches!(a.phase, Phase::Prefill { .. })
+            && a.job.retries < PREFILL_RETRIES
+            && self.model.make_room((512 << 20) << a.job.retries)
+        {
+            tracing::warn!("{msg}; freed some memory, starting the prompt again");
+            a.job.retries += 1;
+            self.client.pending.fetch_add(1, Ordering::SeqCst);
+            self.queue.push_front(a.job);
+            return;
+        }
         self.stats.requests_failed += 1;
         let _ = a.job.events.send(Event::Error(msg));
     }
