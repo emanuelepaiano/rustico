@@ -243,7 +243,7 @@ Cosa fa ogni opzione qui:
 | `--expert-stats FILE` | salva a fine run quali esperti sono "caldi" e li precarica al prossimo avvio |
 
 Quando compare `listening on http://127.0.0.1:8080` apri **<http://127.0.0.1:8080/>**: dashboard
-(grafici, mappa degli esperti in cache, memoria, richieste; un tasto scarica e carica il modello, §7.7) e playground (chat con probabilità dei token; se è già in corso una generazione, avviata da un'altra pagina o client, la mostra in diretta con un tasto Stop).
+(grafici, mappa degli esperti in cache, memoria, richieste; un tasto scarica e carica il modello, §7.7) e playground (chat con probabilità dei token; mostra solo le conversazioni avviate da quella pagina, mai le richieste di altri client).
 
 Le pagine (barra laterale; da tastiera `g` e poi `d`, `p`, `s`, `l`, `r`, `c`):
 
@@ -701,6 +701,7 @@ Il server può abbandonare il modello restando acceso: la dashboard ha il tasto 
 |---------|-----------------|-----------|
 | `nvcc not found` all'avvio della build | CUDA Toolkit assente o fuori dal `PATH` | `make check` lo mostra; `NVCC=…` oppure `make nvrtc` |
 | OOM in VRAM | `--vram-budget` troppo alto o desktop che usa la GPU | abbassa il budget di 0.3–0.5G, riduci `--ctx` |
+| Più lento mentre un altro programma (ComfyUI…) usa la stessa GPU | il server cede esperti in cache per far posto; `auto` prende tutta la VRAM libera all'avvio | fissa `--vram-budget` lasciando all'altro programma la memoria che gli serve |
 | Lentissimo e disco sempre acceso | RAM insufficiente: esperti in swap | chiudi altri processi, evita `--prefix-cache-ram` grandi |
 | Throughput che oscilla molto | throttling termico | vedi §7.4 |
 | `opening …-00001-of-00002.gguf` con `Caused by: … -00002-of-00002.gguf: No such file or directory` | il secondo file non ha il nome atteso o è in un'altra cartella | `--split` o `RUSTICO_SPLIT` (vedi §3) |

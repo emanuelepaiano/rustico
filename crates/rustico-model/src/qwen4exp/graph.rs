@@ -454,7 +454,26 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
     }
 
     /// An empty sequence.
+    ///
+    /// On a device another program shares, the memory may be gone: the backend then gives some of
+    /// its own back, and the state is made again.
     pub fn new_state(&self) -> Result<State<B>, GraphError<B::Error>> {
+        let mut state = self.try_new_state();
+        for bytes in [256 << 20, 768 << 20] {
+            if state.is_ok() || !self.make_room(bytes)? {
+                break;
+            }
+            state = self.try_new_state();
+        }
+        state
+    }
+
+    /// See [`Backend::make_room`].
+    pub fn make_room(&self, bytes: usize) -> Result<bool, GraphError<B::Error>> {
+        self.backend.make_room(bytes).map_err(GraphError::Backend)
+    }
+
+    fn try_new_state(&self) -> Result<State<B>, GraphError<B::Error>> {
         let (b, d) = (&self.backend, &self.dims);
         let layers = self
             .layers

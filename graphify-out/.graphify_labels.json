@@ -22,7 +22,6 @@
   "52": "scalar.rs",
   "53": "rsycl_ctx",
   "54": "blocks.cu",
-  "58": "kernels/experts.rs",
   "59": "Cmd",
   "66": "router_tests.rs",
   "71": "mmq.cu",
