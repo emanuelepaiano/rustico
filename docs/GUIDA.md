@@ -243,7 +243,7 @@ What each option does here:
 | `--expert-stats FILE` | saves at the end of a run which experts are "hot" and preloads them at the next start |
 
 When `listening on http://127.0.0.1:8080` appears, open **<http://127.0.0.1:8080/>**: dashboard
-(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; if a generation is already running, started by another page or client, it shows it live with a Stop button).
+(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; it shows only the conversations started from that page, never the requests of other clients).
 
 The pages (side bar; from the keyboard `g` then `d`, `p`, `s`, `l`, `r`, `c`):
 
@@ -692,6 +692,7 @@ The server can drop the model while it keeps running: the dashboard has a **Unlo
 |---------|--------------|------------|
 | `nvcc not found` when starting the build | CUDA Toolkit missing or not in `PATH` | `make check` shows it; `NVCC=…` or `make nvrtc` |
 | OOM in VRAM | `--vram-budget` too high or the desktop is using the GPU | lower the budget by 0.3–0.5G, reduce `--ctx` |
+| Slower while another program (ComfyUI…) uses the same GPU | the server gives up cached experts to make room; `auto` takes all the VRAM free at start-up | set `--vram-budget` so the other program keeps the memory it needs |
 | Very slow and disk always busy | not enough RAM: experts in swap | close other processes, avoid large `--prefix-cache-ram` |
 | Throughput fluctuating a lot | thermal throttling | see §7.4 |
 | `opening …-00001-of-00002.gguf` with `Caused by: … -00002-of-00002.gguf: No such file or directory` | the second file does not have the expected name or is in another folder | `--split` or `RUSTICO_SPLIT` (see §3) |

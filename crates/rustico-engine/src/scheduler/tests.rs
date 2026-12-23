@@ -37,6 +37,10 @@ struct Fake {
     /// Takes images; `attached`: (state id, images) of every `attach_media`.
     media: bool,
     attached: Vec<(usize, usize)>,
+    /// The next passes that fail for lack of memory; `make_room` calls, and whether they help.
+    short: usize,
+    rooms: Vec<usize>,
+    spare: bool,
 }
 
 struct FakeState {
@@ -99,6 +103,10 @@ impl Forward for Fake {
         if tokens.contains(&POISON) {
             return Err(FakeError);
         }
+        if self.short > 0 {
+            self.short -= 1;
+            return Err(FakeError);
+        }
         self.calls.push((st.id, tokens.len()));
         st.hist.extend_from_slice(tokens);
         if let Some(out) = logits {
@@ -106,6 +114,10 @@ impl Forward for Fake {
             out[self.next(&st.hist) as usize] = 10.0;
         }
         Ok(())
+    }
+    fn make_room(&mut self, bytes: usize) -> bool {
+        self.rooms.push(bytes);
+        self.spare
     }
     fn embed_dim(&self) -> usize {
         3
@@ -1642,4 +1654,28 @@ fn prefix_cache_keys_images_by_content() {
     // No hash: not cached, not served.
     assert_eq!(started(&mut s, &p, vec![img(0)]), 0);
     assert_eq!(started(&mut s, &p, vec![img(0)]), 0);
+}
+
+#[test]
+fn a_prompt_short_of_memory_starts_again() {
+    let run = |short: usize, spare: bool| {
+        let mut s = sched(1, 256, 4);
+        s.model.short = short;
+        s.model.spare = spare;
+        let h = s.client().submit(req(vec![1, 2, 3, 4, 5, 6], 3)).unwrap();
+        drain(&mut s);
+        (collect(&h), s.model.rooms.clone(), s.stats())
+    };
+    let want = reference(&[1, 2, 3, 4, 5, 6], 3, &[]);
+    let (out, rooms, stats) = run(2, true);
+    assert_eq!(out.unwrap().0, want);
+    assert_eq!(rooms, [512 << 20, 1 << 30]);
+    assert_eq!((stats.requests_failed, stats.requests_done), (0, 1));
+    // three failures, or nothing to give: the request fails
+    let (out, rooms, stats) = run(3, true);
+    assert!(out.is_err());
+    assert_eq!((rooms.len(), stats.requests_failed), (2, 1));
+    let (out, rooms, _) = run(1, false);
+    assert!(out.is_err());
+    assert_eq!(rooms.len(), 1);
 }

@@ -126,6 +126,10 @@ where
         self.model.new_state()
     }
 
+    fn make_room(&mut self, bytes: usize) -> bool {
+        self.model.make_room(bytes).unwrap_or(false)
+    }
+
     fn forward(
         &mut self,
         st: &mut State<B>,

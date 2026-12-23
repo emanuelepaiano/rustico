@@ -34,6 +34,19 @@
 
 ## Log sessioni
 
+### 2026-12-23 (parte 10) — GPU condivisa e playground (`feature/shared-gpu-and-playground`)
+- **Segnalazioni**: lo streaming di client esterni compariva nel playground; "CUDA out of memory" in un client ad agente.
+- **Playground** (`web/js/playground.js`): `followRunning()` si agganciava a qualunque richiesta in streaming. Tolto; l'endpoint `/api/requests/{id}/live` resta.
+- **Out of memory, causa riprodotta**: il budget `auto` è la VRAM libera all'avvio. Se poi un altro programma ne prende una parte, la cache degli esperti teneva la sua e ogni richiesta falliva (`new state: … CUDA_ERROR_OUT_OF_MEMORY`), senza riprendersi e senza traccia nel log. Che sia lo stesso errore visto dall'utente non è confermato: il testo esatto manca.
+- **Correzione** (`rustico-cuda/src/{pool,paged,backend,device}.rs`): il pool rilegge la memoria libera a ogni passo (`limit`, gauge `vram_pool_limit_bytes`) e cede gli esperti più freddi; un'allocazione fallita libera i blocchi in cache e riprova. Nuovo `Backend::make_room`: lo usano `new_state` e lo scheduler, che ricomincia un prompt fallito per memoria al massimo 2 volte, solo se nulla è stato generato. Un errore durante il decode fallisce ancora. A GPU non condivisa la logica è la stessa di prima.
+- **Log**: ogni richiesta fallita è registrata con il suo errore.
+- **Dipendenza**: `tracing` anche in `rustico-engine` (già usata da `rustico-server`).
+- **Prove** (RTX 3060 6 GB, IQ3_XXS, un altro processo lascia 32 MiB liberi): prima 0 richieste riuscite, ora tutte quelle completate (182, 8,9k e 26,7k token di prompt); decode 25 tok/s condivisa, 40-48 dopo che la memoria si è liberata, senza riavvio. GPU libera, vecchio e nuovo alternati: 2,3-2,6 s contro 2,3-3,3 s sulle richieste corte, 4,8-5,3 contro 4,8-5,0 s su 3k token. Portatile a 67-86 °C: misure indicative, non un benchmark.
+- **Test**: workspace senza SYCL e clippy puliti; nuovo `a_prompt_short_of_memory_starts_again`; playground provato nel browser con uno streaming esterno in corso. Il testo greedy non è un confronto valido qui: varia anche tra due avvii del binario vecchio.
+- **Non completato**: `forward_multi_matches_single_cpu` (percorso CPU, oltre 5 minuti, fermato dal limite di tempo); la variante CUDA passa.
+- **Non provato**: `seldon`, ComfyUI vero, più richieste insieme a GPU condivisa, Vulkan e SYCL (lì `make_room` non fa nulla).
+- **Prossimo passo**: merge in `develop`, su decisione dell'utente.
+
 ### 2026-12-23 (parte 9) — Caccia ai difetti delle chiamate agli strumenti (`feature/tool-call-hunt`)
 - **Metodo**: confronto con Strata (`terminal/serve/frontend.py`, MIT), poi prova di ogni sospetto sul parser della parte 8.
 - **Difetti corretti** (`rustico-server/src/{toolcalls,quote,lib}.rs`, `rustico-tokenizer/src/lib.rs`): esempio in un blocco di codice preso per una chiamata vera; valore che cita una chiamata intera troncato; id `call_0` uguali a ogni risposta; argomenti troncati nella cronologia → 400 su tutta la conversazione; token di controllo citati nei messaggi letti come veri; chiamata scritta nel ragionamento persa; `tool_choice` ignorato; tipi `anyOf`, `True`/`False` e `null` lasciati come stringhe; nomi quasi giusti (`tools.write`, `mcp_pg_nav`) non riconosciuti; chiamata in JSON lasciata come testo; `</think>` isolato visibile; `finish_reason` `tool_calls` su risposte tagliate dal limite.
