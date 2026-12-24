@@ -6,6 +6,10 @@ use std::time::Instant;
 use rustico_sycl::{QuantType, SyclDevice};
 
 fn gpu() -> Option<SyclDevice> {
+    if rustico_sycl::is_stub() {
+        eprintln!("host stub: no prefill kernels, skipped");
+        return None;
+    }
     let idx = std::env::var("RUSTICO_SYCL_DEVICE")
         .ok()
         .and_then(|s| s.parse().ok())

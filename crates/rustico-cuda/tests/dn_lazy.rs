@@ -9,7 +9,7 @@ use rustico_backend::blocks::{
     DeltaNetDims, DeltaNetViews, EngramParams, EngramViews, QsaDims, QsaViews, Rope,
 };
 use rustico_backend::{Backend, QTensor};
-use rustico_cuda::{CudaBackend, CudaOptions};
+use rustico_cuda::{CudaBackend, CudaOptions, Device};
 use rustico_gguf::GgmlType as G;
 
 struct Rng(u64);
@@ -32,15 +32,19 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn exact_backend() -> CudaBackend {
+fn exact_backend() -> Option<CudaBackend> {
+    if Device::count() == 0 {
+        eprintln!("no CUDA device: skipped");
+        return None;
+    }
     let mut opts = CudaOptions::new(1 << 30);
     opts.exact_matvec = true;
-    CudaBackend::with_options(0, opts).expect("cuda device")
+    Some(CudaBackend::with_options(0, opts).expect("cuda device"))
 }
 
 #[test]
 fn delta_net_lazy_replay_matches_sequential_bit_for_bit() {
-    let b = exact_backend();
+    let Some(b) = exact_backend() else { return };
     assert!(b.snapshots_supported());
 
     let ne = 64usize;
@@ -187,7 +191,7 @@ fn delta_net_lazy_replay_matches_sequential_bit_for_bit() {
 
 #[test]
 fn engram_capture_and_restore_matches_sequential() {
-    let b = exact_backend();
+    let Some(b) = exact_backend() else { return };
     let table_rows = 128usize;
     let p = EngramParams {
         n_embd: 32,
@@ -302,7 +306,7 @@ fn engram_capture_and_restore_matches_sequential() {
 
 #[test]
 fn truncate_attention_across_block_boundary_and_ring_wrap() {
-    let b = exact_backend();
+    let Some(b) = exact_backend() else { return };
     let ne = 64usize;
     let d = QsaDims {
         n_head: 2,
