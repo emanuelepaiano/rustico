@@ -15,6 +15,8 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 - 📦 **`rustico convert-nemochonk`**: from Mistral's safetensors release straight to GGUF, with the MXFP4 experts kept as they are.
 - 🧭 **Experts that follow the text**: the device keeps the experts in use *now*, not the ones chosen at load. On the Arc Pro B60, five different texts: **26.8 → 29.6 tok/s (+10%)**, expert uses on the device **48% → 68%**. `--expert-cache 0` turns it off.
 - ⚡ **N-gram speculation (`--spec ngram`)**: greedy text identical to a run without it; code on the B60 **31 → 37–45 tok/s** once the usage statistics fit the text.
+- 💾 **Experts larger than RAM**: the most used ones are read into RAM at load and the others are fetched ahead from the disk as soon as the router picks them. First reply on a 6 GB laptop with 38 GB of RAM: first token **14.3 → 4.9 s**, **5.9 → 8.7 tok/s**; loading takes 13–20 s longer.
+- 🧮 **CPU kernels for the MXFP4 experts** (AVX2 and AVX-512, four rows at a time), run while the device does the rest of the layer.
 - 🛠️ Mistral's reasoning (`[THINK]`), tool calls (`[TOOL_CALLS]`) and `reasoning_effort` in the OpenAI API.
 
 ### 🚀 CUDA Performance (NVIDIA RTX 3060 12 GB · `sm_86`)
@@ -32,13 +34,25 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 ### 🛡️ Reliability
 - 🧯 **"CUDA out of memory" no longer takes the server down**: when another program takes part of the GPU, rustico gives up cached experts and starts the prompt again.
 - ⏯️ **Replies resume**: one that runs out of device memory half-way goes on from where it was; the client only sees a pause.
-- 🔧 **Tool calls read as agents and models really write them**, and native call tags no longer leak into the answer.
+- 🔧 **Tool calls read as agents and models really write them**: values that quote code or whole calls stay whole, arguments take the types the tools declare, `tool_choice` is honoured, a truncated call in the history no longer fails the request, and native call tags no longer leak into the answer.
 - 🔒 **Playground**: it no longer shows generations started by other clients.
 - 📝 **Log**: internal warnings and errors, failed requests included, go to stderr and so to `/api/logs`.
+- 🐛 `serve` with NemoChonk names the device it really runs on, and the build without a GPU backend works again.
 - 🐛 Fixed an intermittent SYCL crash at start-up (concurrent device enumeration) and a missed wake-up in the CPU thread pool.
 
 ### 🐳 Docker
 - 🆕 **`docker/compose.qwen4.yaml`**: Qwen4 on a 12 GB NVIDIA card with the fastest options measured, 128k context, and expert statistics saved on stop.
+- ⚙️ **Faster defaults in `docker/compose.yaml`**: MTP speculation and `--pre-fault` on, `RUSTICO_CPU_SPIN_US=0` against laptop throttling, 32k context on Intel; new `CACHE_TYPE_K`, `PREFIX_CACHE_RAM`, `SPEC` and `SYCL_AOT` variables.
+- 🧩 The Intel image now carries `librsycl_xl.so`, the ESIMD/DPAS kernels.
+
+### ⚠️ Good to know
+- NemoChonk is a **preview** model, and its experts want RAM: with 24 GB of VRAM about 26 GiB of them stay in RAM, so 38 GB is barely enough. With 6 GB of VRAM it runs, partly from the disk.
+- With `--spec`, NemoChonk keeps the experts chosen at load, so that the text stays identical. Without it, the experts move and the same question can get a slightly different answer.
+- NemoChonk takes only `--expert-cache 0`; other values are refused (use `--vram-budget` for the size).
+- The MTP head of NemoChonk is not used: measured, it would gain less than 20%.
+
+### 📦 Packages
+`.deb`, `.tar.gz` and `.zip` for `cpu`, `cuda` and `sycl` (Linux x86_64). The GPU drivers (CUDA, Intel Level Zero/OpenCL) are not bundled. Checksums in `SHA256SUMS`.
 
 ## [0.3.7] — 2026-12-21
 
