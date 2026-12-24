@@ -193,6 +193,20 @@ fn toy_model_matches_the_cpu_reference_with_experts_on_both_sides() {
                 assert!(same, "token {t} after keeping {kept}");
             }
         }
+
+        // the resident experts follow the text: others come in, the logits stay right
+        net.adapt();
+        let logits = &want["logits"];
+        let per = logits.len() / TOKENS.len();
+        for _ in 0..12 {
+            net.reset(&mut st).unwrap();
+            for (t, want) in logits.chunks(per).enumerate() {
+                let e = worst_error(&one(&mut net, &mut st, t), want, 1);
+                assert!(e <= 3e-2, "token {t} with moving experts: {e}");
+            }
+        }
+        eprintln!("{resident} resident: {} swaps", net.stats.swaps);
+        assert_eq!(net.stats.swaps > 0, resident == 7);
     }
     std::fs::remove_file(&path).unwrap();
 }

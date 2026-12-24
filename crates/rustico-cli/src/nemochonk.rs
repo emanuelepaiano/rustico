@@ -196,6 +196,9 @@ pub struct LoadOptions {
     pub max_draft: usize,
     /// Read at load and rewritten while serving (see [`usage_path`]).
     pub usage: Option<PathBuf>,
+    /// The experts on the device follow the text, instead of staying those chosen at load (they
+    /// stay with speculation).
+    pub adapt: bool,
 }
 
 pub struct Runner<'m, D: NemoDevice> {
@@ -230,6 +233,16 @@ impl<D: NemoDevice> Runner<'_, D> {
 impl<D: NemoDevice> Drop for Runner<'_, D> {
     fn drop(&mut self) {
         self.save_usage();
+        let s = &self.net.stats;
+        let uses = s.device_experts + s.host_experts;
+        if uses > 0 {
+            eprintln!(
+                "nemochonk: {:.1}% of the expert uses on the device, {} experts swapped in {:.1} s",
+                100.0 * s.device_experts as f64 / uses as f64,
+                s.swaps,
+                s.swap_seconds
+            );
+        }
     }
 }
 
@@ -304,6 +317,11 @@ pub fn load<'m, D: NemoDevice>(
         net.usage = seen;
     }
     net.read_ahead = !warm_host_experts(model, &net.usage, &kept, n_expert, o.ram_budget);
+    // speculation promises the text of a run without it, to the bit: which experts are where, and
+    // so the rounding, must not depend on how the tokens were grouped
+    if o.adapt && plan.host_experts > 0 && o.max_draft == 0 {
+        net.adapt();
+    }
     if o.max_draft > 0 {
         net.enable_verify(o.max_draft + 1)?;
     }
@@ -446,6 +464,15 @@ pub fn max_draft(spec: &[String], draft_max: usize) -> Result<usize> {
         bail!("--draft-max must be at least 1");
     }
     Ok(draft_max.min(MAX_DRAFT))
+}
+
+/// `--expert-cache 0` keeps the experts chosen at load; the size of the cache is the plan's.
+pub fn adapts(expert_cache: Option<&str>) -> Result<bool> {
+    match expert_cache.map(rustico_moe::parse_size).transpose()? {
+        None => Ok(true),
+        Some(0) => Ok(false),
+        Some(_) => bail!("nemochonk takes only `--expert-cache 0`; use --vram-budget for the size"),
+    }
 }
 
 /// The options of the server that do not apply to this model.

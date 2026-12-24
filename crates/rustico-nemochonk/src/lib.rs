@@ -1,13 +1,16 @@
 //! NemoChonk on a device: dense matrices, norms, GDP, sparse attention and the resident
 //! experts of every MoE layer run there; the router's choice, the indexer's cell selection and
-//! the other experts run on the host. A call takes up to `chunk` tokens of one sequence, which
+//! the other experts run on the host; which ones are resident follows the text
+//! ([`NemoChonk::adapt`]). A call takes up to `chunk` tokens of one sequence, which
 //! go through each layer together. A sequence is a [`State`]. The backend is a [`NemoDevice`].
 
+mod adapt;
 mod device;
 
 pub use device::{GdpBuffers, NemoDevice, gdp_scratch_len};
 pub use rustico_cpu::reference::nemochonk::GdpDims;
 
+use adapt::Adaptive;
 use rustico_cpu::kernels::experts::{ExpertTensor, Pair};
 use rustico_cpu::kernels::mxfp4::LatentExperts;
 use rustico_cpu::reference::Matrix;
@@ -276,6 +279,9 @@ pub struct MoeStats {
     pub host_experts: u64,
     /// Includes what the host enqueues for the device meanwhile.
     pub host_seconds: f64,
+    /// Experts brought to the device in place of others, and the time it took.
+    pub swaps: u64,
+    pub swap_seconds: f64,
 }
 
 /// How often the router chose every expert of every layer (empty for layers without experts).
@@ -331,6 +337,7 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     /// together: for experts that do not all fit in RAM (a wasted system call per expert
     /// otherwise).
     pub read_ahead: bool,
+    adaptive: Option<Adaptive>,
 }
 
 /// What the router chose in one layer.
@@ -674,7 +681,70 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             stats: MoeStats::default(),
             usage,
             read_ahead: false,
+            adaptive: None,
         })
+    }
+
+    /// From now on the resident experts follow the text, starting from what [`Self::usage`] says:
+    /// after a call, some that the host ran replace others on the device. Host and device round
+    /// differently, so the logits then depend a little on what was run before.
+    pub fn adapt(&mut self) {
+        let used = self.cfg.n_expert_used as usize;
+        self.adaptive = Some(Adaptive::new(&self.usage, used));
+    }
+
+    /// Counts the experts a call of `tokens` tokens used (layer, expert, whether the host ran it)
+    /// and makes the swaps they are worth. Nothing on the device may still have to read the old
+    /// experts except what is enqueued already.
+    fn follow(&mut self, used: &[(usize, usize, bool)], tokens: usize) -> Result<(), D::Error> {
+        let Some(a) = &mut self.adaptive else {
+            return Ok(());
+        };
+        a.fade(tokens);
+        used.iter().for_each(|&(il, e, _)| a.used(il, e));
+        let moe = |il: usize| self.layers[il].ffn.as_ref().and_then(|f| f.moe.as_ref());
+        let host = used.iter().filter(|u| u.2).map(|u| (u.0, u.1)).collect();
+        let swaps = a.swaps(host, tokens, |il, e| {
+            moe(il).is_some_and(|m| m.slot[e].is_some())
+        });
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        let start = std::time::Instant::now();
+        let l = Loader {
+            dev: &self.dev,
+            model: self.model,
+        };
+        for s in &swaps {
+            let moe = self.layers[s.layer]
+                .ffn
+                .as_mut()
+                .and_then(|f| f.moe.as_mut());
+            let Some((moe, slot)) = moe.and_then(|m| m.slot[s.outgoing].map(|slot| (m, slot)))
+            else {
+                continue;
+            };
+            if let Some((up, down)) = &moe.experts {
+                // gone while its place is being overwritten, should that fail
+                moe.slot[s.outgoing] = None;
+                for (name, buf) in [(&moe.up_name, up), (&moe.down_name, down)] {
+                    let (dims, _, data) = l.tensor(name)?;
+                    let size = data.len() / dims[2] as usize;
+                    let expert = &data[s.incoming * size..(s.incoming + 1) * size];
+                    self.dev.buf_write_at(buf, slot as usize * size, expert)?;
+                    // the host may run the other one next, and it need not be in RAM
+                    // (`read_ahead` asks at every use)
+                    if !self.read_ahead {
+                        let gone = &data[s.outgoing * size..(s.outgoing + 1) * size];
+                        rustico_cpu::engram::read_ahead(gone);
+                    }
+                }
+                moe.slot[s.incoming] = Some(slot);
+            }
+        }
+        self.stats.swaps += swaps.len() as u64;
+        self.stats.swap_seconds += start.elapsed().as_secs_f64();
+        Ok(())
     }
 
     pub fn ctx(&self) -> usize {
@@ -962,8 +1032,25 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         st: &mut State<D::Buf>,
         tokens: &[u32],
         logits: Logits,
+        trace: Option<Trace<'_>>,
+        after_layer: Option<AfterLayer<'_>>,
+    ) -> Result<Option<Vec<f32>>, D::Error> {
+        let mut uses = Vec::new();
+        let out = self.run_layers(st, tokens, logits, trace, after_layer, &mut uses)?;
+        self.follow(&uses, tokens.len())?;
+        Ok(out)
+    }
+
+    /// [`Self::run`] without the swaps; leaves the experts used in `uses`, as [`Self::follow`]
+    /// takes them, if they are wanted.
+    fn run_layers(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+        logits: Logits,
         mut trace: Option<Trace<'_>>,
         mut after_layer: Option<AfterLayer<'_>>,
+        uses: &mut Vec<(usize, usize, bool)>,
     ) -> Result<Option<Vec<f32>>, D::Error> {
         let t = tokens.len();
         if t == 0 || t > self.chunk || st.pos + t > self.ctx {
@@ -1081,6 +1168,13 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             self.stats.host_seconds += stats.host_seconds;
             for (_, e, _) in route.iter().flat_map(|r| &r.uses) {
                 self.usage[il][*e] += 1;
+            }
+            if let (Some(r), true) = (&route, self.adaptive.is_some()) {
+                let used = r
+                    .uses
+                    .iter()
+                    .map(|&(_, e, _)| (il, e, r.moe.slot[e].is_none()));
+                uses.extend(used);
             }
             if let Some(f) = &mut trace {
                 f(
