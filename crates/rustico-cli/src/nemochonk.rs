@@ -104,6 +104,30 @@ fn host_experts_for_ram(
     picked
 }
 
+/// The resident experts used least in the previous runs, as many as fit in `room`.
+fn first_to_leave(
+    usage: &Usage,
+    resident: &[Vec<u32>],
+    bytes: &[u64],
+    room: u64,
+) -> Vec<(usize, usize)> {
+    let used = |il: usize, e: usize| usage.get(il).and_then(|l| l.get(e)).copied().unwrap_or(0);
+    let mut all: Vec<(u64, usize, usize)> = resident
+        .iter()
+        .enumerate()
+        .flat_map(|(il, ids)| ids.iter().map(move |&e| (il, e as usize)))
+        .map(|(il, e)| (used(il, e), e, il))
+        .collect();
+    all.sort_unstable();
+    let mut left = room;
+    all.into_iter()
+        .map_while(|(_, e, il)| {
+            left = left.checked_sub(bytes[il])?;
+            Some((il, e))
+        })
+        .collect()
+}
+
 /// Reads the experts that stay in RAM into the page cache, in file order: the first requests
 /// would otherwise fetch them from disk one by one, at random. Returns whether all of them fit.
 fn warm_host_experts(
@@ -112,6 +136,7 @@ fn warm_host_experts(
     resident: &[Vec<u32>],
     n_expert: usize,
     ram_budget: Option<u64>,
+    adapt: bool,
 ) -> bool {
     let tensors: Vec<[&[u8]; 2]> = (0..resident.len())
         .map(|il| {
@@ -135,16 +160,31 @@ fn warm_host_experts(
     } else {
         room.saturating_sub(WARM_MARGIN)
     };
-    let picked = host_experts_for_ram(usage, resident, &bytes, n_expert, room);
-    let slices: Vec<&[u8]> = picked
-        .iter()
-        .flat_map(|&(il, e)| {
-            tensors[il].map(|d| {
-                let size = d.len() / n_expert;
-                &d[e * size..(e + 1) * size]
-            })
+    let mut picked = host_experts_for_ram(usage, resident, &bytes, n_expert, room);
+    if adapt && fit {
+        // the first to leave the device when the text changes: from disk they would hold it up
+        let room = room.min(available.saturating_sub(WARM_MARGIN));
+        let room = room.saturating_sub(total);
+        picked.extend(first_to_leave(usage, resident, &bytes, room));
+        picked.sort_unstable();
+    }
+    let expert = |il: usize, e: usize| {
+        tensors[il].map(|d| {
+            let size = d.len() / n_expert;
+            &d[e * size..(e + 1) * size]
         })
-        .collect();
+    };
+    // what the upload to the device left in RAM would take the place of the host's
+    for (il, ids) in resident.iter().enumerate() {
+        for e in ids.iter().map(|&e| e as usize) {
+            if picked.binary_search(&(il, e)).is_err() {
+                expert(il, e)
+                    .into_iter()
+                    .for_each(rustico_cpu::engram::let_go);
+            }
+        }
+    }
+    let slices: Vec<&[u8]> = picked.iter().flat_map(|&(il, e)| expert(il, e)).collect();
     let read: u64 = slices.iter().map(|s| s.len() as u64).sum();
     let start = std::time::Instant::now();
     let next = AtomicUsize::new(0);
@@ -161,9 +201,14 @@ fn warm_host_experts(
     });
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     eprintln!(
-        "nemochonk: {:.1} of {:.1} GiB of host experts in RAM in {:.1} s{}",
-        gib(read),
+        "nemochonk: {:.1} of {:.1} GiB of host experts in RAM{} in {:.1} s{}",
+        gib(read.min(total)),
         gib(total),
+        if read > total {
+            format!(", and {:.1} of the device's", gib(read - total))
+        } else {
+            String::new()
+        },
         start.elapsed().as_secs_f64(),
         if fit {
             ""
@@ -237,10 +282,9 @@ impl<D: NemoDevice> Drop for Runner<'_, D> {
         let uses = s.device_experts + s.host_experts;
         if uses > 0 {
             eprintln!(
-                "nemochonk: {:.1}% of the expert uses on the device, {} experts swapped in {:.1} s",
+                "nemochonk: {:.1}% of the expert uses on the device, {} experts swapped",
                 100.0 * s.device_experts as f64 / uses as f64,
-                s.swaps,
-                s.swap_seconds
+                s.swaps
             );
         }
     }
@@ -316,10 +360,12 @@ pub fn load<'m, D: NemoDevice>(
     if let Some(seen) = seen {
         net.usage = seen;
     }
-    net.read_ahead = !warm_host_experts(model, &net.usage, &kept, n_expert, o.ram_budget);
     // speculation promises the text of a run without it, to the bit: which experts are where, and
     // so the rounding, must not depend on how the tokens were grouped
-    if o.adapt && plan.host_experts > 0 && o.max_draft == 0 {
+    let adapt = o.adapt && plan.host_experts > 0 && o.max_draft == 0;
+    let fit = warm_host_experts(model, &net.usage, &kept, n_expert, o.ram_budget, adapt);
+    net.read_ahead = !fit;
+    if adapt {
         net.adapt();
     }
     if o.max_draft > 0 {

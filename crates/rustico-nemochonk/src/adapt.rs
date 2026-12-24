@@ -2,8 +2,8 @@
 //! uses, fading with the tokens, over a floor from the statistics of the previous runs. After a
 //! call the experts the host has just run may take the place of the worst of their layer.
 //!
-//! The constants come from a simulation on recorded routes (`docs/bench`, NemoChonk, adaptive
-//! experts): a swap has to pay for its transfer.
+//! The constants come from a simulation on recorded routes and from measures on the device
+//! (`docs/bench`, NemoChonk, adaptive experts): a swap has to pay for its transfer.
 
 use crate::Usage;
 
@@ -11,8 +11,9 @@ use crate::Usage;
 const HALF_LIFE: f32 = 100.0;
 /// Tokens of the previous runs' average use an expert's floor is worth.
 const PRIOR_TOKENS: f32 = 10.0;
-/// Uses by which the newcomer has to beat the expert it replaces.
-const MARGIN: f32 = 5.0;
+/// Uses by which the newcomer has to beat the expert it replaces. On an Arc Pro B60 behind
+/// Thunderbolt a swap costs as much as eight uses on the host.
+const MARGIN: f32 = 10.0;
 /// Most swaps of a call, for each of its tokens and in all.
 const SWAPS_PER_TOKEN: usize = 8;
 const SWAPS_PER_CALL: usize = 64;

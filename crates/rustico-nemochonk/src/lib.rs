@@ -10,9 +10,10 @@ mod device;
 pub use device::{GdpBuffers, NemoDevice, gdp_scratch_len};
 pub use rustico_cpu::reference::nemochonk::GdpDims;
 
-use adapt::Adaptive;
+use adapt::{Adaptive, Swap};
 use rustico_cpu::kernels::experts::{ExpertTensor, Pair};
 use rustico_cpu::kernels::mxfp4::LatentExperts;
+use rustico_cpu::pager::Pager;
 use rustico_cpu::reference::Matrix;
 use rustico_cpu::reference::nemochonk::top_cells;
 use rustico_cpu::threads::ThreadPool;
@@ -279,9 +280,8 @@ pub struct MoeStats {
     pub host_experts: u64,
     /// Includes what the host enqueues for the device meanwhile.
     pub host_seconds: f64,
-    /// Experts brought to the device in place of others, and the time it took.
+    /// Experts brought to the device in place of others.
     pub swaps: u64,
-    pub swap_seconds: f64,
 }
 
 /// How often the router chose every expert of every layer (empty for layers without experts).
@@ -338,6 +338,10 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     /// otherwise).
     pub read_ahead: bool,
     adaptive: Option<Adaptive>,
+    /// With all the host's experts in RAM: keeps it so as they change.
+    pager: Option<Pager>,
+    /// The swaps the last call was worth.
+    pending: Vec<Swap>,
 }
 
 /// What the router chose in one layer.
@@ -350,6 +354,16 @@ struct Route<'a, B> {
     host_pairs: Vec<Pair>,
     /// The experts' input, `tokens × latent`.
     latent: Vec<f32>,
+}
+
+/// The incoming experts of `swaps` are where the outgoing ones were.
+fn swap_slots<B>(layers: &mut [Layer<B>], swaps: &[Swap]) {
+    for s in swaps {
+        let moe = layers[s.layer].ffn.as_mut();
+        if let Some(moe) = moe.and_then(|f| f.moe.as_mut()) {
+            moe.slot[s.incoming] = moe.slot[s.outgoing].take();
+        }
+    }
 }
 
 /// The `k` best scores, best first (ties to the lower index).
@@ -682,6 +696,8 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             usage,
             read_ahead: false,
             adaptive: None,
+            pager: None,
+            pending: Vec::new(),
         })
     }
 
@@ -691,59 +707,78 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
     pub fn adapt(&mut self) {
         let used = self.cfg.n_expert_used as usize;
         self.adaptive = Some(Adaptive::new(&self.usage, used));
+        // without the thread, as when they do not fit
+        self.pager = (!self.read_ahead).then(|| Pager::new().ok()).flatten();
     }
 
     /// Counts the experts a call of `tokens` tokens used (layer, expert, whether the host ran it)
-    /// and makes the swaps they are worth. Nothing on the device may still have to read the old
-    /// experts except what is enqueued already.
-    fn follow(&mut self, used: &[(usize, usize, bool)], tokens: usize) -> Result<(), D::Error> {
+    /// and leaves the swaps they are worth to the next call.
+    fn follow(&mut self, used: &[(usize, usize, bool)], tokens: usize) {
         let Some(a) = &mut self.adaptive else {
-            return Ok(());
+            return;
         };
         a.fade(tokens);
         used.iter().for_each(|&(il, e, _)| a.used(il, e));
         let moe = |il: usize| self.layers[il].ffn.as_ref().and_then(|f| f.moe.as_ref());
         let host = used.iter().filter(|u| u.2).map(|u| (u.0, u.1)).collect();
-        let swaps = a.swaps(host, tokens, |il, e| {
+        let mut swaps = a.swaps(host, tokens, |il, e| {
             moe(il).is_some_and(|m| m.slot[e].is_some())
         });
-        if swaps.is_empty() {
-            return Ok(());
+        if let Some(pager) = &self.pager {
+            // The host may run the outgoing expert next, and its weights need not be in RAM: it
+            // leaves when they are. Until then the swap is off, to be found again if it is still
+            // worth it.
+            let l = Loader {
+                dev: &self.dev,
+                model: self.model,
+            };
+            swaps.retain(|s| {
+                moe(s.layer).is_some_and(|m| {
+                    [&m.up_name, &m.down_name].iter().fold(true, |ready, name| {
+                        let Ok((dims, _, data)) = l.tensor(name) else {
+                            return false;
+                        };
+                        let size = data.len() / dims[2] as usize;
+                        let gone = &data[s.outgoing * size..(s.outgoing + 1) * size];
+                        let here = rustico_cpu::engram::in_ram(gone);
+                        if !here {
+                            pager.read(gone);
+                        }
+                        ready && here
+                    })
+                })
+            });
         }
-        let start = std::time::Instant::now();
+        self.pending = swaps;
+    }
+
+    /// Enqueues the weights of the incoming experts of `swaps` over those of the outgoing ones.
+    /// What is enqueued already still reads the old ones; the slots change in [`swap_slots`].
+    fn send(&self, swaps: &[Swap]) -> Result<(), D::Error> {
         let l = Loader {
             dev: &self.dev,
             model: self.model,
         };
-        for s in &swaps {
-            let moe = self.layers[s.layer]
-                .ffn
-                .as_mut()
-                .and_then(|f| f.moe.as_mut());
-            let Some((moe, slot)) = moe.and_then(|m| m.slot[s.outgoing].map(|slot| (m, slot)))
-            else {
+        for s in swaps {
+            let moe = self.layers[s.layer].ffn.as_ref();
+            let Some(moe) = moe.and_then(|f| f.moe.as_ref()) else {
                 continue;
             };
-            if let Some((up, down)) = &moe.experts {
-                // gone while its place is being overwritten, should that fail
-                moe.slot[s.outgoing] = None;
-                for (name, buf) in [(&moe.up_name, up), (&moe.down_name, down)] {
-                    let (dims, _, data) = l.tensor(name)?;
-                    let size = data.len() / dims[2] as usize;
-                    let expert = &data[s.incoming * size..(s.incoming + 1) * size];
-                    self.dev.buf_write_at(buf, slot as usize * size, expert)?;
-                    // the host may run the other one next, and it need not be in RAM
-                    // (`read_ahead` asks at every use)
-                    if !self.read_ahead {
-                        let gone = &data[s.outgoing * size..(s.outgoing + 1) * size];
-                        rustico_cpu::engram::read_ahead(gone);
-                    }
+            let (Some((up, down)), Some(slot)) = (&moe.experts, moe.slot[s.outgoing]) else {
+                continue;
+            };
+            for (name, buf) in [(&moe.up_name, up), (&moe.down_name, down)] {
+                let (dims, _, data) = l.tensor(name)?;
+                let size = data.len() / dims[2] as usize;
+                let expert = |e: usize| &data[e * size..(e + 1) * size];
+                self.dev
+                    .buf_write_at_async(buf, slot as usize * size, expert(s.incoming))?;
+                // its RAM goes to the next expert to leave
+                if let Some(pager) = &self.pager {
+                    pager.let_go(expert(s.incoming));
                 }
-                moe.slot[s.incoming] = Some(slot);
             }
         }
-        self.stats.swaps += swaps.len() as u64;
-        self.stats.swap_seconds += start.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -1037,7 +1072,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
     ) -> Result<Option<Vec<f32>>, D::Error> {
         let mut uses = Vec::new();
         let out = self.run_layers(st, tokens, logits, trace, after_layer, &mut uses)?;
-        self.follow(&uses, tokens.len())?;
+        self.follow(&uses, tokens.len());
         Ok(out)
     }
 
@@ -1081,7 +1116,16 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         // where the recurrent layers leave their inputs
         let undo = self.undo.as_ref().filter(|_| logits == Logits::All);
         let mut saved = undo.iter().flat_map(|u| &u.layers);
-        for il in 0..self.layers.len() {
+        let mut pending = std::mem::take(&mut self.pending);
+        let n_layers = self.layers.len();
+        for il in 0..n_layers {
+            // some of the swaps of the last call, not in this layer: their transfer goes behind
+            // the layer's work, while the host is on its experts. Shared out over the layers
+            // left; what remains after the last one (its own) is dropped.
+            let (here, mut swaps): (Vec<_>, Vec<_>) =
+                pending.into_iter().partition(|s| s.layer == il);
+            pending = swaps.split_off(swaps.len().div_ceil(n_layers - il));
+            pending.extend(here);
             let layer = &self.layers[il];
             self.read(&layer.attn.read, &layer.attn.norm, &self.w.x, t)?;
             // The router and the experts see the layer's input, not what the mixer leaves: they
@@ -1137,7 +1181,12 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                     };
                     self.mul(&f.down, &self.w.hidden, down, t)?;
                 }
-                self.dev.kick()
+                self.dev.kick()?;
+                if !swaps.is_empty() {
+                    self.send(&swaps)?;
+                    self.dev.kick()?;
+                }
+                Ok(())
             };
             let mut stats = MoeStats::default();
             let host = match &route {
@@ -1188,6 +1237,8 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 after(il, &mut s);
                 self.dev.buf_write_at(&self.w.streams, 0, &bytes_of(&s))?;
             }
+            swap_slots(&mut self.layers, &swaps);
+            self.stats.swaps += swaps.len() as u64;
         }
         st.pos += t;
         if logits == Logits::None && trace.is_none() {
