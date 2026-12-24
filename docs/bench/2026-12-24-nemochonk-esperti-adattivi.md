@@ -4,7 +4,8 @@
 caricamento, dalle statistiche d'uso, e non cambiavano più. Ora, dopo ogni passaggio, alcuni esperti
 appena eseguiti dalla CPU possono prendere il posto dei meno usati del loro strato.
 
-**La B60, per cui la modifica è pensata, non era collegata: per quella scheda ci sono solo simulazioni.**
+**Sulla B60: 26,8 → 29,6 tok/s in generazione (+10%) su cinque testi diversi.** La prima versione, tarata
+solo in simulazione, era invece più lenta (circa 15 contro 21 tok/s): vedi in fondo.
 
 ## Simulazione (scelte del router registrate sul modello vero, 5300 posti come sulla B60)
 
@@ -60,7 +61,56 @@ statistiche. `fissi` = `--expert-cache 0`. tok/s misurati su 20 token, che finis
   150 s). In entrambe la lettura iniziale degli esperti, che precede ogni scambio, era già due volte più
   lenta (35 s contro 14–20). Il caso non si è ripetuto in 4 prove; la causa non è accertata.
 
-## Da misurare sulla B60
+Dopo le modifiche per la B60 (una prova per versione, 128 token, due testi): adattivi 12,3 tok/s, fissi 10,6.
 
-Suite SYCL, poi fissi contro adattivi sugli stessi testi (generazione e prompt), costo reale di uno
-scambio via Thunderbolt, e di conseguenza i tetti e il margine.
+## Arc Pro B60 (Thunderbolt, SYCL, 19,1 GiB di esperti sulla scheda, 25,5 in RAM)
+
+`serve --sycl 0 --ctx 4096`, cinque testi in fila, greedy, 128 token l'uno, stessa copia delle statistiche.
+I 38 GB di RAM del portatile bastano appena.
+
+### Perché la prima versione era più lenta
+
+| ms per token, primo testo | totale | esperti su CPU | scambi | esperti su CPU per token |
+|---|---|---|---|---|
+| fissi | 54,7 | 40,1 | – | 144 |
+| adattivi, prima versione | 74,3 | 44,0 | 14,7 | 62 |
+
+- L'esperto che usciva dalla scheda non era in RAM: la CPU lo leggeva dal disco mentre generava.
+- `read_ahead` chiedeva la matrice intera, ma il kernel legge al massimo `read_ahead_kb` (128 KiB) per
+  richiesta: arrivava l'8%. Il difetto c'era già e riguardava anche gli esperti letti dal disco.
+- La generazione aspettava ogni trasferimento, circa 2 ms.
+
+### Modifiche
+
+1. Un esperto esce solo quando la sua copia è già in RAM; la lettura la chiede un thread a parte (`pager`).
+2. La RAM di chi sale sulla scheda si libera; all'avvio si liberano le copie lasciate dal caricamento e si
+   leggono i residenti meno usati, i primi a uscire (circa 4 GiB).
+3. `read_ahead` chiede a blocchi di 128 KiB.
+4. I trasferimenti si accodano dietro il lavoro di uno strato, mentre la CPU esegue i suoi esperti.
+5. Margine da 5 a 10 usi: misurati 1,4 ms per scambio e 0,18 ms per esperto su CPU, il pareggio è a 8.
+
+### Risultato (prove alternate, margine 10, CPU a 2,5–2,7 GHz)
+
+| prova | fissi | adattivi |
+|---|---|---|
+| 1 | 26,6 | 29,4 |
+| 2 | 27,0 | 29,8 |
+| 3 (binario pulito) | 27,0 | 29,6 |
+
+Terza prova, per testo:
+
+| testo | prompt fissi | prompt adattivi | generazione fissi | generazione adattivi |
+|---|---|---|---|---|
+| codice (639 token) | 48,7 | 54,2 | 23,1 | 25,7 |
+| italiano (31) | 87,2 | 77,7 | 34,3 | 34,1 |
+| matematica (40) | 63,9 | 60,6 | 23,2 | 25,6 |
+| documento (786) | 57,9 | 76,1 | 25,7 | 31,5 |
+| inglese (30) | 76,0 | 80,3 | 31,3 | 32,3 |
+
+- Usi sulla scheda: 48,2% → 67,6%.
+- I due prompt lunghi sono più veloci; su quelli corti il risultato varia (da −11% a +6%).
+- Margine 5, CPU a 1,3–1,4 GHz: 22,7–22,8 contro 21,1–21,5. Margine 15: usi sulla scheda 66%; velocità non
+  confrontabile, perché la frequenza della CPU è cambiata durante la prova.
+- **Il calore conta quanto gli scambi**: poco dopo l'avvio del portatile la CPU stava a 1,3–1,4 GHz e le stesse prove
+  fisse davano 21 tok/s invece di 27. I 42 tok/s del 22 dicembre erano con statistiche adatte al testo.
+- Ogni testo legge 0,4–3 GiB dal disco, in sottofondo. Con più RAM non servirebbe.

@@ -403,7 +403,7 @@ Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
   nella RAM di questa macchina: 6,5–7 tok/s in generazione, `docs/bench/2026-12-22-nemochonk-cuda.md`)
 - [ ] F9 Esperti sulla scheda che seguono il testo
     - [x] F9a Scambi durante l'uso su CUDA, Vulkan e SYCL, con simulazione (`docs/bench/2026-12-24-nemochonk-esperti-adattivi.md`)
-    - [ ] F9b Misura sulla B60 e taratura di tetti e margine
+    - [x] F9b Misura sulla B60 e taratura: 26,8 → 29,6 tok/s su testi diversi, dopo aver tolto letture dal disco e attese
 
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
