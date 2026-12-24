@@ -115,7 +115,7 @@ struct Work {
 
 /// Software prefetch of the next row (`len` bytes at `p`) into the caches.
 #[inline]
-fn prefetch(p: &[u8]) {
+pub(super) fn prefetch(p: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     for off in (0..p.len()).step_by(64) {
         // SAFETY: prefetching only hints the cache; the address is inside `p`.
@@ -128,7 +128,7 @@ fn prefetch(p: &[u8]) {
 }
 
 /// Raw pointer shared by the threads of one stage, each writing disjoint indices.
-struct Out<T>(*mut T);
+pub(super) struct Out<T>(pub(super) *mut T);
 impl<T> Clone for Out<T> {
     fn clone(&self) -> Self {
         *self
@@ -144,7 +144,7 @@ unsafe impl<T> Sync for Out<T> {}
 impl<T> Out<T> {
     /// The pointer (a method, so closures capture the whole `Sync` wrapper).
     #[inline]
-    fn at(self, i: usize) -> *mut T {
+    pub(super) fn at(self, i: usize) -> *mut T {
         self.0.wrapping_add(i)
     }
 }
@@ -179,7 +179,20 @@ impl CpuExperts {
     /// fused gate+up+SwiGLU, parallel Q8_K quantization, and AVX-512 decode-once multi-token dots
     /// when multiple tokens share an expert.
     pub fn run(&self, l: &ExpertLayer<'_>, x: &[f32], pairs: &[Pair], out: &mut [f32]) {
+        self.run_beside(l, x, pairs, out, &mut || {});
+    }
+
+    /// Like [`Self::run`]; the calling thread goes through `beside` while the workers start.
+    pub fn run_beside(
+        &self,
+        l: &ExpertLayer<'_>,
+        x: &[f32],
+        pairs: &[Pair],
+        out: &mut [f32],
+        beside: &mut dyn FnMut(),
+    ) {
         if pairs.is_empty() {
+            beside();
             return;
         }
         let (ne, ff) = (l.n_embd(), l.ff());
@@ -241,7 +254,7 @@ impl CpuExperts {
         let done_q = AtomicUsize::new(0);
         let next_dn = AtomicUsize::new(0);
 
-        self.pool.run(&|_tid, nthreads| {
+        let job = |_tid: usize, nthreads: usize| {
             // Stage 1: fused gate + up + SwiGLU across dynamic work-stealing tiles.
             loop {
                 let tile = next_gu.fetch_add(1, Ordering::Relaxed);
@@ -426,7 +439,8 @@ impl CpuExperts {
                     }
                 }
             }
-        });
+        };
+        self.pool.run_beside(&job, beside);
     }
 }
 

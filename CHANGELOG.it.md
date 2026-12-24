@@ -8,6 +8,38 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ## [Non rilasciato]
 
+## [0.4.0] — 2026-12-24
+
+### 🐿️ Nuovo modello: Mistral NemoChonk Nano 95B-A7B (Preview)
+- 🎉 **Una seconda architettura, su CUDA, SYCL e Vulkan**: il MoE da 95B di Mistral (7B attivi) gira su una sola scheda da 24 GB dividendo i suoi **44,6 GiB di esperti** tra dispositivo e RAM. `rustico serve` e `rustico run`, verificati contro llama.cpp (**top-1 13/13**, e **24/24** su un contesto di 3.010 token).
+- 📦 **`rustico convert-nemochonk`**: dai safetensors di Mistral direttamente a GGUF, con gli esperti MXFP4 lasciati come sono.
+- 🧭 **Esperti che seguono il testo**: sul dispositivo restano gli esperti che servono *adesso*, non quelli scelti al caricamento. Sulla Arc Pro B60, cinque testi diversi: **26,8 → 29,6 tok/s (+10%)**, usi degli esperti sul dispositivo **48% → 68%**. `--expert-cache 0` lo spegne.
+- ⚡ **Speculazione n-gram (`--spec ngram`)**: testo greedy identico a quello senza; codice sulla B60 **31 → 37–45 tok/s** quando le statistiche d'uso sono adatte al testo.
+- 🛠️ Ragionamento (`[THINK]`), chiamate agli strumenti (`[TOOL_CALLS]`) e `reasoning_effort` di Mistral nell'API OpenAI.
+
+### 🚀 Prestazioni CUDA (NVIDIA RTX 3060 12 GB · `sm_86`)
+- 🏎️ **Meno attese della GPU in decode**: con MTP, testo nuovo **65–70 → 72–78 tok/s** con IQ3_S e **55–57 → 61–62 tok/s** con Q4_K_M, eseguendo l'esperto condiviso mentre l'host instrada e avviando gli esperti CPU accanto ai lanci sulla GPU.
+- ✍️ **Bozze lunghe dal testo della richiesta (`--draft-max 48`)**: riscrivere uno script cambiando un nome passa da **107 → 202 tok/s** (IQ3_S) e da **92 → 144 tok/s** (Q4_K_M); il testo nuovo resta invariato.
+- 🧠 **Tutti gli esperti in VRAM quando il piano ha spazio**: da circa 16 GB con IQ3_XXS il percorso ibrido non serve più (dal planner di memoria; non ancora misurato su una scheda così).
+
+### 🔥 Prestazioni SYCL (Intel Arc Pro B60 24 GB)
+- 📚 **Prefill 2× più veloce su testo vero, mai letto**: 2,4k token **562 → 1.186 tok/s**, 11k token **614 → 1.202 tok/s**, 46k token **596 → 1.088 tok/s**. Le righe Engram si leggono in anticipo dal disco e l'attenzione sparsa oltre i 2.048 token gira su XMX.
+- 💨 **Prime risposte più rapide**: decode **+10–23%** sul codice e **+16–18%** sulla prosa alla prima richiesta.
+
+### 🌋 Vulkan
+- ↩️ **Ritorno indietro da una bozza rifiutata da 43–49 ms a 2,4 ms** (12 layer), con l'arg-max sul dispositivo; righe Engram lette in anticipo (prefill **+8–16%**).
+
+### 🛡️ Affidabilità
+- 🧯 **"CUDA out of memory" non blocca più il server**: se un altro programma occupa parte della GPU, rustico cede esperti in cache e ricomincia il prompt.
+- ⏯️ **Le risposte riprendono**: una risposta interrotta a metà per mancanza di memoria del dispositivo continua dal punto in cui era; il client vede solo una pausa.
+- 🔧 **Chiamate agli strumenti lette come le scrivono davvero agenti e modelli**, e i tag nativi non finiscono più nella risposta.
+- 🔒 **Playground**: non mostra più le generazioni avviate da altri client.
+- 📝 **Log**: gli avvisi e gli errori interni, comprese le richieste fallite, vanno su stderr e quindi in `/api/logs`.
+- 🐛 Corretti un crash intermittente di SYCL all'avvio (enumerazione concorrente dei dispositivi) e un risveglio mancato nel pool di thread della CPU.
+
+### 🐳 Docker
+- 🆕 **`docker/compose.qwen4.yaml`**: Qwen4 su una scheda NVIDIA da 12 GB con le opzioni più veloci misurate, 128k di contesto e statistiche degli esperti salvate all'arresto.
+
 ## [0.3.7] — 2026-12-21
 
 ### 🚀 Prestazioni CUDA e Hybrid CPU/GPU (NVIDIA RTX 3060 Laptop 6 GB · `sm_86`)
@@ -40,7 +72,7 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 - `docs/piano-xenithium.md` §7–8: stato, risultati negativi, ricette di misura e piano operativo (E0–E6) per i kernel ESIMD grandi.
 - `/v1/embeddings` (stato nascosto dell'ultimo token del modello di chat; misurato: discrimina poco) e `/v1/rerank` (giudizio sì/no per documento; nella prova ha messo per primo il documento giusto). `Forward::forward_embed`, `Client::embed`, `Logits::Hidden`.
 - Output strutturato: `response_format` (`json_schema`, `json_object`), `json_schema` e `grammar` (GBNF) di llama.cpp su entrambi gli endpoint di completion; i token che non possono continuare la grammatica vengono tolti prima del campionamento, quindi l'output è valido per costruzione. Un convertitore da JSON schema a GBNF per le parole chiave usuali, errori come 400. Circa 64 tok/s sulla B60 con Q4_K quando lo stato è già noto. In più: un test sui quattro livelli di reasoning effort.
-- Dashboard: carica/scarica il modello a mano (`GET /api/model`, `POST /api/model/load|unload`) e `--idle-unload SECONDI` per liberare RAM e memoria del dispositivo dopo quel tempo senza lavoro; una richiesta che arriva a modello scaricato lo ricarica e aspetta. Il playground segue una generazione che non ha avviato (`GET /api/requests/{id}/live`); il tasto Refresh è allineato al suo menu.
+- Dashboard: carica/scarica il modello a mano (`GET /api/model`, `POST /api/model/load|unload`) e `--idle-unload SECONDI` per liberare RAM e memoria del dispositivo dopo quel tempo senza lavoro; una richiesta che arriva a modello scaricato lo ricarica e aspetta. `GET /api/requests/{id}/live` segue in diretta una generazione in corso; il tasto Refresh è allineato al suo menu.
 - `rustico quantize`: checkpoint BF16 safetensors → GGUF con un GGUF modello per nomi e metadati, `--preset b60|keep`, `--type NOME=TIPO`, `--verify`; quantizzatori Q8_0/Q4_K/Q5_K/Q6_K identici byte per byte a ggml (senza imatrix) e scrittore GGUF in streaming. Sulla Arc Pro B60 il file con esperti Q4_K fa 70,9 tok/s in decode (IQ3_XXS: 65,6).
 - Backend SYCL per Intel Arc / Xe2 (M13, `--features sycl`, `--sycl N`): tutto il modello sul dispositivo, matvec a prodotti interi per ogni tipo quantizzato, slot degli esperti raggruppati per esperto nei batch, GEMM a tile per il prefill; circa 66 tok/s in decode e 510 tok/s in prefill su una Arc Pro B60 con il modello IQ3_XXS.
 - Drafter a blocchi DFlash 2: `rustico convert-dflash` (safetensors → GGUF) e `--spec dflash2 --drafter FILE`; l'output greedy è identico con e senza; circa ×1,9 sul codice con `--spec-force`, più lento su chat e prosa.

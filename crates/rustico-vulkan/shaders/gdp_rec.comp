@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+#include "gdp_head.glsl"
+layout(std430, binding = 0) buffer M { float s_[]; };
+layout(std430, binding = 1) buffer S { float ssm[]; };
+layout(std430, binding = 2) readonly buffer Al { float alpha[]; };
+layout(std430, binding = 3) readonly buffer Be { float beta[]; };
+layout(std430, binding = 4) readonly buffer Ga { float gate[]; };
+layout(std430, binding = 5) readonly buffer Dt { float dt[]; };
+layout(std430, binding = 6) readonly buffer Av { float a[]; };
+// A subgroup per (group, row of the state), over the tokens in order.
+void main() {
+    const uint j = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    const uint row = h * p.n * p.n + j * p.n;
+    float s[4];
+    for (uint c = lane; c < p.n; c += 32u) s[c / 32u] = ssm[row + c];
+    const float scale = inversesqrt(float(p.n));
+    const uint raw = p.tokens * CHANNELS;
+    for (uint t = 0u; t < p.tokens; t++) {
+        const uint mt = t * CHANNELS;
+        const float x = alpha[t * p.groups + h] + dt[h];
+        float g_log = (x > 20.0 ? x : log(1.0 + exp(x))) * a[h];
+        if (p.decay_min < 0.0) g_log = clamp(g_log, p.decay_min, 0.0);
+        const float decay = exp(g_log);
+        for (uint c = lane; c < p.n; c += 32u) s[c / 32u] *= decay;
+        for (uint step = 0u; step < p.steps; step++) {
+            const uint at = step * p.groups + h;
+            const uint kb = mt + NQ + at * p.n;
+            const float b = 1.0 / (1.0 + exp(-beta[t * p.groups * p.steps + at]));
+            float kv[4];
+            float dot_ = 0.0;
+            for (uint c = lane; c < p.n; c += 32u) {
+                kv[c / 32u] = s_[kb + c];
+                dot_ += s[c / 32u] * kv[c / 32u];
+            }
+            // a value narrower than the state: the rest is zero
+            const float value = j < p.v ? s_[mt + NQ + NK + at * p.v + j] : 0.0;
+            const float delta = (value - subgroupAdd(dot_)) * b;
+            for (uint c = lane; c < p.n; c += 32u) s[c / 32u] += kv[c / 32u] * delta;
+        }
+        if (j < p.v) {
+            const uint qb = mt + h * p.n;
+            float dot_ = 0.0;
+            for (uint c = lane; c < p.n; c += 32u) dot_ += s[c / 32u] * s_[qb + c];
+            const float o = subgroupAdd(dot_) * scale;
+            if (lane == 0u) {
+                const uint at = t * p.groups * p.v + h * p.v + j;
+                s_[raw + at] = o * (gate[at] / (1.0 + exp(-gate[at])));
+            }
+        }
+    }
+    for (uint c = lane; c < p.n; c += 32u) ssm[row + c] = s[c / 32u];
+}

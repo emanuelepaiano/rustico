@@ -74,6 +74,10 @@ pub struct PlanOptions {
     pub ram_budget: Option<u64>,
     /// Upper bound of the expert cache (`--expert-cache`); `None` = everything left.
     pub expert_cache: Option<u64>,
+    /// Every routed expert in VRAM (`rustico_cuda::ExpertPlacement::Vram`): no expert cache to
+    /// size, and none to borrow room from, so the scratch of a pass of `max_batch` rows
+    /// ([`pass_scratch`]) must fit next to the weights. Fails if the budget is too small.
+    pub experts_vram: bool,
     /// CUDA context, cuBLAS handles and fragmentation, outside the pool.
     pub reserve: u64,
     /// Only the first `n` layers (truncated models in tests).
@@ -98,6 +102,7 @@ impl PlanOptions {
             mtp: false,
             ram_budget: None,
             expert_cache: None,
+            experts_vram: false,
             reserve: 650 * MIB,
             layers: None,
         }
@@ -214,6 +219,9 @@ impl Plan {
     /// Cache slots per layer when every layer gets the same number (the CUDA backend's
     /// per-layer slabs): the cache bytes over the bytes of one expert of every layer.
     pub fn slots_per_layer(&self) -> usize {
+        if self.options.experts_vram {
+            return self.experts.n_expert;
+        }
         let one_each: u64 = self.experts.per_layer.iter().sum();
         if one_each == 0 {
             return 0;
@@ -223,6 +231,9 @@ impl Plan {
 
     /// Share of the routed experts' bytes the cache holds.
     pub fn cached_fraction(&self) -> f64 {
+        if self.options.experts_vram {
+            return 1.0;
+        }
         self.expert_cache as f64 / self.experts.total.max(1) as f64
     }
 
@@ -265,6 +276,17 @@ impl Plan {
         s += "| Parte | Dove | MiB |\n|---|---|---:|\n";
         for l in &self.lines {
             s += &format!("| {} | {} | {} |\n", l.what, l.place.name(), mib(l.bytes));
+        }
+        if o.experts_vram {
+            s += &format!(
+                "\n- Tutti gli esperti in VRAM ({} MiB): decode e prefill solo su GPU.\n\
+                 - VRAM: {} MiB; RAM: {} MiB; disco: {} MiB.\n",
+                mib(self.experts.total),
+                mib(self.vram_fixed),
+                mib(self.bytes_in(Place::Ram)),
+                mib(self.bytes_in(Place::Disk)),
+            );
+            return s;
         }
         s += &format!(
             "| **cache esperti** | VRAM | **{}** |\n\n- VRAM senza cache esperti: {} MiB; \
@@ -446,6 +468,17 @@ const ARENA_OWN_MIN: u64 = 16 * MIB;
 /// Bytes the SGEMM path dequantizes at once (`rustico_cuda::quant`, allocated lazily on prefill).
 pub const GEMM_TILE: u64 = 16 * MIB;
 
+/// Scratch of a prefill pass per row, and its fixed part: with layer-major prefill and
+/// direct-indexed MMQ scatter ~51 KiB per row (`res + x + y + xq`), plus ~224 MiB for the
+/// sub-chunk mixer scratch, the prefill ring and the group MMQ buffers.
+pub const PASS_BYTES_PER_ROW: usize = 68 << 10;
+pub const PASS_MARGIN: usize = 288 << 20;
+
+/// VRAM a prefill pass of `rows` rows may take beyond the weights, states and activations.
+pub fn pass_scratch(rows: usize) -> u64 {
+    (rows * PASS_BYTES_PER_ROW + PASS_MARGIN) as u64
+}
+
 /// The plan for the model whose tensors are `tensors`.
 pub fn plan<'a>(
     tensors: impl IntoIterator<Item = &'a TensorInfo>,
@@ -482,13 +515,14 @@ pub fn plan<'a>(
             Place::Unused
         } else {
             match r {
+                "routed experts" if o.experts_vram => Place::Vram,
                 "routed experts" => Place::Ram,
                 "token embedding" => Place::Ram,
                 "engram" if t.name.starts_with("per_layer_token_embd") => Place::Disk,
                 _ => Place::Vram,
             }
         };
-        if place == Place::Ram && r == "routed experts" {
+        if place != Place::Unused && r == "routed experts" {
             let l = if mtp {
                 n_layer
             } else {
@@ -594,10 +628,17 @@ pub fn plan<'a>(
         d.hc.width(),
         b.min(rustico_model::qwen4exp::LOGIT_ROWS) * d.n_vocab,
     ]);
-    let op_scratch = op_scratch(d, layers, ff, sff, o);
+    let mut op_scratch = op_scratch(d, layers, ff, sff, o);
+    if o.experts_vram {
+        op_scratch = op_scratch.max(pass_scratch(o.max_batch));
+    }
     // The largest expert of any layer, one pool buffer per matrix (gate, up, down).
     let one_expert = experts.per_layer.iter().max().copied().unwrap_or(0) / 3;
-    let expert_stream = 2 * o.prefill_group as u64 * 3 * pool_bytes(one_expert as usize);
+    let expert_stream = if o.experts_vram {
+        0
+    } else {
+        2 * o.prefill_group as u64 * 3 * pool_bytes(one_expert as usize)
+    };
     let dynamic = Dynamic {
         kv,
         kv_window,
@@ -753,6 +794,7 @@ pub fn plan<'a>(
     }
     let free = o.vram_budget - vram_fixed;
     let expert_cache = match o.expert_cache {
+        _ if o.experts_vram => 0,
         Some(want) if want > free => {
             return Err(PlanError::ExpertCacheTooLarge {
                 want_mib: want.div_ceil(MIB),
@@ -940,6 +982,33 @@ mod tests {
             q.dynamic.kv,
             pool_bytes(100 * 34) * 2 + pool_bytes(25 * 32 * 4) + pool_bytes(4 * 32 * 4)
         );
+    }
+
+    #[test]
+    fn all_experts_in_vram() {
+        let d = dims();
+        let mut o = PlanOptions::new(2 << 30, 100);
+        let hybrid = plan(&tensors(), &d, &o).unwrap();
+        o.experts_vram = true;
+        let p = plan(&tensors(), &d, &o).unwrap();
+        let ex = p.lines.iter().find(|l| l.what == "routed experts").unwrap();
+        assert_eq!(ex.place, Place::Vram);
+        // Counted once: with the weights, not as a cache too.
+        assert_eq!((p.expert_cache, p.dynamic.expert_stream), (0, 0));
+        assert_eq!(p.experts, hybrid.experts);
+        assert_eq!(p.slots_per_layer(), p.experts.n_expert);
+        assert_eq!(p.cached_fraction(), 1.0);
+        assert!(p.bytes_in(Place::Ram) + ex.bytes <= hybrid.bytes_in(Place::Ram));
+        assert!(p.dynamic.op_scratch >= pass_scratch(o.max_batch));
+        assert!(p.to_markdown().contains("Tutti gli esperti in VRAM"));
+        // Exactly enough, then one byte less.
+        o.vram_budget = p.vram_fixed;
+        assert!(plan(&tensors(), &d, &o).is_ok());
+        o.vram_budget -= 1;
+        assert!(matches!(
+            plan(&tensors(), &d, &o),
+            Err(PlanError::BudgetTooSmall { .. })
+        ));
     }
 
     #[test]

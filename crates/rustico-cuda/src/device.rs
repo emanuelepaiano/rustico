@@ -103,6 +103,23 @@ impl Device {
         Ok(self.ctx.mem_get_info()?)
     }
 
+    /// Hands the memory freed on the streams back to the device (best effort).
+    pub(crate) fn release_freed(&self) {
+        if self.ctx.bind_to_thread().is_err() || self.ctx.synchronize().is_err() {
+            return;
+        }
+        let mut pool = std::ptr::null_mut();
+        // SAFETY: the context is current and idle; trimming only releases memory no allocation
+        // uses, and `pool` is the device's own, valid when the first call succeeds.
+        unsafe {
+            if sys::cuDeviceGetDefaultMemPool(&mut pool, self.ctx.cu_device())
+                == sys::CUresult::CUDA_SUCCESS
+            {
+                sys::cuMemPoolTrimTo(pool, 0);
+            }
+        }
+    }
+
     /// Waits for all work on the device.
     pub fn synchronize(&self) -> Result<()> {
         Ok(self.ctx.synchronize()?)

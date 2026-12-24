@@ -8,6 +8,7 @@ mod backend;
 pub mod engram;
 pub mod hwbench;
 pub mod kernels;
+pub mod pager;
 pub mod reference;
 pub mod threads;
 

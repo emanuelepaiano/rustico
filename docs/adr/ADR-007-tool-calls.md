@@ -45,3 +45,7 @@ executive-assistant eval smoke test failed on exactly this).
   prompt/template must induce the call; the server never enforces one.
 - The dashboard playground shows tool calls as content text until M16c ("tool call come schede")
   lands.
+
+## Update 2026-12-23
+
+`tool_choice` is honoured, ids are unique over a conversation (they were `call_0…` in every answer), and history arguments that are not a JSON object no longer fail the request. The v1 limits above that say otherwise are superseded; the current behaviour is in `docs/GUIDA.md`.

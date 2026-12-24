@@ -261,10 +261,52 @@ int rsycl_moe_dpas_dn_prefill(rsycl_ctx*, const void* h_bf16_in, const void* blo
                               size_t expert_stride, size_t dn_codes_off, size_t dn_scales_off);
 int rsycl_qsa_attend_dense_prefill(rsycl_ctx*, const float* q, const float* kc, const float* vc, const float* gate,
                                    float* o, int n_head, int n_kv, int hd, int n, int dense_pos0);
+int rsycl_qsa_scores_prefill(rsycl_ctx*, const float* q, const float* pooled, float* scores, int pos0, int idx_heads,
+                             int ihd, int kpool, int nbmax, int n);
+// Prefill over the selected cells (`rsycl_qsa_select`): the union of the KV blocks of each 8 tokens,
+// then the same XMX attention as the dense one over that union.
+int rsycl_qsa_union(rsycl_ctx*, const uint32_t* cells, const uint32_t* count, uint32_t* un, int pos0, int kpool,
+                    int stride, int un_stride, int n);
+int rsycl_qsa_attend_sparse_prefill(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* un,
+                                    const float* gate, float* o, int n_head, int n_kv, int hd, int un_stride,
+                                    int kpool, int n, int pos0);
 int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float* ba, const float* qkvz,
                                      const float* dt_bias, const float* a, const float* norm_w, float* ssm,
                                      float* normed, int n, int n_v, int n_k, int hd, int ch, int qk, int stride,
                                      float eps);
+
+
+// NemoChonk's latent experts (mxfp4.cpp): out[i] = down[ids[i]] * relu^2(up[ids[i]] * x), MXFP4.
+// out[p] = down[e_p] * relu^2(up[e_p] * x[t_p]) for the n pairs (e_p, t_p) in device memory.
+int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* pairs,
+                        int n, int tokens, const float* x, float* out, void* scratch, float limit);
+
+// NemoChonk's GDP layer (gdp.cpp). All buffers are f32 device memory.
+typedef struct {
+    int groups, state, value, steps, kernel;
+    float decay_min, rms_eps;
+} rsycl_gdp_dims;
+typedef struct {
+    const float *q, *k, *v, *alpha, *beta, *gate, *conv, *dt, *a, *norm;
+    float *conv_state, *ssm, *scratch, *out;
+} rsycl_gdp_buffers;
+int rsycl_gdp(rsycl_ctx* c, const rsycl_gdp_dims* dims, const rsycl_gdp_buffers* buf, int tokens);
+
+// NemoChonk's sparse attention (mqa.cpp). All buffers but `ids` are f32 device memory.
+int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const float* index, float* score, int heads,
+                         int dim, int cells);
+int rsycl_mqa_attend(rsycl_ctx* c, const float* q, const float* keys, const float* values, const uint32_t* ids,
+                     float* scratch, float* out, int heads, int dim, int n);
+
+// NemoChonk's elementwise steps (nemo.cpp), one token, f32 device memory.
+int rsycl_nc_stream_init(rsycl_ctx* c, const float* x, float* streams, int n, int ns);
+int rsycl_nc_stream_read(rsycl_ctx* c, const float* streams, const float* w, float* x, int n, int ns);
+int rsycl_nc_stream_write(rsycl_ctx* c, float* streams, const float* mix, const float* write, const float* u, int n,
+                          int ns);
+int rsycl_nc_relu_sqr(rsycl_ctx* c, float* x, int n, float limit);
+int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, int rows,
+                        float eps);
+int rsycl_nc_add(rsycl_ctx* c, const float* a, const float* b, float* y, int n);
 
 #ifdef __cplusplus
 }

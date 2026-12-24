@@ -126,6 +126,10 @@ where
         self.model.new_state()
     }
 
+    fn make_room(&mut self, bytes: usize) -> bool {
+        self.model.make_room(bytes).unwrap_or(false)
+    }
+
     fn forward(
         &mut self,
         st: &mut State<B>,
@@ -336,6 +340,11 @@ where
 
     fn spec_advance(&mut self, st: &mut State<B>, tokens: &[u32]) -> Result<(), Self::Error> {
         self.model.mtp_advance(st, &mut self.ws, tokens)
+    }
+
+    fn prefetch_next(&mut self, st: &State<B>, tokens: &[u32]) {
+        // A failed hint changes nothing: the pass reads the rows itself.
+        let _ = self.model.prefetch_next(st, tokens);
     }
 
     fn checkpoint(&mut self, st: &State<B>) -> Result<Checkpoint, Self::Error> {

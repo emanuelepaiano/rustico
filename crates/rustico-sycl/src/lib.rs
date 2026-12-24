@@ -14,6 +14,12 @@ mod kernels;
 mod vision;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
 pub use kernels::gemm_ok;
+mod gdp;
+mod mqa;
+mod mxfp4;
+pub mod nemochonk;
+pub use gdp::{GdpBuffers, gdp_scratch_len};
+pub use mxfp4::mxfp4_scratch_bytes;
 pub use vision::{VIT_MAX_TOKENS, VitDType, VitInput, VitSpec, VitSycl, VitWeights};
 
 #[repr(C)]
@@ -408,13 +414,22 @@ impl DeviceBuf {
     /// pinned staging ring (so `data` may be dropped at once) and reach the device in queue order,
     /// before any kernel enqueued after this call.
     pub fn write_async(&self, data: &[u8]) -> Result<()> {
-        if data.len() > self.bytes {
+        self.write_at_async(0, data)
+    }
+    /// [`Self::write_async`] at byte offset `off`.
+    pub fn write_at_async(&self, off: usize, data: &[u8]) -> Result<()> {
+        if off + data.len() > self.bytes {
             return Err(SyclError::Shape("write past the end".into()));
         }
         // SAFETY: bounds checked; `ptr` is a live allocation of this context; the C++ side copies
-        // `data` before returning.
+        // `data` before returning, or waits for the copy.
         chk("upload_async", unsafe {
-            rsycl_upload_async(self.ctx.0, self.ptr, data.as_ptr().cast(), data.len())
+            rsycl_upload_async(
+                self.ctx.0,
+                self.ptr.cast::<u8>().add(off).cast(),
+                data.as_ptr().cast(),
+                data.len(),
+            )
         })
     }
     /// Writes `data` at byte offset `off`.

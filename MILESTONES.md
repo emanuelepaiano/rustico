@@ -361,6 +361,50 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 
 ---
 
+## M21 — Porting di NemoChonk Nano (`nemochonk`) sulla B60 (`docs/piano-nemochonk.md`, D-056)
+
+Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
+
+- [x] F0 Sorgenti llama.cpp e header dei GGUF
+- [x] F1a Dequantizzazione MXFP4 con golden da ggml
+- [x] F1b `NemoChonkConfig` e forme dei tensori
+- [x] F1-conv Convertitore safetensors ufficiali → GGUF, senza template
+- [x] F1c Tokenizer `tekken-num3`
+- [x] F1d Blocchi di riferimento f32 (residuo, FFN, MoE latente, GDP, indexer, MQA)
+- [x] F1e Grafo completo, logit contro llama.cpp
+- [x] F2 Planner scheda/RAM e kernel CPU MXFP4
+- [x] F3a Costo degli scambi scheda–CPU a metà livello
+- [x] F3b Kernel SYCL degli esperti MXFP4
+- [x] F3c Kernel SYCL GDP
+- [x] F3d Kernel SYCL indexer e MQA
+- [x] F3e Forward completo sulla scheda con MoE divisa tra scheda e CPU
+- [x] F4 Server: template, reasoning effort, tool call, checkpoint (`rustico serve --sycl N`)
+    - [x] F4a Forward a blocchi di token con lo stato della sequenza separato (anticipato da F5)
+    - [x] F4b `Forward` per il motore e caricamento in `serve`
+    - [x] F4c Template Mistral: `[THINK]`, `[TOOL_CALLS]`, `reasoning_effort` low/high/max
+    - [x] F4d Checkpoint, cache dei prefissi, salvataggio degli slot
+- [x] F5 MTP e prestazioni
+    - [x] F5a Esperti residenti scelti in base all'uso (conteggi in `~/.cache/rustico/nemochonk/`; decode +35–40%)
+    - [x] F5b Contesti lunghi (oltre i 2048 token), confrontati con llama.cpp (3010 token: top-1 24/24)
+    - [x] F5c Profilo e ottimizzazione degli esperti su CPU (kernel a 4 righe; il limite in decode è la banda RAM)
+    - [x] F5d Profilo e ottimizzazione della lettura del prompt (CPU e scheda sovrapposte: +35–70%)
+    - [x] F5e Avvio a freddo (esperti su host letti in anticipo: 65 s su B60, e decode subito a regime)
+    - [x] F5f MTP: decisione con misure (non si fa: un passo da 4 token costa 2,7 volte quello da 1)
+    - [x] F5g `rustico run` (SYCL e Vulkan)
+    - [x] F5h Revisione delle prestazioni: kernel esperti SYCL a parole allineate, accodamento durante gli esperti su CPU,
+      residenti scelti su tutti gli strati (B60: decode 22–24 → 42 tok/s, `docs/bench/2026-12-22-nemochonk-revisione.md`)
+    - [x] F5i MTP rimisurato con il kernel nuovo: un passo da 4 token costa 2,1 volte quello da 1; guadagno atteso
+      sotto il 20% fino all'80% di accettazione, resta non implementato
+    - [x] F5j Speculazione n-gram (`--spec ngram` in `run` e `serve`): output greedy identico, ripristino in circa 1 ms;
+      codice 31 → 37–45 tok/s con statistiche d'uso adatte, nessun guadagno senza (`docs/bench/2026-12-22-nemochonk-ngram.md`)
+- [x] F6 Forward condiviso: la logica in un solo posto, ogni backend fornisce le operazioni
+- [x] F7 Vulkan (B60 e RTX 3060): kernel, test contro la CPU, `serve` e `run` (`docs/bench/2026-12-22-nemochonk-vulkan.md`)
+- [x] F8 CUDA (RTX 3060 6 GB): kernel, test contro la CPU, `serve` e `run` (gli esperti non stanno
+  nella RAM di questa macchina: 6,5–7 tok/s in generazione, `docs/bench/2026-12-22-nemochonk-cuda.md`)
+- [ ] F9 Esperti sulla scheda che seguono il testo
+    - [x] F9a Scambi durante l'uso su CUDA, Vulkan e SYCL, con simulazione (`docs/bench/2026-12-24-nemochonk-esperti-adattivi.md`)
+    - [x] F9b Misura sulla B60 e taratura: 26,8 → 29,6 tok/s su testi diversi, dopo aver tolto letture dal disco e attese
+
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
 - [x] Embeddings / reranking endpoint — `/v1/embeddings` (stato nascosto dell'ultimo token, `Logits::Hidden`) e `/v1/rerank` (sì/no per documento); provato sulla RTX 3060 Q4_K: rerank corretto, embeddings poco discriminanti (coseno 0,763 vs 0,762) — per la ricerca serve un modello dedicato dietro il router (2026-12-19)

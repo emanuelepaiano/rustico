@@ -37,6 +37,13 @@ struct Fake {
     /// Takes images; `attached`: (state id, images) of every `attach_media`.
     media: bool,
     attached: Vec<(usize, usize)>,
+    /// The next passes that fail for lack of memory; `make_room` calls, and whether they help.
+    short: usize,
+    rooms: Vec<usize>,
+    spare: bool,
+    /// Counts the operations that may fail; those numbered here do, half-way.
+    ops: usize,
+    fail_ops: Vec<usize>,
 }
 
 struct FakeState {
@@ -55,6 +62,15 @@ fn next_cyclic(hist: &[u32]) -> u32 {
 }
 
 impl Fake {
+    /// One operation on `st`: when it is its turn to fail, it leaves junk behind.
+    fn trip(&mut self, st: &mut FakeState) -> Result<(), FakeError> {
+        self.ops += 1;
+        if self.fail_ops.contains(&self.ops) {
+            st.hist.push(77);
+            return Err(FakeError);
+        }
+        Ok(())
+    }
     fn next(&self, hist: &[u32]) -> u32 {
         if self.cyclic {
             next_cyclic(hist)
@@ -99,6 +115,11 @@ impl Forward for Fake {
         if tokens.contains(&POISON) {
             return Err(FakeError);
         }
+        if self.short > 0 {
+            self.short -= 1;
+            return Err(FakeError);
+        }
+        self.trip(st)?;
         self.calls.push((st.id, tokens.len()));
         st.hist.extend_from_slice(tokens);
         if let Some(out) = logits {
@@ -106,6 +127,10 @@ impl Forward for Fake {
             out[self.next(&st.hist) as usize] = 10.0;
         }
         Ok(())
+    }
+    fn make_room(&mut self, bytes: usize) -> bool {
+        self.rooms.push(bytes);
+        self.spare
     }
     fn embed_dim(&self) -> usize {
         3
@@ -162,6 +187,7 @@ impl Forward for Fake {
         out: &mut Vec<u32>,
     ) -> Result<(), FakeError> {
         out.clear();
+        self.trip(st)?;
         self.mtp_draft_lens.push(k);
         let mut hist = st.hist.clone();
         hist.push(last);
@@ -187,6 +213,7 @@ impl Forward for Fake {
     ) -> Result<(), FakeError> {
         self.block_drafts += 1;
         out.clear();
+        self.trip(st)?;
         self.mtp_draft_lens.push(k);
         let mut hist = st.hist.clone();
         hist.push(last);
@@ -200,7 +227,8 @@ impl Forward for Fake {
         }
         Ok(())
     }
-    fn spec_advance(&mut self, _st: &mut FakeState, tokens: &[u32]) -> Result<(), FakeError> {
+    fn spec_advance(&mut self, st: &mut FakeState, tokens: &[u32]) -> Result<(), FakeError> {
+        self.trip(st)?;
         self.advanced += tokens.len();
         Ok(())
     }
@@ -209,6 +237,7 @@ impl Forward for Fake {
         Ok(())
     }
     fn spec_rollback(&mut self, st: &mut FakeState) -> Result<(), FakeError> {
+        self.trip(st)?;
         st.hist = st.saved.take().expect("begin before rollback");
         self.spec_rollbacks += 1;
         Ok(())
@@ -223,6 +252,7 @@ impl Forward for Fake {
         logits: &mut [f32],
     ) -> Result<(), FakeError> {
         assert!(tokens.len() <= self.max_batch);
+        self.trip(st)?;
         self.verifies += 1;
         for (t, out) in tokens.iter().zip(logits.chunks_mut(V)) {
             st.hist.push(*t);
@@ -352,6 +382,17 @@ fn drain(s: &mut Scheduler<Fake>) {
         s.step();
     }
     panic!("scheduler did not finish");
+}
+
+#[test]
+fn lookup_drafts_grow_while_accepted_and_shrink_on_a_miss() {
+    assert_eq!(next_lookup_k(8, 8, 8, 48), 12);
+    // At the end of the text the draft was shorter than the limit: nothing learnt.
+    assert_eq!(next_lookup_k(8, 4, 4, 48), 8);
+    assert_eq!(next_lookup_k(40, 40, 40, 48), 48);
+    assert_eq!(next_lookup_k(48, 20, 48, 48), 34);
+    assert_eq!(next_lookup_k(8, 0, 8, 48), LOOKUP_SHORT_DRAFT);
+    assert_eq!(next_lookup_k(5, 0, 5, 48), LOOKUP_SHORT_DRAFT);
 }
 
 #[test]
@@ -1631,4 +1672,134 @@ fn prefix_cache_keys_images_by_content() {
     // No hash: not cached, not served.
     assert_eq!(started(&mut s, &p, vec![img(0)]), 0);
     assert_eq!(started(&mut s, &p, vec![img(0)]), 0);
+}
+
+#[test]
+fn a_prompt_short_of_memory_starts_again() {
+    let run = |short: usize, spare: bool| {
+        let mut s = sched(1, 256, 4);
+        s.model.short = short;
+        s.model.spare = spare;
+        let h = s.client().submit(req(vec![1, 2, 3, 4, 5, 6], 3)).unwrap();
+        drain(&mut s);
+        (collect(&h), s.model.rooms.clone(), s.stats())
+    };
+    let want = reference(&[1, 2, 3, 4, 5, 6], 3, &[]);
+    let (out, rooms, stats) = run(2, true);
+    assert_eq!(out.unwrap().0, want);
+    assert_eq!(rooms, [512 << 20, 1 << 30]);
+    assert_eq!((stats.requests_failed, stats.requests_done), (0, 1));
+    // three failures, or nothing to give: the request fails
+    let (out, rooms, stats) = run(3, true);
+    assert!(out.is_err());
+    assert_eq!((rooms.len(), stats.requests_failed), (2, 1));
+    let (out, rooms, _) = run(1, false);
+    assert!(out.is_err());
+    assert_eq!(rooms.len(), 1);
+}
+
+/// Whichever operation runs out of memory, and also when the next ones do, every client gets the
+/// text it would have had, once, and nothing fails.
+#[test]
+fn a_reply_short_of_memory_goes_on_where_it_was() {
+    type Make = fn() -> Scheduler<Fake>;
+    fn with(mtp: bool, block: bool) -> Scheduler<Fake> {
+        let mut s = spec_sched(false);
+        (s.model.mtp, s.model.block) = (mtp, block);
+        s.enable_speculative(SpecConfig {
+            force: true,
+            mtp,
+            block,
+            ..SpecConfig::default()
+        })
+        .unwrap();
+        s
+    }
+    let cases: [(&str, Make, f32, bool); 8] = [
+        ("plain", || spec_sched(false), 0.0, false),
+        ("sampled", || spec_sched(false), 0.9, false),
+        ("ngram", || with(false, false), 0.0, false),
+        ("mtp", || with(true, false), 0.0, false),
+        ("mtp sampled", || with(true, false), 0.9, false),
+        ("block", || with(false, true), 0.0, false),
+        (
+            "no checkpoint",
+            || {
+                let mut s = spec_sched(false);
+                s.cfg.prompt_checkpoints = false;
+                s
+            },
+            0.0,
+            false,
+        ),
+        ("images", sched_media, 0.0, true),
+    ];
+    for (name, make, temperature, media) in cases {
+        let run = |fail: Vec<usize>| {
+            let mut s = make();
+            s.model.spare = true;
+            s.model.fail_ops = fail;
+            let c = s.client();
+            let hs: Vec<_> = [vec![1, 2, 3, 4, 5, 6, 7], vec![9, 8, 7]]
+                .into_iter()
+                .map(|p| {
+                    let mut q = req(p, 40);
+                    q.sampler.temperature = temperature;
+                    q.sampler.seed = 7;
+                    if media {
+                        q.media = vec![image(0, 1, 2)];
+                    }
+                    c.submit(q).unwrap()
+                })
+                .collect();
+            drain(&mut s);
+            assert_eq!(s.stats().requests_failed, 0, "{name}");
+            let out: Vec<_> = hs.iter().map(|h| collect(h).unwrap()).collect();
+            let texts: Vec<_> = out.iter().map(|o| o.0.clone()).collect();
+            assert!(out.iter().all(|o| o.1.generated == o.0.len()));
+            (texts, s.model.ops, s.model.rooms.len())
+        };
+        let (want, ops, rooms) = run(Vec::new());
+        assert_eq!(rooms, 0);
+        assert!(ops > 10, "{name}: {ops}");
+        let mut resumed = 0;
+        for k in 1..=ops {
+            for fail in [vec![k], vec![k, k + 1]] {
+                let (got, _, rooms) = run(fail.clone());
+                resumed += usize::from(rooms > 0);
+                if name == "mtp sampled" {
+                    // Other drafts draw other numbers: another text, as valid.
+                    assert!(got.iter().all(|t| t.len() == 40), "{name}: {fail:?}");
+                } else {
+                    assert_eq!(got, want, "{name}: failures at {fail:?}");
+                }
+            }
+        }
+        // All but the odd clean-up after the last token.
+        assert!(resumed >= 2 * ops - 4, "{name}: {resumed} of {}", 2 * ops);
+    }
+}
+
+#[test]
+fn a_reply_that_keeps_running_out_of_memory_fails() {
+    let run = |fail: Vec<usize>, spare: bool, n: usize| {
+        let mut s = sched(1, 512, 4);
+        s.model.fail_ops = fail;
+        s.model.spare = spare;
+        let h = s.client().submit(req(vec![1, 2, 3], n)).unwrap();
+        drain(&mut s);
+        (collect(&h), s.model.rooms.len(), s.stats().requests_failed)
+    };
+    // Three in a row, without progress.
+    let (out, rooms, failed) = run(vec![10, 11, 12], true, 20);
+    assert!(out.is_err());
+    assert_eq!((rooms, failed), (2, 1));
+    // Not memory, or none to spare.
+    let (out, rooms, failed) = run(vec![10], false, 20);
+    assert!(out.is_err());
+    assert_eq!((rooms, failed), (1, 1));
+    // Far apart, a long reply may meet more of them.
+    let (out, rooms, _) = run(vec![10, 100, 200, 300], true, 300);
+    assert_eq!(out.unwrap().0, reference(&[1, 2, 3], 300, &[]));
+    assert_eq!(rooms, 4);
 }

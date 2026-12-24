@@ -1,0 +1,1645 @@
+//! NemoChonk on a device: dense matrices, norms, GDP, sparse attention and the resident
+//! experts of every MoE layer run there; the router's choice, the indexer's cell selection and
+//! the other experts run on the host; which ones are resident follows the text
+//! ([`NemoChonk::adapt`]). A call takes up to `chunk` tokens of one sequence, which
+//! go through each layer together. A sequence is a [`State`]. The backend is a [`NemoDevice`].
+
+mod adapt;
+mod device;
+
+pub use device::{GdpBuffers, NemoDevice, gdp_scratch_len};
+pub use rustico_cpu::reference::nemochonk::GdpDims;
+
+use adapt::{Adaptive, Swap};
+use rustico_cpu::kernels::experts::{ExpertTensor, Pair};
+use rustico_cpu::kernels::mxfp4::LatentExperts;
+use rustico_cpu::pager::Pager;
+use rustico_cpu::reference::Matrix;
+use rustico_cpu::reference::nemochonk::top_cells;
+use rustico_cpu::threads::ThreadPool;
+use rustico_gguf::{GgmlType, GgufModel};
+use rustico_model::nemochonk::{Ffn, Mixer, NemoChonkConfig};
+
+/// Below this the sum of the chosen experts' probabilities is not divided by (as the reference).
+const MIN_WEIGHT_SUM: f32 = 6.103_515_6e-5;
+
+/// A weight matrix (or vector) on the device.
+struct Weight<B> {
+    buf: B,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+}
+
+struct Norm<B> {
+    w: Weight<B>,
+    b: Weight<B>,
+}
+
+struct Streams<B> {
+    read: Weight<B>,
+    mix: Weight<B>,
+    write: Weight<B>,
+    norm: Weight<B>,
+}
+
+struct Gdp<B> {
+    q: Weight<B>,
+    k: Weight<B>,
+    v: Weight<B>,
+    alpha: Weight<B>,
+    beta: Weight<B>,
+    gate: Weight<B>,
+    out: Weight<B>,
+    conv: Weight<B>,
+    dt: Weight<B>,
+    a: Weight<B>,
+    norm: Weight<B>,
+}
+
+struct Attention<B> {
+    q: Weight<B>,
+    k: Weight<B>,
+    v: Weight<B>,
+    out: Weight<B>,
+    index_k: Weight<B>,
+    index_norm: Norm<B>,
+    q_b: Weight<B>,
+    q_norm: Norm<B>,
+    proj: Weight<B>,
+}
+
+enum MixerWeights<B> {
+    Gdp(Box<Gdp<B>>),
+    Attention(Box<Attention<B>>),
+}
+
+struct Moe<B> {
+    read: Weight<B>,
+    pre_norm: Weight<B>,
+    gate: Weight<B>,
+    bias: Vec<f32>,
+    latent_down: Weight<B>,
+    latent_up: Weight<B>,
+    routed_norm: Weight<B>,
+    /// The resident experts on the device (none: no buffers), one after the other.
+    experts: Option<(B, B)>,
+    /// Where expert `e` is among the resident ones, if it is one.
+    slot: Vec<Option<u32>>,
+    hidden: usize,
+    up_name: String,
+    down_name: String,
+}
+
+struct FeedForward<B> {
+    io: Streams<B>,
+    up: Weight<B>,
+    down: Weight<B>,
+    moe: Option<Moe<B>>,
+}
+
+struct Layer<B> {
+    attn: Streams<B>,
+    mixer: MixerWeights<B>,
+    ffn: Option<FeedForward<B>>,
+}
+
+/// Activations of one token, reused by every layer.
+struct Work<B> {
+    embd: B,
+    streams: B,
+    sum: B,
+    x: B,
+    routed: B,
+    mixed: B,
+    hidden: B,
+    y: B,
+    shared: B,
+    // GDP
+    q: B,
+    k: B,
+    v: B,
+    alpha: B,
+    beta: B,
+    gate: B,
+    gdp_scratch: B,
+    gdp_out: B,
+    // attention
+    q_one: B,
+    out_one: B,
+    iq_one: B,
+    weights_one: B,
+    aq: B,
+    ak: B,
+    av: B,
+    index_raw: B,
+    index_key: B,
+    normed: B,
+    iq: B,
+    weights: B,
+    score: B,
+    ids: B,
+    attn_scratch: B,
+    attn_out: B,
+    // MoE
+    logits: B,
+    latent: B,
+    experts_out: B,
+    experts_pairs: B,
+    experts_scratch: B,
+    routed_sum: B,
+    routed_out: B,
+    out: B,
+    last: B,
+}
+
+/// Sees an activation: name, layer, values.
+pub type Trace<'a> = &'a mut dyn FnMut(&str, usize, &[f32]);
+/// May replace the streams a layer leaves: layer, streams.
+pub type AfterLayer<'a> = &'a mut dyn FnMut(usize, &mut [f32]);
+
+/// What a layer remembers of a sequence.
+enum LayerState<B> {
+    Gdp {
+        conv: B,
+        ssm: B,
+    },
+    /// Keys, values and indexer keys of every past token.
+    Attention {
+        keys: B,
+        values: B,
+        index: B,
+    },
+}
+
+/// One sequence.
+pub struct State<B> {
+    layers: Vec<LayerState<B>>,
+    pos: usize,
+}
+
+impl<B> State<B> {
+    /// Tokens seen.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Convolution history and SSM of every GDP layer.
+    fn recurrent(&self) -> impl Iterator<Item = (&B, &B)> {
+        self.layers.iter().filter_map(|l| match l {
+            LayerState::Gdp { conv, ssm } => Some((conv, ssm)),
+            LayerState::Attention { .. } => None,
+        })
+    }
+}
+
+/// What takes a sequence back into the middle of its last [`NemoChonk::verify`] call: the
+/// recurrent states from before it and, per layer, what the recurrence read during it. The rest of
+/// a layer keeps nothing, so going back runs the recurrences alone.
+struct Undo<B> {
+    layers: Vec<UndoGdp<B>>,
+    /// The logits of every token.
+    logits: B,
+    max_tokens: usize,
+    /// Position before the call, and its tokens.
+    pos: usize,
+    tokens: usize,
+}
+
+struct UndoGdp<B> {
+    conv: B,
+    ssm: B,
+    q: B,
+    k: B,
+    v: B,
+    alpha: B,
+    beta: B,
+    gate: B,
+}
+
+/// Whose logits a call returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logits {
+    None,
+    Last,
+    /// Of every token, in a call that can be undone.
+    All,
+}
+
+/// A sequence at one position: the recurrent states, copied to the host. The attention caches
+/// are append-only, so their rows below `pos` are still in the [`State`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub pos: usize,
+    /// Convolution history and SSM of every GDP layer.
+    gdp: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Checkpoint {
+    pub fn bytes(&self) -> usize {
+        self.gdp.iter().map(|(a, b)| a.len() + b.len()).sum()
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.bytes() + 16 * self.gdp.len());
+        out.extend((self.pos as u64).to_le_bytes());
+        out.extend((self.gdp.len() as u64).to_le_bytes());
+        for part in self.gdp.iter().flat_map(|(a, b)| [a, b]) {
+            out.extend((part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    pub fn decode(mut bytes: &[u8]) -> Option<Self> {
+        fn number(b: &mut &[u8]) -> Option<usize> {
+            let (head, rest) = b.split_at_checked(8)?;
+            *b = rest;
+            usize::try_from(u64::from_le_bytes(head.try_into().ok()?)).ok()
+        }
+        fn part(b: &mut &[u8]) -> Option<Vec<u8>> {
+            let n = number(b)?;
+            let (head, rest) = b.split_at_checked(n)?;
+            *b = rest;
+            Some(head.to_vec())
+        }
+        let pos = number(&mut bytes)?;
+        let n = number(&mut bytes)?;
+        let mut gdp = Vec::new();
+        for _ in 0..n {
+            gdp.push((part(&mut bytes)?, part(&mut bytes)?));
+        }
+        bytes.is_empty().then_some(Self { pos, gdp })
+    }
+}
+
+/// Where the time of the MoE layers went.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeStats {
+    pub device_experts: u64,
+    pub host_experts: u64,
+    /// Includes what the host enqueues for the device meanwhile.
+    pub host_seconds: f64,
+    /// Experts brought to the device in place of others.
+    pub swaps: u64,
+}
+
+/// How often the router chose every expert of every layer (empty for layers without experts).
+pub type Usage = Vec<Vec<u64>>;
+
+/// The first `n` experts of every layer, the resident set without usage statistics.
+pub fn first_experts(counts: &[usize]) -> Vec<Vec<u32>> {
+    counts.iter().map(|&n| (0..n as u32).collect()).collect()
+}
+
+/// As many experts as `counts` holds, chosen over all its layers together: those used most, so
+/// that a layer whose router spreads its choices keeps more of them than one that repeats a few.
+/// Ties, and layers without statistics, go evenly over the layers.
+pub fn most_used_experts(usage: &Usage, counts: &[usize], n_expert: usize) -> Vec<Vec<u32>> {
+    let mut all = Vec::new();
+    for il in (0..counts.len()).filter(|&il| counts[il] > 0) {
+        let used = |e: u32| {
+            let layer = usage.get(il).and_then(|l| l.get(e as usize));
+            layer.copied().unwrap_or(0)
+        };
+        let mut ids: Vec<u32> = (0..n_expert as u32).collect();
+        ids.sort_by_key(|&e| std::cmp::Reverse(used(e)));
+        let ranked = ids.into_iter().enumerate();
+        all.extend(ranked.map(|(rank, e)| (std::cmp::Reverse(used(e)), rank, il, e)));
+    }
+    all.sort_unstable();
+    let mut kept = vec![Vec::new(); counts.len()];
+    for &(_, _, il, e) in all.iter().take(counts.iter().sum()) {
+        kept[il].push(e);
+    }
+    kept.iter_mut().for_each(|ids| ids.sort_unstable());
+    kept
+}
+
+pub struct NemoChonk<'m, D: NemoDevice> {
+    dev: D,
+    pub cfg: NemoChonkConfig,
+    model: &'m GgufModel,
+    layers: Vec<Layer<D::Buf>>,
+    head_read: Weight<D::Buf>,
+    output_norm: Weight<D::Buf>,
+    output: Weight<D::Buf>,
+    w: Work<D::Buf>,
+    experts: LatentExperts,
+    dims: GdpDims,
+    ctx: usize,
+    chunk: usize,
+    undo: Option<Undo<D::Buf>>,
+    pub stats: MoeStats,
+    /// Filled by every call.
+    pub usage: Usage,
+    /// Ask the disk for the host's experts of a layer as soon as the router has chosen them, all
+    /// together: for experts that do not all fit in RAM (a wasted system call per expert
+    /// otherwise).
+    pub read_ahead: bool,
+    adaptive: Option<Adaptive>,
+    /// With all the host's experts in RAM: keeps it so as they change.
+    pager: Option<Pager>,
+    /// The swaps the last call was worth.
+    pending: Vec<Swap>,
+}
+
+/// What the router chose in one layer.
+struct Route<'a, B> {
+    moe: &'a Moe<B>,
+    /// Every use, in the router's order: token, expert, weight.
+    uses: Vec<(usize, usize, f32)>,
+    /// `(slot, token)` of the uses of resident experts, in that order.
+    device_pairs: Vec<(u32, u32)>,
+    host_pairs: Vec<Pair>,
+    /// The experts' input, `tokens × latent`.
+    latent: Vec<f32>,
+}
+
+/// The incoming experts of `swaps` are where the outgoing ones were.
+fn swap_slots<B>(layers: &mut [Layer<B>], swaps: &[Swap]) {
+    for s in swaps {
+        let moe = layers[s.layer].ffn.as_mut();
+        if let Some(moe) = moe.and_then(|f| f.moe.as_mut()) {
+            moe.slot[s.incoming] = moe.slot[s.outgoing].take();
+        }
+    }
+}
+
+/// The `k` best scores, best first (ties to the lower index).
+fn top_experts(score: &[f32], k: usize) -> Vec<usize> {
+    let best = |&a: &usize, &b: &usize| score[b].total_cmp(&score[a]).then(a.cmp(&b));
+    let mut top: Vec<usize> = (0..score.len()).collect();
+    if (1..top.len()).contains(&k) {
+        top.select_nth_unstable_by(k - 1, best);
+    }
+    top.truncate(k);
+    top.sort_unstable_by(best);
+    top
+}
+
+fn bytes_of(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn read_floats<D: NemoDevice>(dev: &D, b: &D::Buf, n: usize) -> Result<Vec<f32>, D::Error> {
+    let mut raw = vec![0u8; 4 * n];
+    dev.buf_read_at(b, 0, &mut raw)?;
+    Ok(raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
+fn weight_error<D: NemoDevice>(name: &str, what: impl std::fmt::Display) -> D::Error {
+    D::shape_error(format!("{name}: {what}"))
+}
+
+/// A tensor of the file: dimensions, type and data.
+type Tensor<'m> = (&'m [u64], GgmlType, &'m [u8]);
+
+struct Loader<'a, 'm, D: NemoDevice> {
+    dev: &'a D,
+    model: &'m GgufModel,
+}
+
+impl<'m, D: NemoDevice> Loader<'_, 'm, D> {
+    fn tensor(&self, name: &str) -> Result<Tensor<'m>, D::Error> {
+        let model: &'m GgufModel = self.model;
+        model
+            .tensor(name)
+            .zip(model.tensor_data(name))
+            .map(|(t, data)| (t.dims.as_slice(), t.ty, data))
+            .ok_or_else(|| weight_error::<D>(name, "missing"))
+    }
+
+    fn upload(&self, data: &[u8]) -> Result<D::Buf, D::Error> {
+        let buf = self.dev.alloc(data.len())?;
+        self.dev.buf_write_at(&buf, 0, data)?;
+        Ok(buf)
+    }
+
+    fn weight(&self, name: &str) -> Result<Weight<D::Buf>, D::Error> {
+        let (dims, ty, data) = self.tensor(name)?;
+        if !self.dev.weight_type_supported(ty) {
+            return Err(weight_error::<D>(name, format!("type {ty:?} not handled")));
+        }
+        Ok(Weight {
+            buf: self.upload(data)?,
+            ty,
+            cols: dims[0] as usize,
+            rows: dims.get(1).map_or(1, |&r| r as usize),
+        })
+    }
+
+    fn norm(&self, name: &str) -> Result<Norm<D::Buf>, D::Error> {
+        Ok(Norm {
+            w: self.weight(&format!("{name}.weight"))?,
+            b: self.weight(&format!("{name}.bias"))?,
+        })
+    }
+
+    fn vector(&self, name: &str) -> Result<Vec<f32>, D::Error> {
+        let (dims, ty, data) = self.tensor(name)?;
+        let rows = dims.get(1).map_or(1, |&r| r as usize);
+        Matrix::new(ty, dims[0] as usize, rows, data)
+            .and_then(|m| m.to_f32())
+            .map_err(|e| weight_error::<D>(name, e))
+    }
+
+    /// The experts `ids` of a stacked MXFP4 tensor, in that order.
+    fn experts(&self, name: &str, ids: &[u32]) -> Result<D::Buf, D::Error> {
+        let (dims, ty, data) = self.tensor(name)?;
+        if ty != GgmlType::MXFP4 {
+            return Err(weight_error::<D>(
+                name,
+                format!("{ty:?} experts, need MXFP4"),
+            ));
+        }
+        let size = data.len() / dims[2] as usize;
+        let buf = self.dev.alloc(ids.len() * size)?;
+        // contiguous runs go in one copy
+        let mut i = 0;
+        while i < ids.len() {
+            let mut n = 1;
+            while i + n < ids.len() && ids[i + n] == ids[i] + n as u32 {
+                n += 1;
+            }
+            let from = ids[i] as usize * size;
+            let bytes = data
+                .get(from..from + n * size)
+                .ok_or_else(|| weight_error::<D>(name, format!("no expert {}", ids[i])))?;
+            self.dev.buf_write_at(&buf, i * size, bytes)?;
+            i += n;
+        }
+        Ok(buf)
+    }
+
+    fn streams(&self, il: usize, part: &str, norm: &str) -> Result<Streams<D::Buf>, D::Error> {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        Ok(Streams {
+            read: self.weight(&p(&format!("hc_{part}_read.weight")))?,
+            mix: self.weight(&p(&format!("hc_{part}_mix.weight")))?,
+            write: self.weight(&p(&format!("hc_{part}_write.weight")))?,
+            norm: self.weight(&p(norm))?,
+        })
+    }
+}
+
+impl<'m, D: NemoDevice> NemoChonk<'m, D> {
+    /// Loads the weights: the experts `resident[il]` of layer `il` go to the device (MXFP4
+    /// only), the rest are read from the mapping by `pool`. `ctx` is the longest sequence,
+    /// `chunk` the most tokens of one call.
+    pub fn new(
+        dev: D,
+        cfg: NemoChonkConfig,
+        model: &'m GgufModel,
+        resident: &[Vec<u32>],
+        ctx: usize,
+        chunk: usize,
+        pool: ThreadPool,
+    ) -> Result<Self, D::Error> {
+        let n_layers = cfg.layers.len();
+        if resident.len() != n_layers || ctx == 0 || chunk == 0 {
+            return Err(D::shape_error(format!(
+                "{} resident lists for {n_layers} layers, ctx {ctx}, chunk {chunk}",
+                resident.len()
+            )));
+        }
+        let dims = GdpDims {
+            groups: cfg.ssm_groups as usize,
+            state: cfg.ssm_state as usize,
+            value: (cfg.ssm_inner / cfg.ssm_groups) as usize,
+            steps: cfg.householder as usize,
+            kernel: cfg.conv_kernel as usize,
+            decay_min: cfg.ssm_decay_min,
+            rms_eps: cfg.rms_eps,
+        };
+        let l = Loader { dev: &dev, model };
+        let zeros = |values: usize| -> Result<D::Buf, D::Error> {
+            let b = dev.alloc(4 * values.max(1))?;
+            dev.zero(&b)?;
+            Ok(b)
+        };
+        let (heads, dim) = (cfg.n_head as usize, cfg.head_dim as usize);
+        let index_dim = cfg.indexer_head_dim as usize;
+        let n_expert = cfg.n_expert as usize;
+        let mut layers = Vec::with_capacity(n_layers);
+        let mut usage = Vec::with_capacity(n_layers);
+        let mut hidden = 0;
+        for (il, layer) in cfg.layers.iter().enumerate() {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let w = |s: &str| l.weight(&p(s));
+            let mixer = match layer.mixer {
+                Mixer::Gdp => MixerWeights::Gdp(Box::new(Gdp {
+                    q: w("attn_q.weight")?,
+                    k: w("attn_k.weight")?,
+                    v: w("attn_v.weight")?,
+                    alpha: w("ssm_alpha.weight")?,
+                    beta: w("ssm_beta.weight")?,
+                    gate: w("attn_gate.weight")?,
+                    out: w("attn_output.weight")?,
+                    conv: w("ssm_conv1d.weight")?,
+                    dt: w("ssm_dt.bias")?,
+                    a: w("ssm_a.weight")?,
+                    norm: w("ssm_norm.weight")?,
+                })),
+                Mixer::Attention => MixerWeights::Attention(Box::new(Attention {
+                    q: w("attn_q.weight")?,
+                    k: w("attn_k.weight")?,
+                    v: w("attn_v.weight")?,
+                    out: w("attn_output.weight")?,
+                    index_k: w("indexer.attn_k.weight")?,
+                    index_norm: l.norm(&p("indexer.k_norm"))?,
+                    q_b: w("indexer.attn_q_b.weight")?,
+                    q_norm: l.norm(&p("indexer.q_norm"))?,
+                    proj: w("indexer.proj.weight")?,
+                })),
+            };
+            usage.push(if matches!(layer.ffn, Ffn::Moe { .. }) {
+                vec![0; n_expert]
+            } else {
+                Vec::new()
+            });
+            let ffn = match layer.ffn {
+                Ffn::None => None,
+                kind => {
+                    let io = l.streams(il, "ffn", "ffn_norm.weight")?;
+                    let (up, down, moe) = if let Ffn::Moe { width } = kind {
+                        let ids = &resident[il];
+                        let (up_name, down_name) =
+                            (p("ffn_up_exps.weight"), p("ffn_down_exps.weight"));
+                        let mut slot = vec![None; n_expert];
+                        for (i, &e) in ids.iter().enumerate() {
+                            *slot.get_mut(e as usize).ok_or_else(|| {
+                                weight_error::<D>(&up_name, format!("no expert {e}"))
+                            })? = Some(i as u32);
+                        }
+                        let experts = if ids.is_empty() {
+                            None
+                        } else {
+                            Some((l.experts(&up_name, ids)?, l.experts(&down_name, ids)?))
+                        };
+                        let moe = Moe {
+                            read: w("hc_moe_read.weight")?,
+                            pre_norm: w("ffn_pre_exp_norm.weight")?,
+                            gate: w("ffn_gate_inp.weight")?,
+                            bias: l.vector(&p("exp_probs_b.bias"))?,
+                            latent_down: w("ffn_latent_down.weight")?,
+                            latent_up: w("ffn_latent_up.weight")?,
+                            routed_norm: w("ffn_routed_norm.weight")?,
+                            experts,
+                            slot,
+                            hidden: width as usize,
+                            up_name,
+                            down_name,
+                        };
+                        (
+                            w("ffn_up_shexp.weight")?,
+                            w("ffn_down_shexp.weight")?,
+                            Some(moe),
+                        )
+                    } else {
+                        (w("ffn_up.weight")?, w("ffn_down.weight")?, None)
+                    };
+                    hidden = hidden.max(up.rows);
+                    Some(FeedForward { io, up, down, moe })
+                }
+            };
+            layers.push(Layer {
+                attn: l.streams(il, "attn", "attn_norm.weight")?,
+                mixer,
+                ffn,
+            });
+        }
+        let head_read = l.weight("hc_head_read.weight")?;
+        let output_norm = l.weight("output_norm.weight")?;
+        let output = l.weight("output.weight")?;
+
+        let t = chunk;
+        let n_embd = cfg.n_embd as usize;
+        let (latent, n_used) = (cfg.latent_dim as usize, cfg.n_expert_used as usize);
+        let expert_hidden = cfg
+            .layers
+            .iter()
+            .filter_map(|l| match l.ffn {
+                Ffn::Moe { width } => Some(width as usize),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(32);
+        let z = |n: usize| zeros(n);
+        let index_heads = cfg.indexer_heads as usize;
+        let attended = ctx.min(cfg.indexer_top_k as usize);
+        let work = Work {
+            embd: z(t * n_embd)?,
+            streams: z(t * n_embd * cfg.streams as usize)?,
+            sum: z(t * n_embd)?,
+            x: z(t * n_embd)?,
+            routed: z(t * n_embd)?,
+            mixed: z(t * n_embd)?,
+            hidden: z(t * hidden)?,
+            y: z(t * n_embd)?,
+            shared: z(t * n_embd)?,
+            q: z(t * dims.groups * dims.state)?,
+            k: z(t * dims.groups * dims.steps * dims.state)?,
+            v: z(t * dims.groups * dims.steps * dims.value)?,
+            alpha: z(t * dims.groups)?,
+            beta: z(t * dims.groups * dims.steps)?,
+            gate: z(t * dims.groups * dims.value)?,
+            gdp_scratch: z(gdp_scratch_len(&dims, t))?,
+            gdp_out: z(t * dims.groups * dims.value)?,
+            q_one: z(heads * dim)?,
+            out_one: z(heads * dim)?,
+            iq_one: z(index_heads * index_dim)?,
+            weights_one: z(index_heads)?,
+            aq: z(t * heads * dim)?,
+            ak: z(t * dim)?,
+            av: z(t * dim)?,
+            index_raw: z(t * index_dim)?,
+            index_key: z(t * index_dim)?,
+            normed: z(t * n_embd)?,
+            iq: z(t * index_heads * index_dim)?,
+            weights: z(t * index_heads)?,
+            score: z(ctx)?,
+            ids: z(attended)?,
+            attn_scratch: z(heads * attended)?,
+            attn_out: z(t * heads * dim)?,
+            logits: z(t * n_expert)?,
+            latent: z(t * latent)?,
+            experts_out: z(t * n_used * latent)?,
+            experts_pairs: z(2 * t * n_used)?,
+            experts_scratch: z(dev
+                .mxfp4_scratch_bytes(latent, expert_hidden, t * n_used, t)
+                .div_ceil(4))?,
+            routed_sum: z(t * latent)?,
+            routed_out: z(t * n_embd)?,
+            out: z(cfg.n_vocab as usize)?,
+            last: z(n_embd)?,
+        };
+        dev.wait()?;
+        Ok(Self {
+            dev,
+            cfg,
+            model,
+            layers,
+            head_read,
+            output_norm,
+            output,
+            w: work,
+            experts: LatentExperts::new(pool),
+            dims,
+            ctx,
+            chunk,
+            undo: None,
+            stats: MoeStats::default(),
+            usage,
+            read_ahead: false,
+            adaptive: None,
+            pager: None,
+            pending: Vec::new(),
+        })
+    }
+
+    /// From now on the resident experts follow the text, starting from what [`Self::usage`] says:
+    /// after a call, some that the host ran replace others on the device. Host and device round
+    /// differently, so the logits then depend a little on what was run before.
+    pub fn adapt(&mut self) {
+        let used = self.cfg.n_expert_used as usize;
+        self.adaptive = Some(Adaptive::new(&self.usage, used));
+        // without the thread, as when they do not fit
+        self.pager = (!self.read_ahead).then(|| Pager::new().ok()).flatten();
+    }
+
+    /// Counts the experts a call of `tokens` tokens used (layer, expert, whether the host ran it)
+    /// and leaves the swaps they are worth to the next call.
+    fn follow(&mut self, used: &[(usize, usize, bool)], tokens: usize) {
+        let Some(a) = &mut self.adaptive else {
+            return;
+        };
+        a.fade(tokens);
+        used.iter().for_each(|&(il, e, _)| a.used(il, e));
+        let moe = |il: usize| self.layers[il].ffn.as_ref().and_then(|f| f.moe.as_ref());
+        let host = used.iter().filter(|u| u.2).map(|u| (u.0, u.1)).collect();
+        let mut swaps = a.swaps(host, tokens, |il, e| {
+            moe(il).is_some_and(|m| m.slot[e].is_some())
+        });
+        if let Some(pager) = &self.pager {
+            // The host may run the outgoing expert next, and its weights need not be in RAM: it
+            // leaves when they are. Until then the swap is off, to be found again if it is still
+            // worth it.
+            let l = Loader {
+                dev: &self.dev,
+                model: self.model,
+            };
+            swaps.retain(|s| {
+                moe(s.layer).is_some_and(|m| {
+                    [&m.up_name, &m.down_name].iter().fold(true, |ready, name| {
+                        let Ok((dims, _, data)) = l.tensor(name) else {
+                            return false;
+                        };
+                        let size = data.len() / dims[2] as usize;
+                        let gone = &data[s.outgoing * size..(s.outgoing + 1) * size];
+                        let here = rustico_cpu::engram::in_ram(gone);
+                        if !here {
+                            pager.read(gone);
+                        }
+                        ready && here
+                    })
+                })
+            });
+        }
+        self.pending = swaps;
+    }
+
+    /// Enqueues the weights of the incoming experts of `swaps` over those of the outgoing ones.
+    /// What is enqueued already still reads the old ones; the slots change in [`swap_slots`].
+    fn send(&self, swaps: &[Swap]) -> Result<(), D::Error> {
+        let l = Loader {
+            dev: &self.dev,
+            model: self.model,
+        };
+        for s in swaps {
+            let moe = self.layers[s.layer].ffn.as_ref();
+            let Some(moe) = moe.and_then(|f| f.moe.as_ref()) else {
+                continue;
+            };
+            let (Some((up, down)), Some(slot)) = (&moe.experts, moe.slot[s.outgoing]) else {
+                continue;
+            };
+            for (name, buf) in [(&moe.up_name, up), (&moe.down_name, down)] {
+                let (dims, _, data) = l.tensor(name)?;
+                let size = data.len() / dims[2] as usize;
+                let expert = |e: usize| &data[e * size..(e + 1) * size];
+                self.dev
+                    .buf_write_at_async(buf, slot as usize * size, expert(s.incoming))?;
+                // its RAM goes to the next expert to leave
+                if let Some(pager) = &self.pager {
+                    pager.let_go(expert(s.incoming));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ctx(&self) -> usize {
+        self.ctx
+    }
+
+    pub fn chunk(&self) -> usize {
+        self.chunk
+    }
+
+    /// An empty sequence.
+    pub fn new_state(&self) -> Result<State<D::Buf>, D::Error> {
+        let zeros = |values: usize| -> Result<D::Buf, D::Error> {
+            let b = self.dev.alloc(4 * values)?;
+            self.dev.zero(&b)?;
+            Ok(b)
+        };
+        let d = &self.dims;
+        let (dim, index_dim) = (
+            self.cfg.head_dim as usize,
+            self.cfg.indexer_head_dim as usize,
+        );
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                Ok(match l.mixer {
+                    MixerWeights::Gdp(_) => LayerState::Gdp {
+                        conv: zeros(d.channels() * (d.kernel - 1))?,
+                        ssm: zeros(d.groups * d.state * d.state)?,
+                    },
+                    MixerWeights::Attention(_) => LayerState::Attention {
+                        keys: zeros(self.ctx * dim)?,
+                        values: zeros(self.ctx * dim)?,
+                        index: zeros(self.ctx * index_dim)?,
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, D::Error>>()?;
+        Ok(State { layers, pos: 0 })
+    }
+
+    /// Forgets the sequence.
+    pub fn reset(&self, st: &mut State<D::Buf>) -> Result<(), D::Error> {
+        for layer in &st.layers {
+            if let LayerState::Gdp { conv, ssm } = layer {
+                self.dev.zero(conv)?;
+                self.dev.zero(ssm)?;
+            }
+        }
+        st.pos = 0;
+        Ok(())
+    }
+
+    pub fn checkpoint(&self, st: &State<D::Buf>) -> Result<Checkpoint, D::Error> {
+        let bytes = |b: &D::Buf| -> Result<Vec<u8>, D::Error> {
+            let mut v = vec![0; self.dev.buf_len(b)];
+            self.dev.buf_read_at(b, 0, &mut v)?;
+            Ok(v)
+        };
+        let gdp = st
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                LayerState::Gdp { conv, ssm } => Some((bytes(conv), bytes(ssm))),
+                LayerState::Attention { .. } => None,
+            })
+            .map(|(c, s)| Ok((c?, s?)))
+            .collect::<Result<Vec<_>, D::Error>>()?;
+        Ok(Checkpoint { pos: st.pos, gdp })
+    }
+
+    /// Back to `cp`. The attention rows below `cp.pos` must be in `st` (from the same sequence,
+    /// or from [`Self::import_rows`]).
+    pub fn restore(&self, st: &mut State<D::Buf>, cp: &Checkpoint) -> Result<(), D::Error> {
+        let mut gdp = cp.gdp.iter();
+        for layer in &st.layers {
+            if let LayerState::Gdp { conv, ssm } = layer {
+                let fits = gdp.next().filter(|(c, s)| {
+                    c.len() == self.dev.buf_len(conv) && s.len() == self.dev.buf_len(ssm)
+                });
+                let Some((c, s)) = fits else {
+                    return Err(D::shape_error("checkpoint of another model".into()));
+                };
+                self.dev.buf_write_at(conv, 0, c)?;
+                self.dev.buf_write_at(ssm, 0, s)?;
+            }
+        }
+        if gdp.next().is_some() || cp.pos > self.ctx {
+            return Err(D::shape_error("checkpoint of another model".into()));
+        }
+        st.pos = cp.pos;
+        Ok(())
+    }
+
+    /// Bytes of one attention row of one layer in [`Self::export_rows`], per table.
+    fn row_bytes(&self) -> [usize; 3] {
+        let dim = 4 * self.cfg.head_dim as usize;
+        [dim, dim, 4 * self.cfg.indexer_head_dim as usize]
+    }
+
+    /// The attention rows `from..to` of every layer.
+    pub fn export_rows(
+        &self,
+        st: &State<D::Buf>,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<u8>, D::Error> {
+        if from > to || to > st.pos {
+            return Err(D::shape_error(format!("rows {from}..{to} of {}", st.pos)));
+        }
+        let mut out = Vec::new();
+        for layer in &st.layers {
+            if let LayerState::Attention {
+                keys,
+                values,
+                index,
+            } = layer
+            {
+                for (buf, row) in [keys, values, index].into_iter().zip(self.row_bytes()) {
+                    let at = out.len();
+                    out.resize(at + (to - from) * row, 0);
+                    self.dev.buf_read_at(buf, from * row, &mut out[at..])?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes rows from [`Self::export_rows`] at position `from`.
+    pub fn import_rows(
+        &self,
+        st: &mut State<D::Buf>,
+        from: usize,
+        data: &[u8],
+    ) -> Result<(), D::Error> {
+        let per_layer: usize = self.row_bytes().iter().sum();
+        let attention = st
+            .layers
+            .iter()
+            .filter(|l| matches!(l, LayerState::Attention { .. }))
+            .count();
+        let rows = data.len() / (per_layer * attention).max(1);
+        if rows * per_layer * attention != data.len() || from + rows > self.ctx {
+            return Err(D::shape_error("rows of another model".into()));
+        }
+        let mut at = 0;
+        for layer in &st.layers {
+            if let LayerState::Attention {
+                keys,
+                values,
+                index,
+            } = layer
+            {
+                for (buf, row) in [keys, values, index].into_iter().zip(self.row_bytes()) {
+                    self.dev
+                        .buf_write_at(buf, from * row, &data[at..at + rows * row])?;
+                    at += rows * row;
+                }
+            }
+        }
+        st.pos = from + rows;
+        Ok(())
+    }
+
+    /// Runs `tokens`, the next of `st` (at most [`Self::chunk`]), and returns the logits after
+    /// the last one if `logits`. `trace(name, layer, values)` sees the tensors the CPU
+    /// reference traces (not the indexer's scores), of every token one after the other, and
+    /// `after_layer` may replace the streams each layer leaves; both read the device back, so
+    /// pass `None` outside tests.
+    pub fn forward(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+        logits: bool,
+        trace: Option<Trace<'_>>,
+        after_layer: Option<AfterLayer<'_>>,
+    ) -> Result<Option<Vec<f32>>, D::Error> {
+        let logits = if logits { Logits::Last } else { Logits::None };
+        self.run(st, tokens, logits, trace, after_layer)
+    }
+
+    /// Makes room for [`Self::verify`] calls of up to `max_tokens` tokens.
+    pub fn enable_verify(&mut self, max_tokens: usize) -> Result<(), D::Error> {
+        let max_tokens = max_tokens.min(self.chunk);
+        let floats = |n: usize| self.dev.alloc(4 * n);
+        let d = &self.dims;
+        let layers = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                MixerWeights::Gdp(g) => Some(g),
+                MixerWeights::Attention(_) => None,
+            })
+            .map(|g| {
+                Ok(UndoGdp {
+                    conv: floats(d.channels() * (d.kernel - 1))?,
+                    ssm: floats(d.groups * d.state * d.state)?,
+                    q: floats(max_tokens * g.q.rows)?,
+                    k: floats(max_tokens * g.k.rows)?,
+                    v: floats(max_tokens * g.v.rows)?,
+                    alpha: floats(max_tokens * g.alpha.rows)?,
+                    beta: floats(max_tokens * g.beta.rows)?,
+                    gate: floats(max_tokens * g.gate.rows)?,
+                })
+            })
+            .collect::<Result<Vec<_>, D::Error>>()?;
+        self.undo = Some(Undo {
+            layers,
+            logits: floats(max_tokens * self.cfg.n_vocab as usize)?,
+            max_tokens,
+            pos: 0,
+            tokens: 0,
+        });
+        Ok(())
+    }
+
+    /// Like [`Self::forward`], with the logits after every token and a way back
+    /// ([`Self::keep`]). Needs [`Self::enable_verify`].
+    pub fn verify(&mut self, st: &mut State<D::Buf>, tokens: &[u32]) -> Result<Vec<f32>, D::Error> {
+        let copy = |from: &D::Buf, to: &D::Buf| {
+            let bytes = self.dev.buf_len(from);
+            self.dev.copy(from, 0, to, 0, bytes)
+        };
+        let Some(undo) = self.undo.as_ref().filter(|u| tokens.len() <= u.max_tokens) else {
+            return Err(D::shape_error(format!(
+                "no room to verify {}",
+                tokens.len()
+            )));
+        };
+        for (saved, (conv, ssm)) in undo.layers.iter().zip(st.recurrent()) {
+            copy(conv, &saved.conv)?;
+            copy(ssm, &saved.ssm)?;
+        }
+        if let Some(undo) = &mut self.undo {
+            (undo.pos, undo.tokens) = (st.pos, tokens.len());
+        }
+        let logits = self.run(st, tokens, Logits::All, None, None)?;
+        Ok(logits.unwrap_or_default())
+    }
+
+    /// Takes `st` back to where it was after the first `kept` tokens of the last
+    /// [`Self::verify`] call, which was on `st` with nothing run since: the same state, bit by
+    /// bit, as if only those had been run.
+    pub fn keep(&self, st: &mut State<D::Buf>, kept: usize) -> Result<(), D::Error> {
+        let fits = |u: &&Undo<D::Buf>| kept <= u.tokens && st.pos == u.pos + u.tokens;
+        let Some(undo) = self.undo.as_ref().filter(fits) else {
+            return Err(D::shape_error(format!("no call to keep {kept} tokens of")));
+        };
+        let gdp = self.layers.iter().filter_map(|l| match &l.mixer {
+            MixerWeights::Gdp(g) => Some(g),
+            MixerWeights::Attention(_) => None,
+        });
+        let w = &self.w;
+        for ((u, (conv, ssm)), g) in undo.layers.iter().zip(st.recurrent()).zip(gdp) {
+            self.dev.copy(&u.conv, 0, conv, 0, self.dev.buf_len(conv))?;
+            self.dev.copy(&u.ssm, 0, ssm, 0, self.dev.buf_len(ssm))?;
+            if kept == 0 {
+                continue;
+            }
+            let b = GdpBuffers {
+                q: &u.q,
+                k: &u.k,
+                v: &u.v,
+                alpha: &u.alpha,
+                beta: &u.beta,
+                gate: &u.gate,
+                conv: &g.conv.buf,
+                dt: &g.dt.buf,
+                a: &g.a.buf,
+                norm: &g.norm.buf,
+                conv_state: conv,
+                ssm,
+                scratch: &w.gdp_scratch,
+                out: &w.gdp_out,
+            };
+            self.dev.gdp(&self.dims, &b, kept)?;
+        }
+        st.pos = undo.pos + kept;
+        self.dev.kick()
+    }
+
+    fn run(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+        logits: Logits,
+        trace: Option<Trace<'_>>,
+        after_layer: Option<AfterLayer<'_>>,
+    ) -> Result<Option<Vec<f32>>, D::Error> {
+        let mut uses = Vec::new();
+        let out = self.run_layers(st, tokens, logits, trace, after_layer, &mut uses)?;
+        self.follow(&uses, tokens.len());
+        Ok(out)
+    }
+
+    /// [`Self::run`] without the swaps; leaves the experts used in `uses`, as [`Self::follow`]
+    /// takes them, if they are wanted.
+    fn run_layers(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+        logits: Logits,
+        mut trace: Option<Trace<'_>>,
+        mut after_layer: Option<AfterLayer<'_>>,
+        uses: &mut Vec<(usize, usize, bool)>,
+    ) -> Result<Option<Vec<f32>>, D::Error> {
+        let t = tokens.len();
+        if t == 0 || t > self.chunk || st.pos + t > self.ctx {
+            return Err(D::shape_error(format!(
+                "{t} tokens at {} (chunk {}, context {})",
+                st.pos, self.chunk, self.ctx
+            )));
+        }
+        let n_embd = self.cfg.n_embd as usize;
+        let ns = self.cfg.streams as usize;
+        let n = t * n_embd;
+        let name = "token_embd.weight";
+        let l = Loader {
+            dev: &self.dev,
+            model: self.model,
+        };
+        let (dims, ty, data) = l.tensor(name)?;
+        let embd = Matrix::new(ty, dims[0] as usize, dims[1] as usize, data)
+            .map_err(|e| weight_error::<D>(name, e))?;
+        let mut e = vec![0.0; n];
+        for (&token, row) in tokens.iter().zip(e.chunks_mut(n_embd)) {
+            embd.row(token as usize, row)
+                .map_err(|e| weight_error::<D>(name, e))?;
+        }
+        self.dev.buf_write_async(&self.w.embd, &bytes_of(&e))?;
+        self.dev.stream_init(&self.w.embd, &self.w.streams, n, ns)?;
+
+        // where the recurrent layers leave their inputs
+        let undo = self.undo.as_ref().filter(|_| logits == Logits::All);
+        let mut saved = undo.iter().flat_map(|u| &u.layers);
+        let mut pending = std::mem::take(&mut self.pending);
+        let n_layers = self.layers.len();
+        for il in 0..n_layers {
+            // some of the swaps of the last call, not in this layer: their transfer goes behind
+            // the layer's work, while the host is on its experts. Shared out over the layers
+            // left; what remains after the last one (its own) is dropped.
+            let (here, mut swaps): (Vec<_>, Vec<_>) =
+                pending.into_iter().partition(|s| s.layer == il);
+            pending = swaps.split_off(swaps.len().div_ceil(n_layers - il));
+            pending.extend(here);
+            let layer = &self.layers[il];
+            self.read(&layer.attn.read, &layer.attn.norm, &self.w.x, t)?;
+            // The router and the experts see the layer's input, not what the mixer leaves: they
+            // are read back first. Then this thread sends the device through the resident
+            // experts, the mixer and the shared feed-forward, while the pool starts on the
+            // experts of the host: enqueueing takes the thread longer than the device keeps it
+            // waiting.
+            let route = match layer.ffn.as_ref().and_then(|f| f.moe.as_ref()) {
+                Some(moe) => Some(self.route(moe, t)?),
+                None => None,
+            };
+            let mut enqueue = || -> Result<(), D::Error> {
+                if let Some(r) = &route {
+                    self.device_experts(r, t)?;
+                }
+                if let Some(f) = &mut trace {
+                    f("attn_norm", il, &read_floats(&self.dev, &self.w.x, n)?);
+                }
+                match (&layer.mixer, &st.layers[il]) {
+                    (MixerWeights::Gdp(g), LayerState::Gdp { conv, ssm }) => {
+                        self.gdp(g, conv, ssm, saved.next(), t)?
+                    }
+                    (
+                        MixerWeights::Attention(a),
+                        LayerState::Attention {
+                            keys,
+                            values,
+                            index,
+                        },
+                    ) => {
+                        self.attention(a, [keys, values, index], st.pos, t)?;
+                        if let Some(f) = &mut trace {
+                            let width = self.cfg.n_head as usize * self.cfg.head_dim as usize;
+                            f(
+                                "kqv_out",
+                                il,
+                                &read_floats(&self.dev, &self.w.attn_out, t * width)?,
+                            );
+                        }
+                    }
+                    _ => return Err(D::shape_error("state of another model".into())),
+                }
+                self.write(&layer.attn, &self.w.mixed, t)?;
+                if let Some(f) = &layer.ffn {
+                    self.read(&f.io.read, &f.io.norm, &self.w.x, t)?;
+                    self.mul(&f.up, &self.w.x, &self.w.hidden, t)?;
+                    self.dev
+                        .relu_sqr(&self.w.hidden, t * f.up.rows, self.cfg.relu_clamp)?;
+                    let down = if route.is_some() {
+                        &self.w.shared
+                    } else {
+                        &self.w.y
+                    };
+                    self.mul(&f.down, &self.w.hidden, down, t)?;
+                }
+                self.dev.kick()?;
+                if !swaps.is_empty() {
+                    self.send(&swaps)?;
+                    self.dev.kick()?;
+                }
+                Ok(())
+            };
+            let mut stats = MoeStats::default();
+            let host = match &route {
+                Some(r) => {
+                    let mut enqueued = Ok(());
+                    let host = self.host_experts(r, &mut stats, &mut || enqueued = enqueue())?;
+                    enqueued?;
+                    host
+                }
+                None => {
+                    enqueue()?;
+                    Vec::new()
+                }
+            };
+            if let Some(f) = &layer.ffn {
+                if let Some(r) = &route {
+                    let sum = self.combine(r, &host, t)?;
+                    if let Some(f) = &mut trace {
+                        f("ffn_moe_out", il, &sum);
+                    }
+                    self.dev
+                        .add(&self.w.shared, &self.w.routed_out, &self.w.y, n)?;
+                }
+                self.write(&f.io, &self.w.y, t)?;
+            }
+            self.stats.device_experts += stats.device_experts;
+            self.stats.host_experts += stats.host_experts;
+            self.stats.host_seconds += stats.host_seconds;
+            for (_, e, _) in route.iter().flat_map(|r| &r.uses) {
+                self.usage[il][*e] += 1;
+            }
+            if let (Some(r), true) = (&route, self.adaptive.is_some()) {
+                let used = r
+                    .uses
+                    .iter()
+                    .map(|&(_, e, _)| (il, e, r.moe.slot[e].is_none()));
+                uses.extend(used);
+            }
+            if let Some(f) = &mut trace {
+                f(
+                    "l_out",
+                    il,
+                    &read_floats(&self.dev, &self.w.streams, n * ns)?,
+                );
+            }
+            if let Some(after) = &mut after_layer {
+                let mut s = read_floats(&self.dev, &self.w.streams, n * ns)?;
+                after(il, &mut s);
+                self.dev.buf_write_at(&self.w.streams, 0, &bytes_of(&s))?;
+            }
+            swap_slots(&mut self.layers, &swaps);
+            self.stats.swaps += swaps.len() as u64;
+        }
+        st.pos += t;
+        if logits == Logits::None && trace.is_none() {
+            return Ok(None);
+        }
+        self.read(&self.head_read, &self.output_norm, &self.w.x, t)?;
+        if let Some(f) = &mut trace {
+            f("result_norm", 0, &read_floats(&self.dev, &self.w.x, n)?);
+        }
+        if logits == Logits::None {
+            return Ok(None);
+        }
+        let n_vocab = self.cfg.n_vocab as usize;
+        // a row at a time, as in a call of one token
+        let head = |row: usize| {
+            let from = 4 * row * n_embd;
+            self.dev
+                .copy(&self.w.x, from, &self.w.last, 0, 4 * n_embd)?;
+            self.mul(&self.output, &self.w.last, &self.w.out, 1)
+        };
+        let Some(undo) = undo else {
+            head(t - 1)?;
+            return read_floats(&self.dev, &self.w.out, n_vocab).map(Some);
+        };
+        for row in 0..t {
+            head(row)?;
+            let to = 4 * row * n_vocab;
+            self.dev
+                .copy(&self.w.out, 0, &undo.logits, to, 4 * n_vocab)?;
+        }
+        read_floats(&self.dev, &undo.logits, t * n_vocab).map(Some)
+    }
+
+    fn mul(&self, w: &Weight<D::Buf>, x: &D::Buf, y: &D::Buf, t: usize) -> Result<(), D::Error> {
+        self.dev.matvec(w.ty, &w.buf, x, y, w.rows, w.cols, t)
+    }
+
+    /// One value per dimension out of the streams, then RMS norm.
+    fn read(
+        &self,
+        weights: &Weight<D::Buf>,
+        norm: &Weight<D::Buf>,
+        x: &D::Buf,
+        t: usize,
+    ) -> Result<(), D::Error> {
+        let n = self.cfg.n_embd as usize;
+        self.dev.stream_read(
+            &self.w.streams,
+            &weights.buf,
+            &self.w.sum,
+            t * n,
+            self.cfg.streams as usize,
+        )?;
+        self.dev
+            .rms_norm(&self.w.sum, &norm.buf, x, t, n, self.cfg.rms_eps)
+    }
+
+    fn write(&self, io: &Streams<D::Buf>, update: &D::Buf, t: usize) -> Result<(), D::Error> {
+        self.dev.stream_write(
+            &self.w.streams,
+            &io.mix.buf,
+            &io.write.buf,
+            update,
+            t * self.cfg.n_embd as usize,
+            self.cfg.streams as usize,
+        )
+    }
+
+    fn layer_norm(
+        &self,
+        x: &D::Buf,
+        n: &Norm<D::Buf>,
+        y: &D::Buf,
+        rows: usize,
+    ) -> Result<(), D::Error> {
+        self.dev
+            .layer_norm(x, &n.w.buf, &n.b.buf, y, n.w.cols, rows, self.cfg.norm_eps)
+    }
+
+    fn gdp(
+        &self,
+        g: &Gdp<D::Buf>,
+        conv_state: &D::Buf,
+        ssm: &D::Buf,
+        save: Option<&UndoGdp<D::Buf>>,
+        t: usize,
+    ) -> Result<(), D::Error> {
+        let w = &self.w;
+        self.mul(&g.q, &w.x, &w.q, t)?;
+        self.mul(&g.k, &w.x, &w.k, t)?;
+        self.mul(&g.v, &w.x, &w.v, t)?;
+        self.mul(&g.alpha, &w.x, &w.alpha, t)?;
+        self.mul(&g.beta, &w.x, &w.beta, t)?;
+        self.mul(&g.gate, &w.x, &w.gate, t)?;
+        if let Some(u) = save {
+            for (from, to, rows) in [
+                (&w.q, &u.q, g.q.rows),
+                (&w.k, &u.k, g.k.rows),
+                (&w.v, &u.v, g.v.rows),
+                (&w.alpha, &u.alpha, g.alpha.rows),
+                (&w.beta, &u.beta, g.beta.rows),
+                (&w.gate, &u.gate, g.gate.rows),
+            ] {
+                self.dev.copy(from, 0, to, 0, 4 * t * rows)?;
+            }
+        }
+        let b = GdpBuffers {
+            q: &w.q,
+            k: &w.k,
+            v: &w.v,
+            alpha: &w.alpha,
+            beta: &w.beta,
+            gate: &w.gate,
+            conv: &g.conv.buf,
+            dt: &g.dt.buf,
+            a: &g.a.buf,
+            norm: &g.norm.buf,
+            conv_state,
+            ssm,
+            scratch: &w.gdp_scratch,
+            out: &w.gdp_out,
+        };
+        self.dev.gdp(&self.dims, &b, t)?;
+        self.mul(&g.out, &w.gdp_out, &w.mixed, t)
+    }
+
+    /// `[keys, values, index]` are the layer's caches, `pos` the position of the first token.
+    fn attention(
+        &self,
+        a: &Attention<D::Buf>,
+        [keys, values, index]: [&D::Buf; 3],
+        pos: usize,
+        t: usize,
+    ) -> Result<(), D::Error> {
+        let w = &self.w;
+        let (heads, dim) = (self.cfg.n_head as usize, self.cfg.head_dim as usize);
+        let index_dim = self.cfg.indexer_head_dim as usize;
+        let top_k = self.cfg.indexer_top_k as usize;
+        let index_heads = self.cfg.indexer_heads as usize;
+        self.mul(&a.q, &w.x, &w.aq, t)?;
+        self.mul(&a.k, &w.x, &w.ak, t)?;
+        self.mul(&a.v, &w.x, &w.av, t)?;
+        self.mul(&a.index_k, &w.x, &w.index_raw, t)?;
+        self.layer_norm(&w.index_raw, &a.index_norm, &w.index_key, t)?;
+        self.dev.copy(&w.ak, 0, keys, 4 * pos * dim, 4 * t * dim)?;
+        self.dev
+            .copy(&w.av, 0, values, 4 * pos * dim, 4 * t * dim)?;
+        self.dev.copy(
+            &w.index_key,
+            0,
+            index,
+            4 * pos * index_dim,
+            4 * t * index_dim,
+        )?;
+        if pos + t > top_k {
+            self.layer_norm(&w.x, &a.q_norm, &w.normed, t)?;
+            self.mul(&a.q_b, &w.normed, &w.iq, t)?;
+            self.mul(&a.proj, &w.x, &w.weights, t)?;
+        }
+        // every token sees the cells up to its own
+        for i in 0..t {
+            let cells = pos + i + 1;
+            let chosen: Vec<u32> = if cells <= top_k {
+                (0..cells as u32).collect()
+            } else {
+                let q = 4 * index_heads * index_dim;
+                self.dev.copy(&w.iq, i * q, &w.iq_one, 0, q)?;
+                let p = 4 * index_heads;
+                self.dev.copy(&w.weights, i * p, &w.weights_one, 0, p)?;
+                self.dev.indexer_scores(
+                    &w.iq_one,
+                    &w.weights_one,
+                    index,
+                    &w.score,
+                    index_heads,
+                    index_dim,
+                    cells,
+                )?;
+                top_cells(&read_floats(&self.dev, &w.score, cells)?, top_k)
+                    .iter()
+                    .map(|&c| c as u32)
+                    .collect()
+            };
+            let width = 4 * heads * dim;
+            self.dev.copy(&w.aq, i * width, &w.q_one, 0, width)?;
+            self.dev.mqa_attend(
+                &w.q_one,
+                keys,
+                values,
+                &chosen,
+                &w.ids,
+                &w.attn_scratch,
+                &w.out_one,
+                heads,
+                dim,
+            )?;
+            self.dev
+                .copy(&w.out_one, 0, &w.attn_out, i * width, width)?;
+        }
+        self.mul(&a.out, &w.attn_out, &w.mixed, t)
+    }
+
+    /// The router's choices for `t` tokens, from the streams as they are.
+    fn route<'a>(&self, moe: &'a Moe<D::Buf>, t: usize) -> Result<Route<'a, D::Buf>, D::Error> {
+        let w = &self.w;
+        let c = &self.cfg;
+        let n_expert = c.n_expert as usize;
+        self.read(&moe.read, &moe.pre_norm, &w.routed, t)?;
+        self.mul(&moe.gate, &w.routed, &w.logits, t)?;
+        self.mul(&moe.latent_down, &w.routed, &w.latent, t)?;
+        let logits = read_floats(&self.dev, &w.logits, t * n_expert)?;
+        let latent = read_floats(&self.dev, &w.latent, t * c.latent_dim as usize)?;
+
+        // router, as in the reference: per use (token, expert, weight)
+        let mut uses: Vec<(usize, usize, f32)> = Vec::with_capacity(t * c.n_expert_used as usize);
+        for (token, logits) in logits.chunks(n_expert).enumerate() {
+            let prob = |v: f32| 1.0 / (1.0 + (-v).exp());
+            let score: Vec<f32> = logits
+                .iter()
+                .zip(&moe.bias)
+                .map(|(&v, b)| if c.router_bias_on_logits { v } else { prob(v) } + b)
+                .collect();
+            let top = top_experts(&score, c.n_expert_used as usize);
+            let mut weights: Vec<f32> = top.iter().map(|&e| prob(logits[e])).collect();
+            if c.expert_norm {
+                let sum = weights.iter().sum::<f32>().max(MIN_WEIGHT_SUM);
+                weights.iter_mut().for_each(|w| *w /= sum);
+            }
+            if c.expert_scale != 0.0 {
+                weights.iter_mut().for_each(|w| *w *= c.expert_scale);
+            }
+            uses.extend(top.iter().zip(weights).map(|(&e, w)| (token, e, w)));
+        }
+        let mut device_pairs = Vec::new();
+        let mut host_pairs = Vec::new();
+        for &(token, e, _) in &uses {
+            match moe.slot[e] {
+                Some(s) => device_pairs.push((s, token as u32)),
+                None => host_pairs.push(Pair {
+                    expert: e as u32,
+                    token: token as u32,
+                    slot: host_pairs.len() as u32,
+                }),
+            }
+        }
+        Ok(Route {
+            moe,
+            uses,
+            device_pairs,
+            host_pairs,
+            latent,
+        })
+    }
+
+    /// Enqueues the resident experts of `r`; their results stay in `experts_out`.
+    fn device_experts(&self, r: &Route<'_, D::Buf>, t: usize) -> Result<(), D::Error> {
+        let w = &self.w;
+        let experts = r.moe.experts.as_ref();
+        if let Some((up, down)) = experts.filter(|_| !r.device_pairs.is_empty()) {
+            self.dev.mxfp4_experts(
+                up,
+                down,
+                self.cfg.latent_dim as usize,
+                r.moe.hidden,
+                &r.device_pairs,
+                t,
+                &w.latent,
+                &w.experts_out,
+                &w.experts_pairs,
+                &w.experts_scratch,
+                self.cfg.relu_clamp,
+            )?;
+            self.dev.kick()?;
+        }
+        Ok(())
+    }
+
+    /// Runs the host's experts of `r`, with this thread going through `beside` (once) first.
+    /// Returns their results, one after the other.
+    fn host_experts(
+        &self,
+        r: &Route<'_, D::Buf>,
+        stats: &mut MoeStats,
+        beside: &mut dyn FnMut(),
+    ) -> Result<Vec<f32>, D::Error> {
+        stats.device_experts = r.device_pairs.len() as u64;
+        stats.host_experts = r.host_pairs.len() as u64;
+        if r.host_pairs.is_empty() {
+            beside();
+            return Ok(Vec::new());
+        }
+        let l = Loader {
+            dev: &self.dev,
+            model: self.model,
+        };
+        let tensor = |name: &str| -> Result<ExpertTensor<'m>, D::Error> {
+            let (dims, ty, data) = l.tensor(name)?;
+            Ok(ExpertTensor {
+                ty,
+                rows: dims[1] as usize,
+                cols: dims[0] as usize,
+                data,
+            })
+        };
+        let start = std::time::Instant::now();
+        let (up, down) = (tensor(&r.moe.up_name)?, tensor(&r.moe.down_name)?);
+        if self.read_ahead {
+            let mut ids: Vec<usize> = r.host_pairs.iter().map(|p| p.expert as usize).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let n_expert = self.cfg.n_expert as usize;
+            for t in [&up, &down] {
+                let size = t.data.len() / n_expert;
+                for &e in &ids {
+                    rustico_cpu::engram::read_ahead(&t.data[e * size..(e + 1) * size]);
+                }
+            }
+        }
+        let mut out = vec![0.0; r.host_pairs.len() * self.cfg.latent_dim as usize];
+        self.experts.run_beside(
+            &up,
+            &down,
+            self.cfg.relu_clamp,
+            &r.latent,
+            &r.host_pairs,
+            &mut out,
+            beside,
+        );
+        stats.host_seconds = start.elapsed().as_secs_f64();
+        Ok(out)
+    }
+
+    /// Leaves the routed half of a MoE layer in `routed_out` from the results of its experts, and
+    /// returns their weighted sums, in the latent space.
+    fn combine(&self, r: &Route<'_, D::Buf>, host: &[f32], t: usize) -> Result<Vec<f32>, D::Error> {
+        let w = &self.w;
+        let moe = r.moe;
+        let latent = self.cfg.latent_dim as usize;
+        let device = if r.device_pairs.is_empty() {
+            Vec::new()
+        } else {
+            read_floats(&self.dev, &w.experts_out, r.device_pairs.len() * latent)?
+        };
+
+        // summed in the router's order, as the reference
+        let mut sum = vec![0.0; t * latent];
+        let (mut d, mut h) = (device.chunks(latent), host.chunks(latent));
+        for &(token, e, weight) in &r.uses {
+            let y = if moe.slot[e].is_some() {
+                d.next()
+            } else {
+                h.next()
+            };
+            let into = &mut sum[token * latent..(token + 1) * latent];
+            for (s, y) in into.iter_mut().zip(y.unwrap_or_default()) {
+                *s += weight * y;
+            }
+        }
+        self.dev.buf_write_async(&w.latent, &bytes_of(&sum))?;
+        self.dev.rms_norm(
+            &w.latent,
+            &moe.routed_norm.buf,
+            &w.routed_sum,
+            t,
+            latent,
+            self.cfg.rms_eps,
+        )?;
+        self.mul(&moe.latent_up, &w.routed_sum, &w.routed_out, t)?;
+        Ok(sum)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_experts, most_used_experts, top_experts};
+
+    #[test]
+    fn residents_go_where_the_uses_are() {
+        // three layers of four experts, the second without a mixture
+        let usage = vec![vec![9, 0, 8, 7], vec![], vec![0, 30, 0, 1]];
+        let kept = most_used_experts(&usage, &[2, 0, 2], 4);
+        assert_eq!(kept, [vec![0, 2, 3], vec![], vec![1]]);
+        // the ties of the unused ones are shared out
+        let kept = most_used_experts(&usage, &[3, 0, 3], 4);
+        assert_eq!(kept, [vec![0, 2, 3], vec![], vec![0, 1, 3]]);
+        // without statistics: the first ones, evenly
+        let counts = [3, 0, 2];
+        assert_eq!(
+            most_used_experts(&Vec::new(), &counts, 4),
+            first_experts(&counts)
+        );
+    }
+
+    #[test]
+    fn top_experts_is_the_head_of_the_stable_sort() {
+        // few distinct values: plenty of ties
+        let score: Vec<f32> = (0..512u32).map(|i| ((i * 7919) % 23) as f32).collect();
+        let mut want: Vec<usize> = (0..score.len()).collect();
+        want.sort_by(|&a, &b| score[b].total_cmp(&score[a]));
+        for k in [0, 1, 10, 511, 512, 600] {
+            assert_eq!(top_experts(&score, k), want[..k.min(512)]);
+        }
+    }
+}

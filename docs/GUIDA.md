@@ -243,7 +243,7 @@ What each option does here:
 | `--expert-stats FILE` | saves at the end of a run which experts are "hot" and preloads them at the next start |
 
 When `listening on http://127.0.0.1:8080` appears, open **<http://127.0.0.1:8080/>**: dashboard
-(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; if a generation is already running, started by another page or client, it shows it live with a Stop button).
+(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; it shows only the conversations started from that page, never the requests of other clients).
 
 The pages (side bar; from the keyboard `g` then `d`, `p`, `s`, `l`, `r`, `c`):
 
@@ -416,13 +416,13 @@ The answer comes back as:
 
 ```json
 {"role": "assistant", "content": "Sure!",
- "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+ "tool_calls": [{"index": 0, "id": "x3k9q0a7c", "type": "function",
                  "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
 ```
 
 Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
 
-Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are converted from the native <parameter=name>value</parameter> blocks to a JSON object string; malformed argument text passes through, so tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
+`tool_choice` takes `auto`, `none` (the tools stay out of the prompt), `required` or a named function: for the last two the server writes the start of the call itself and turns the thinking off (not together with a grammar). Values take the types the tool's schema declares; a slightly misspelt tool name is corrected when only one tool fits. An example of the syntax in a code block or between backticks stays text. An answer cut by `max_tokens` ends with `length` even if it holds calls; an unclosed call stays literal text in `content`. Control tokens quoted in a message (`<|im_end|>`, `<tool_call>`, …) are read as text. `/v1/completions` never parses tools. (ADR-007)
 
 ## 4b. Usage profiles (`--profile`)
 
@@ -573,7 +573,15 @@ RUSTICO_SPLIT=/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
 
 `RUSTICO_SPLIT` (path *inside the container*) is only needed if the second file has a non-standard name; `RUSTICO_API_KEY`
 sets the key. Other variables: `PORT`, `CTX`, `CUDA_ARCHS`, `FALLBACK_MODEL` (with `--profile router`).
-Status: the image builds (verified); starting with a GPU still has to be confirmed with `docker run --gpus all` (see PROGRESS.md, M10).
+
+**Qwen4 on a 12 GB card**, with the fastest options measured (MTP, `--draft-max 48`, 128k context):
+
+```bash
+cp docker/.env.qwen4.example docker/.env.qwen4        # then set your paths
+docker compose -f docker/compose.qwen4.yaml --env-file docker/.env.qwen4 up -d --build
+```
+
+Stop it with the same command and `stop`: the compose sends SIGINT, on which rustico saves the expert statistics.
 
 ## 7. Setup and tuning on different hardware
 
@@ -594,7 +602,7 @@ Status: the image builds (verified); starting with a GPU still has to be confirm
 | `--ctx` | only as much as needed: the KV grows with context and takes space from the expert cache | long context = less VRAM for experts |
 | `--cache-type-k/-v` | `q8_0` (default) is the compromise; `q4_0` halves the KV; `f16` only if you have VRAM to spare | quality vs VRAM |
 | `--kv-offload ram` | contexts beyond VRAM (decode reads the KV over PCIe) | slower decode, context limited by RAM |
-| `--expert-cache` | limits the expert cache (default: everything the plan leaves) | use it to reserve VRAM for something else |
+| `--expert-cache` | limits the expert cache (default: every expert in VRAM if they all fit, else everything the plan leaves) | use it to reserve VRAM for something else. NemoChonk takes only `0`: the experts chosen at load stay, instead of following the text |
 | `--cpu-threads` | default calibrated at startup; try 6–8 if RAM bandwidth saturates with few threads | too many threads = thermal throttling with no gain |
 | `--expert-stats FILE` | always, on a machine that restarts: starts with the cache already "warm" | a small file |
 | `--hugepages` | plenty of RAM and a kernel with THP: fewer TLB misses on experts | extra anonymous memory (copy from the GGUF) |
@@ -692,6 +700,7 @@ The server can drop the model while it keeps running: the dashboard has a **Unlo
 |---------|--------------|------------|
 | `nvcc not found` when starting the build | CUDA Toolkit missing or not in `PATH` | `make check` shows it; `NVCC=…` or `make nvrtc` |
 | OOM in VRAM | `--vram-budget` too high or the desktop is using the GPU | lower the budget by 0.3–0.5G, reduce `--ctx` |
+| Slower while another program (ComfyUI…) uses the same GPU | the server gives up cached experts to make room; `auto` takes all the VRAM free at start-up | set `--vram-budget` so the other program keeps the memory it needs |
 | Very slow and disk always busy | not enough RAM: experts in swap | close other processes, avoid large `--prefix-cache-ram` |
 | Throughput fluctuating a lot | thermal throttling | see §7.4 |
 | `opening …-00001-of-00002.gguf` with `Caused by: … -00002-of-00002.gguf: No such file or directory` | the second file does not have the expected name or is in another folder | `--split` or `RUSTICO_SPLIT` (see §3) |

@@ -49,10 +49,23 @@ pub fn prompt_lookup(
     max_n: usize,
     window: usize,
 ) -> Vec<u32> {
+    prompt_lookup_matched(ctx, max_draft, min_n, max_n, window, max_n).0
+}
+
+/// [`prompt_lookup`], and how many tokens before the draft match the end of `ctx` (counted up to
+/// `count`, which may exceed `max_n`): the longer the match, the surer the draft.
+pub fn prompt_lookup_matched(
+    ctx: &[u32],
+    max_draft: usize,
+    min_n: usize,
+    max_n: usize,
+    window: usize,
+    count: usize,
+) -> (Vec<u32>, usize) {
     let min_n = min_n.max(2);
     let max_n = max_n.max(min_n);
     if max_draft == 0 || ctx.len() <= min_n {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let start = ctx.len().saturating_sub(window.max(max_n + 1));
     let hay = &ctx[start..];
@@ -66,11 +79,13 @@ pub fn prompt_lookup(
             if hay[pos + n - 1] == last_tok && &hay[pos..pos + n] == needle {
                 let avail = limit - pos;
                 let take = avail.min(max_draft);
-                return hay[pos + n..pos + n + take].to_vec();
+                let ends = hay[..pos + n].iter().rev().zip(hay.iter().rev());
+                let matched = ends.take(count.max(n)).take_while(|(a, b)| a == b).count();
+                return (hay[pos + n..pos + n + take].to_vec(), matched);
             }
         }
     }
-    Vec::new()
+    (Vec::new(), 0)
 }
 
 /// Counters of lookups, for the hit-rate metrics.
@@ -524,6 +539,20 @@ mod tests {
         assert!((t.hit_rate() - 0.75).abs() < 1e-9);
         let per = s.source_stats();
         assert_eq!((per[0].hits, per[1].hits, per[2].hits), (1, 1, 1));
+    }
+
+    #[test]
+    fn prompt_lookup_counts_the_match_past_the_searched_length() {
+        // 1..=10, then a separator, then 3..=10 again: eight tokens match, six are searched.
+        let mut ctx: Vec<u32> = (1..=10).chain([77, 78, 99]).collect();
+        ctx.extend(3..=10);
+        let (draft, matched) = prompt_lookup_matched(&ctx, 2, 3, 6, 4096, 32);
+        assert_eq!((draft, matched), (vec![77, 78], 8));
+        assert_eq!(prompt_lookup_matched(&ctx, 2, 3, 6, 4096, 7).1, 7);
+        assert_eq!(
+            prompt_lookup_matched(&[1, 2, 3, 4], 2, 3, 6, 4096, 32),
+            (vec![], 0)
+        );
     }
 
     #[test]

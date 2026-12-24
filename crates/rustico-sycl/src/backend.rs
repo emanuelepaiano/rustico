@@ -16,7 +16,7 @@ use rustico_backend::blocks::{
 };
 use rustico_backend::{AttentionMark, Backend, EngramMark, QTensor};
 use rustico_cpu::CpuBackend;
-use rustico_cpu::reference::engram::{self, EngramWeights};
+use rustico_cpu::engram::EngramRows;
 use rustico_cpu::reference::moe::MoeWeights;
 use rustico_cpu::reference::{Matrix, WeightError};
 use rustico_gguf::GgmlType as G;
@@ -44,6 +44,12 @@ const PREFILL_XMX_MIN: usize = 16;
 fn use_prefill_xmx() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_PREFILL_XMX").is_none())
+}
+
+/// The XMX prefill attention past `top_k` (bf16); `RUSTICO_SYCL_NO_SPARSE_XMX=1` keeps the f32 one.
+fn use_sparse_xmx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTICO_SYCL_NO_SPARSE_XMX").is_none())
 }
 
 /// An f32 activation buffer on the device.
@@ -127,9 +133,10 @@ pub struct SyclAttnState {
     pos: Option<Vec<i32>>,
 }
 
-/// Engram weights: the table stays on the host (one row gathered per head and token).
+/// Engram weights: the table stays on the host (one row gathered per head and token), read from
+/// the mapped file ahead of its use and cached in RAM.
 pub struct SyclEngram<'m> {
-    host: EngramWeights<'m>,
+    rows: Mutex<EngramRows<'m>>,
     key: SyclMatrix<'m>,
     value: SyclMatrix<'m>,
     norm_key: DeviceBuf,
@@ -326,16 +333,19 @@ pub struct SyclBackend {
     /// Scratch buffers by slot, grown on demand (the queue is in order: no hazards).
     scratch: Mutex<Vec<Option<Arc<DeviceBuf>>>>,
     name: String,
+    /// Bytes of Engram table rows cached in RAM.
+    engram_cache: usize,
+}
+
+/// Default of [`SyclBackend::with_engram_cache`] (as on CUDA).
+const ENGRAM_CACHE: usize = 256 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn bytes_f32(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 /// Shares the q8_1 copy of a block's input among its matvecs while alive (SyclDevice::keep_q8);
@@ -375,7 +385,14 @@ impl SyclBackend {
             tables,
             scratch: Mutex::new(Vec::new()),
             name,
+            engram_cache: ENGRAM_CACHE,
         })
+    }
+
+    /// Bytes of RAM for cached Engram table rows (0: every row is read from the mapping).
+    pub fn with_engram_cache(mut self, bytes: usize) -> Self {
+        self.engram_cache = bytes;
+        self
     }
 
     pub fn device(&self) -> &SyclDevice {
@@ -429,11 +446,22 @@ impl SyclBackend {
     }
 
     fn read_f32(&self, b: &DeviceBuf, n: usize) -> Result<Vec<f32>> {
-        let mut bytes = vec![0u8; 4 * n];
-        if n > 0 {
-            b.read(&mut bytes)?;
+        let mut v = vec![0f32; n];
+        self.read_f32_into(b, 0, &mut v)?;
+        Ok(v)
+    }
+
+    /// `out.len()` f32 of `b` from the f32 at `from`, straight into `out`.
+    fn read_f32_into(&self, b: &DeviceBuf, from: usize, out: &mut [f32]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
         }
-        Ok(bytes_f32(&bytes))
+        // SAFETY: `out` is a live, exclusive slice of f32, seen as its bytes; any bytes are valid
+        // f32 (the device and the host are both little endian).
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), size_of_val(out))
+        };
+        Ok(b.read_at(4 * from, bytes)?)
     }
 
     /// Rows `from..to` (`width` f32 each) of a device buffer.
@@ -441,9 +469,9 @@ impl SyclBackend {
         if to <= from {
             return Ok(Vec::new());
         }
-        let mut bytes = vec![0u8; 4 * (to - from) * width];
-        b.read_at(4 * from * width, &mut bytes)?;
-        Ok(bytes_f32(&bytes))
+        let mut v = vec![0f32; (to - from) * width];
+        self.read_f32_into(b, from * width, &mut v)?;
+        Ok(v)
     }
 
     /// The first `n` f32 of `b` on the host (zero padded when the buffer is shorter).
@@ -1306,14 +1334,20 @@ impl Backend for SyclBackend {
 
     fn prepare_engram<'m>(&self, p: &EngramParams, v: &EngramViews<'m>) -> Result<SyclEngram<'m>> {
         let host = self.cpu.prepare_engram(p, v)?;
+        let t = &v.table;
         Ok(SyclEngram {
+            rows: Mutex::new(EngramRows::new(
+                t.ty,
+                t.cols,
+                &t.data()[..t.rows * t.row_bytes()],
+                self.engram_cache,
+            )),
             key: self.prepare_matrix(&v.key)?,
             value: self.prepare_matrix(&v.value)?,
             norm_key: self.vec_buf(&host.norm_key)?,
             norm_query: self.vec_buf(&host.norm_query)?,
             norm_conv: self.vec_buf(&host.norm_conv)?,
             conv1d: self.vec_buf(&host.conv1d)?,
-            host,
         })
     }
 
@@ -2355,16 +2389,16 @@ impl Backend for SyclBackend {
         let stride = d.top_k + d.kpool;
         let nsplit = SyclDevice::attend_splits(stride, n);
         let part = b(14, n * d.n_head * nsplit * (hd + 2))?;
+        let xmx = n >= PREFILL_XMX_MIN
+            && use_prefill_xmx()
+            && hd == 256
+            && d.n_head % d.n_head_kv == 0
+            && d.n_head / d.n_head_kv <= 8;
         // S2.2: when every token's causal prefix fits inside `top_k`, every past position is attended,
         // so skip `idx_q`, `rms_norm`, `rope`, `qsa_scores` and `qsa_select` (-5 launches/layer!).
         if !no_qsa_fuse && st.len <= d.top_k {
             drop(kept);
-            if n >= PREFILL_XMX_MIN
-                && use_prefill_xmx()
-                && hd == 256
-                && d.n_head % d.n_head_kv == 0
-                && d.n_head / d.n_head_kv <= 8
-            {
+            if xmx {
                 self.dev.qsa_attend_dense_prefill(
                     &q,
                     &st.k,
@@ -2412,17 +2446,31 @@ impl Backend for SyclBackend {
         let (cells, count) = (b(11, n * stride)?, b(12, n)?);
         if nbmax > 0 {
             let scores = b(13, n * nbmax)?;
-            self.dev.qsa_scores(
-                &iq,
-                &st.pooled,
-                &scores,
-                pos0,
-                d.idx_n_head,
-                ihd,
-                d.kpool,
-                nbmax,
-                n,
-            )?;
+            if xmx && d.idx_n_head == 4 && ihd == 128 {
+                self.dev.qsa_scores_prefill(
+                    &iq,
+                    &st.pooled,
+                    &scores,
+                    pos0,
+                    d.idx_n_head,
+                    ihd,
+                    d.kpool,
+                    nbmax,
+                    n,
+                )?;
+            } else {
+                self.dev.qsa_scores(
+                    &iq,
+                    &st.pooled,
+                    &scores,
+                    pos0,
+                    d.idx_n_head,
+                    ihd,
+                    d.kpool,
+                    nbmax,
+                    n,
+                )?;
+            }
             self.dev.qsa_select(
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, nbmax, stride, n,
             )?;
@@ -2432,6 +2480,30 @@ impl Backend for SyclBackend {
             self.dev.qsa_select(
                 &scores, &cells, &count, pos0, d.kpool, d.top_k, 1, stride, n,
             )?;
+        }
+        if xmx && use_sparse_xmx() && 16 % d.kpool == 0 {
+            let un = b(
+                16,
+                n.div_ceil(8) * SyclDevice::union_stride(stride, d.kpool),
+            )?;
+            self.dev.qsa_attend_sparse_prefill(
+                &q,
+                &st.k,
+                &st.v,
+                &cells,
+                &count,
+                &un,
+                &gate,
+                &o,
+                d.n_head,
+                d.n_head_kv,
+                hd,
+                stride,
+                d.kpool,
+                n,
+                pos0,
+            )?;
+            return self.matmul_raw(&w.o, &o, &y.buf, n);
         }
         self.dev.qsa_attend(
             &q,
@@ -2811,6 +2883,25 @@ impl Backend for SyclBackend {
         Ok(())
     }
 
+    fn engram_prefetch(
+        &self,
+        p: &EngramParams,
+        w: &SyclEngram<'_>,
+        tokens: &[u32],
+        st: &SyclEngramState,
+    ) -> Result<()> {
+        lock(&w.rows).prefetch(&rustico_backend::host::hash_rows_ahead(p, tokens, &st.prev));
+        Ok(())
+    }
+
+    fn engram_hot_rows(&self, w: &SyclEngram<'_>, n: usize) -> Vec<(u32, u32)> {
+        lock(&w.rows).hot_rows(n)
+    }
+
+    fn engram_warm(&self, w: &SyclEngram<'_>, prior: &[(u32, u32)]) -> usize {
+        lock(&w.rows).warm(prior)
+    }
+
     fn engram(
         &self,
         p: &EngramParams,
@@ -2843,6 +2934,7 @@ impl Backend for SyclBackend {
         // hashing and the table rows on the host
         let emb_w = p.n_heads() * p.head_dim;
         let mut emb = vec![0.0; n * emb_w];
+        let mut table = lock(&w.rows);
         for (&tok, out) in tokens.iter().zip(emb.chunks_mut(emb_w)) {
             let rows = rustico_backend::host::hash_rows(p, tok, &st.prev);
             st.prev.rotate_right(1);
@@ -2854,8 +2946,11 @@ impl Backend for SyclBackend {
             {
                 sn.prev.push(st.prev.clone());
             }
-            engram::gather(&w.host, &rows, out)?;
+            for (&r, e) in rows.iter().zip(out.chunks_mut(p.head_dim)) {
+                table.read(r, e).map_err(other)?;
+            }
         }
+        drop(table);
         let b = |slot: usize, floats: usize| self.scratch(80 + slot, floats);
         let (embb, key, value, gate, gated, normed) = (
             b(0, n * emb_w)?,
@@ -2913,8 +3008,10 @@ impl Backend for SyclBackend {
 
     fn save_delta_net(&self, s: &SyclDeltaState) -> Result<Vec<f32>> {
         self.flush_delta_pending(s)?;
-        let mut v = self.read_f32(&s.conv, s.conv_len)?;
-        v.extend(self.read_f32(&s.ssm, s.ssm_len)?);
+        let mut v = vec![0f32; s.conv_len + s.ssm_len];
+        let (conv, ssm) = v.split_at_mut(s.conv_len);
+        self.read_f32_into(&s.conv, 0, conv)?;
+        self.read_f32_into(&s.ssm, 0, ssm)?;
         Ok(v)
     }
 
@@ -3054,15 +3151,23 @@ impl Backend for SyclBackend {
             )));
         }
         let tail = to % kp;
+        // (buffer, first row, rows, f32 per row), as little-endian bytes one after the other
         let parts = [
-            self.rows(&s.k, from, to, kvd)?,
-            self.rows(&s.v, from, to, kvd)?,
-            self.rows(&s.pooled, from / kp, to / kp, ihd)?,
-            self.rows(&s.raw, to - tail, to, ihd)?,
+            (&s.k, from, to - from, kvd),
+            (&s.v, from, to - from, kvd),
+            (&s.pooled, from / kp, to / kp - from / kp, ihd),
+            (&s.raw, to - tail, tail, ihd),
         ];
-        let mut out = Vec::new();
-        for p in parts {
-            out.extend(p.iter().flat_map(|x| x.to_le_bytes()));
+        let total: usize = parts.iter().map(|p| 4 * p.2 * p.3).sum();
+        let mut out = Vec::with_capacity(total + 4);
+        out.resize(total, 0);
+        let mut at = 0;
+        for (b, row, rows, width) in parts {
+            let len = 4 * rows * width;
+            if len > 0 {
+                b.read_at(4 * row * width, &mut out[at..at + len])?;
+            }
+            at += len;
         }
         out.extend((tail as u32).to_le_bytes());
         Ok(out)

@@ -7,26 +7,28 @@
 <p align="center">
   <em><strong>Italiano</strong> · <a href="README.md">English</a></em><br/>
   <strong>Sito web:</strong> <a href="https://emanuelepaiano.github.io/rustico/it/">emanuelepaiano.github.io/rustico</a> ·
-  <strong>Ultima release:</strong> <a href="https://github.com/emanuelepaiano/rustico/releases/latest">v0.3.7</a> ·
+  <strong>Ultima release:</strong> <a href="https://github.com/emanuelepaiano/rustico/releases/latest">v0.4.0</a> ·
   <strong>Changelog:</strong> <a href="CHANGELOG.it.md">CHANGELOG.it.md</a>
 </p>
 
-**rustico** è un motore di inferenza standalone in Rust per **Qwen4-35B-A3B** (MoE), progettato per girare al massimo delle prestazioni su GPU consumer:
+**rustico** è un motore di inferenza standalone in Rust per **Qwen4-35B-A3B** e **Mistral NemoChonk Nano 95B-A7B** (MoE), progettato per girare al massimo delle prestazioni su GPU consumer:
 
 - **NVIDIA CUDA (da 6 GB VRAM):** gli esperti MoE caldi stanno in una cache VRAM, mentre gli esperti freddi girano in parallelo sulla CPU (AVX2 / AVX-512) direttamente sui blocchi GGUF quantizzati.
-- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** l'intero modello gira sul dispositivo con kernel ESIMD XMX/DPAS ed encoder Vision su GPU.
+- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** tutto Qwen4 gira sul dispositivo con kernel ESIMD XMX/DPAS ed encoder Vision su GPU.
 - **Server pronto per la produzione:** API compatibile OpenAI (streaming, tool calls, JSON schema e grammatiche GBNF, vision/multimodale, embeddings, rerank), dashboard e playground integrati, metriche Prometheus e router HTTP.
 
 ---
 
-## Prestazioni di riferimento (v0.3.7)
+## Prestazioni di riferimento (v0.4.0)
 
 Tutti i numeri sono misurati e documentati nei report datati in [`docs/bench/`](docs/bench/).
 
 | Hardware | Modello | Decode plain | Speculative (MTP) | Prefill |
 | :--- | :--- | ---: | ---: | ---: |
 | **NVIDIA RTX 3060 Laptop 6 GB** (`sm_86`) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` | **50,0–55,1 tok/s** | **56,5 mediani / 63,2 picco** (`1,94×` llama.cpp a 64k) | **881–978 tok/s** (`pp7.4k`) |
-| **Intel Arc Pro B60 24 GB** (`Xe2 / SYCL`) | `Qwen4-35B-A3B-AutoRound-Q4_0` | **96,2–98,0 tok/s** | **122,5–133,0 tok/s** (**166,1 picco** su codice) | **2.233 tok/s** (`pp1024`) |
+| **NVIDIA RTX 3060 12 GB** (`sm_86`) | `Qwen4-35B-A3B` IQ3_S | **60,8 tok/s** | **72–78 tok/s**, **fino a 202** riscrivendo codice (`--draft-max 48`) | **1.105–1.116 tok/s** (`pp6.6k`) |
+| **Intel Arc Pro B60 24 GB** (`Xe2 / SYCL`) | `Qwen4-35B-A3B-AutoRound-Q4_0` | **96,2–98,0 tok/s** | **122,5–133,0 tok/s** (**166,1 picco** su codice) | **2.233 tok/s** (`pp1024`), **1.088–1.202** su testo vero |
+| **Intel Arc Pro B60 24 GB** + 38 GB RAM | `NemoChonk-Nano-95B-A7B` | **29,6 tok/s** (cinque testi) | **37–45 tok/s** su codice (n-gram) | **54–80 tok/s** |
 
 > Il decoding speculativo (`--spec mtp --spec-force`) è **3/3 bit-identico** in modalità greedy e **statisticamente esatto** (sampling di Leviathan) a `temp > 0`.
 
@@ -51,17 +53,17 @@ I pacchetti precompilati Linux `x86_64` sono disponibili nella [pagina Releases]
 
 ```bash
 # Debian / Ubuntu (.deb — installare una sola variante: rustico, rustico-cuda o rustico-sycl)
-sudo apt install ./rustico-cuda_0.3.7_amd64.deb
+sudo apt install ./rustico-cuda_0.4.0_amd64.deb
 
 # Archivio portabile (.tar.gz)
-tar xzf rustico-0.3.7-linux-x86_64-cuda.tar.gz
-./rustico-0.3.7-linux-x86_64-cuda/bin/rustico --version
+tar xzf rustico-0.4.0-linux-x86_64-cuda.tar.gz
+./rustico-0.4.0-linux-x86_64-cuda/bin/rustico --version
 
 # Verifica checksum
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-> **Requisiti runtime:** i pacchetti `cuda` richiedono il driver NVIDIA; i pacchetti `sycl` richiedono il compute runtime Intel (le librerie oneAPI sono incluse; il `.deb` è compilato su Ubuntu 24.04). Per creare i pacchetti in locale: `scripts/package-release.sh release/0.3.7 --variant cpu,cuda,sycl --format deb,tar,zip`.
+> **Requisiti runtime:** i pacchetti `cuda` richiedono il driver NVIDIA; i pacchetti `sycl` richiedono il compute runtime Intel (le librerie oneAPI sono incluse; il `.deb` è compilato su Ubuntu 24.04). Per creare i pacchetti in locale: `scripts/package-release.sh release/0.4.0 --variant cpu,cuda,sycl --format deb,tar,zip`.
 
 ---
 

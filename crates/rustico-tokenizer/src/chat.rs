@@ -23,6 +23,7 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos_token: String,
     eos_token: String,
+    mistral: bool,
 }
 
 const NAME: &str = "chat";
@@ -41,6 +42,7 @@ impl ChatTemplate {
             env,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
+            mistral: source.contains("[TOOL_CALLS]") || source.contains("[THINK]"),
         })
     }
 
@@ -70,6 +72,12 @@ impl ChatTemplate {
                 .to_owned()
         };
         Self::new(src, &text(tok.bos), &text(tok.eos))
+    }
+
+    /// Whether the template speaks Mistral's syntax: `[THINK]…[/THINK]` reasoning and
+    /// `[TOOL_CALLS]name[ARGS]{…}` calls, instead of `<think>` and `<function=…>`.
+    pub fn mistral(&self) -> bool {
+        self.mistral
     }
 
     /// Renders with the given variables: `messages`, `tools`, `add_generation_prompt` and any

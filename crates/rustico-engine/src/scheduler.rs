@@ -49,6 +49,11 @@ pub trait Forward {
     fn max_batch(&self) -> usize;
     /// An empty sequence.
     fn new_state(&mut self) -> Result<Self::State, Self::Error>;
+    /// Called between passes after one failed: if it was for lack of memory, frees `bytes` of what
+    /// the model can spare. Whether trying again makes sense (default: no).
+    fn make_room(&mut self, _bytes: usize) -> bool {
+        false
+    }
     /// Runs `tokens` (the next positions of `st`); with `logits`, writes the last token's logits
     /// (`n_vocab`) into it.
     fn forward(
@@ -91,6 +96,9 @@ pub trait Forward {
     ) -> Result<(), Self::Error> {
         unreachable!("embed_dim is 0")
     }
+    /// `tokens` are the next prompt tokens of `st`: what they need from disk can be read while the
+    /// device still works on the pass just enqueued (default: nothing).
+    fn prefetch_next(&mut self, _st: &Self::State, _tokens: &[u32]) {}
     /// The sequence `st` at its current position.
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error>;
     /// Brings `st` back to `cp`, taken from it earlier (and not rewound to before it since).
@@ -491,6 +499,25 @@ pub struct SpecCosts {
     verifies_since_decode: u32,
 }
 
+/// Tokens of the request's own text that must match before a prompt-lookup draft may be longer than
+/// [`LOOKUP_SHORT_DRAFT`].
+const LOOKUP_LONG_MATCH: usize = 8;
+const LOOKUP_SHORT_DRAFT: usize = 4;
+
+/// The length of the next prompt-lookup draft of a request, after one of `k` tokens with `m`
+/// accepted under the limit `limit`: it follows how far the request copies its text without a
+/// change, as a long wrong draft costs more than it can save.
+fn next_lookup_k(limit: usize, m: usize, k: usize, max: usize) -> usize {
+    let next = if m < k {
+        (limit + m) / 2
+    } else if k >= limit {
+        limit + limit / 2
+    } else {
+        limit
+    };
+    next.min(max).max(LOOKUP_SHORT_DRAFT)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DraftSource {
     Ngram,
@@ -716,7 +743,16 @@ struct Job {
     events: Sender<Event>,
     cancel: Arc<AtomicBool>,
     submitted: Instant,
+    /// Times it went on after a pass that failed for lack of memory, since `retried_at`.
+    retries: u32,
+    /// Tokens it had generated at the last of them.
+    retried_at: usize,
 }
+
+/// A request goes on after a failed pass at most this often, with more memory freed each time...
+const MAX_RETRIES: u32 = 2;
+/// ...without generating at least this many tokens in between.
+const RETRY_PROGRESS: usize = 64;
 
 impl Job {
     fn cancelled(&self) -> bool {
@@ -734,6 +770,9 @@ enum Phase {
 struct Active {
     job: Job,
     phase: Phase,
+    /// The state was lost while decoding: the tokens to evaluate again (prompt and reply) in
+    /// place of the prompt, and the sampled token that follows them.
+    replay: Option<(Vec<u32>, u32)>,
     sampler: Sampler,
     cached: usize,
     generated: usize,
@@ -750,7 +789,18 @@ struct Active {
     ctx_cache: NgramCache,
     ctx_observed: usize,
     spec_k: usize,
+    /// Longest prompt-lookup draft after a long match (see [`next_lookup_k`]).
+    lookup_k: usize,
     spec_skip: u32,
+}
+
+impl Active {
+    /// The tokens its prefill evaluates.
+    fn to_prefill(&self) -> &[u32] {
+        self.replay
+            .as_ref()
+            .map_or(&self.job.req.prompt, |(tokens, _)| tokens)
+    }
 }
 
 /// One sequence's part of a forward pass.
@@ -1014,6 +1064,8 @@ impl Client {
             events,
             cancel: cancel.clone(),
             submitted: Instant::now(),
+            retries: 0,
+            retried_at: 0,
         };
         let h = RequestHandle {
             id,
@@ -1491,7 +1543,7 @@ impl<F: Forward> Scheduler<F> {
             let Phase::Prefill { next } = a.phase else {
                 unreachable!("filtered above")
             };
-            if next == a.job.req.prompt.len() {
+            if next == a.to_prefill().len() {
                 // The whole prompt is the slot's checkpoint: its logits are kept.
                 let m = self.slots[i]
                     .mark
@@ -1500,7 +1552,7 @@ impl<F: Forward> Scheduler<F> {
                 self.logits.copy_from_slice(&m.logits);
                 self.sample(i);
             } else {
-                pre.push((i, next, a.job.req.prompt.len()));
+                pre.push((i, next, a.to_prefill().len()));
             }
         }
         // Decode tokens in passes of at most `max`; prompt chunks, `prefill_chunk` tokens in all,
@@ -1563,14 +1615,17 @@ impl<F: Forward> Scheduler<F> {
                 Work::Decode { last, .. } => vec![last],
                 Work::Prefill { slot, next, end } => {
                     let a = self.slots[slot].active.as_ref().expect("busy slot");
-                    a.job.req.prompt[next..end].to_vec()
+                    a.to_prefill()[next..end].to_vec()
                 }
             })
             .collect();
         self.batch_logits.resize(batch.len() * v, 0.0);
         // Alone, a prefill chunk that does not end the prompt needs no logits.
         let want = match *batch {
-            [Work::Prefill { slot, end, .. }] => end == self.prompt_len(slot),
+            [Work::Prefill { slot, end, .. }] => {
+                let a = self.slots[slot].active.as_ref().expect("busy slot");
+                a.replay.is_none() && end == a.job.req.prompt.len()
+            }
             _ => true,
         };
         // One plain-greedy or fast-top-k decode token: the device picks/shortlists it without
@@ -1650,14 +1705,15 @@ impl<F: Forward> Scheduler<F> {
             self.spec_costs.verifies_since_decode = 0;
         }
         if let Err(e) = r {
-            // The states of the batch may be inconsistent: each request fails.
-            for w in batch {
-                let what = match w {
-                    Work::Decode { .. } => "decode",
-                    Work::Prefill { .. } => "prefill",
-                };
-                self.fail(w.slot(), format!("{what}: {e}"));
-            }
+            // The states of the batch may be inconsistent: no request goes on from its own.
+            let failed: Vec<(usize, String)> = batch
+                .iter()
+                .map(|w| match w {
+                    Work::Decode { slot, .. } => (*slot, format!("decode: {e}")),
+                    Work::Prefill { slot, .. } => (*slot, format!("prefill: {e}")),
+                })
+                .collect();
+            self.fail_all(failed);
             return 0;
         }
         let mut n = 0;
@@ -1684,14 +1740,25 @@ impl<F: Forward> Scheduler<F> {
                     n += end - next;
                     let s = &mut self.slots[slot];
                     let a = s.active.as_mut().expect("busy slot");
-                    let prompt = &a.job.req.prompt;
+                    let prompt = a.to_prefill();
                     s.tokens.extend_from_slice(&prompt[next..end]);
+                    if end < prompt.len()
+                        && let Some(st) = s.state.as_ref()
+                    {
+                        // Before the capture, which waits for the device.
+                        let upto = (end + (end - next)).min(prompt.len());
+                        self.model.prefetch_next(st, &prompt[end..upto]);
+                    }
                     self.capture(slot);
                     let s = &mut self.slots[slot];
                     let a = s.active.as_mut().expect("busy slot");
-                    let prompt = &a.job.req.prompt;
-                    if end < prompt.len() {
+                    if end < a.to_prefill().len() {
                         a.phase = Phase::Prefill { next: end };
+                        continue;
+                    }
+                    if let Some((_, last)) = a.replay.take() {
+                        // Back where the reply stopped: `last` was sampled and sent already.
+                        a.phase = Phase::Decode { last };
                         continue;
                     }
                     self.logits.copy_from_slice(out);
@@ -1799,11 +1866,6 @@ impl<F: Forward> Scheduler<F> {
             });
         }
         p.cache.insert(parent, tokens, kv, n, Some((cp, cb)));
-    }
-
-    fn prompt_len(&self, slot: usize) -> usize {
-        let a = self.slots[slot].active.as_ref().expect("busy slot");
-        a.job.req.prompt.len()
     }
 
     fn slot_op(&mut self, i: usize, op: SlotOp) -> Result<SlotInfo, String> {
@@ -2227,6 +2289,7 @@ impl<F: Forward> Scheduler<F> {
             slot.active = Some(Active {
                 sampler,
                 phase: Phase::Prefill { next: cached },
+                replay: None,
                 cached,
                 generated: 0,
                 admitted: Instant::now(),
@@ -2241,6 +2304,7 @@ impl<F: Forward> Scheduler<F> {
                 ctx_cache: NgramCache::new(self.spec.map_or(1, |c| c.ngram_n)),
                 ctx_observed: 0,
                 spec_k: self.spec.map_or(0, |c| c.max_draft.div_ceil(2)),
+                lookup_k: 2 * LOOKUP_SHORT_DRAFT,
                 spec_skip: 0,
                 job,
             });
@@ -2438,8 +2502,21 @@ impl<F: Forward> Scheduler<F> {
             } else {
                 cfg.prompt_lookup_min_n
             };
-            let cap_lookup = cfg.max_draft.min(cap).min(4);
-            let pl = rustico_spec::ngram::prompt_lookup(&ctx, cap_lookup, min_n, 6, 4096);
+            let cap_lookup = cfg.max_draft.min(cap);
+            let (mut pl, matched) = rustico_spec::ngram::prompt_lookup_matched(
+                &ctx,
+                cap_lookup,
+                min_n,
+                6,
+                4096,
+                LOOKUP_LONG_MATCH,
+            );
+            // A few equal tokens happen by chance; many mean the text is being copied.
+            pl.truncate(if matched < LOOKUP_LONG_MATCH {
+                LOOKUP_SHORT_DRAFT
+            } else {
+                a.lookup_k
+            });
             if pl.len() >= 2 {
                 *draft = pl;
                 draft_dists.clear();
@@ -2653,6 +2730,11 @@ impl<F: Forward> Scheduler<F> {
         self.stats.spec_kept[m.min(SPEC_KEPT_BUCKETS - 1)] += 1;
         self.spec_costs.record_accept(src, m, k);
         let slot = &mut self.slots[i];
+        if src == DraftSource::Ngram
+            && let Some(a) = slot.active.as_mut()
+        {
+            a.lookup_k = next_lookup_k(a.lookup_k, m, k, cfg.max_draft);
+        }
         // `emit` may have finished a multimodal request and called `slot.reset()` (dropping
         // `slot.state` so image KV rows cannot leak into a subsequent prompt). Nothing to roll
         // back or advance once the slot has already been reset.
@@ -2675,18 +2757,20 @@ impl<F: Forward> Scheduler<F> {
                     t_back.elapsed().as_secs_f64() * 1e3,
                 );
                 if let Err(e) = fixed {
-                    slot.reset();
                     if slot.active.is_some() {
                         self.fail(i, format!("rollback: {e}"));
+                    } else {
+                        slot.reset();
                     }
                     return true;
                 }
             } else {
                 self.model.spec_commit(st);
                 if let Err(e) = self.model.spec_advance(st, &tokens) {
-                    slot.reset();
                     if slot.active.is_some() {
                         self.fail(i, format!("mtp advance: {e}"));
+                    } else {
+                        slot.reset();
                     }
                     return true;
                 }
@@ -2762,13 +2846,95 @@ impl<F: Forward> Scheduler<F> {
         }
     }
 
-    /// A forward pass failed: the state may be inconsistent, so it is dropped.
+    /// A pass of slot `i` failed: see [`Self::fail_all`].
     fn fail(&mut self, i: usize, msg: String) {
-        let a = self.slots[i].active.take().expect("busy slot");
+        self.fail_all(vec![(i, msg)]);
+    }
+
+    /// One pass over these slots failed: their states may be inconsistent. If it was memory
+    /// (another program took some of the device's) and the model can free some, each request goes
+    /// on: a prompt starts over, a reply is evaluated again up to where it stopped. The others
+    /// end with the error.
+    fn fail_all(&mut self, failed: Vec<(usize, String)>) {
+        let mut most = None;
+        for (i, _) in &failed {
+            let a = self.slots[*i].active.as_mut().expect("busy slot");
+            if a.generated >= a.job.retried_at + RETRY_PROGRESS {
+                a.job.retries = 0;
+            }
+            if a.job.retries < MAX_RETRIES {
+                most = most.max(Some(a.job.retries));
+            }
+        }
+        // Once for the whole pass: it failed once.
+        let room = most.is_some_and(|n| self.model.make_room((512 << 20) << n));
+        for (i, msg) in failed {
+            let slot = &mut self.slots[i];
+            let mut a = slot.active.take().expect("busy slot");
+            if !room || a.job.retries >= MAX_RETRIES {
+                self.end_failed(i, a, msg);
+                continue;
+            }
+            a.job.retries += 1;
+            a.job.retried_at = a.generated;
+            let replay = match (a.replay.take(), &a.phase) {
+                (Some(r), _) => r,
+                (None, Phase::Decode { last }) => (slot.tokens.clone(), *last),
+                (None, Phase::Prefill { .. }) => {
+                    tracing::warn!("{msg}; freed some memory, starting the prompt again");
+                    self.order.retain(|&j| j != i);
+                    slot.reset();
+                    self.client.pending.fetch_add(1, Ordering::SeqCst);
+                    self.queue.push_front(a.job);
+                    continue;
+                }
+            };
+            match self.restore_for(i, &a.job.req.media) {
+                Ok(next) => {
+                    tracing::warn!(
+                        "{msg}; freed some memory, evaluating {} tokens again to go on",
+                        replay.0.len() - next
+                    );
+                    a.phase = if next == replay.0.len() {
+                        Phase::Decode { last: replay.1 }
+                    } else {
+                        a.replay = Some(replay);
+                        Phase::Prefill { next }
+                    };
+                    self.slots[i].active = Some(a);
+                }
+                Err(e) => self.end_failed(i, a, format!("{msg}; then: {e}")),
+            }
+        }
+    }
+
+    fn end_failed(&mut self, i: usize, a: Active, msg: String) {
         self.order.retain(|&j| j != i);
         self.slots[i].reset();
         self.stats.requests_failed += 1;
         let _ = a.job.events.send(Event::Error(msg));
+    }
+
+    /// Brings slot `i`, whose state may be inconsistent, to a sound one: its prompt checkpoint, or
+    /// an empty state. How many of its tokens that one holds.
+    fn restore_for(&mut self, i: usize, media: &[Media]) -> Result<usize, F::Error> {
+        let slot = &mut self.slots[i];
+        if media.is_empty()
+            && let (Some(st), Some(m)) = (slot.state.as_mut(), slot.mark.as_ref())
+            && m.pos <= slot.tokens.len()
+            && self.model.rewind(st, &m.cp).is_ok()
+        {
+            slot.tokens.truncate(m.pos);
+            return Ok(m.pos);
+        }
+        // Free the old state before allocating the new one.
+        slot.reset();
+        let mut st = self.model.new_state()?;
+        if !media.is_empty() {
+            self.model.attach_media(&mut st, media)?;
+        }
+        slot.state = Some(st);
+        Ok(0)
     }
 }
 

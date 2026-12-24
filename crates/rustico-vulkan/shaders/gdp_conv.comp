@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 256) in;
+#include "gdp_head.glsl"
+#include "gdp_input.glsl"
+layout(std430, binding = 3) readonly buffer C { float conv[]; };
+layout(std430, binding = 4) readonly buffer H { float hist[]; };
+layout(std430, binding = 5) writeonly buffer M { float mixed[]; };
+void main() {
+    const uint t = gl_WorkGroupID.y, ch = gl_GlobalInvocationID.x, k1 = p.kernel - 1u;
+    if (ch >= CHANNELS) return;
+    float sum = 0.0;
+    for (uint i = 0u; i < p.kernel; i++) {
+        const int at = int(t) - int(k1) + int(i);
+        const float x = at >= 0 ? inp(uint(at), ch) : hist[ch * k1 + i + t];
+        sum += x * conv[ch * p.kernel + i];
+    }
+    mixed[t * CHANNELS + ch] = sum / (1.0 + exp(-sum));
+}

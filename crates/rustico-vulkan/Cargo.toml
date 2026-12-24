@@ -12,6 +12,7 @@ rustico-quant = { path = "../rustico-quant" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
+rustico-nemochonk = { path = "../rustico-nemochonk" }
 
 [build-dependencies]
 shaderc = "0.8"
@@ -20,4 +21,6 @@ shaderc = "0.8"
 golden = []
 
 [dev-dependencies]
+# the memory planner that picks the resident experts in the NemoChonk test
+rustico-moe = { path = "../rustico-moe" }
 rustico-model = { path = "../rustico-model" }

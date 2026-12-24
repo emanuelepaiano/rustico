@@ -18,6 +18,12 @@ int rsycl_hc_up_mix_dpas_prefill(rsycl_ctx*, const int8_t*, const float*, const 
     return 3;
 }
 int rsycl_swiglu_split(rsycl_ctx*, const float*, float*, int, int) { return 3; }
+int rsycl_qsa_union(rsycl_ctx*, const uint32_t*, const uint32_t*, uint32_t*, int, int, int, int, int) { return 3; }
+int rsycl_qsa_scores_prefill(rsycl_ctx*, const float*, const float*, float*, int, int, int, int, int, int) { return 3; }
+int rsycl_qsa_attend_sparse_prefill(rsycl_ctx*, const float*, const float*, const float*, const uint32_t*,
+                                    const float*, float*, int, int, int, int, int, int, int) {
+    return 3;
+}
 int rsycl_moe_route_prefill(rsycl_ctx*, const float*, const float*, const float*, float*, float*, uint32_t*, uint32_t*,
                             uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*, int, int, int, int) {
     return 3;
@@ -727,11 +733,21 @@ int launch_moe_dn_pf(rsycl_ctx* c, const uint16_t* h_bf16_in, const uint8_t* blo
 // the KV group; idle for `h >= g`, still helps stage K/V into SLM). Both `QK^T` and `PV` run on
 // `xmx::dpas<8, 8>` bf16 with online softmax and fused `sigmoid(gate)`, zero partials, zero combine.
 
+//
+// `Sparse`: the 8 tokens of a block walk the union of the KV blocks they selected (`rsycl_qsa_union`:
+// `kv block << 8 | mask of the tokens that chose it`, ascending), so each K/V row is read once for the
+// 8 of them; a token's scores on blocks it did not choose are masked like the future positions.
+template <bool Sparse>
 class QsaFlashXmxK;
+class QsaUnionK;
+class QsaScoresPfK;
 
+template <bool Sparse>
 int launch_qsa_flash_xmx(rsycl_ctx* c, const float* q, const float* kc, const float* vc, const float* gate, float* o,
-                         int n_head, int n_kv, int hd, int n, int dense_pos0) {
+                         int n_head, int n_kv, int hd, int n, int dense_pos0, const uint32_t* un, int un_stride,
+                         int kpool) {
     if (hd != 256) return 2;
+    if (Sparse && (kpool <= 0 || 16 % kpool != 0)) return 2;
     const int g = n_head / n_kv;
     if (g <= 0 || g > 8) return 2;
     constexpr int kWG = 8;
@@ -745,7 +761,7 @@ int launch_qsa_flash_xmx(rsycl_ctx* c, const float* q, const float* kc, const fl
     const float scale = 1.f / std::sqrt((float)kD);
     try {
         rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
-            h.parallel_for<QsaFlashXmxK>(
+            h.parallel_for<QsaFlashXmxK<Sparse>>(
                 sycl::nd_range<2>({(size_t)q_blocks, (size_t)n_kv * kWG}, {1, (size_t)kWG}),
                 [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
                     // SLM: 8 KB K_vnni + 8 KB V_vnni = 16 KB total.
@@ -779,39 +795,50 @@ int launch_qsa_flash_xmx(rsycl_ctx* c, const float* q, const float* kc, const fl
                     esimd::simd<float, kMQ> l_run(0.f);
                     esimd::simd<float, kMQ * kD> o_acc(0.f);
 
-                    for (int kv0 = 0; kv0 < max_kv; kv0 += kBK) {
-                        const int kn = std::min(kBK, max_kv - kv0);
-                        // Cooperatively stage K[kv0..kv0+16] in VNNI B-layout for Q @ K^T (2 dim-tiles/thread).
-                        for (int dt = 0; dt < 2; ++dt) {
-                            const int d = lid * 2 + dt;
-                            const int dim0 = d * 16;
-                            esimd::simd<uint32_t, 128> b_u32(0u);
-                            for (int tk = 0; tk < kn; ++tk) {
-                                const float* kp = kc + (size_t)(kv0 + tk) * kv_stride + kv_col + dim0;
-                                esimd::simd<bf16, 16> kb = esimd::block_load<float, 16>(kp);
-                                const esimd::simd<uint32_t, 8> k32 = kb.template bit_cast_view<uint32_t>();
-                                b_u32.template select<8, 16>(tk) = k32;
+                    // Sparse: `un[0]` blocks of `kpool` cells; the walk is over their cells in order.
+                    const uint32_t* ul = Sparse ? un + (size_t)qb * un_stride : nullptr;
+                    const int walk = Sparse ? (int)esimd::block_load<uint32_t, 1>(ul)[0] * kpool : max_kv;
+                    for (int kv0 = 0; kv0 < walk; kv0 += kBK) {
+                        int kn = std::min(kBK, walk - kv0);
+                        // Cell of each of the 16 columns, and the tokens that chose it (sparse).
+                        esimd::simd<int, kBK> kv_ids(kv0, 1);
+                        esimd::simd<uint32_t, kBK> chosen(0xffu);
+                        if constexpr (Sparse) {
+                            for (int b = 0; b * kpool < kn; ++b) {
+                                const uint32_t e = esimd::block_load<uint32_t, 1>(ul + 1 + kv0 / kpool + b)[0];
+                                for (int j = 0; j < kpool; ++j) {
+                                    const int cell = (int)(e >> 8) * kpool + j;
+                                    kv_ids[b * kpool + j] = cell;
+                                    chosen[b * kpool + j] = cell < max_kv ? (e & 0xffu) : 0u;
+                                }
                             }
-                            esimd::slm_block_store<uint32_t, 128>((uint32_t)(d * 512), b_u32);
+                            // Only the last block can be incomplete: its missing cells are not read.
+                            while (kn > 0 && kv_ids[kn - 1] >= max_kv) --kn;
                         }
-                        // Also stage V[kv0..kv0+16] in VNNI B-layout for P @ V into second 8 KB half (1 barrier!).
-                        for (int dt = 0; dt < 2; ++dt) {
-                            const int d = lid * 2 + dt;
-                            const int dim0 = d * 16;
-                            esimd::simd<bf16, 256> v_vnni(bf16(0.f));
-                            for (int kp = 0; kp < 8; ++kp) {
-                                const int tk0 = 2 * kp;
-                                const int tk1 = 2 * kp + 1;
-                                if (tk0 < kn) {
-                                    const float* vp0 = vc + (size_t)(kv0 + tk0) * kv_stride + kv_col + dim0;
-                                    v_vnni.template select<16, 2>(kp * 32) = esimd::block_load<float, 16>(vp0);
-                                }
-                                if (tk1 < kn) {
-                                    const float* vp1 = vc + (size_t)(kv0 + tk1) * kv_stride + kv_col + dim0;
-                                    v_vnni.template select<16, 2>(kp * 32 + 1) = esimd::block_load<float, 16>(vp1);
-                                }
+                        // Cooperatively stage K[kv0..kv0+16] in VNNI B-layout for Q @ K^T and V for P @ V (1
+                        // barrier): 2 dim-tiles per thread, each row's 32 values in one read.
+                        {
+                            esimd::simd<uint32_t, 256> kb32(0u);
+                            esimd::simd<bf16, 512> v_vnni(bf16(0.f));
+                            for (int tk = 0; tk < kn; ++tk) {
+                                const size_t at = (size_t)(int)kv_ids[tk] * kv_stride + kv_col + (size_t)lid * 32;
+                                esimd::simd<bf16, 32> kr = esimd::block_load<float, 32>(kc + at);
+                                esimd::simd<uint32_t, 16> k32 = kr.template bit_cast_view<uint32_t>();
+                                kb32.template select<8, 16>(tk) = k32.template select<8, 1>(0);
+                                kb32.template select<8, 16>(128 + tk) = k32.template select<8, 1>(8);
+                                esimd::simd<bf16, 32> vr = esimd::block_load<float, 32>(vc + at);
+                                const int pair = (tk / 2) * 32 + (tk & 1);
+                                v_vnni.template select<16, 2>(pair) = vr.template select<16, 1>(0);
+                                v_vnni.template select<16, 2>(256 + pair) = vr.template select<16, 1>(16);
                             }
-                            esimd::slm_block_store<bf16, 256>(kKVSlm + (uint32_t)(d * 512), v_vnni);
+                            esimd::slm_block_store<uint32_t, 128>((uint32_t)(lid * 1024),
+                                                                  kb32.template select<128, 1>(0));
+                            esimd::slm_block_store<uint32_t, 128>((uint32_t)(lid * 1024 + 512),
+                                                                  kb32.template select<128, 1>(128));
+                            esimd::slm_block_store<bf16, 256>(kKVSlm + (uint32_t)(lid * 1024),
+                                                              v_vnni.template select<256, 1>(0));
+                            esimd::slm_block_store<bf16, 256>(kKVSlm + (uint32_t)(lid * 1024 + 512),
+                                                              v_vnni.template select<256, 1>(256));
                         }
                         esimd::barrier();
 
@@ -832,11 +859,11 @@ int launch_qsa_flash_xmx(rsycl_ctx* c, const float* q, const float* kc, const fl
 
                             // 2. Causal mask + online softmax -> P (8 x 16 bf16) and rescale o_acc.
                             esimd::simd<bf16, kMQ * kBK> p_bf16(bf16(0.f));
-                            const esimd::simd<int, kBK> kv_ids = esimd::simd<int, kBK>(kv0, 1);
                             for (int r = 0; r < qm; ++r) {
                                 const int q_pos = dense_pos0 + q0 + r;
                                 esimd::simd<float, kBK> sr = sc.template select<kBK, 1>(r * kBK);
-                                const esimd::simd_mask<kBK> invalid = (kv_ids > q_pos);
+                                esimd::simd_mask<kBK> invalid = (kv_ids > q_pos);
+                                if constexpr (Sparse) invalid |= ((chosen >> (uint32_t)r) & 1u) == 0u;
                                 sr.merge(-1e30f, invalid);
                                 const float cm = esimd::hmax<float>(sr);
                                 const float old_m = m_run[r];
@@ -1147,7 +1174,145 @@ int rsycl_moe_dpas_dn_prefill(rsycl_ctx* c, const void* h_bf16_in, const void* b
 int rsycl_qsa_attend_dense_prefill(rsycl_ctx* c, const float* q, const float* kc, const float* vc, const float* gate,
                                    float* o, int n_head, int n_kv, int hd, int n, int dense_pos0) {
     if (n <= 0 || n_head <= 0 || n_kv <= 0 || dense_pos0 < 0 || (n_head % n_kv) != 0) return 2;
-    return launch_qsa_flash_xmx(c, q, kc, vc, gate, o, n_head, n_kv, hd, n, dense_pos0);
+    return launch_qsa_flash_xmx<false>(c, q, kc, vc, gate, o, n_head, n_kv, hd, n, dense_pos0, nullptr, 0, 0);
+}
+
+// `rsycl_qsa_scores` for many tokens, also f32: a thread keeps the queries of 4 tokens in registers and
+// walks a tile of the pooled keys; the 8 threads of a work-group (32 tokens) share the tile in L1.
+int rsycl_qsa_scores_prefill(rsycl_ctx* c, const float* q, const float* pooled, float* scores, int pos0, int idx_heads,
+                             int ihd, int kpool, int nbmax, int n) {
+    constexpr int kT = 4, kH = 4, kDim = 128, kTile = 128;
+    if (n <= 0 || nbmax <= 0 || idx_heads != kH || ihd != kDim || kpool <= 0) return 2;
+    const size_t groups = (size_t)(n + kT * 8 - 1) / (kT * 8);
+    const size_t tiles = (size_t)(nbmax + kTile - 1) / kTile;
+    const float wgt = 1.f / std::sqrt((float)kDim);
+    try {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for<QsaScoresPfK>(
+                sycl::nd_range<2>({tiles, groups * 8}, {1, 8}),
+                [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+                    const int b0 = (int)it.get_group(0) * kTile;
+                    const int t0 = (int)it.get_global_id(1) * kT;
+                    const int m = std::min(kT, n - t0);
+                    if (m <= 0) return;
+                    // blocks complete at the last of the 4 tokens; at token t: (pos0 + t + 1) / kpool
+                    const int b1 = std::min(std::min(b0 + kTile, nbmax), (pos0 + t0 + m) / kpool);
+                    if (b0 >= b1) return;
+                    esimd::simd<float, kT * kH * kDim> qr;
+                    for (int r = 0; r < m * kH; ++r)
+                        for (int p = 0; p < 2; ++p)
+                            qr.template select<64, 1>(r * kDim + p * 64) =
+                                esimd::block_load<float, 64>(q + ((size_t)t0 * kH + r) * kDim + p * 64);
+                    esimd::simd<float, kT * 16> out;
+                    for (int bb = b0; bb < b1; bb += 16) {
+                        const int bn = std::min(16, b1 - bb);
+                        for (int b = 0; b < bn; ++b) {
+                            esimd::simd<float, kDim> pk;
+                            pk.template select<64, 1>(0) =
+                                esimd::block_load<float, 64>(pooled + (size_t)(bb + b) * kDim);
+                            pk.template select<64, 1>(64) =
+                                esimd::block_load<float, 64>(pooled + (size_t)(bb + b) * kDim + 64);
+                            for (int t = 0; t < m; ++t) {
+                                esimd::simd<float, kH> d;
+#pragma unroll
+                                for (int hh = 0; hh < kH; ++hh) {
+                                    const int r = (t * kH + hh) * kDim;
+                                    esimd::simd<float, 32> a =
+                                        qr.template select<32, 1>(r) * pk.template select<32, 1>(0);
+                                    a += qr.template select<32, 1>(r + 32) * pk.template select<32, 1>(32);
+                                    a += qr.template select<32, 1>(r + 64) * pk.template select<32, 1>(64);
+                                    a += qr.template select<32, 1>(r + 96) * pk.template select<32, 1>(96);
+                                    d[hh] = esimd::reduce<float>(a, std::plus<>{});
+                                }
+                                d = esimd::max<float>(d, esimd::simd<float, kH>(0.f));
+                                out[t * 16 + b] = esimd::reduce<float>(d, std::plus<>{}) * wgt;
+                            }
+                        }
+                        for (int t = 0; t < m; ++t) {
+                            const int seen = std::min(bn, (pos0 + t0 + t + 1) / kpool - bb);
+                            float* dst = scores + (size_t)(t0 + t) * nbmax + bb;
+                            if (seen >= 16) {
+                                esimd::simd<float, 16> v = out.template select<16, 1>(t * 16);
+                                v.copy_to(dst);
+                            } else {
+                                for (int b = 0; b < seen; ++b)
+                                    esimd::block_store<float, 1>(dst + b, esimd::simd<float, 1>((float)out[t * 16 + b]));
+                            }
+                        }
+                    }
+                });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+// Union of the KV blocks chosen by each group of 8 tokens: a merge of their ascending lists.
+// `cells`/`count` come from `rsycl_qsa_select`: per token its blocks (`kpool` cells each, ascending),
+// then the cells of its incomplete block. `un[g * un_stride]` = entries, then `block << 8 | tokens`.
+int rsycl_qsa_union(rsycl_ctx* c, const uint32_t* cells, const uint32_t* count, uint32_t* un, int pos0, int kpool,
+                    int stride, int un_stride, int n) {
+    if (n <= 0 || kpool <= 0 || pos0 < 0) return 2;
+    const size_t groups = (size_t)(n + 7) / 8;
+    try {
+        rsycl_rec(c, c->q.submit([&](sycl::handler& h) {
+            h.parallel_for<QsaUnionK>(
+                sycl::nd_range<1>(groups, 1), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                    constexpr uint32_t kEnd = 0xffffffffu;
+                    const size_t g = it.get_group(0);
+                    const uint32_t t0 = (uint32_t)g * 8;
+                    const uint32_t m = std::min(8u, (uint32_t)n - t0);
+                    const uint32_t kp = (uint32_t)kpool;
+                    uint32_t* out = un + g * (size_t)un_stride;
+                    const esimd::simd<uint32_t, 8> lane(0u, 1u);
+                    const esimd::simd_mask<8> live = lane < m;
+                    esimd::simd<uint32_t, 8> cnt(0u);
+                    for (uint32_t r = 0; r < m; ++r) cnt[r] = esimd::block_load<uint32_t, 1>(count + t0 + r)[0];
+                    const esimd::simd<uint32_t, 8> full = cnt / kp;  // complete blocks of each list
+                    // the incomplete block of a token, last in its list, if it has one
+                    const esimd::simd<uint32_t, 8> pos = lane + (uint32_t)pos0 + t0;
+                    esimd::simd<uint32_t, 8> tail = (pos + 1u) / kp;
+                    tail.merge(esimd::simd<uint32_t, 8>(kEnd), !live | (cnt % kp == 0u));
+                    esimd::simd<uint32_t, 8> at(0u), cur(kEnd);
+                    const esimd::simd<uint32_t, 8> row = (lane + t0) * (uint32_t)stride;
+                    auto fetch = [&](esimd::simd_mask<8> who) [[intel::sycl_explicit_simd]] {
+                        const esimd::simd_mask<8> in = who & (at < full);
+                        esimd::simd<uint32_t, 8> v =
+                            esimd::gather<uint32_t, 8>(cells, (row + at * kp) * 4u, in, esimd::simd<uint32_t, 8>(0u));
+                        cur.merge(v / kp, in);
+                        cur.merge(tail, who & (at == full));
+                        cur.merge(esimd::simd<uint32_t, 8>(kEnd), who & (at > full));
+                    };
+                    fetch(live);
+                    const esimd::simd<uint32_t, 8> bit = esimd::simd<uint32_t, 8>(1u) << lane;
+                    uint32_t k = 0;
+                    for (;;) {
+                        const uint32_t b = esimd::hmin<uint32_t>(cur);
+                        if (b == kEnd || k + 1 >= (uint32_t)un_stride) break;
+                        const esimd::simd_mask<8> who = cur == b;
+                        esimd::simd<uint32_t, 8> w(0u);
+                        w.merge(bit, who);
+                        const esimd::simd<uint32_t, 1> e(b << 8 | esimd::reduce<uint32_t>(w, std::plus<>{}));
+                        esimd::block_store<uint32_t, 1>(out + 1 + k, e);
+                        ++k;
+                        at.merge(at + 1u, who);
+                        fetch(who);
+                    }
+                    esimd::block_store<uint32_t, 1>(out, esimd::simd<uint32_t, 1>(k));
+                });
+        }));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+int rsycl_qsa_attend_sparse_prefill(rsycl_ctx* c, const float* q, const float* kc, const float* vc, const uint32_t* un,
+                                    const float* gate, float* o, int n_head, int n_kv, int hd, int un_stride,
+                                    int kpool, int n, int pos0) {
+    if (n <= 0 || n_head <= 0 || n_kv <= 0 || pos0 < 0 || (n_head % n_kv) != 0) return 2;
+    return launch_qsa_flash_xmx<true>(c, q, kc, vc, gate, o, n_head, n_kv, hd, n, pos0, un, un_stride, kpool);
 }
 
 // ---- 6. DeltaNet Chunked WY XMX/DPAS Prefill (`C = 32`, `hd == 128`, `n >= 32`) -------------------

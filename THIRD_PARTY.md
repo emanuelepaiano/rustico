@@ -67,6 +67,7 @@ Strata (local checkout `../Strata`), MIT License.
 
 | Where in rustico | What derives from Strata |
 |------------------|--------------------------|
+| `crates/rustico-server/src/{toolcalls,quote}.rs` | Rules (not code) for reading malformed tool calls and for quoted control tokens, from `terminal/serve/frontend.py` |
 | `crates/rustico-cpu/src/kernels/avx512.rs` | `avx512vpopcntdq` 7-bit IQ sign-mask computation (`sign_mask_from_idx`), `IQ3_S` mask-add index decoding, and decode-once multi-token AVX-512 dot structure (`engine/src/kernels/cpu/iq_avx512.cpp`) |
 
 ## DFlash 2 drafter for Qwen4-35B-A3B (RadixArk) — Apache License 2.0
@@ -93,3 +94,6 @@ it is not included in rustico.
 
 The crates from crates.io (`minijinja`, `minijinja-contrib`, `serde_json`, `memmap2`, `clap`, `thiserror`,
 `anyhow`, `hyper`, `hyper-util`, `http-body-util`, `toml`) are licensed MIT or Apache-2.0; the full list is in `Cargo.lock`.
+
+- `crates/rustico-cli/assets/nemochonk.jinja` e le regole di `crates/rustico-cli/src/convert_nemochonk.rs` vengono da llama.cpp
+  (`models/templates/mistralai-NemoChonk.jinja`, `conversion/nemochonk.py`, `gguf-py/gguf/vocab.py`), licenza MIT, commit 71cc0a444.

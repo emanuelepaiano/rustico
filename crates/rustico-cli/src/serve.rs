@@ -161,7 +161,8 @@ pub struct Args {
     /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
     #[arg(long)]
     drafter: Option<PathBuf>,
-    /// Most tokens drafted per verification pass.
+    /// Most tokens drafted per verification pass. With `mtp`, long drafts are only used where the
+    /// answer copies the text of the request: 48 suits editing and rewriting.
     #[arg(long, default_value_t = 8)]
     draft_max: usize,
     /// Draft even when the measured cost of a verification pass says plain decoding is faster
@@ -251,7 +252,10 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<Vec<&'static str>
 }
 
 /// `(total, free)` memory of the device the model runs on.
-#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "sycl", feature = "vulkan")),
+    allow(dead_code)
+)]
 fn device_memory(a: &Args) -> Option<(u64, u64)> {
     crate::gpu::device_memory(a.cpu, a.vulkan, a.sycl)
 }
@@ -372,6 +376,10 @@ fn session(
     sup: &Supervisor,
     t_load: Instant,
 ) -> Result<Vec<PathBuf>> {
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+    if crate::nemochonk::is_nemochonk(&a.model) {
+        return session_nemochonk(a, sup, t_load);
+    }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
     if a.cpu {
@@ -379,7 +387,15 @@ fn session(
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        serve(a, &m, &model, t_load, a.gpu.ram_bytes()?, false, sup)?;
+        serve(
+            a,
+            &m,
+            &model,
+            t_load,
+            a.gpu.ram_bytes()?,
+            Placement::default(),
+            sup,
+        )?;
         return Ok(files);
     }
     if let Some(idx) = a.vulkan {
@@ -388,11 +404,16 @@ fn session(
             let mtp = a.spec.iter().any(|s| s == "mtp");
             let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
             let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
-            let mut model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
+            let mut model = Model::load(
+                rustico_vulkan::VulkanBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, false, sup)?;
+            serve(a, &m, &model, t_load, ram_left, Placement::default(), sup)?;
             return Ok(files);
         }
         #[cfg(not(feature = "vulkan"))]
@@ -404,11 +425,16 @@ fn session(
             let mtp = a.spec.iter().any(|s| s == "mtp");
             let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
             let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
-            let mut model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
+            let mut model = Model::load(
+                rustico_sycl::SyclBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, false, sup)?;
+            serve(a, &m, &model, t_load, ram_left, Placement::default(), sup)?;
             return Ok(files);
         }
         #[cfg(not(feature = "sycl"))]
@@ -417,14 +443,36 @@ fn session(
     #[cfg(feature = "cuda")]
     {
         let mtp = a.spec.iter().any(|s| s == "mtp");
-        let (model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp)?;
+        let rows: Vec<usize> = match a.idle_batch {
+            Some(i) => vec![a.batch.max(i)],
+            None => crate::inspect::RESIDENT_BATCHES
+                .into_iter()
+                .filter(|&r| r > a.batch)
+                .chain([a.batch])
+                .collect(),
+        };
+        let (model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp, &rows)?;
+        // With every expert in VRAM no cached one gives way to a big batch: the plan's size.
+        let idle = if plan.options.experts_vram {
+            plan.options.max_batch
+        } else {
+            IDLE_BATCH_CUDA
+        };
         // What the plan keeps in RAM (experts, embedding, K/V, Engram rows) comes off the budget.
         let ram_left = a
             .gpu
             .ram_bytes()?
             .map(|b| b.saturating_sub(plan.bytes_in(rustico_moe::Place::Ram)));
         let hybrid = plan.slots_per_layer() < cfg.moe.n_expert as usize;
-        let r = serve(a, &m, &model, t_load, ram_left, hybrid, sup);
+        let r = serve(
+            a,
+            &m,
+            &model,
+            t_load,
+            ram_left,
+            Placement { hybrid, idle },
+            sup,
+        );
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r?;
         Ok(files)
@@ -433,8 +481,198 @@ fn session(
     bail!("built without CUDA: use --cpu")
 }
 
+/// [`session`] for NemoChonk, which runs its own forward on a CUDA, SYCL or Vulkan device: no
+/// speculation, vision or Qwen4 options.
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    crate::nemochonk::refuse(&[
+        (a.drafter.is_some(), "--drafter"),
+        (a.mmproj.is_some(), "--mmproj"),
+        (a.ngram_cache.is_some(), "--ngram-cache"),
+        (a.ngram_static.is_some(), "--ngram-static"),
+        (a.cpu, "--cpu"),
+    ])?;
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        return serve_nemochonk(
+            a,
+            sup,
+            t_load,
+            rustico_vulkan::nemochonk::VulkanNemo::new(idx)?,
+            "vulkan",
+        );
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        return serve_nemochonk(a, sup, t_load, rustico_sycl::SyclDevice::new(idx)?, "sycl");
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    return serve_nemochonk(
+        a,
+        sup,
+        t_load,
+        rustico_cuda::nemochonk::CudaNemo::new(0)?,
+        "cuda",
+    );
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: add --sycl N or --vulkan N")
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
+    a: &Args,
+    sup: &Supervisor,
+    t_load: Instant,
+    dev: D,
+    device: &str,
+) -> Result<Vec<PathBuf>> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    if a.batch == 0 {
+        bail!("--batch must be at least 1");
+    }
+    let n_slots = a.gpu.parallel.max(1);
+    let n_ctx = a.gpu.slot_ctx();
+    let threads = match a.threads {
+        Some(n) => n,
+        None => std::thread::available_parallelism()?.get(),
+    };
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let batch = a.batch.min(crate::nemochonk::MAX_CHUNK);
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max.min(batch - 1))?;
+    let runner = crate::nemochonk::load(
+        &m,
+        &crate::nemochonk::LoadOptions {
+            memory: device_memory(a),
+            vram_budget: rustico_moe::parse_budget(&a.gpu.vram_budget)?,
+            ram_budget: a.gpu.ram_bytes()?,
+            ctx: n_ctx,
+            n_seq: n_slots,
+            chunk: batch,
+            threads,
+            max_draft,
+            usage: Some(crate::nemochonk::usage_path(&a.model)),
+            adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
+        },
+        dev,
+    )?;
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: batch,
+            idle_chunk: 0,
+            prompt_checkpoints: !a.no_prompt_checkpoints,
+            max_queue: a.max_queue,
+        },
+    )?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
+    let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    if prefix_ram > 0 {
+        sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
+        if let Some(dir) = &a.kv_disk_cache {
+            let max = rustico_moe::parse_size(&a.kv_disk_max)?;
+            sched.enable_disk_cache(dir, disk_tag(a, true), max, a.kv_disk_zstd)?;
+        }
+    } else if a.kv_disk_cache.is_some() {
+        bail!("--kv-disk-cache needs --prefix-cache-ram");
+    }
+    if let Some(dir) = &a.slot_save_path {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        sched.enable_slot_files(disk_tag(a, false), a.kv_disk_zstd)?;
+    }
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            a.model
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(device);
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on {device}; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
+}
+
 /// Prompt tokens per layer-major super-chunk on CUDA while nothing is generating (`K2.4`).
+#[cfg(feature = "cuda")]
 const IDLE_BATCH_CUDA: usize = 8192;
+
+/// What the memory plan of a CUDA model decides for the server.
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    /// Some experts run on the CPU.
+    hybrid: bool,
+    /// `--idle-batch` when not given.
+    idle: usize,
+}
 
 fn serve<B: Backend>(
     a: &Args,
@@ -442,7 +680,7 @@ fn serve<B: Backend>(
     model: &Model<'_, B>,
     t_load: Instant,
     ram_left: Option<u64>,
-    hybrid: bool,
+    placed: Placement,
     sup: &Supervisor,
 ) -> Result<()>
 where
@@ -454,10 +692,7 @@ where
     if a.batch == 0 {
         bail!("--batch must be at least 1");
     }
-    let cuda = !a.cpu && a.vulkan.is_none() && a.sycl.is_none();
-    let mut idle = a
-        .idle_batch
-        .unwrap_or(if cuda { IDLE_BATCH_CUDA } else { 0 });
+    let mut idle = a.idle_batch.unwrap_or(placed.idle);
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
     let chat_defaults = a.chat_opts.defaults()?;
@@ -571,7 +806,9 @@ where
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
-            mtp_min_p: a.spec_min_p.unwrap_or(if hybrid { 0.5 } else { 0.0 }),
+            mtp_min_p: a
+                .spec_min_p
+                .unwrap_or(if placed.hybrid { 0.5 } else { 0.0 }),
             ..Default::default()
         })?;
     }

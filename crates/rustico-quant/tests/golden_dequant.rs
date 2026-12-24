@@ -74,7 +74,8 @@ macro_rules! golden {
 }
 
 golden!(
-    f16, bf16, q4_0, q8_0, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq1_s, iq1_m, iq4_nl, iq4_xs
+    f16, bf16, q4_0, q8_0, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq1_s, iq1_m, iq4_nl, iq4_xs,
+    mxfp4
 );
 
 #[test]

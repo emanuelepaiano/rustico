@@ -208,11 +208,9 @@ impl CachePolicy {
                     let Some(v) = self.layers[layer].in_slot[s as usize] else {
                         continue;
                     };
-                    if !allow_slot(s) {
-                        continue;
-                    }
+                    // The score first: `allow_slot` may ask the driver.
                     let vs = self.score_now(layer, v);
-                    if best.is_none_or(|b| vs.total_cmp(&b.2).is_lt()) {
+                    if best.is_none_or(|b| vs.total_cmp(&b.2).is_lt()) && allow_slot(s) {
                         best = Some((s, v, vs));
                     }
                 }
