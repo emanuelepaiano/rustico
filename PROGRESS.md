@@ -38,6 +38,7 @@
 - Release 0.4.0 pubblicata (9 pacchetti e `SHA256SUMS`).
 - La CI falliva dal 21/12: `ubuntu-latest` è passato a Ubuntu 26.04 e `shaderc-sys` non si compilava (`uint32_t` non
   dichiarato). `CXXFLAGS="-include cstdint"` in `ci.yml`; prova con una pull request.
+- Superato quello, clippy 1.101 (in locale c'è la 1.100.1) segnalava tre chiusure inutili in `rustico-server/src/hw.rs`: corrette.
 
 ### 2026-12-24 (parte 3) — Release 0.4.0
 - `feature/docker-qwen4-compose` e gli esperti adattivi uniti in `develop`; versione 0.4.0, changelog, README.
