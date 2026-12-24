@@ -34,6 +34,11 @@
 
 ## Log sessioni
 
+### 2026-12-24 (parte 3) — Release 0.4.0
+- `feature/docker-qwen4-compose` e gli esperti adattivi uniti in `develop`; versione 0.4.0, changelog, README.
+- `release/0.4.0` staccato da `develop`, `develop` unito in `main`, tag `release-0.4.0`: i pacchetti li compila GitHub Actions.
+- **Non incluso**: `feature/platform-multimodel-roadmap` (M17–M21 della piattaforma), da riallineare a `develop`.
+
 ### 2026-12-24 (parte 2) — NemoChonk: esperti sulla scheda che seguono il testo (`feature/nemochonk-adaptive-experts`)
 - **Fatto** (M21 F9a): `rustico-nemochonk/src/adapt.rs` tiene un punteggio per esperto (usi recenti sopra le statistiche passate); dopo ogni passaggio `NemoChonk::follow` sovrascrive i posti dei meno usati con esperti appena eseguiti dalla CPU. Vale per CUDA, Vulkan e SYCL. Attivo di default in `run` e `serve`; `--expert-cache 0` lo spegne (altri valori danno errore con NemoChonk, prima erano ignorati).
 - **Decisione**: con la speculazione gli esperti restano fissi. Scheda e CPU arrotondano in modo diverso, quindi gli scambi potrebbero cambiare il testo greedy, che per AGENTS.md §6 deve restare identico. Senza speculazione il testo può dipendere un poco da ciò che è stato eseguito prima.

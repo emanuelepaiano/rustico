@@ -7,26 +7,28 @@
 <p align="center">
   <em><a href="README.it.md">Italiano</a> · <strong>English</strong></em><br/>
   <strong>Website:</strong> <a href="https://emanuelepaiano.github.io/rustico/en/">emanuelepaiano.github.io/rustico</a> ·
-  <strong>Latest release:</strong> <a href="https://github.com/emanuelepaiano/rustico/releases/latest">v0.3.7</a> ·
+  <strong>Latest release:</strong> <a href="https://github.com/emanuelepaiano/rustico/releases/latest">v0.4.0</a> ·
   <strong>Changelog:</strong> <a href="CHANGELOG.md">CHANGELOG.md</a>
 </p>
 
-**rustico** is a standalone Rust inference engine for **Qwen4-35B-A3B** (MoE) built to run at full speed on consumer GPUs:
+**rustico** is a standalone Rust inference engine for **Qwen4-35B-A3B** and **Mistral NemoChonk Nano 95B-A7B** (MoE), built to run at full speed on consumer GPUs:
 
 - **NVIDIA CUDA (6 GB VRAM+):** hot MoE experts live in a VRAM cache while cold experts run in parallel on the CPU (AVX2 / AVX-512) directly on quantized GGUF blocks.
-- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** the entire model runs on-device with ESIMD XMX/DPAS kernels and GPU vision encoding.
+- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** all of Qwen4 runs on-device with ESIMD XMX/DPAS kernels and GPU vision encoding.
 - **Production-ready server:** OpenAI-compatible API (streaming, tool calls, JSON schema & GBNF grammars, vision/multimodal, embeddings, rerank), built-in web dashboard & playground, Prometheus metrics, and an HTTP router.
 
 ---
 
-## Performance Highlights (v0.3.7)
+## Performance Highlights (v0.4.0)
 
 All numbers are measured and backed by dated reports in [`docs/bench/`](docs/bench/).
 
 | Hardware | Model | Plain Decode | Speculative (MTP) | Prefill |
 | :--- | :--- | ---: | ---: | ---: |
 | **NVIDIA RTX 3060 Laptop 6 GB** (`sm_86`) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` | **50.0–55.1 tok/s** | **56.5 median / 63.2 peak** (`1.94×` llama.cpp at 64k) | **881–978 tok/s** (`pp7.4k`) |
-| **Intel Arc Pro B60 24 GB** (`Xe2 / SYCL`) | `Qwen4-35B-A3B-AutoRound-Q4_0` | **96.2–98.0 tok/s** | **122.5–133.0 tok/s** (**166.1 peak** on code) | **2,233 tok/s** (`pp1024`) |
+| **NVIDIA RTX 3060 12 GB** (`sm_86`) | `Qwen4-35B-A3B` IQ3_S | **60.8 tok/s** | **72–78 tok/s**, **up to 202** rewriting code (`--draft-max 48`) | **1,105–1,116 tok/s** (`pp6.6k`) |
+| **Intel Arc Pro B60 24 GB** (`Xe2 / SYCL`) | `Qwen4-35B-A3B-AutoRound-Q4_0` | **96.2–98.0 tok/s** | **122.5–133.0 tok/s** (**166.1 peak** on code) | **2,233 tok/s** (`pp1024`), **1,088–1,202** on real text |
+| **Intel Arc Pro B60 24 GB** + 38 GB RAM | `NemoChonk-Nano-95B-A7B` | **29.6 tok/s** (five texts) | **37–45 tok/s** on code (n-gram) | **54–80 tok/s** |
 
 > Speculative decoding (`--spec mtp --spec-force`) is **3/3 bit-identical** in greedy mode and **distribution-exact** (Leviathan sampling) at `temp > 0`.
 
@@ -50,17 +52,17 @@ Prebuilt Linux `x86_64` packages are available on the [Releases page](https://gi
 
 ```bash
 # Debian / Ubuntu (.deb — install one variant only: rustico, rustico-cuda, or rustico-sycl)
-sudo apt install ./rustico-cuda_0.3.7_amd64.deb
+sudo apt install ./rustico-cuda_0.4.0_amd64.deb
 
 # Portable archive (.tar.gz)
-tar xzf rustico-0.3.7-linux-x86_64-cuda.tar.gz
-./rustico-0.3.7-linux-x86_64-cuda/bin/rustico --version
+tar xzf rustico-0.4.0-linux-x86_64-cuda.tar.gz
+./rustico-0.4.0-linux-x86_64-cuda/bin/rustico --version
 
 # Verify checksums
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-> **Runtime requirements:** `cuda` packages require the NVIDIA driver; `sycl` packages require the Intel compute runtime (oneAPI libraries are bundled; `.deb` is built on Ubuntu 24.04). To package locally: `scripts/package-release.sh release/0.3.7 --variant cpu,cuda,sycl --format deb,tar,zip`.
+> **Runtime requirements:** `cuda` packages require the NVIDIA driver; `sycl` packages require the Intel compute runtime (oneAPI libraries are bundled; `.deb` is built on Ubuntu 24.04). To package locally: `scripts/package-release.sh release/0.4.0 --variant cpu,cuda,sycl --format deb,tar,zip`.
 
 ---
 

@@ -8,10 +8,37 @@ While the major version is 0, the HTTP API and flags may change between minor ve
 
 ## [Unreleased]
 
-- CUDA: when another program takes part of the GPU's memory, the server gives up cached experts and starts the prompt again, instead of answering "out of memory" to every request.
-- Playground: it no longer shows generations started by other clients.
-- A reply that runs out of device memory half-way goes on from where it was: the client only sees a pause.
-- Log: internal warnings and errors, failed requests included, are written to stderr and so to `/api/logs`.
+## [0.4.0] — 2026-12-24
+
+### 🐿️ New model: Mistral NemoChonk Nano 95B-A7B (Preview)
+- 🎉 **A second architecture, on CUDA, SYCL and Vulkan**: Mistral's 95B MoE (7B active) runs on a single 24 GB card by splitting its **44.6 GiB of experts** between device and RAM. `rustico serve` and `rustico run`, checked against llama.cpp (**top-1 13/13**, and **24/24** on a 3,010-token context).
+- 📦 **`rustico convert-nemochonk`**: from Mistral's safetensors release straight to GGUF, with the MXFP4 experts kept as they are.
+- 🧭 **Experts that follow the text**: the device keeps the experts in use *now*, not the ones chosen at load. On the Arc Pro B60, five different texts: **26.8 → 29.6 tok/s (+10%)**, expert uses on the device **48% → 68%**. `--expert-cache 0` turns it off.
+- ⚡ **N-gram speculation (`--spec ngram`)**: greedy text identical to a run without it; code on the B60 **31 → 37–45 tok/s** once the usage statistics fit the text.
+- 🛠️ Mistral's reasoning (`[THINK]`), tool calls (`[TOOL_CALLS]`) and `reasoning_effort` in the OpenAI API.
+
+### 🚀 CUDA Performance (NVIDIA RTX 3060 12 GB · `sm_86`)
+- 🏎️ **Fewer GPU waits in decode**: with MTP, new text **65–70 → 72–78 tok/s** with IQ3_S and **55–57 → 61–62 tok/s** with Q4_K_M, by running the shared expert while the host routes and starting the CPU experts beside the GPU launches.
+- ✍️ **Long prompt-lookup drafts (`--draft-max 48`)**: rewriting a script with one name changed goes **107 → 202 tok/s** (IQ3_S) and **92 → 144 tok/s** (Q4_K_M); new text is unchanged.
+- 🧠 **Every expert in VRAM when the plan has room**: from about 16 GB with IQ3_XXS the hybrid path is skipped altogether (from the memory planner; not measured on such a card yet).
+
+### 🔥 SYCL Performance (Intel Arc Pro B60 24 GB)
+- 📚 **2× faster prefill on real, never-seen text**: 2.4k tokens **562 → 1,186 tok/s**, 11k tokens **614 → 1,202 tok/s**, 46k tokens **596 → 1,088 tok/s**. Engram rows are read ahead from the disk, and sparse attention past 2,048 tokens now runs on XMX.
+- 💨 **Faster first replies**: decode **+10–23%** on code and **+16–18%** on prose for a first request.
+
+### 🌋 Vulkan
+- ↩️ **Rollback of a rejected draft from 43–49 ms to 2.4 ms** (12 layers), with the arg-max on the device; Engram rows read ahead (prefill **+8–16%**).
+
+### 🛡️ Reliability
+- 🧯 **"CUDA out of memory" no longer takes the server down**: when another program takes part of the GPU, rustico gives up cached experts and starts the prompt again.
+- ⏯️ **Replies resume**: one that runs out of device memory half-way goes on from where it was; the client only sees a pause.
+- 🔧 **Tool calls read as agents and models really write them**, and native call tags no longer leak into the answer.
+- 🔒 **Playground**: it no longer shows generations started by other clients.
+- 📝 **Log**: internal warnings and errors, failed requests included, go to stderr and so to `/api/logs`.
+- 🐛 Fixed an intermittent SYCL crash at start-up (concurrent device enumeration) and a missed wake-up in the CPU thread pool.
+
+### 🐳 Docker
+- 🆕 **`docker/compose.qwen4.yaml`**: Qwen4 on a 12 GB NVIDIA card with the fastest options measured, 128k context, and expert statistics saved on stop.
 
 ## [0.3.7] — 2026-12-21
 

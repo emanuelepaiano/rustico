@@ -8,10 +8,37 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ## [Non rilasciato]
 
-- CUDA: se un altro programma occupa parte della memoria della GPU, il server cede esperti in cache e ricomincia il prompt, invece di rispondere "out of memory" a ogni richiesta.
-- Playground: non mostra più le generazioni avviate da altri client.
-- Una risposta interrotta a metà per mancanza di memoria del dispositivo riprende dal punto in cui era: il client vede solo una pausa.
-- Log: gli avvisi e gli errori interni, comprese le richieste fallite, sono scritti su stderr e quindi in `/api/logs`.
+## [0.4.0] — 2026-12-24
+
+### 🐿️ Nuovo modello: Mistral NemoChonk Nano 95B-A7B (Preview)
+- 🎉 **Una seconda architettura, su CUDA, SYCL e Vulkan**: il MoE da 95B di Mistral (7B attivi) gira su una sola scheda da 24 GB dividendo i suoi **44,6 GiB di esperti** tra dispositivo e RAM. `rustico serve` e `rustico run`, verificati contro llama.cpp (**top-1 13/13**, e **24/24** su un contesto di 3.010 token).
+- 📦 **`rustico convert-nemochonk`**: dai safetensors di Mistral direttamente a GGUF, con gli esperti MXFP4 lasciati come sono.
+- 🧭 **Esperti che seguono il testo**: sul dispositivo restano gli esperti che servono *adesso*, non quelli scelti al caricamento. Sulla Arc Pro B60, cinque testi diversi: **26,8 → 29,6 tok/s (+10%)**, usi degli esperti sul dispositivo **48% → 68%**. `--expert-cache 0` lo spegne.
+- ⚡ **Speculazione n-gram (`--spec ngram`)**: testo greedy identico a quello senza; codice sulla B60 **31 → 37–45 tok/s** quando le statistiche d'uso sono adatte al testo.
+- 🛠️ Ragionamento (`[THINK]`), chiamate agli strumenti (`[TOOL_CALLS]`) e `reasoning_effort` di Mistral nell'API OpenAI.
+
+### 🚀 Prestazioni CUDA (NVIDIA RTX 3060 12 GB · `sm_86`)
+- 🏎️ **Meno attese della GPU in decode**: con MTP, testo nuovo **65–70 → 72–78 tok/s** con IQ3_S e **55–57 → 61–62 tok/s** con Q4_K_M, eseguendo l'esperto condiviso mentre l'host instrada e avviando gli esperti CPU accanto ai lanci sulla GPU.
+- ✍️ **Bozze lunghe dal testo della richiesta (`--draft-max 48`)**: riscrivere uno script cambiando un nome passa da **107 → 202 tok/s** (IQ3_S) e da **92 → 144 tok/s** (Q4_K_M); il testo nuovo resta invariato.
+- 🧠 **Tutti gli esperti in VRAM quando il piano ha spazio**: da circa 16 GB con IQ3_XXS il percorso ibrido non serve più (dal planner di memoria; non ancora misurato su una scheda così).
+
+### 🔥 Prestazioni SYCL (Intel Arc Pro B60 24 GB)
+- 📚 **Prefill 2× più veloce su testo vero, mai letto**: 2,4k token **562 → 1.186 tok/s**, 11k token **614 → 1.202 tok/s**, 46k token **596 → 1.088 tok/s**. Le righe Engram si leggono in anticipo dal disco e l'attenzione sparsa oltre i 2.048 token gira su XMX.
+- 💨 **Prime risposte più rapide**: decode **+10–23%** sul codice e **+16–18%** sulla prosa alla prima richiesta.
+
+### 🌋 Vulkan
+- ↩️ **Ritorno indietro da una bozza rifiutata da 43–49 ms a 2,4 ms** (12 layer), con l'arg-max sul dispositivo; righe Engram lette in anticipo (prefill **+8–16%**).
+
+### 🛡️ Affidabilità
+- 🧯 **"CUDA out of memory" non blocca più il server**: se un altro programma occupa parte della GPU, rustico cede esperti in cache e ricomincia il prompt.
+- ⏯️ **Le risposte riprendono**: una risposta interrotta a metà per mancanza di memoria del dispositivo continua dal punto in cui era; il client vede solo una pausa.
+- 🔧 **Chiamate agli strumenti lette come le scrivono davvero agenti e modelli**, e i tag nativi non finiscono più nella risposta.
+- 🔒 **Playground**: non mostra più le generazioni avviate da altri client.
+- 📝 **Log**: gli avvisi e gli errori interni, comprese le richieste fallite, vanno su stderr e quindi in `/api/logs`.
+- 🐛 Corretti un crash intermittente di SYCL all'avvio (enumerazione concorrente dei dispositivi) e un risveglio mancato nel pool di thread della CPU.
+
+### 🐳 Docker
+- 🆕 **`docker/compose.qwen4.yaml`**: Qwen4 su una scheda NVIDIA da 12 GB con le opzioni più veloci misurate, 128k di contesto e statistiche degli esperti salvate all'arresto.
 
 ## [0.3.7] — 2026-12-21
 
