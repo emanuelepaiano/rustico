@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-24 (parte 2) — NemoChonk: esperti sulla scheda che seguono il testo (`feature/nemochonk-adaptive-experts`)
+- **Fatto** (M21 F9a): `rustico-nemochonk/src/adapt.rs` tiene un punteggio per esperto (usi recenti sopra le statistiche passate); dopo ogni passaggio `NemoChonk::follow` sovrascrive i posti dei meno usati con esperti appena eseguiti dalla CPU. Vale per CUDA, Vulkan e SYCL. Attivo di default in `run` e `serve`; `--expert-cache 0` lo spegne (altri valori danno errore con NemoChonk, prima erano ignorati).
+- **Decisione**: con la speculazione gli esperti restano fissi. Scheda e CPU arrotondano in modo diverso, quindi gli scambi potrebbero cambiare il testo greedy, che per AGENTS.md §6 deve restare identico. Senza speculazione il testo può dipendere un poco da ciò che è stato eseguito prima.
+- **Simulazione** su scelte del router registrate, posti come sulla B60: usi sulla scheda da 37/70/37% a 77/83/79% (codice, italiano, matematica).
+- **RTX 3060 6 GB, modello vero**: usi sulla scheda da 1,2–1,4% a 28,2%; velocità senza un guadagno stabile dimostrato. Due prove adattive molto lente, con il disco già lento prima di ogni scambio, non ripetute in 4 prove successive: causa non accertata. Dettagli in `docs/bench/2026-12-24-nemochonk-esperti-adattivi.md`.
+- **Log**: `serve` con NemoChonk scriveva sempre "on sycl"; ora scrive il dispositivo vero. All'uscita stampa quota sulla scheda e scambi.
+- **Test**: modello giocattolo contro la CPU con esperti che si spostano, su CUDA, Vulkan e SYCL (un dispositivo del portatile, non la B60); test unitari dei crate toccati e clippy del workspace puliti. Non rilanciata l'intera suite del workspace.
+- **Non provato**: B60.
+- **Prossimo passo**: con la B60 collegata, suite SYCL e confronto fissi/adattivi (F9b); merge su decisione dell'utente.
+
 ### 2026-12-24 — Ripresa a metà risposta dopo un "out of memory" (`feature/resume-after-oom`)
 - **Scheduler** (`rustico-engine/src/scheduler.rs`): se un passaggio fallisce per memoria durante il decode, lo slot torna al checkpoint del prompt (o a uno stato vuoto, se manca o se ci sono immagini), rivaluta i token già generati e continua dal token già campionato. Il campionatore non si muove. Limite: 2 riprese senza almeno 64 token nuovi in mezzo.
 - **Corretti due difetti della parte 10**: in un passaggio con più richieste veniva ripresa solo la prima; `make_room` rinunciava quando bastava la memoria appena liberata dal pool.
