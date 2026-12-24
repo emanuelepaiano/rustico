@@ -34,6 +34,19 @@
 
 ## Log sessioni
 
+### 2026-12-24 (parte 2) — NemoChonk: esperti sulla scheda che seguono il testo (`feature/nemochonk-adaptive-experts`)
+- **Fatto** (M21 F9a): `rustico-nemochonk/src/adapt.rs` tiene un punteggio per esperto (usi recenti sopra le statistiche passate); dopo ogni passaggio `NemoChonk::follow` sovrascrive i posti dei meno usati con esperti appena eseguiti dalla CPU. Vale per CUDA, Vulkan e SYCL. Attivo di default in `run` e `serve`; `--expert-cache 0` lo spegne (altri valori danno errore con NemoChonk, prima erano ignorati).
+- **Decisione**: con la speculazione gli esperti restano fissi. Scheda e CPU arrotondano in modo diverso, quindi gli scambi potrebbero cambiare il testo greedy, che per AGENTS.md §6 deve restare identico. Senza speculazione il testo può dipendere un poco da ciò che è stato eseguito prima.
+- **Simulazione** su scelte del router registrate, posti come sulla B60: usi sulla scheda da 37/70/37% a 77/83/79% (codice, italiano, matematica).
+- **RTX 3060 6 GB, modello vero**: usi sulla scheda da 1,2–1,4% a 28,2%; velocità senza un guadagno stabile dimostrato. Due prove adattive molto lente, con il disco già lento prima di ogni scambio, non ripetute in 4 prove successive: causa non accertata. Dettagli in `docs/bench/2026-12-24-nemochonk-esperti-adattivi.md`.
+- **Log**: `serve` con NemoChonk scriveva sempre "on sycl"; ora scrive il dispositivo vero. All'uscita stampa quota sulla scheda e scambi.
+- **Test**: modello giocattolo contro la CPU con esperti che si spostano, su CUDA, Vulkan e SYCL (un dispositivo del portatile, non la B60); test unitari dei crate toccati e clippy del workspace puliti. Non rilanciata l'intera suite del workspace.
+- **B60** (F9b): la versione tarata in simulazione era più lenta (circa 15 contro 21 tok/s): esperti usciti dalla scheda riletti dal disco e attese sui trasferimenti. Ora un esperto esce solo se è già in RAM (`rustico-cpu/src/pager.rs`, un thread a parte), la RAM occupata resta costante, i trasferimenti si accodano, margine 10 usi. Risultato: 26,8 → 29,6 tok/s (+10%), usi sulla scheda 48% → 68%, prove alternate.
+- **Corretto un difetto preesistente**: `read_ahead` leggeva solo i primi 128 KiB di ogni matrice.
+- **Corretta la build solo CPU** (`--no-default-features`), rotta in `develop` dal commit che ha aggiunto `log.rs`: la riga `cfg` del modulo NemoChonk era finita su `log`.
+- **Suite `rustico-sycl` sulla B60**: 28 test verdi prima delle ultime modifiche; dopo, rilanciati i test NemoChonk su SYCL, CUDA e Vulkan e quelli unitari. `memmap2` aggiunto ai dev-dependencies di `rustico-cpu` (già nel workspace).
+- **Prossimo passo**: merge su decisione dell'utente; poi `MAX_CHUNK` e tempo di accodamento sulla B60.
+
 ### 2026-12-24 — Ripresa a metà risposta dopo un "out of memory" (`feature/resume-after-oom`)
 - **Scheduler** (`rustico-engine/src/scheduler.rs`): se un passaggio fallisce per memoria durante il decode, lo slot torna al checkpoint del prompt (o a uno stato vuoto, se manca o se ci sono immagini), rivaluta i token già generati e continua dal token già campionato. Il campionatore non si muove. Limite: 2 riprese senza almeno 64 token nuovi in mezzo.
 - **Corretti due difetti della parte 10**: in un passaggio con più richieste veniva ripresa solo la prima; `make_room` rinunciava quando bastava la memoria appena liberata dal pool.

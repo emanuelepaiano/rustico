@@ -103,6 +103,10 @@ impl NemoDevice for SyclDevice {
         b.write_async(data)
     }
 
+    fn buf_write_at_async(&self, b: &DeviceBuf, offset: usize, data: &[u8]) -> Result<()> {
+        b.write_at_async(offset, data)
+    }
+
     fn buf_read_at(&self, b: &DeviceBuf, offset: usize, out: &mut [u8]) -> Result<()> {
         b.read_at(offset, out)
     }

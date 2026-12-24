@@ -198,7 +198,38 @@ impl<'m> EngramRows<'m> {
 /// Asks for the whole of a mapped slice at once: by page faults alone the kernel sees several
 /// threads at different offsets, gives up on read-ahead and reads 4 KiB at a time.
 pub fn read_ahead(b: &[u8]) {
-    advise(b, libc::MADV_WILLNEED);
+    // one request reads no more than the disk's `read_ahead_kb`, and forgets the rest
+    b.chunks(READ_AHEAD)
+        .for_each(|b| advise(b, libc::MADV_WILLNEED));
+}
+
+/// The usual `read_ahead_kb`.
+const READ_AHEAD: usize = 128 << 10;
+
+/// Takes a mapped slice out of RAM; read again, it comes from the disk.
+pub fn let_go(b: &[u8]) {
+    advise(b, libc::MADV_PAGEOUT);
+}
+
+/// Whether all of a mapped slice is in RAM (`false` if the system does not say).
+pub fn in_ram(b: &[u8]) -> bool {
+    if b.is_empty() {
+        return true;
+    }
+    let (start, len) = pages(b);
+    let mut here = vec![0u8; len / PAGE];
+    // SAFETY: the range covers whole pages of a live mapping and `here` has a byte for each.
+    let r = unsafe { libc::mincore(start as *mut libc::c_void, len, here.as_mut_ptr().cast()) };
+    r == 0 && here.iter().all(|p| p & 1 == 1)
+}
+
+const PAGE: usize = 4096;
+
+/// Start and length of the pages that contain `b`.
+fn pages(b: &[u8]) -> (usize, usize) {
+    let start = b.as_ptr() as usize & !(PAGE - 1);
+    let end = (b.as_ptr() as usize + b.len()).next_multiple_of(PAGE);
+    (start, end - start)
 }
 
 /// `madvise` on the pages that contain `b` (advice only: errors are ignored).
@@ -206,13 +237,11 @@ fn advise(b: &[u8], advice: libc::c_int) {
     if b.is_empty() {
         return;
     }
-    let page = 4096usize;
-    let start = b.as_ptr() as usize & !(page - 1);
-    let end = (b.as_ptr() as usize + b.len()).next_multiple_of(page);
+    let (start, len) = pages(b);
     // SAFETY: the range covers whole pages of a live mapping (`b` borrows from it for 'm); the
-    // advices used (RANDOM, WILLNEED) never change its contents.
+    // advices used (RANDOM, WILLNEED, PAGEOUT) never change its contents.
     unsafe {
-        libc::madvise(start as *mut libc::c_void, end - start, advice);
+        libc::madvise(start as *mut libc::c_void, len, advice);
     }
 }
 

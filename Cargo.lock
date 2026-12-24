@@ -742,6 +742,7 @@ name = "rustico-cpu"
 version = "0.3.7"
 dependencies = [
  "libc",
+ "memmap2",
  "rustico-backend",
  "rustico-engine",
  "rustico-gguf",

@@ -45,6 +45,15 @@ pub trait NemoDevice {
     fn buf_write_at(&self, b: &Self::Buf, offset: usize, data: &[u8]) -> Result<(), Self::Error>;
     /// Like [`Self::buf_write_at`] at 0, without waiting.
     fn buf_write_async(&self, b: &Self::Buf, data: &[u8]) -> Result<(), Self::Error>;
+    /// Like [`Self::buf_write_at`], without waiting on the backends that can.
+    fn buf_write_at_async(
+        &self,
+        b: &Self::Buf,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), Self::Error> {
+        self.buf_write_at(b, offset, data)
+    }
     fn buf_read_at(&self, b: &Self::Buf, offset: usize, out: &mut [u8]) -> Result<(), Self::Error>;
     fn copy(
         &self,

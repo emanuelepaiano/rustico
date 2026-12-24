@@ -499,18 +499,25 @@ fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<
             sup,
             t_load,
             rustico_vulkan::nemochonk::VulkanNemo::new(idx)?,
+            "vulkan",
         );
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
     }
     if let Some(idx) = a.sycl {
         #[cfg(feature = "sycl")]
-        return serve_nemochonk(a, sup, t_load, rustico_sycl::SyclDevice::new(idx)?);
+        return serve_nemochonk(a, sup, t_load, rustico_sycl::SyclDevice::new(idx)?, "sycl");
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
-    return serve_nemochonk(a, sup, t_load, rustico_cuda::nemochonk::CudaNemo::new(0)?);
+    return serve_nemochonk(
+        a,
+        sup,
+        t_load,
+        rustico_cuda::nemochonk::CudaNemo::new(0)?,
+        "cuda",
+    );
     #[cfg(not(feature = "cuda"))]
     bail!("built without CUDA: add --sycl N or --vulkan N")
 }
@@ -521,6 +528,7 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
     sup: &Supervisor,
     t_load: Instant,
     dev: D,
+    device: &str,
 ) -> Result<Vec<PathBuf>> {
     let m = if a.splits.is_empty() {
         rustico_gguf::GgufModel::open(&a.model)
@@ -560,6 +568,7 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
             threads,
             max_draft,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
+            adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
         },
         dev,
     )?;
@@ -623,7 +632,7 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
         .with_model_control(sup.ctl.clone())
         .with_chat_defaults(chat_defaults)
         .with_capture(a.capture_requests)
-        .with_device("sycl");
+        .with_device(device);
         let state = match &a.ui_dir {
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,
@@ -632,7 +641,7 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
         *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
     eprintln!(
-        "loaded in {:.1} s on sycl; {n_slots} slot(s) of {n_ctx} positions; listening on \
+        "loaded in {:.1} s on {device}; {n_slots} slot(s) of {n_ctx} positions; listening on \
          http://{addr} (Ctrl-C to stop)",
         t_load.elapsed().as_secs_f64()
     );

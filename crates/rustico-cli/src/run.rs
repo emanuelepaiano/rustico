@@ -497,6 +497,7 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             threads,
             max_draft,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
+            adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
         },
         dev,
     )?;
