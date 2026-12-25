@@ -50,13 +50,13 @@ pub struct Args {
     /// Random seed (default: from the clock).
     #[arg(long, default_value_t = SEED_RANDOM)]
     seed: u32,
-    /// Threads for the matrix products (default: all).
+    /// Threads of `--cpu` (default: one per physical core).
     #[arg(short, long)]
     threads: Option<usize>,
     /// Print the generated token ids at the end.
     #[arg(long)]
     ids: bool,
-    /// Run on the CPU reference backend (slow) instead of the GPU.
+    /// Run on the CPU alone, without a GPU.
     #[arg(long)]
     cpu: bool,
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
@@ -122,8 +122,12 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         return run_nemochonk(a, t_load, threads);
     }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
-    if a.cpu {
+    if a.cpu && crate::cpu::reference() {
         let model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        return generate(a, &m, &model, t_load);
+    }
+    if a.cpu {
+        let model = Model::load(crate::cpu::backend(&a.gpu, a.threads)?, &m, &cfg)?;
         return generate(a, &m, &model, t_load);
     }
     if let Some(idx) = a.vulkan {

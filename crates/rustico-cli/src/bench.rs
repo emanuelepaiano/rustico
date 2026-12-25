@@ -51,6 +51,9 @@ pub struct Args {
     /// Print one JSON object per depth instead of the markdown table.
     #[arg(long)]
     json: bool,
+    /// Run on the CPU alone, without a GPU.
+    #[arg(long, conflicts_with_all = ["vulkan", "sycl"])]
+    cpu: bool,
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
     #[arg(long, value_name = "INDEX")]
     vulkan: Option<usize>,
@@ -95,6 +98,22 @@ impl Tokens {
 }
 
 pub fn run(a: &Args) -> Result<()> {
+    if a.cpu {
+        check(a)?;
+        let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+        let backend = crate::cpu::backend(&a.gpu, None)?;
+        let model = rustico_model::qwen4exp::Model::load(backend, &m, &cfg)?;
+        return measure(
+            a,
+            &model,
+            verify_tokens(a, &m)?,
+            |_| None,
+            Hooks {
+                sync: |_| Ok(()),
+                profiler: |_, _, _, _| Ok(()),
+            },
+        );
+    }
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
@@ -156,7 +175,7 @@ pub fn run(a: &Args) -> Result<()> {
         bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(not(feature = "cuda"))]
-    bail!("rustico bench needs the CUDA, Vulkan or SYCL build");
+    bail!("built without CUDA: use --cpu");
     #[cfg(feature = "cuda")]
     {
         check(a)?;
