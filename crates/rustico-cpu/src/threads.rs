@@ -46,6 +46,12 @@ impl ThreadPool {
     /// so all physical cores contribute with zero core contention, K3.2). `n = 1` runs on the
     /// caller with no background threads.
     pub fn new(n: usize, cpus: Option<&[usize]>) -> Self {
+        Self::with_spin(n, cpus, Duration::ZERO)
+    }
+
+    /// [`Self::new`] with workers that wait `spin` for the next job before they park
+    /// (`RUSTICO_CPU_SPIN_US` overrides it).
+    pub fn with_spin(n: usize, cpus: Option<&[usize]>, spin: Duration) -> Self {
         let n = n.max(1);
         let n_workers = n - 1;
         let shared = Arc::new(Shared {
@@ -59,12 +65,10 @@ impl ThreadPool {
             // mixer gaps (~350–600 µs), cutting CPU power nearly in half and letting Intel laptops
             // sustain higher boost clocks (+1.6 tok/s overall, +9.4 tok/s burst, flat 51 tok/s at
             // 64k without thermal collapse to 1.6 GHz).
-            spin: Duration::from_micros(
-                std::env::var("RUSTICO_CPU_SPIN_US")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0),
-            ),
+            spin: std::env::var("RUSTICO_CPU_SPIN_US")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(spin, Duration::from_micros),
         });
         let cpus = cpus.map(<[usize]>::to_vec).unwrap_or_default();
         let workers = (0..n_workers)

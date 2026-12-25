@@ -14,7 +14,11 @@
 mod avx2;
 mod avx512;
 pub mod experts;
+pub mod float;
+#[cfg(target_arch = "x86_64")]
+mod kquants;
 pub mod mxfp4;
+pub mod q8;
 pub mod scalar;
 
 use rustico_gguf::GgmlType;
@@ -39,30 +43,35 @@ impl Default for BlockQ8K {
     }
 }
 
-/// `quantize_row_q8_K_ref`: scale `−127 / max` with the sign of the largest value, nearest
-/// integer with ties to even, clamped to 127. `x.len()` must be `out.len() · 256`.
-pub fn quantize_q8k(x: &[f32], out: &mut [BlockQ8K]) {
-    assert_eq!(x.len(), out.len() * QK_K, "Q8_K: {} values", x.len());
-    for (b, y) in x.chunks_exact(QK_K).zip(out.iter_mut()) {
-        let (mut amax, mut max) = (0f32, 0f32);
-        for &v in b {
-            if v.abs() > amax {
-                amax = v.abs();
-                max = v;
+float::per_isa! {
+    /// `quantize_row_q8_K_ref`: scale `−127 / max` with the sign of the largest value, nearest
+    /// integer with ties to even, clamped to 127. `x.len()` must be `out.len() · 256`.
+    pub fn quantize_q8k(x: &[f32], out: &mut [BlockQ8K]) {
+        assert_eq!(x.len(), out.len() * QK_K, "Q8_K: {} values", x.len());
+        for (b, y) in x.chunks_exact(QK_K).zip(out.iter_mut()) {
+            let mut m = [0f32; 16];
+            for c in b.chunks_exact(16) {
+                for i in 0..16 {
+                    let v = c[i].abs();
+                    m[i] = if v > m[i] { v } else { m[i] };
+                }
             }
+            let amax = m.iter().fold(0f32, |m, &v| m.max(v));
+            if amax == 0.0 {
+                *y = BlockQ8K::default();
+                continue;
+            }
+            // the first of the largest, with its sign
+            let max = b.iter().copied().find(|v| v.abs() == amax).unwrap_or(amax);
+            let iscale = -127.0 / max;
+            for (q, &v) in y.qs.iter_mut().zip(b) {
+                *q = ((iscale * v).round_ties_even() as i32).min(127) as i8;
+            }
+            for (s, q) in y.bsums.iter_mut().zip(y.qs.chunks_exact(16)) {
+                *s = q.iter().map(|&v| v as i16).sum();
+            }
+            y.d = 1.0 / iscale;
         }
-        if amax == 0.0 {
-            *y = BlockQ8K::default();
-            continue;
-        }
-        let iscale = -127.0 / max;
-        for (q, &v) in y.qs.iter_mut().zip(b) {
-            *q = ((iscale * v).round_ties_even() as i32).min(127) as i8;
-        }
-        for (s, q) in y.bsums.iter_mut().zip(y.qs.chunks_exact(16)) {
-            *s = q.iter().map(|&v| v as i16).sum();
-        }
-        y.d = 1.0 / iscale;
     }
 }
 
