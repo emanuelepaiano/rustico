@@ -3,10 +3,14 @@
 //! small `ne` (< 32, non-multiple of 32), and Qwen4's `(ne=256, nu=8)`.
 use rustico_backend::blocks::MoeDims;
 use rustico_backend::{Backend, host};
-use rustico_cuda::CudaBackend;
+use rustico_cuda::{CudaBackend, Device};
 
 #[test]
 fn gpu_moe_route_matches_host() {
+    if Device::count() == 0 {
+        eprintln!("no CUDA device: skipped");
+        return;
+    }
     let b = CudaBackend::new(0, 1 << 30).expect("cuda device");
 
     let mut s = 0x9e37_79b9_7f4a_7c15u64;

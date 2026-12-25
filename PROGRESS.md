@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-24 (parte 4) — CI di `main`
+- Release 0.4.0 pubblicata (9 pacchetti e `SHA256SUMS`).
+- La CI falliva dal 21/12: `ubuntu-latest` è passato a Ubuntu 26.04 e `shaderc-sys` non si compilava (`uint32_t` non
+  dichiarato). `CXXFLAGS="-include cstdint"` in `ci.yml`; prova con una pull request.
+- Superato quello, clippy 1.101 (in locale c'è la 1.100.1) segnalava tre chiusure inutili in `rustico-server/src/hw.rs`: corrette.
+- I test, mai partiti prima su GitHub, fallivano senza GPU in `argmax`, `moe_route`, `dn_lazy` (CUDA) e `prefill` (SYCL):
+  ora si saltano con una nota, come gli altri. Sulla RTX 3060 i sei test CUDA passano; `prefill` non rieseguito sulla B60.
+
 ### 2026-12-24 (parte 3) — Release 0.4.0
 - `feature/docker-qwen4-compose` e gli esperti adattivi uniti in `develop`; versione 0.4.0, changelog, README.
 - `release/0.4.0` staccato da `develop`, `develop` unito in `main`, tag `release-0.4.0`: i pacchetti li compila GitHub Actions.
