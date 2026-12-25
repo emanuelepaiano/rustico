@@ -2,10 +2,14 @@
 //! `rustico_backend::host::top_k`, including ties across chunk boundaries, single-chunk rows,
 //! multi-row verification shapes, all-negative rows, `k > cols`, and full Qwen4 vocab (248,320).
 use rustico_backend::{Backend, host};
-use rustico_cuda::CudaBackend;
+use rustico_cuda::{CudaBackend, Device};
 
 #[test]
 fn gpu_argmax_and_topk_match_host_reference() {
+    if Device::count() == 0 {
+        eprintln!("no CUDA device: skipped");
+        return;
+    }
     let b = CudaBackend::new(0, 1 << 30).expect("cuda device");
 
     let mut s = 0x517c_c1b7_2722_0a95u64;
@@ -59,6 +63,10 @@ fn matmul_draft_top_k_matches_sub_vocab_and_special_window() {
     use rustico_backend::QTensor;
     use rustico_gguf::GgmlType;
 
+    if Device::count() == 0 {
+        eprintln!("no CUDA device: skipped");
+        return;
+    }
     let b = CudaBackend::new(0, 1 << 30).expect("cuda device");
     let cols = 256usize;
     let vocab = 80_000usize;
