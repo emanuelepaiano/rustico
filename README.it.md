@@ -79,7 +79,7 @@ make check && make build
 source /opt/intel/oneapi/setvars.sh
 cargo build --release --features sycl -p rustico-cli
 
-# Solo CPU (riferimento)
+# Solo CPU, senza scheda grafica (poi `--cpu`)
 cargo build --release --no-default-features --features cpu
 ```
 

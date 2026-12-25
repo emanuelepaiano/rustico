@@ -41,7 +41,7 @@ Reference: https://github.com/ggml-org/llama.cpp, commit `5c28615b8`.
 | `crates/rustico-sycl/cpp/blocks.cpp` (`rsycl_qsa_select`, `rsycl_qsa_attend`) | ported from `crates/rustico-cuda/kernels/blocks.cu` (`build_qsa_sel`, `build_attn_qsa` of `src/models/qwen4exp.cpp`) |
 | `crates/rustico-cuda/kernels/mmq.cu` | idea from ggml-cuda's `mmq.cuh` (each type loaded as «q8_0 with a scale per 16 values», one generic kernel on int8 `mma`); type decoding is rustico's own |
 | `crates/rustico-cuda/kernels/blocks.cu` (`kv_store_q4_0`, q4_0 KV) | `quantize_row_q4_0_ref` (`ggml/src/ggml-quants.c`) and the `block_q4_0` layout |
-| `crates/rustico-cpu/src/kernels/{avx2,avx512}.rs` | `ggml_vec_dot_*_q8_K` from `ggml/src/ggml-cpu/arch/x86/quants.c` (integer sums per sub-block); the AVX-512 variant (sign masks, VNNI) is rustico's own |
+| `crates/rustico-cpu/src/kernels/{avx2,avx512,kquants,q8}.rs` | `ggml_vec_dot_*_q8_K` from `ggml/src/ggml-cpu/arch/x86/quants.c` (integer sums per sub-block); the AVX-512 variant (sign masks, VNNI) is rustico's own |
 | `crates/rustico-backend/src/host.rs` | expert routing (`build_moe_ffn`), block selection (`build_qsa_sel`), n-gram hash (`llm_graph_input_qwen4exp_ple::set_input`) |
 | `crates/rustico-cpu/src/kernels/` | `quantize_row_q8_K_ref` (`ggml/src/ggml-quants.c`), generic `ggml_vec_dot_{iq2_xxs,iq2_xs,iq2_s,iq3_xxs,iq3_s,iq1_m,q4_K}_q8_K` (`ggml/src/ggml-cpu/quants.c`) and AVX2 (`ggml/src/ggml-cpu/arch/x86/quants.c`: sign expansion with shuffle, `maddubs`/`madd`) |
 | `tools/expert-trace/` | Measurement tool that links against libllama (not distributed with rustico) |

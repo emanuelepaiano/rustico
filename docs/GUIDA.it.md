@@ -21,7 +21,7 @@ Documentazione tecnica (architettura, flussi, API): [tecnica.html](tecnica.html)
 | Toolchain | Rust stabile (edition 2024), `nvcc` (CUDA Toolkit) | senza `nvcc` i kernel si compilano a runtime con NVRTC |
 | Modello | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 file) | il motore legge gli iperparametri dai metadata. Quant supportati: esperti IQ1_M, IQ2_*, IQ3_*, IQ4_XS, Q4_K, Q5_K, Q6_K (kernel CPU); `UD-Q4_K_M` gira a ~27–29 tok/s su questa macchina |
 
-Il solo percorso CPU (riferimento, lento) non richiede GPU né CUDA.
+Il percorso solo CPU (`--cpu`) non richiede GPU né CUDA.
 
 ## 2. Installazione
 
@@ -41,7 +41,7 @@ make help         # tutti i comandi: cpu, nvrtc, test, test-cpu, lint, fmt, dock
 |--------------------|---------|
 | GPU NVIDIA e `nvcc` | build CUDA, con l'architettura letta da `nvidia-smi` (es. `sm_86`) |
 | GPU ma niente `nvcc` | build con NVRTC: i kernel si compilano all'avvio (più lento a partire) |
-| nessuna GPU | build solo CPU (riferimento lento, utile per i test) |
+| nessuna GPU | build solo CPU, da usare con `--cpu` |
 
 Opzioni dello script (senza Make: `scripts/build.sh --help`): `--cpu`, `--nvrtc`, `--archs 86,89`, `--check`, `--install`.
 Prerequisiti: Rust stabile (<https://rustup.rs>), un compilatore C (`sudo apt install build-essential`) e, per i kernel
@@ -626,7 +626,7 @@ Fermalo con lo stesso comando e `stop`: il compose manda SIGINT, con cui rustico
 | **Disco lento (HDD/SATA)** | `--engram-cache` il più alto possibile, pre-riscalda con una prima richiesta | i primi token di ogni contesto nuovo costano letture Engram |
 | **PCIe lento (x4, eGPU)** | non toccare la soglia di prefill (si ricalibra da sola) | il prefill con upload degli esperti costa di più |
 | **CPU senza AVX-512** | niente da fare: c'è il percorso AVX2, scelto a runtime | un po' più lento sugli esperti su CPU |
-| **Solo CPU** | build `--no-default-features`, `--cpu` | riferimento corretto ma molto lento: serve per test, non per uso |
+| **Solo CPU** | build `--no-default-features`, `serve --cpu --spec mtp`; un thread per core fisico, `--cpu-threads` per cambiarlo; il modello, tabella Engram esclusa, dovrebbe stare in RAM | il limite è la banda della RAM: 7–8 tok/s su un portatile da ~19 GB/s (`docs/bench/2026-12-25-cpu-only.it.md`). `RUSTICO_CPU_REFERENCE=1` usa invece il riferimento f32, lento, per distinguere una differenza numerica da un errore |
 
 Banda RAM: il decode legge gli esperti mancanti dalla RAM, quindi dipende dalla banda. Una macchina a
 canale singolo satura già con 1–2 thread (~20 GB/s sul riferimento): più thread non aiutano. Una

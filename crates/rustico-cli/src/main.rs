@@ -8,6 +8,7 @@ mod bench_experts;
 mod chatopts;
 mod convert_dflash;
 mod convert_nemochonk;
+mod cpu;
 mod describe;
 mod drafter;
 mod gpu;

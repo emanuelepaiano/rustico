@@ -320,6 +320,15 @@ Trovato provando il Docker con `UD-Q4_K_M`: i kernel CPU degli esperti coprono s
 
 ---
 
+## M14c — Solo CPU veloce (`--cpu`)
+- [x] `FastCpuBackend`: prodotti sui blocchi GGUF, token a gruppi, un solo pool di thread; test contro il riferimento
+- [x] Kernel AVX-512 VNNI a più token per Q4_K, Q5_K, Q6_K; Q8_0 e Q4_0 (AVX2/VNNI)
+- [x] Ripristino dopo una bozza senza rifare il passaggio; `serve --cpu --spec mtp`
+- [x] Misure (`docs/bench/2026-12-25-cpu-only.it.md`)
+- [x] Percorso ibrido CUDA rimisurato con i kernel nuovi: 14,7–14,9 → 17,8–18,4 tok/s (Q4_K, 6 GB), stesso testo
+- [ ] Perplexity del backend veloce contro il riferimento
+- [ ] Prodotti a più token per Q8_0/Q4_0 e BF16 (prompt dei modelli Q4_0)
+
 ## M15 — Vision (Qwen4 `mmproj`, proiettore `qwen3vl_merger`)
 Trovato: `mmproj-BF16.gguf` (0.9 GB) in `/mnt/data/ai/models/llm/strata/Strata-data/models/qwen4-35b-a3b/`. ViT da 27 layer, hidden 1152,
 16 teste, FFN 4304, patch 16, merge spaziale 2×2, proiezione a 2048; **nessun layer deepstack** (`is_deepstack_layers` tutti falsi).

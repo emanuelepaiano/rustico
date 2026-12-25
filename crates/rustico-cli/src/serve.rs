@@ -190,10 +190,10 @@ pub struct Args {
     /// those `--profile` sets, always win.
     #[arg(long, value_enum, default_value_t = Hardware::Auto)]
     hardware: Hardware,
-    /// Threads for the reference CPU backend (default: all).
+    /// Threads of `--cpu` (default: one per physical core).
     #[arg(short, long)]
     threads: Option<usize>,
-    /// Run on the CPU reference backend (slow) instead of the GPU.
+    /// Run on the CPU alone, without a GPU.
     #[arg(long)]
     cpu: bool,
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
@@ -382,8 +382,24 @@ fn session(
     }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
-    if a.cpu {
+    if a.cpu && crate::cpu::reference() {
         let mut model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        if a.spec.iter().any(|s| s == "mtp") {
+            model.load_mtp(&m)?;
+        }
+        serve(
+            a,
+            &m,
+            &model,
+            t_load,
+            a.gpu.ram_bytes()?,
+            Placement::default(),
+            sup,
+        )?;
+        return Ok(files);
+    }
+    if a.cpu {
+        let mut model = Model::load(crate::cpu::backend(&a.gpu, a.threads)?, &m, &cfg)?;
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }

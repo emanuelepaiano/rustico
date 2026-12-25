@@ -12,8 +12,7 @@
 //!   minus the sum of the activations);
 //! - the grid rows of a pair of sub-blocks come in one 512-bit gather.
 //!
-//! Q4_K stays on AVX2: a 512-bit port (nibbles of two sub-blocks in one vector, `dpwssd`)
-//! measured 9.7 GB/s against 11.1 on one thread.
+//! The K types are in [`super::kquants`].
 //!
 //! VBMI (`vpermb`) is not needed: no IQ grid fits in a 64-byte table, and the sign masks need no
 //! byte permutation.
@@ -88,9 +87,25 @@ pub fn dot_fn(ty: GgmlType) -> Option<DotFn> {
         GgmlType::IQ3_XXS => x86::iq3_xxs,
         GgmlType::IQ3_S => x86::iq3_s,
         GgmlType::IQ1_M => x86::iq1_m,
-        // Q4_K stays on AVX2: as fast or faster (no gathers to merge, memory-bound).
+        // SAFETY (the three): `available` checked every feature of the kernels.
+        GgmlType::Q4_K => |r, y| unsafe { one(super::kquants::q4_k, r, y) },
+        GgmlType::Q5_K => |r, y| unsafe { one(super::kquants::q5_k, r, y) },
+        GgmlType::Q6_K => |r, y| unsafe { one(super::kquants::q6_k, r, y) },
         _ => return None,
     })
+}
+
+/// A multi-token kernel on one token.
+///
+/// # Safety
+/// The CPU must have the features `f` needs.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn one(f: unsafe fn(&[u8], &[&[BlockQ8K]], &mut [f32]), row: &[u8], y: &[BlockQ8K]) -> f32 {
+    let mut out = [0f32];
+    // SAFETY: the caller's.
+    unsafe { f(row, &[y], &mut out) };
+    out[0]
 }
 
 /// Multi-token decode-once AVX-512 kernels (K3.1, ported from Strata `iq_avx512.cpp`, MIT):
@@ -112,6 +127,10 @@ pub fn dot_multi_fn(ty: GgmlType) -> Option<DotMultiFn> {
         GgmlType::IQ3_XXS => x86::iq3_xxs_multi,
         GgmlType::IQ3_S => x86::iq3_s_multi,
         GgmlType::IQ1_M => x86::iq1_m_multi,
+        // SAFETY (the three): `available` checked every feature of the kernels.
+        GgmlType::Q4_K => |r, y, o| unsafe { super::kquants::q4_k(r, y, o) },
+        GgmlType::Q5_K => |r, y, o| unsafe { super::kquants::q5_k(r, y, o) },
+        GgmlType::Q6_K => |r, y, o| unsafe { super::kquants::q6_k(r, y, o) },
         _ => return None,
     })
 }
