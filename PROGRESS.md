@@ -34,6 +34,17 @@
 
 ## Log sessioni
 
+### 2026-12-25 — Solo CPU veloce (`feature/cpu-performance`, M14c)
+- Nuovo `FastCpuBackend` (`crates/rustico-cpu/src/fast/`), usato da `--cpu` in `run`, `serve` e `bench`; il riferimento f32
+  non è cambiato (`RUSTICO_CPU_REFERENCE=1`, e i test). Kernel nuovi: `kernels/{float,q8,kquants}.rs`.
+- Q4_K sul portatile: generazione 0,78 → 7,1–7,4 tok/s, prompt da 8 token 0,68 → 16–22, da 256 token 44; con `--spec mtp`
+  7,3–7,8 contro 6,4–6,9. Il limite è la RAM (19–20 GB/s). `docs/bench/2026-12-25-cpu-only.it.md`.
+- `dot_fn`/`dot_multi_fn` ora danno i kernel AVX-512 anche per Q4_K/Q5_K/Q6_K: cambia anche il percorso ibrido (stessi bit,
+  `bench-experts` 10,3–10,8 → 12,6–13,2 GB/s); sulla RTX 3060 generazione 14,7–14,9 → 17,8–18,4 tok/s, testo identico.
+- Test: 390 ok, 0 falliti (senza i crate cuda/sycl/vulkan), clippy pulito; `golden_fast` sul modello Q4_K: KL 1,16e-2 dal
+  riferimento contro 1,49e-2 del solo arrotondamento a 8 bit (21 token).
+- Aperti: perplexity del backend veloce, prompt dei modelli Q4_0 (10,8 tok/s).
+
 ### 2026-12-24 (parte 4) — CI di `main`
 - Release 0.4.0 pubblicata (9 pacchetti e `SHA256SUMS`).
 - La CI falliva dal 21/12: `ubuntu-latest` è passato a Ubuntu 26.04 e `shaderc-sys` non si compilava (`uint32_t` non

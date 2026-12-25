@@ -21,7 +21,7 @@ Technical documentation (architecture, flows, API): [tecnica.html](tecnica.html)
 | Toolchain | Stable Rust (edition 2024), `nvcc` (CUDA Toolkit) | without `nvcc` the kernels are compiled at runtime with NVRTC |
 | Model | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 files) | the engine reads the hyperparameters from the metadata. Supported quants: experts IQ1_M, IQ2_*, IQ3_*, IQ4_XS, Q4_K, Q5_K, Q6_K (CPU kernels); `UD-Q4_K_M` runs at ~27–29 tok/s on this machine |
 
-The CPU-only path (reference, slow) needs neither a GPU nor CUDA.
+The CPU-only path (`--cpu`) needs neither a GPU nor CUDA.
 
 ## 2. Installation
 
@@ -41,7 +41,7 @@ make help         # all commands: cpu, nvrtc, test, test-cpu, lint, fmt, docker,
 |-----------------|--------------|
 | NVIDIA GPU and `nvcc` | CUDA build, with the architecture read from `nvidia-smi` (e.g. `sm_86`) |
 | GPU but no `nvcc` | NVRTC build: kernels are compiled at startup (slower to start) |
-| no GPU | CPU-only build (slow reference, useful for tests) |
+| no GPU | CPU-only build, run with `--cpu` |
 
 Script options (without Make: `scripts/build.sh --help`): `--cpu`, `--nvrtc`, `--archs 86,89`, `--check`, `--install`.
 Prerequisites: stable Rust (<https://rustup.rs>), a C compiler (`sudo apt install build-essential`) and, for the optimized
@@ -626,7 +626,7 @@ Stop it with the same command and `stop`: the compose sends SIGINT, on which rus
 | **Slow disk (HDD/SATA)** | `--engram-cache` as high as possible, warm up with a first request | the first tokens of every new context cost Engram reads |
 | **Slow PCIe (x4, eGPU)** | do not touch the prefill threshold (it recalibrates itself) | prefill with expert upload costs more |
 | **CPU without AVX-512** | nothing to do: the AVX2 path exists, chosen at runtime | a bit slower on CPU experts |
-| **CPU only** | `--no-default-features` build, `--cpu` | correct but very slow reference: for tests, not for use |
+| **CPU only** | `--no-default-features` build, `serve --cpu --spec mtp`; one thread per physical core, `--cpu-threads` to change it; the whole model but the Engram table should fit in RAM | bound by RAM bandwidth: 7–8 tok/s on a laptop with ~19 GB/s (`docs/bench/2026-12-25-cpu-only.md`). `RUSTICO_CPU_REFERENCE=1` runs the slow f32 reference instead, to tell a numerical difference from a bug |
 
 RAM bandwidth: decode reads the missing experts from RAM, so it depends on bandwidth. A
 single-channel machine already saturates with 1–2 threads (~20 GB/s on the reference): more threads do not help. A

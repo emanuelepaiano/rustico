@@ -8,6 +8,11 @@ Finché la versione maggiore è 0 l'API HTTP e i flag possono cambiare tra versi
 
 ## [Non rilasciato]
 
+### 🖥️ Senza GPU
+- 🐎 **`--cpu` ora è utilizzabile**: un backend nuovo lavora sui pesi quantizzati così come sono, con tutti i token di un batch insieme. Qwen4 35B Q4_K su un portatile a 8 core: generazione **0,78 → 7,1–7,4 tok/s**, prompt breve **0,68 → 16–22 tok/s**, prompt da 256 token 44 tok/s; `serve --spec mtp` aggiunge circa il 10%, con lo stesso testo. `docs/bench/2026-12-25-cpu-only.it.md`.
+- 🧮 Kernel AVX-512 VNNI per Q4_K, Q5_K e Q6_K, identici bit a bit agli scalari; li usa anche il percorso ibrido con GPU per gli esperti sulla CPU (RTX 3060 6 GB, Q4_K: **14,8 → 18 tok/s**).
+- 🛠️ `rustico bench --cpu` e `rustico perplexity --fast`. Il riferimento f32 resta con `RUSTICO_CPU_REFERENCE=1`.
+
 ## [0.4.0] — 2026-12-24
 
 ### 🐿️ Nuovo modello: Mistral NemoChonk Nano 95B-A7B (Preview)
