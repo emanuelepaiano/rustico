@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rustico_gguf::GgmlType;
-use rustico_nemochonk::{GdpBuffers, GdpDims, NemoDevice, gdp_scratch_len};
+use rustico_nemochonk::{GdpBuffers, GdpDims, NemoDevice, gdp_scratch_len, kv_row_bytes};
 
 use crate::backend::{GEMM_MIN_TILES, GEMM_MIN_TOKENS, gemm_of};
 use crate::{Buffer, Pipeline, VkDevice, VkError};
@@ -397,6 +397,54 @@ impl NemoDevice for VulkanNemo {
         )
     }
 
+    fn kv_type_supported(&self, ty: GgmlType) -> bool {
+        matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0)
+    }
+
+    fn kv_store(
+        &self,
+        src: &NemoBuf,
+        dst: &NemoBuf,
+        pos: usize,
+        rows: usize,
+        dim: usize,
+        ty: GgmlType,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let row_bytes = kv_row_bytes(dim, ty)
+            .ok_or_else(|| NemoError::Shape(format!("unsupported KV {ty:?}/{dim}")))?;
+        check(
+            src.len >= 4 * rows * dim && dst.len >= (pos + rows) * row_bytes,
+            "kv_store shape",
+        )?;
+        match ty {
+            GgmlType::F32 => self.copy(src, 0, dst, pos * row_bytes, rows * row_bytes),
+            GgmlType::F16 => {
+                check(dim % 2 == 0, "F16 KV requires even dim")?;
+                let pairs = rows * (dim / 2);
+                self.run(
+                    "nc_kv_store_f16",
+                    &[src, dst],
+                    &[pos as u32, rows as u32, dim as u32],
+                    [groups_of(pairs, 256), 1],
+                )
+            }
+            GgmlType::Q8_0 => {
+                check(dim % 64 == 0, "Vulkan Q8_0 KV requires dim multiple of 64")?;
+                let pairs = rows * (dim / 64);
+                self.run(
+                    "nc_kv_store_q8_0",
+                    &[src, dst],
+                    &[pos as u32, rows as u32, dim as u32],
+                    [pairs.min(ROW_GROUPS) as u32, groups_of(pairs, ROW_GROUPS)],
+                )
+            }
+            _ => Err(NemoError::Shape(format!("unsupported KV type {ty:?}"))),
+        }
+    }
+
     fn indexer_scores(
         &self,
         q: &NemoBuf,
@@ -407,16 +455,50 @@ impl NemoDevice for VulkanNemo {
         dim: usize,
         cells: usize,
     ) -> Result<()> {
+        self.indexer_scores_kv(q, weights, index, score, heads, dim, cells, GgmlType::F32)
+    }
+
+    fn indexer_scores_kv(
+        &self,
+        q: &NemoBuf,
+        weights: &NemoBuf,
+        index: &NemoBuf,
+        score: &NemoBuf,
+        heads: usize,
+        dim: usize,
+        cells: usize,
+        index_ty: GgmlType,
+    ) -> Result<()> {
+        let ty_code: u32 = match index_ty {
+            GgmlType::F32 => 0,
+            GgmlType::F16 => 1,
+            _ => {
+                return Err(NemoError::Shape(format!(
+                    "unsupported indexer KV {index_ty:?}"
+                )));
+            }
+        };
+        let row_bytes = kv_row_bytes(dim, index_ty)
+            .ok_or_else(|| NemoError::Shape(format!("indexer shape {index_ty:?}/{dim}")))?;
         check(
-            cells > 0 && score.len >= 4 * cells && index.len >= 4 * cells * dim,
+            cells > 0 && score.len >= 4 * cells && index.len >= cells * row_bytes,
             "indexer shape",
         )?;
-        self.run(
-            "mqa_index",
-            &[q, weights, index, score],
-            &[heads as u32, dim as u32, cells as u32],
-            [cells.min(ROW_GROUPS) as u32, groups_of(cells, ROW_GROUPS)],
-        )
+        if ty_code == 0 {
+            self.run(
+                "mqa_index",
+                &[q, weights, index, score],
+                &[heads as u32, dim as u32, cells as u32],
+                [cells.min(ROW_GROUPS) as u32, groups_of(cells, ROW_GROUPS)],
+            )
+        } else {
+            self.run(
+                "mqa_index_kv",
+                &[q, weights, index, score],
+                &[heads as u32, dim as u32, cells as u32, ty_code],
+                [cells.min(ROW_GROUPS) as u32, groups_of(cells, ROW_GROUPS)],
+            )
+        }
     }
 
     fn mqa_attend(
@@ -431,29 +513,88 @@ impl NemoDevice for VulkanNemo {
         heads: usize,
         dim: usize,
     ) -> Result<()> {
-        let n = cells.len();
+        self.mqa_attend_kv(
+            q,
+            keys,
+            values,
+            Some(cells),
+            cells.len(),
+            ids,
+            scratch,
+            out,
+            heads,
+            dim,
+            GgmlType::F32,
+            GgmlType::F32,
+        )
+    }
+
+    fn mqa_attend_kv(
+        &self,
+        q: &NemoBuf,
+        keys: &NemoBuf,
+        values: &NemoBuf,
+        cells: Option<&[u32]>,
+        n: usize,
+        ids: &NemoBuf,
+        scratch: &NemoBuf,
+        out: &NemoBuf,
+        heads: usize,
+        dim: usize,
+        k_ty: GgmlType,
+        v_ty: GgmlType,
+    ) -> Result<()> {
+        let code = |ty: GgmlType| -> Result<u32> {
+            match ty {
+                GgmlType::F32 => Ok(0),
+                GgmlType::F16 => Ok(1),
+                GgmlType::Q8_0 => Ok(2),
+                _ => Err(NemoError::Shape(format!("unsupported KV type {ty:?}"))),
+            }
+        };
+        let (k_code, v_code) = (code(k_ty)?, code(v_ty)?);
+        let k_row = kv_row_bytes(dim, k_ty)
+            .ok_or_else(|| NemoError::Shape(format!("K shape {k_ty:?}/{dim}")))?;
+        let v_row = kv_row_bytes(dim, v_ty)
+            .ok_or_else(|| NemoError::Shape(format!("V shape {v_ty:?}/{dim}")))?;
+        let dense: u32 = match cells {
+            Some(c) => {
+                check(
+                    c.len() == n
+                        && n > 0
+                        && ids.len >= 4 * n
+                        && c.iter().all(|&i| {
+                            (i as usize + 1) * k_row <= keys.len
+                                && (i as usize + 1) * v_row <= values.len
+                        }),
+                    "attention shape",
+                )?;
+                self.buf_write_at(ids, 0, &words(c))?;
+                0
+            }
+            None => {
+                check(
+                    n > 0 && n * k_row <= keys.len && n * v_row <= values.len,
+                    "attention shape",
+                )?;
+                1
+            }
+        };
         check(
-            n > 0
-                && ids.len >= 4 * n
-                && scratch.len >= 4 * heads * n
-                && out.len >= 4 * heads * dim
-                && cells
-                    .iter()
-                    .all(|&c| 4 * (c as usize + 1) * dim <= keys.len.min(values.len)),
-            "attention shape",
+            scratch.len >= 4 * heads * n && out.len >= 4 * heads * dim,
+            "attention buffers",
         )?;
-        self.buf_write_at(ids, 0, &words(cells))?;
         self.run(
-            "mqa_logits",
+            "mqa_logits_kv",
             &[q, keys, ids, scratch],
-            &[n as u32, dim as u32],
+            &[n as u32, dim as u32, k_code, dense],
             [n as u32, heads as u32],
         )?;
         self.run("mqa_softmax", &[scratch], &[n as u32], [heads as u32, 1])?;
         self.run(
-            "mqa_values",
+            "mqa_values_kv",
             &[values, ids, scratch, out],
-            &[n as u32, dim as u32],
+            &[n as u32, dim as u32, v_code, dense],
             [groups_of(dim, 32), heads as u32],
         )
     }

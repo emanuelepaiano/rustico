@@ -184,6 +184,59 @@ extern "C" __global__ void nc_gdp_rms(const float *scratch, const float *w, floa
 
 // ---- sparse attention
 
+__device__ __forceinline__ float nc_f16_to_f32(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+__device__ __forceinline__ unsigned short nc_f32_to_f16(float f) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+// kv_ty: 0 = F32, 1 = F16, 2 = Q8_0 (34-byte blocks: f16 scale + 32 int8)
+__device__ __forceinline__ float kv_read_elem(const u8 *base, u32 row, u32 col, u32 dim, u32 kv_ty) {
+    if (kv_ty == 0u) {
+        return ((const float *)base)[(size_t)row * dim + col];
+    }
+    if (kv_ty == 1u) {
+        return nc_f16_to_f32(((const unsigned short *)base)[(size_t)row * dim + col]);
+    }
+    const size_t blk_idx = (size_t)row * (dim / 32u) + (col / 32u);
+    const u8 *blk = base + blk_idx * 34u;
+    const unsigned short h = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+    return nc_f16_to_f32(h) * (float)(signed char)blk[2u + (col & 31u)];
+}
+
+extern "C" __global__ void nc_kv_store_f16(const float *src, unsigned short *dst, u32 pos, u32 rows,
+                                           u32 dim) {
+    const size_t base = (size_t)pos * dim;
+    EACH(i, (unsigned long long)rows * dim) {
+        dst[base + i] = nc_f32_to_f16(src[i]);
+    }
+}
+
+// 8 warps per block, 1 warp per 32-element Q8_0 block.
+extern "C" __global__ void nc_kv_store_q8_0(const float *src, u8 *dst, u32 pos, u32 rows, u32 dim) {
+    const u32 blocks_per_row = dim / 32u;
+    const u32 total_blocks = rows * blocks_per_row;
+    const u32 b = blockIdx.x * 8u + threadIdx.x / 32u;
+    const u32 lane = threadIdx.x % 32u;
+    if (b >= total_blocks) return;
+    const float v = src[(size_t)b * 32u + lane];
+    const float amax = warp_max(fabsf(v));
+    const unsigned short h = nc_f32_to_f16(amax / 127.0f);
+    const float d = nc_f16_to_f32(h);
+    u8 *blk = dst + ((size_t)pos * blocks_per_row + b) * 34u;
+    if (lane == 0u) {
+        blk[0] = (u8)(h & 0xFFu);
+        blk[1] = (u8)(h >> 8);
+    }
+    blk[2u + lane] = (u8)(d == 0.0f ? 0 : (signed char)rintf(v * (127.0f / amax)));
+}
+
 // score[c] = sum_h max(0, q_h . k_c) * w_h / sqrt(dim * heads), a warp per cell
 extern "C" __global__ void nc_mqa_index(const float *q, const float *w, const float *index, float *score,
                                         u32 heads, u32 dim) {
@@ -198,6 +251,19 @@ extern "C" __global__ void nc_mqa_index(const float *q, const float *w, const fl
     if (lane == 0) score[cell] = sum;
 }
 
+extern "C" __global__ void nc_mqa_index_kv(const float *q, const float *w, const u8 *index, float *score,
+                                           u32 heads, u32 dim, u32 index_ty) {
+    const u32 cell = blockIdx.x, lane = threadIdx.x;
+    const float scale = rsqrtf((float)(dim * heads));
+    float sum = 0.0f;
+    for (u32 h = 0; h < heads; h++) {
+        float d = 0.0f;
+        for (u32 i = lane; i < dim; i += 32) d += q[h * dim + i] * kv_read_elem(index, cell, i, dim, index_ty);
+        sum += fmaxf(warp_sum(d), 0.0f) * (w[h] * scale);
+    }
+    if (lane == 0) score[cell] = sum;
+}
+
 // a warp per (cell, head)
 extern "C" __global__ void nc_mqa_logits(const float *q, const float *keys, const u32 *ids, float *s,
                                          u32 n, u32 dim) {
@@ -205,6 +271,16 @@ extern "C" __global__ void nc_mqa_logits(const float *q, const float *keys, cons
     const float *k = keys + (size_t)ids[i] * dim;
     float d = 0.0f;
     for (u32 c = lane; c < dim; c += 32) d += q[h * dim + c] * k[c];
+    d = warp_sum(d);
+    if (lane == 0) s[(size_t)h * n + i] = d / sqrtf((float)dim);
+}
+
+extern "C" __global__ void nc_mqa_logits_kv(const float *q, const u8 *keys, const u32 *ids, float *s,
+                                            u32 n, u32 dim, u32 k_ty, u32 dense) {
+    const u32 i = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
+    const u32 row = dense ? i : ids[i];
+    float d = 0.0f;
+    for (u32 c = lane; c < dim; c += 32) d += q[h * dim + c] * kv_read_elem(keys, row, c, dim, k_ty);
     d = warp_sum(d);
     if (lane == 0) s[(size_t)h * n + i] = d / sqrtf((float)dim);
 }
@@ -232,6 +308,19 @@ extern "C" __global__ void nc_mqa_values(const float *values, const u32 *ids, co
         const u32 h = (u32)(at / dim), j = (u32)(at % dim);
         float sum = 0.0f;
         for (u32 i = 0; i < n; i++) sum += s[(size_t)h * n + i] * values[(size_t)ids[i] * dim + j];
+        out[at] = sum;
+    }
+}
+
+extern "C" __global__ void nc_mqa_values_kv(const u8 *values, const u32 *ids, const float *s, float *out,
+                                            u32 n, u32 dim, u32 heads, u32 v_ty, u32 dense) {
+    EACH(at, (unsigned long long)heads * dim) {
+        const u32 h = (u32)(at / dim), j = (u32)(at % dim);
+        float sum = 0.0f;
+        for (u32 i = 0; i < n; i++) {
+            const u32 row = dense ? i : ids[i];
+            sum += s[(size_t)h * n + i] * kv_read_elem(values, row, j, dim, v_ty);
+        }
         out[at] = sum;
     }
 }

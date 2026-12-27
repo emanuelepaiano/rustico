@@ -1,0 +1,13 @@
+#version 450
+// Stores `rows` f32 vectors of `dim` (even) values as packed f16 starting at row `pos`.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+layout(push_constant) uniform P { uint pos; uint rows; uint dim; } p;
+void main() {
+    const uint pair = gl_GlobalInvocationID.x;
+    const uint total_pairs = p.rows * (p.dim >> 1);
+    if (pair >= total_pairs) return;
+    const uint dst_off = p.pos * (p.dim >> 1) + pair;
+    dst[dst_off] = packHalf2x16(vec2(src[2u * pair], src[2u * pair + 1u]));
+}

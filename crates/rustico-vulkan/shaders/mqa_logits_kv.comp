@@ -1,0 +1,34 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// k_ty: 0 = F32, 1 = F16, 2 = Q8_0; dense != 0 uses row = i instead of ids[i].
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { uint k[]; };
+layout(std430, binding = 2) readonly buffer I { uint ids[]; };
+layout(std430, binding = 3) writeonly buffer S { float s[]; };
+layout(push_constant) uniform P { uint n; uint dim; uint k_ty; uint dense; } p;
+
+float k_elem(uint row, uint col) {
+    if (p.k_ty == 0u) {
+        return uintBitsToFloat(k[row * p.dim + col]);
+    }
+    if (p.k_ty == 1u) {
+        const uint o = (row * p.dim + col) * 2u;
+        const uint u16 = (k[o >> 2] >> ((o & 2u) * 8u)) & 0xFFFFu;
+        return unpackHalf2x16(u16).x;
+    }
+    const uint bo = (row * (p.dim >> 5) + (col >> 5)) * 34u;
+    const float d = unpackHalf2x16((k[bo >> 2] >> ((bo & 2u) * 8u)) & 0xFFFFu).x;
+    const uint qo = bo + 2u + (col & 31u);
+    const int qv = bitfieldExtract(int(k[qo >> 2]), int((qo & 3u) * 8u), 8);
+    return d * float(qv);
+}
+
+void main() {
+    const uint i = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    const uint row = (p.dense != 0u) ? i : ids[i];
+    float d = 0.0;
+    for (uint c = lane; c < p.dim; c += 32u) d += q[h * p.dim + c] * k_elem(row, c);
+    d = subgroupAdd(d);
+    if (lane == 0u) s[h * p.n + i] = d / sqrt(float(p.dim));
+}

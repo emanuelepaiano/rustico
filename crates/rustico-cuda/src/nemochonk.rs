@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use cudarc::driver::{LaunchConfig, PushKernelArg, result, sys};
 use rustico_gguf::GgmlType;
-use rustico_nemochonk::{GdpBuffers, GdpDims, NemoDevice, gdp_scratch_len};
+use rustico_nemochonk::{GdpBuffers, GdpDims, NemoDevice, gdp_scratch_len, kv_row_bytes};
 
 use crate::device::{Device, Stream};
 use crate::kernels::Kernels;
@@ -396,6 +396,50 @@ impl NemoDevice for CudaNemo {
         )
     }
 
+    fn kv_type_supported(&self, ty: GgmlType) -> bool {
+        matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0)
+    }
+
+    fn kv_store(
+        &self,
+        src: &NemoBuf,
+        dst: &NemoBuf,
+        pos: usize,
+        rows: usize,
+        dim: usize,
+        ty: GgmlType,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let row_bytes = kv_row_bytes(dim, ty)
+            .ok_or_else(|| CudaError::Kernel(format!("nemochonk: unsupported KV {ty:?}/{dim}")))?;
+        check(
+            src.len >= 4 * rows * dim && dst.len >= (pos + rows) * row_bytes,
+            "kv_store shape",
+        )?;
+        match ty {
+            GgmlType::F32 => self.copy(src, 0, dst, pos * row_bytes, rows * row_bytes),
+            GgmlType::F16 => self.each(
+                "nc_kv_store_f16",
+                &[src, dst],
+                &[pos as u32, rows as u32, dim as u32],
+                rows * dim,
+            ),
+            GgmlType::Q8_0 => {
+                let total_blocks = rows * (dim / 32);
+                self.run(
+                    "nc_kv_store_q8_0",
+                    &[src, dst],
+                    &[pos as u32, rows as u32, dim as u32],
+                    [total_blocks.div_ceil(8), 1],
+                    256,
+                )
+            }
+            _ => Err(CudaError::Kernel(format!("nemochonk: KV type {ty:?}"))),
+        }
+    }
+
     fn indexer_scores(
         &self,
         q: &NemoBuf,
@@ -406,17 +450,53 @@ impl NemoDevice for CudaNemo {
         dim: usize,
         cells: usize,
     ) -> Result<()> {
+        self.indexer_scores_kv(q, weights, index, score, heads, dim, cells, GgmlType::F32)
+    }
+
+    fn indexer_scores_kv(
+        &self,
+        q: &NemoBuf,
+        weights: &NemoBuf,
+        index: &NemoBuf,
+        score: &NemoBuf,
+        heads: usize,
+        dim: usize,
+        cells: usize,
+        index_ty: GgmlType,
+    ) -> Result<()> {
+        let ty_code: u32 = match index_ty {
+            GgmlType::F32 => 0,
+            GgmlType::F16 => 1,
+            _ => {
+                return Err(CudaError::Kernel(format!(
+                    "nemochonk: unsupported indexer KV {index_ty:?}"
+                )));
+            }
+        };
+        let row_bytes = kv_row_bytes(dim, index_ty).ok_or_else(|| {
+            CudaError::Kernel(format!("nemochonk: indexer shape {index_ty:?}/{dim}"))
+        })?;
         check(
-            cells > 0 && score.len >= 4 * cells && index.len >= 4 * cells * dim,
+            cells > 0 && score.len >= 4 * cells && index.len >= cells * row_bytes,
             "indexer shape",
         )?;
-        self.run(
-            "nc_mqa_index",
-            &[q, weights, index, score],
-            &[heads as u32, dim as u32],
-            [cells, 1],
-            32,
-        )
+        if ty_code == 0 {
+            self.run(
+                "nc_mqa_index",
+                &[q, weights, index, score],
+                &[heads as u32, dim as u32],
+                [cells, 1],
+                32,
+            )
+        } else {
+            self.run(
+                "nc_mqa_index_kv",
+                &[q, weights, index, score],
+                &[heads as u32, dim as u32, ty_code],
+                [cells, 1],
+                32,
+            )
+        }
     }
 
     fn mqa_attend(
@@ -431,31 +511,92 @@ impl NemoDevice for CudaNemo {
         heads: usize,
         dim: usize,
     ) -> Result<()> {
-        let n = cells.len();
+        self.mqa_attend_kv(
+            q,
+            keys,
+            values,
+            Some(cells),
+            cells.len(),
+            ids,
+            scratch,
+            out,
+            heads,
+            dim,
+            GgmlType::F32,
+            GgmlType::F32,
+        )
+    }
+
+    fn mqa_attend_kv(
+        &self,
+        q: &NemoBuf,
+        keys: &NemoBuf,
+        values: &NemoBuf,
+        cells: Option<&[u32]>,
+        n: usize,
+        ids: &NemoBuf,
+        scratch: &NemoBuf,
+        out: &NemoBuf,
+        heads: usize,
+        dim: usize,
+        k_ty: GgmlType,
+        v_ty: GgmlType,
+    ) -> Result<()> {
+        let code = |ty: GgmlType| -> Result<u32> {
+            match ty {
+                GgmlType::F32 => Ok(0),
+                GgmlType::F16 => Ok(1),
+                GgmlType::Q8_0 => Ok(2),
+                _ => Err(CudaError::Kernel(format!(
+                    "nemochonk: unsupported KV type {ty:?}"
+                ))),
+            }
+        };
+        let (k_code, v_code) = (code(k_ty)?, code(v_ty)?);
+        let k_row = kv_row_bytes(dim, k_ty)
+            .ok_or_else(|| CudaError::Kernel(format!("nemochonk: K shape {k_ty:?}/{dim}")))?;
+        let v_row = kv_row_bytes(dim, v_ty)
+            .ok_or_else(|| CudaError::Kernel(format!("nemochonk: V shape {v_ty:?}/{dim}")))?;
+        let dense: u32 = match cells {
+            Some(c) => {
+                check(
+                    c.len() == n
+                        && n > 0
+                        && ids.len >= 4 * n
+                        && c.iter().all(|&i| {
+                            (i as usize + 1) * k_row <= keys.len
+                                && (i as usize + 1) * v_row <= values.len
+                        }),
+                    "attention shape",
+                )?;
+                let bytes: Vec<u8> = c.iter().flat_map(|i| i.to_le_bytes()).collect();
+                self.buf_write_at(ids, 0, &bytes)?;
+                0
+            }
+            None => {
+                check(
+                    n > 0 && n * k_row <= keys.len && n * v_row <= values.len,
+                    "attention shape",
+                )?;
+                1
+            }
+        };
         check(
-            n > 0
-                && ids.len >= 4 * n
-                && scratch.len >= 4 * heads * n
-                && out.len >= 4 * heads * dim
-                && cells
-                    .iter()
-                    .all(|&c| 4 * (c as usize + 1) * dim <= keys.len.min(values.len)),
-            "attention shape",
+            scratch.len >= 4 * heads * n && out.len >= 4 * heads * dim,
+            "attention buffers",
         )?;
-        let bytes: Vec<u8> = cells.iter().flat_map(|c| c.to_le_bytes()).collect();
-        self.buf_write_at(ids, 0, &bytes)?;
         self.run(
-            "nc_mqa_logits",
+            "nc_mqa_logits_kv",
             &[q, keys, ids, scratch],
-            &[n as u32, dim as u32],
+            &[n as u32, dim as u32, k_code, dense],
             [n, heads],
             32,
         )?;
         self.run("nc_mqa_softmax", &[scratch], &[n as u32], [heads, 1], 256)?;
         self.each(
-            "nc_mqa_values",
+            "nc_mqa_values_kv",
             &[values, ids, scratch, out],
-            &[n as u32, dim as u32, heads as u32],
+            &[n as u32, dim as u32, heads as u32, v_code, dense],
             heads * dim,
         )
     }
