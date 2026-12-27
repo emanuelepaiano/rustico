@@ -69,6 +69,10 @@ pub trait NemoDevice {
     fn kick(&self) -> Result<(), Self::Error> {
         Ok(())
     }
+    /// Hint that `x` (`rows × cols` f32) will be multiplied by several matrices in a row, so the
+    /// backend may keep its quantized form until [`Self::release_input`].
+    fn keep_input(&self, _x: &Self::Buf, _rows: usize, _cols: usize) {}
+    fn release_input(&self) {}
 
     /// Whether [`Self::matvec`] takes weights of this type.
     fn weight_type_supported(&self, ty: GgmlType) -> bool;
@@ -111,6 +115,23 @@ pub trait NemoDevice {
         n: usize,
         ns: usize,
     ) -> Result<(), Self::Error>;
+    /// Fused [`Self::stream_read`] + [`Self::rms_norm`]. Default runs the two operations via `sum`.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_read_rms_norm(
+        &self,
+        streams: &Self::Buf,
+        w: &Self::Buf,
+        norm: &Self::Buf,
+        sum: &Self::Buf,
+        y: &Self::Buf,
+        tokens: usize,
+        n: usize,
+        ns: usize,
+        eps: f32,
+    ) -> Result<(), Self::Error> {
+        self.stream_read(streams, w, sum, tokens * n, ns)?;
+        self.rms_norm(sum, norm, y, tokens, n, eps)
+    }
     /// The streams of every value mixed by `mix`, plus `write[s] · update[i]`.
     fn stream_write(
         &self,
@@ -146,7 +167,30 @@ pub trait NemoDevice {
         b: &GdpBuffers<'_, Self::Buf>,
         tokens: usize,
     ) -> Result<(), Self::Error>;
-    /// The indexer's score of every one of `cells` keys for one query.
+    /// Whether this backend supports storing K/V rows in `ty` (`F32`, `F16`, `Q8_0`).
+    fn kv_type_supported(&self, ty: GgmlType) -> bool {
+        ty == GgmlType::F32
+    }
+    /// Stores `rows` f32 vectors of `dim` elements from `src` into `dst` starting at row `pos`,
+    /// converting to `ty`.
+    fn kv_store(
+        &self,
+        src: &Self::Buf,
+        dst: &Self::Buf,
+        pos: usize,
+        rows: usize,
+        dim: usize,
+        ty: GgmlType,
+    ) -> Result<(), Self::Error> {
+        if ty == GgmlType::F32 {
+            self.copy(src, 0, dst, 4 * pos * dim, 4 * rows * dim)
+        } else {
+            Err(Self::shape_error(format!(
+                "KV cache type {ty:?} not supported by this backend"
+            )))
+        }
+    }
+    /// The indexer's score of every one of `cells` keys for one query (f32 index).
     #[allow(clippy::too_many_arguments)]
     fn indexer_scores(
         &self,
@@ -158,7 +202,28 @@ pub trait NemoDevice {
         dim: usize,
         cells: usize,
     ) -> Result<(), Self::Error>;
-    /// Multi-query attention of one token over `cells` (`ids` holds them on the device).
+    /// Like [`Self::indexer_scores`] with indexer keys stored in `index_ty` (`F32` or `F16`).
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_scores_kv(
+        &self,
+        q: &Self::Buf,
+        weights: &Self::Buf,
+        index: &Self::Buf,
+        score: &Self::Buf,
+        heads: usize,
+        dim: usize,
+        cells: usize,
+        index_ty: GgmlType,
+    ) -> Result<(), Self::Error> {
+        if index_ty == GgmlType::F32 {
+            self.indexer_scores(q, weights, index, score, heads, dim, cells)
+        } else {
+            Err(Self::shape_error(format!(
+                "indexer KV type {index_ty:?} not supported by this backend"
+            )))
+        }
+    }
+    /// Multi-query attention of one token over `cells` (`ids` holds them on the device, f32 KV).
     #[allow(clippy::too_many_arguments)]
     fn mqa_attend(
         &self,
@@ -172,6 +237,38 @@ pub trait NemoDevice {
         heads: usize,
         dim: usize,
     ) -> Result<(), Self::Error>;
+    /// Like [`Self::mqa_attend`] with `keys` in `k_ty`, `values` in `v_ty`, and `cells = None`
+    /// meaning dense `0..n` (no ids upload needed).
+    #[allow(clippy::too_many_arguments)]
+    fn mqa_attend_kv(
+        &self,
+        q: &Self::Buf,
+        keys: &Self::Buf,
+        values: &Self::Buf,
+        cells: Option<&[u32]>,
+        n: usize,
+        ids: &Self::Buf,
+        scratch: &Self::Buf,
+        out: &Self::Buf,
+        heads: usize,
+        dim: usize,
+        k_ty: GgmlType,
+        v_ty: GgmlType,
+    ) -> Result<(), Self::Error> {
+        if k_ty == GgmlType::F32 && v_ty == GgmlType::F32 {
+            match cells {
+                Some(c) => self.mqa_attend(q, keys, values, c, ids, scratch, out, heads, dim),
+                None => {
+                    let dense: Vec<u32> = (0..n as u32).collect();
+                    self.mqa_attend(q, keys, values, &dense, ids, scratch, out, heads, dim)
+                }
+            }
+        } else {
+            Err(Self::shape_error(format!(
+                "KV cache types {k_ty:?}/{v_ty:?} not supported by this backend"
+            )))
+        }
+    }
     /// Scratch bytes [`Self::mxfp4_experts`] needs for `n` pairs over `tokens` vectors.
     fn mxfp4_scratch_bytes(&self, latent: usize, hidden: usize, n: usize, tokens: usize) -> usize;
     /// `out[p] = down_e · relu²(up_e · x[t])` for every `(e, t) = pairs[p]`, both MXFP4.
@@ -191,4 +288,31 @@ pub trait NemoDevice {
         scratch: &Self::Buf,
         limit: f32,
     ) -> Result<(), Self::Error>;
+    /// Adds the weighted outputs of the device's experts into `latent` (`tokens × dim`), which
+    /// already holds the host's experts' weighted sum. `starts` has `tokens + 1` offsets into
+    /// `experts_out` and `weights`. Returns `Ok(false)` when unsupported (caller falls back to
+    /// reading `experts_out` back to the host).
+    #[allow(clippy::too_many_arguments)]
+    fn combine_experts(
+        &self,
+        _experts_out: &Self::Buf,
+        _starts: &[u32],
+        _weights: &[f32],
+        _meta: &Self::Buf,
+        _latent: &Self::Buf,
+        _tokens: usize,
+        _dim: usize,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+    /// Index of the largest value of a single `cols`-element f32 row on the device (ties to the
+    /// lower index), without downloading the row. `Ok(None)` when unsupported.
+    fn argmax_row(
+        &self,
+        _x: &Self::Buf,
+        _cols: usize,
+        _scratch: &Self::Buf,
+    ) -> Result<Option<u32>, Self::Error> {
+        Ok(None)
+    }
 }

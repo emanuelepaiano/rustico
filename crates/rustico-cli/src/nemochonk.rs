@@ -162,8 +162,10 @@ fn warm_host_experts(
     };
     let mut picked = host_experts_for_ram(usage, resident, &bytes, n_expert, room);
     if adapt && fit {
-        // the first to leave the device when the text changes: from disk they would hold it up
-        let room = room.min(available.saturating_sub(WARM_MARGIN));
+        // the first to leave the device when the text changes: from disk they would hold it up;
+        // leave a wider margin (2 * WARM_MARGIN = 6 GiB) so pre-warming outgoing experts never
+        // evicts host experts out of the page cache on 32–38 GB machines.
+        let room = room.min(available.saturating_sub(2 * WARM_MARGIN));
         let room = room.saturating_sub(total);
         picked.extend(first_to_leave(usage, resident, &bytes, room));
         picked.sort_unstable();
@@ -244,6 +246,10 @@ pub struct LoadOptions {
     /// The experts on the device follow the text, instead of staying those chosen at load (they
     /// stay with speculation).
     pub adapt: bool,
+    /// KV cache types (`F32`, `F16`, `Q8_0`); falls back to `F32` on backends that only support
+    /// `F32` KV.
+    pub cache_k: rustico_gguf::GgmlType,
+    pub cache_v: rustico_gguf::GgmlType,
 }
 
 pub struct Runner<'m, D: NemoDevice> {
@@ -287,6 +293,8 @@ impl<D: NemoDevice> Drop for Runner<'_, D> {
                 s.swaps
             );
         }
+        #[cfg(feature = "sycl")]
+        rustico_sycl::print_profile();
     }
 }
 
@@ -309,6 +317,23 @@ pub fn load<'m, D: NemoDevice>(
             free
         }
     };
+    let (cache_k, cache_v) = {
+        let pick = |ty: rustico_gguf::GgmlType| {
+            if dev.kv_type_supported(ty) {
+                ty
+            } else {
+                rustico_gguf::GgmlType::F32
+            }
+        };
+        let (k, v) = (pick(o.cache_k), pick(o.cache_v));
+        if (k, v) != (o.cache_k, o.cache_v) {
+            eprintln!(
+                "nemochonk: KV cache {:?}/{:?} not supported on this backend, using {:?}/{:?}",
+                o.cache_k, o.cache_v, k, v
+            );
+        }
+        (k, v)
+    };
     let plan = split(
         model.tensors(),
         &cfg,
@@ -320,17 +345,21 @@ pub fn load<'m, D: NemoDevice>(
             ctx: o.ctx,
             n_seq: o.n_seq,
             reserve: RESERVE,
+            cache_k,
+            cache_v,
         },
     )?;
     let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
     let total = plan.device_experts + plan.host_experts;
     eprintln!(
         "nemochonk: {:.1} of {:.1} GiB of experts on the device, the rest read from RAM; \
-         {} positions, {} sequence(s)",
+         {} positions, {} sequence(s), KV {:?}/{:?}",
         plan.device_experts as f64 / (1u64 << 30) as f64,
         total as f64 / (1u64 << 30) as f64,
         o.ctx,
-        o.n_seq
+        o.n_seq,
+        cache_k,
+        cache_v
     );
     let (layers, n_expert) = (cfg.layers.len(), cfg.n_expert as usize);
     let seen = o
@@ -348,14 +377,18 @@ pub fn load<'m, D: NemoDevice>(
         eprintln!("nemochonk: keeping the experts used most in the previous runs");
     }
     let kept = most_used_experts(seen.as_ref().unwrap_or(&Vec::new()), &counts, n_expert);
-    let mut net = NemoChonk::new(
+    let cores = rustico_cpu::threads::physical_cores();
+    let pin = (o.threads <= cores.len()).then_some(cores.as_slice());
+    let mut net = NemoChonk::new_with_kv(
         dev,
         cfg,
         model,
         &kept,
         o.ctx,
         o.chunk.clamp(1, MAX_CHUNK),
-        rustico_cpu::threads::ThreadPool::new(o.threads, None),
+        cache_k,
+        cache_v,
+        rustico_cpu::threads::ThreadPool::new(o.threads, pin),
     )?;
     if let Some(seen) = seen {
         net.usage = seen;
@@ -416,6 +449,28 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
             self.save_usage();
         }
         Ok(())
+    }
+
+    fn forward_argmax(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+    ) -> Result<Option<u32>, D::Error> {
+        let chunk = self.net.chunk();
+        let calls = tokens.len().div_ceil(chunk);
+        let mut last = None;
+        for (i, part) in tokens.chunks(chunk).enumerate() {
+            if i + 1 == calls {
+                last = self.net.forward_argmax(st, part)?;
+            } else {
+                self.net.forward(st, part, false, None, None)?;
+            }
+        }
+        self.unsaved += tokens.len();
+        if self.unsaved >= SAVE_EVERY {
+            self.save_usage();
+        }
+        Ok(last)
     }
 
     fn checkpoint(&mut self, st: &Self::State) -> Result<Checkpoint, D::Error> {

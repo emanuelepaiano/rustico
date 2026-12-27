@@ -8,7 +8,7 @@ use std::time::Instant;
 use rustico_cpu::reference::ggml_round;
 use rustico_cpu::reference::nemochonk::NemoChonk;
 use rustico_cpu::threads::ThreadPool;
-use rustico_gguf::GgufModel;
+use rustico_gguf::{GgmlType, GgufModel};
 use rustico_model::nemochonk::NemoChonkConfig;
 use rustico_moe::nemochonk::{Options, split};
 use rustico_sycl::nemochonk::{Checkpoint, NemoChonkSycl, first_experts, most_used_experts};
@@ -211,6 +211,95 @@ fn toy_model_matches_the_cpu_reference_with_experts_on_both_sides() {
     std::fs::remove_file(&path).unwrap();
 }
 
+#[test]
+fn toy_model_matches_the_cpu_reference_with_quantized_kv() {
+    if is_stub() {
+        eprintln!("skipped: built without oneAPI");
+        return;
+    }
+    const TOKENS: [u32; 12] = [1, 17, 5, 42, 9, 63, 2, 2, 30, 11, 54, 7];
+    let path = std::env::temp_dir().join(format!("rustico-nc-kv-{}.gguf", std::process::id()));
+    std::fs::write(&path, nemochonk_toy::toy(true)).unwrap();
+    let model = GgufModel::open(&path).unwrap();
+    let cfg = NemoChonkConfig::from_header(model.header()).unwrap();
+
+    ggml_round::set_enabled(true);
+    let mut reference = NemoChonk::new(cfg.clone(), &model);
+    let mut want_logits = Vec::new();
+    for &t in &TOKENS {
+        want_logits.extend(reference.forward(t, &mut |_, _, _| {}).unwrap());
+    }
+
+    // The toy model has head_dim = 16 (< 32, so Q8_0 is rejected cleanly; Q8_0 on dim 256 is
+    // covered in `tests/mqa.rs`).
+    let dev = SyclDevice::new(0).expect("device 0");
+    let ids: Vec<u32> = (0..7).map(|i| (i * 3 + 2) % 16).collect();
+    let layers = vec![ids; cfg.layers.len()];
+    assert!(
+        NemoChonkSycl::new_with_kv(
+            dev.clone(),
+            cfg.clone(),
+            &model,
+            &layers,
+            32,
+            12,
+            GgmlType::Q8_0,
+            GgmlType::Q8_0,
+            ThreadPool::new(4, None),
+        )
+        .is_err()
+    );
+
+    let (cache_k, cache_v, tol) = (GgmlType::F16, GgmlType::F16, 3e-2f32);
+    let mut net = NemoChonkSycl::new_with_kv(
+        dev,
+        cfg.clone(),
+        &model,
+        &layers,
+        32,
+        12,
+        cache_k,
+        cache_v,
+        ThreadPool::new(4, None),
+    )
+    .unwrap();
+    let mut st = net.new_state().unwrap();
+    let mut got = Vec::new();
+    for &t in &TOKENS {
+        got.extend(
+            net.forward(&mut st, &[t], true, None, None)
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let err = worst_error(&got, &want_logits, TOKENS.len());
+    eprintln!("KV {cache_k:?}/{cache_v:?}: worst logits err {err:.2e}");
+    assert!(err <= tol, "KV {cache_k:?}/{cache_v:?}: err {err} > {tol}");
+
+    // checkpoint + export_rows / import_rows round-trip with quantized KV
+    net.reset(&mut st).unwrap();
+    net.forward(&mut st, &TOKENS[..7], false, None, None)
+        .unwrap();
+    let cp = Checkpoint::decode(&net.checkpoint(&st).unwrap().encode()).unwrap();
+    let rows = net.export_rows(&st, 0, 7).unwrap();
+    let first = net
+        .forward(&mut st, &TOKENS[7..9], true, None, None)
+        .unwrap()
+        .unwrap();
+    let mut other = net.new_state().unwrap();
+    net.import_rows(&mut other, 0, &rows).unwrap();
+    net.restore(&mut other, &cp).unwrap();
+    let second = net
+        .forward(&mut other, &TOKENS[7..9], true, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first, second,
+        "export/import with KV {cache_k:?}/{cache_v:?}"
+    );
+    std::fs::remove_file(&path).unwrap();
+}
+
 fn env(k: &str) -> PathBuf {
     PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("set {k}")))
 }
@@ -267,6 +356,8 @@ fn released_model_matches_llama_cpp() {
         ctx,
         n_seq: 1,
         reserve: 1 << 30,
+        cache_k: GgmlType::F32,
+        cache_v: GgmlType::F32,
     };
     let plan = split(model.tensors(), &cfg, &o).unwrap();
     let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
@@ -524,6 +615,8 @@ fn expert_usage_and_call_cost() {
             ctx,
             n_seq: 1,
             reserve: 1 << 30,
+            cache_k: GgmlType::F32,
+            cache_v: GgmlType::F32,
         },
     )
     .unwrap();
@@ -620,6 +713,8 @@ fn long_context_matches_llama_cpp() {
             ctx: 8192,
             n_seq: 1,
             reserve: 1 << 30,
+            cache_k: GgmlType::F32,
+            cache_v: GgmlType::F32,
         },
     )
     .unwrap();
@@ -680,6 +775,8 @@ fn speed_on_real_text() {
         ctx: 4096,
         n_seq: 1,
         reserve: 1 << 30,
+        cache_k: GgmlType::F32,
+        cache_v: GgmlType::F32,
     };
     let plan = split(model.tensors(), &cfg, &o).unwrap();
     let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();

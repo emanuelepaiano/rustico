@@ -147,10 +147,12 @@ struct Work<B> {
     experts_out: B,
     experts_pairs: B,
     experts_scratch: B,
+    combine_meta: B,
     routed_sum: B,
     routed_out: B,
     out: B,
     last: B,
+    argmax_scratch: B,
 }
 
 /// Sees an activation: name, layer, values.
@@ -284,6 +286,64 @@ pub struct MoeStats {
     pub swaps: u64,
 }
 
+#[derive(Default)]
+struct PhaseProfile {
+    enabled: bool,
+    decode_calls: u64,
+    prefill_calls: u64,
+    prefill_tokens: u64,
+    route_s: f64,
+    enqueue_s: f64,
+    host_s: f64,
+    combine_s: f64,
+    combine_d2h_s: f64,
+    head_s: f64,
+    follow_s: f64,
+    total_s: f64,
+}
+
+impl PhaseProfile {
+    fn from_env() -> Self {
+        let enabled =
+            std::env::var("RUSTICO_NEMO_PROFILE").is_ok_and(|v| !v.is_empty() && v != "0");
+        Self {
+            enabled,
+            ..Default::default()
+        }
+    }
+
+    fn report(&self) {
+        if !self.enabled || (self.decode_calls == 0 && self.prefill_calls == 0) {
+            return;
+        }
+        let d = (self.decode_calls + self.prefill_calls).max(1) as f64;
+        eprintln!(
+            "nemochonk profile: {} decode calls, {} prefill calls ({} tok) | total {:.1} ms ({:.2} ms/call)\n  \
+             route {:.1} ms ({:.2}) | host+enq {:.1} ms ({:.2}, enq {:.1} ms / {:.2}) | \
+             combine {:.1} ms ({:.2}, d2h {:.1} ms / {:.2}) | head {:.1} ms ({:.2}) | follow {:.1} ms ({:.2})",
+            self.decode_calls,
+            self.prefill_calls,
+            self.prefill_tokens,
+            self.total_s * 1e3,
+            self.total_s * 1e3 / d,
+            self.route_s * 1e3,
+            self.route_s * 1e3 / d,
+            self.host_s * 1e3,
+            self.host_s * 1e3 / d,
+            self.enqueue_s * 1e3,
+            self.enqueue_s * 1e3 / d,
+            self.combine_s * 1e3,
+            self.combine_s * 1e3 / d,
+            self.combine_d2h_s * 1e3,
+            self.combine_d2h_s * 1e3 / d,
+            self.head_s * 1e3,
+            self.head_s * 1e3 / d,
+            self.follow_s * 1e3,
+            self.follow_s * 1e3 / d,
+        );
+    }
+}
+
 /// How often the router chose every expert of every layer (empty for layers without experts).
 pub type Usage = Vec<Vec<u64>>;
 
@@ -329,6 +389,9 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     dims: GdpDims,
     ctx: usize,
     chunk: usize,
+    cache_k: GgmlType,
+    cache_v: GgmlType,
+    index_ty: GgmlType,
     undo: Option<Undo<D::Buf>>,
     pub stats: MoeStats,
     /// Filled by every call.
@@ -342,6 +405,13 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     pager: Option<Pager>,
     /// The swaps the last call was worth.
     pending: Vec<Swap>,
+    prof: PhaseProfile,
+}
+
+impl<D: NemoDevice> Drop for NemoChonk<'_, D> {
+    fn drop(&mut self) {
+        self.prof.report();
+    }
 }
 
 /// What the router chose in one layer.
@@ -486,10 +556,19 @@ impl<'m, D: NemoDevice> Loader<'_, 'm, D> {
     }
 }
 
+fn kv_row_bytes(dim: usize, ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::F32 => Some(4 * dim),
+        GgmlType::F16 => Some(2 * dim),
+        GgmlType::Q8_0 if dim % 32 == 0 => Some((dim / 32) * 34),
+        _ => None,
+    }
+}
+
 impl<'m, D: NemoDevice> NemoChonk<'m, D> {
-    /// Loads the weights: the experts `resident[il]` of layer `il` go to the device (MXFP4
-    /// only), the rest are read from the mapping by `pool`. `ctx` is the longest sequence,
-    /// `chunk` the most tokens of one call.
+    /// Loads the weights with f32 KV cache: the experts `resident[il]` of layer `il` go to the
+    /// device (MXFP4 only), the rest are read from the mapping by `pool`. `ctx` is the longest
+    /// sequence, `chunk` the most tokens of one call.
     pub fn new(
         dev: D,
         cfg: NemoChonkConfig,
@@ -499,6 +578,49 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         chunk: usize,
         pool: ThreadPool,
     ) -> Result<Self, D::Error> {
+        Self::new_with_kv(
+            dev,
+            cfg,
+            model,
+            resident,
+            ctx,
+            chunk,
+            GgmlType::F32,
+            GgmlType::F32,
+            pool,
+        )
+    }
+
+    /// Like [`Self::new`], storing the MQA K/V cache in `cache_k`/`cache_v` (`F32`, `F16`, `Q8_0`)
+    /// and the indexer keys in `F32` (when `cache_k == F32`) or `F16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_kv(
+        dev: D,
+        cfg: NemoChonkConfig,
+        model: &'m GgufModel,
+        resident: &[Vec<u32>],
+        ctx: usize,
+        chunk: usize,
+        cache_k: GgmlType,
+        cache_v: GgmlType,
+        pool: ThreadPool,
+    ) -> Result<Self, D::Error> {
+        let index_ty = if cache_k == GgmlType::F32 {
+            GgmlType::F32
+        } else {
+            GgmlType::F16
+        };
+        for (what, ty, dim) in [
+            ("K", cache_k, cfg.head_dim as usize),
+            ("V", cache_v, cfg.head_dim as usize),
+            ("index", index_ty, cfg.indexer_head_dim as usize),
+        ] {
+            if !dev.kv_type_supported(ty) || kv_row_bytes(dim, ty).is_none() {
+                return Err(D::shape_error(format!(
+                    "{what} cache type {ty:?} (dim {dim}) not supported"
+                )));
+            }
+        }
         let n_layers = cfg.layers.len();
         if resident.len() != n_layers || ctx == 0 || chunk == 0 {
             return Err(D::shape_error(format!(
@@ -672,10 +794,12 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             experts_scratch: z(dev
                 .mxfp4_scratch_bytes(latent, expert_hidden, t * n_used, t)
                 .div_ceil(4))?,
+            combine_meta: z(t + 1 + t * n_used)?,
             routed_sum: z(t * latent)?,
             routed_out: z(t * n_embd)?,
             out: z(cfg.n_vocab as usize)?,
             last: z(n_embd)?,
+            argmax_scratch: z(2 * (cfg.n_vocab as usize).div_ceil(16384) + 2)?,
         };
         dev.wait()?;
         Ok(Self {
@@ -691,6 +815,9 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             dims,
             ctx,
             chunk,
+            cache_k,
+            cache_v,
+            index_ty,
             undo: None,
             stats: MoeStats::default(),
             usage,
@@ -698,6 +825,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             adaptive: None,
             pager: None,
             pending: Vec::new(),
+            prof: PhaseProfile::from_env(),
         })
     }
 
@@ -792,29 +920,26 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
 
     /// An empty sequence.
     pub fn new_state(&self) -> Result<State<D::Buf>, D::Error> {
-        let zeros = |values: usize| -> Result<D::Buf, D::Error> {
-            let b = self.dev.alloc(4 * values)?;
+        let zeros_bytes = |bytes: usize| -> Result<D::Buf, D::Error> {
+            let b = self.dev.alloc(bytes)?;
             self.dev.zero(&b)?;
             Ok(b)
         };
         let d = &self.dims;
-        let (dim, index_dim) = (
-            self.cfg.head_dim as usize,
-            self.cfg.indexer_head_dim as usize,
-        );
+        let [k_row, v_row, i_row] = self.row_bytes();
         let layers = self
             .layers
             .iter()
             .map(|l| {
                 Ok(match l.mixer {
                     MixerWeights::Gdp(_) => LayerState::Gdp {
-                        conv: zeros(d.channels() * (d.kernel - 1))?,
-                        ssm: zeros(d.groups * d.state * d.state)?,
+                        conv: zeros_bytes(4 * d.channels() * (d.kernel - 1))?,
+                        ssm: zeros_bytes(4 * d.groups * d.state * d.state)?,
                     },
                     MixerWeights::Attention(_) => LayerState::Attention {
-                        keys: zeros(self.ctx * dim)?,
-                        values: zeros(self.ctx * dim)?,
-                        index: zeros(self.ctx * index_dim)?,
+                        keys: zeros_bytes(self.ctx * k_row)?,
+                        values: zeros_bytes(self.ctx * v_row)?,
+                        index: zeros_bytes(self.ctx * i_row)?,
                     },
                 })
             })
@@ -877,8 +1002,13 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
 
     /// Bytes of one attention row of one layer in [`Self::export_rows`], per table.
     fn row_bytes(&self) -> [usize; 3] {
-        let dim = 4 * self.cfg.head_dim as usize;
-        [dim, dim, 4 * self.cfg.indexer_head_dim as usize]
+        let dim = self.cfg.head_dim as usize;
+        let idim = self.cfg.indexer_head_dim as usize;
+        [
+            kv_row_bytes(dim, self.cache_k).unwrap_or(4 * dim),
+            kv_row_bytes(dim, self.cache_v).unwrap_or(4 * dim),
+            kv_row_bytes(idim, self.index_ty).unwrap_or(4 * idim),
+        ]
     }
 
     /// The attention rows `from..to` of every layer.
@@ -960,6 +1090,34 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
     ) -> Result<Option<Vec<f32>>, D::Error> {
         let logits = if logits { Logits::Last } else { Logits::None };
         self.run(st, tokens, logits, trace, after_layer)
+    }
+
+    /// Like [`Self::forward`] with `logits = true`, returning only the argmax token id selected
+    /// on the device (no full-vocabulary logits download). Returns `Ok(None)` when the backend
+    /// does not support device-side argmax (caller should call [`Self::forward`]).
+    pub fn forward_argmax(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+    ) -> Result<Option<u32>, D::Error> {
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
+        let mut uses = Vec::new();
+        let out = self.run_layers_argmax(st, tokens, &mut uses)?;
+        let tf = self.prof.enabled.then(std::time::Instant::now);
+        if out.is_some() {
+            self.follow(&uses, tokens.len());
+            if let (Some(t0), Some(tf)) = (t0, tf) {
+                if tokens.len() == 1 {
+                    self.prof.decode_calls += 1;
+                } else {
+                    self.prof.prefill_calls += 1;
+                    self.prof.prefill_tokens += tokens.len() as u64;
+                }
+                self.prof.follow_s += tf.elapsed().as_secs_f64();
+                self.prof.total_s += t0.elapsed().as_secs_f64();
+            }
+        }
+        Ok(out)
     }
 
     /// Makes room for [`Self::verify`] calls of up to `max_tokens` tokens.
@@ -1070,9 +1228,21 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         trace: Option<Trace<'_>>,
         after_layer: Option<AfterLayer<'_>>,
     ) -> Result<Option<Vec<f32>>, D::Error> {
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
         let mut uses = Vec::new();
         let out = self.run_layers(st, tokens, logits, trace, after_layer, &mut uses)?;
+        let tf = self.prof.enabled.then(std::time::Instant::now);
         self.follow(&uses, tokens.len());
+        if let (Some(t0), Some(tf)) = (t0, tf) {
+            if tokens.len() == 1 {
+                self.prof.decode_calls += 1;
+            } else {
+                self.prof.prefill_calls += 1;
+                self.prof.prefill_tokens += tokens.len() as u64;
+            }
+            self.prof.follow_s += tf.elapsed().as_secs_f64();
+            self.prof.total_s += t0.elapsed().as_secs_f64();
+        }
         Ok(out)
     }
 
@@ -1133,11 +1303,18 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             // experts, the mixer and the shared feed-forward, while the pool starts on the
             // experts of the host: enqueueing takes the thread longer than the device keeps it
             // waiting.
+            let tr = self.prof.enabled.then(std::time::Instant::now);
             let route = match layer.ffn.as_ref().and_then(|f| f.moe.as_ref()) {
                 Some(moe) => Some(self.route(moe, t)?),
                 None => None,
             };
+            if let Some(tr) = tr {
+                self.prof.route_s += tr.elapsed().as_secs_f64();
+            }
+            let prof_on = self.prof.enabled;
+            let mut enq_s = 0.0f64;
             let mut enqueue = || -> Result<(), D::Error> {
+                let te = prof_on.then(std::time::Instant::now);
                 if let Some(r) = &route {
                     self.device_experts(r, t)?;
                 }
@@ -1186,9 +1363,13 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                     self.send(&swaps)?;
                     self.dev.kick()?;
                 }
+                if let Some(te) = te {
+                    enq_s += te.elapsed().as_secs_f64();
+                }
                 Ok(())
             };
             let mut stats = MoeStats::default();
+            let th = self.prof.enabled.then(std::time::Instant::now);
             let host = match &route {
                 Some(r) => {
                     let mut enqueued = Ok(());
@@ -1201,14 +1382,24 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                     Vec::new()
                 }
             };
+            if let Some(th) = th {
+                self.prof.host_s += th.elapsed().as_secs_f64();
+                self.prof.enqueue_s += enq_s;
+            }
             if let Some(f) = &layer.ffn {
                 if let Some(r) = &route {
-                    let sum = self.combine(r, &host, t)?;
+                    let tc = self.prof.enabled.then(std::time::Instant::now);
+                    let mut d2h_s = 0.0;
+                    let sum = self.combine(r, &host, t, trace.is_some(), &mut d2h_s)?;
                     if let Some(f) = &mut trace {
                         f("ffn_moe_out", il, &sum);
                     }
                     self.dev
                         .add(&self.w.shared, &self.w.routed_out, &self.w.y, n)?;
+                    if let Some(tc) = tc {
+                        self.prof.combine_s += tc.elapsed().as_secs_f64();
+                        self.prof.combine_d2h_s += d2h_s;
+                    }
                 }
                 self.write(&f.io, &self.w.y, t)?;
             }
@@ -1244,6 +1435,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         if logits == Logits::None && trace.is_none() {
             return Ok(None);
         }
+        let th = self.prof.enabled.then(std::time::Instant::now);
         self.read(&self.head_read, &self.output_norm, &self.w.x, t)?;
         if let Some(f) = &mut trace {
             f("result_norm", 0, &read_floats(&self.dev, &self.w.x, n)?);
@@ -1259,17 +1451,60 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 .copy(&self.w.x, from, &self.w.last, 0, 4 * n_embd)?;
             self.mul(&self.output, &self.w.last, &self.w.out, 1)
         };
-        let Some(undo) = undo else {
+        let res = if let Some(undo) = undo {
+            for row in 0..t {
+                head(row)?;
+                let to = 4 * row * n_vocab;
+                self.dev
+                    .copy(&self.w.out, 0, &undo.logits, to, 4 * n_vocab)?;
+            }
+            read_floats(&self.dev, &undo.logits, t * n_vocab).map(Some)
+        } else {
             head(t - 1)?;
-            return read_floats(&self.dev, &self.w.out, n_vocab).map(Some);
+            read_floats(&self.dev, &self.w.out, n_vocab).map(Some)
         };
-        for row in 0..t {
-            head(row)?;
-            let to = 4 * row * n_vocab;
-            self.dev
-                .copy(&self.w.out, 0, &undo.logits, to, 4 * n_vocab)?;
+        if let Some(th) = th {
+            self.prof.head_s += th.elapsed().as_secs_f64();
         }
-        read_floats(&self.dev, &undo.logits, t * n_vocab).map(Some)
+        res
+    }
+
+    /// Runs the layers and selects the argmax of the last token's logits on the device.
+    /// If the backend does not support `argmax_row`, returns `Ok(None)` before touching `st`.
+    fn run_layers_argmax(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+        uses: &mut Vec<(usize, usize, bool)>,
+    ) -> Result<Option<u32>, D::Error> {
+        let t = tokens.len();
+        self.run_layers(st, tokens, Logits::None, None, None, uses)?;
+        let th = self.prof.enabled.then(std::time::Instant::now);
+        let n_embd = self.cfg.n_embd as usize;
+        let n_vocab = self.cfg.n_vocab as usize;
+        self.read(&self.head_read, &self.output_norm, &self.w.x, t)?;
+        let from = 4 * (t - 1) * n_embd;
+        self.dev
+            .copy(&self.w.x, from, &self.w.last, 0, 4 * n_embd)?;
+        self.mul(&self.output, &self.w.last, &self.w.out, 1)?;
+        let id = self
+            .dev
+            .argmax_row(&self.w.out, n_vocab, &self.w.argmax_scratch)?;
+        let id = match id {
+            Some(id) => Some(id),
+            None => {
+                // Backend without device argmax: download logits from `w.out` we already computed.
+                let logits = read_floats(&self.dev, &self.w.out, n_vocab)?;
+                let best = (0..logits.len())
+                    .max_by(|&a, &b| logits[a].total_cmp(&logits[b]).then(b.cmp(&a)))
+                    .unwrap_or(0) as u32;
+                Some(best)
+            }
+        };
+        if let Some(th) = th {
+            self.prof.head_s += th.elapsed().as_secs_f64();
+        }
+        Ok(id)
     }
 
     fn mul(&self, w: &Weight<D::Buf>, x: &D::Buf, y: &D::Buf, t: usize) -> Result<(), D::Error> {
@@ -1285,15 +1520,17 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         t: usize,
     ) -> Result<(), D::Error> {
         let n = self.cfg.n_embd as usize;
-        self.dev.stream_read(
+        self.dev.stream_read_rms_norm(
             &self.w.streams,
             &weights.buf,
+            &norm.buf,
             &self.w.sum,
-            t * n,
+            x,
+            t,
+            n,
             self.cfg.streams as usize,
-        )?;
-        self.dev
-            .rms_norm(&self.w.sum, &norm.buf, x, t, n, self.cfg.rms_eps)
+            self.cfg.rms_eps,
+        )
     }
 
     fn write(&self, io: &Streams<D::Buf>, update: &D::Buf, t: usize) -> Result<(), D::Error> {
@@ -1327,12 +1564,17 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         t: usize,
     ) -> Result<(), D::Error> {
         let w = &self.w;
-        self.mul(&g.q, &w.x, &w.q, t)?;
-        self.mul(&g.k, &w.x, &w.k, t)?;
-        self.mul(&g.v, &w.x, &w.v, t)?;
-        self.mul(&g.alpha, &w.x, &w.alpha, t)?;
-        self.mul(&g.beta, &w.x, &w.beta, t)?;
-        self.mul(&g.gate, &w.x, &w.gate, t)?;
+        self.dev.keep_input(&w.x, t, self.cfg.n_embd as usize);
+        let r = (|| {
+            self.mul(&g.q, &w.x, &w.q, t)?;
+            self.mul(&g.k, &w.x, &w.k, t)?;
+            self.mul(&g.v, &w.x, &w.v, t)?;
+            self.mul(&g.alpha, &w.x, &w.alpha, t)?;
+            self.mul(&g.beta, &w.x, &w.beta, t)?;
+            self.mul(&g.gate, &w.x, &w.gate, t)
+        })();
+        self.dev.release_input();
+        r?;
         if let Some(u) = save {
             for (from, to, rows) in [
                 (&w.q, &u.q, g.q.rows),
@@ -1378,65 +1620,97 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         let index_dim = self.cfg.indexer_head_dim as usize;
         let top_k = self.cfg.indexer_top_k as usize;
         let index_heads = self.cfg.indexer_heads as usize;
-        self.mul(&a.q, &w.x, &w.aq, t)?;
-        self.mul(&a.k, &w.x, &w.ak, t)?;
-        self.mul(&a.v, &w.x, &w.av, t)?;
-        self.mul(&a.index_k, &w.x, &w.index_raw, t)?;
+        self.dev.keep_input(&w.x, t, self.cfg.n_embd as usize);
+        let r = (|| {
+            self.mul(&a.q, &w.x, &w.aq, t)?;
+            self.mul(&a.k, &w.x, &w.ak, t)?;
+            self.mul(&a.v, &w.x, &w.av, t)?;
+            self.mul(&a.index_k, &w.x, &w.index_raw, t)?;
+            if pos + t > top_k {
+                self.mul(&a.proj, &w.x, &w.weights, t)?;
+            }
+            Ok(())
+        })();
+        self.dev.release_input();
+        r?;
         self.layer_norm(&w.index_raw, &a.index_norm, &w.index_key, t)?;
-        self.dev.copy(&w.ak, 0, keys, 4 * pos * dim, 4 * t * dim)?;
+        self.dev.kv_store(&w.ak, keys, pos, t, dim, self.cache_k)?;
         self.dev
-            .copy(&w.av, 0, values, 4 * pos * dim, 4 * t * dim)?;
-        self.dev.copy(
-            &w.index_key,
-            0,
-            index,
-            4 * pos * index_dim,
-            4 * t * index_dim,
-        )?;
+            .kv_store(&w.av, values, pos, t, dim, self.cache_v)?;
+        self.dev
+            .kv_store(&w.index_key, index, pos, t, index_dim, self.index_ty)?;
         if pos + t > top_k {
             self.layer_norm(&w.x, &a.q_norm, &w.normed, t)?;
             self.mul(&a.q_b, &w.normed, &w.iq, t)?;
-            self.mul(&a.proj, &w.x, &w.weights, t)?;
         }
         // every token sees the cells up to its own
         for i in 0..t {
             let cells = pos + i + 1;
-            let chosen: Vec<u32> = if cells <= top_k {
-                (0..cells as u32).collect()
+            let chosen: Option<Vec<u32>> = if cells <= top_k {
+                None
             } else {
-                let q = 4 * index_heads * index_dim;
-                self.dev.copy(&w.iq, i * q, &w.iq_one, 0, q)?;
-                let p = 4 * index_heads;
-                self.dev.copy(&w.weights, i * p, &w.weights_one, 0, p)?;
-                self.dev.indexer_scores(
-                    &w.iq_one,
-                    &w.weights_one,
+                let (iq, wt) = if t == 1 {
+                    (&w.iq, &w.weights)
+                } else {
+                    let q = 4 * index_heads * index_dim;
+                    self.dev.copy(&w.iq, i * q, &w.iq_one, 0, q)?;
+                    let p = 4 * index_heads;
+                    self.dev.copy(&w.weights, i * p, &w.weights_one, 0, p)?;
+                    (&w.iq_one, &w.weights_one)
+                };
+                self.dev.indexer_scores_kv(
+                    iq,
+                    wt,
                     index,
                     &w.score,
                     index_heads,
                     index_dim,
                     cells,
+                    self.index_ty,
                 )?;
-                top_cells(&read_floats(&self.dev, &w.score, cells)?, top_k)
-                    .iter()
-                    .map(|&c| c as u32)
-                    .collect()
+                Some(
+                    top_cells(&read_floats(&self.dev, &w.score, cells)?, top_k)
+                        .iter()
+                        .map(|&c| c as u32)
+                        .collect(),
+                )
             };
-            let width = 4 * heads * dim;
-            self.dev.copy(&w.aq, i * width, &w.q_one, 0, width)?;
-            self.dev.mqa_attend(
-                &w.q_one,
-                keys,
-                values,
-                &chosen,
-                &w.ids,
-                &w.attn_scratch,
-                &w.out_one,
-                heads,
-                dim,
-            )?;
-            self.dev
-                .copy(&w.out_one, 0, &w.attn_out, i * width, width)?;
+            let n_cells = chosen.as_ref().map_or(cells, Vec::len);
+            if t == 1 {
+                self.dev.mqa_attend_kv(
+                    &w.aq,
+                    keys,
+                    values,
+                    chosen.as_deref(),
+                    n_cells,
+                    &w.ids,
+                    &w.attn_scratch,
+                    &w.attn_out,
+                    heads,
+                    dim,
+                    self.cache_k,
+                    self.cache_v,
+                )?;
+            } else {
+                let width = 4 * heads * dim;
+                self.dev.copy(&w.aq, i * width, &w.q_one, 0, width)?;
+                self.dev.mqa_attend_kv(
+                    &w.q_one,
+                    keys,
+                    values,
+                    chosen.as_deref(),
+                    n_cells,
+                    &w.ids,
+                    &w.attn_scratch,
+                    &w.out_one,
+                    heads,
+                    dim,
+                    self.cache_k,
+                    self.cache_v,
+                )?;
+                self.dev
+                    .copy(&w.out_one, 0, &w.attn_out, i * width, width)?;
+            }
         }
         self.mul(&a.out, &w.attn_out, &w.mixed, t)
     }
@@ -1447,8 +1721,13 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         let c = &self.cfg;
         let n_expert = c.n_expert as usize;
         self.read(&moe.read, &moe.pre_norm, &w.routed, t)?;
-        self.mul(&moe.gate, &w.routed, &w.logits, t)?;
-        self.mul(&moe.latent_down, &w.routed, &w.latent, t)?;
+        self.dev.keep_input(&w.routed, t, c.n_embd as usize);
+        let r = (|| {
+            self.mul(&moe.gate, &w.routed, &w.logits, t)?;
+            self.mul(&moe.latent_down, &w.routed, &w.latent, t)
+        })();
+        self.dev.release_input();
+        r?;
         let logits = read_floats(&self.dev, &w.logits, t * n_expert)?;
         let latent = read_floats(&self.dev, &w.latent, t * c.latent_dim as usize)?;
 
@@ -1572,16 +1851,78 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
     }
 
     /// Leaves the routed half of a MoE layer in `routed_out` from the results of its experts, and
-    /// returns their weighted sums, in the latent space.
-    fn combine(&self, r: &Route<'_, D::Buf>, host: &[f32], t: usize) -> Result<Vec<f32>, D::Error> {
+    /// returns their weighted sums, in the latent space (empty when combined on the device and
+    /// `need_sum` is false).
+    fn combine(
+        &self,
+        r: &Route<'_, D::Buf>,
+        host: &[f32],
+        t: usize,
+        need_sum: bool,
+        d2h_s: &mut f64,
+    ) -> Result<Vec<f32>, D::Error> {
         let w = &self.w;
         let moe = r.moe;
         let latent = self.cfg.latent_dim as usize;
+
+        if !need_sum {
+            // Fast path: sum only host experts on CPU, upload async, and let the device add its
+            // own resident experts in-place without any D2H sync of `experts_out`.
+            let mut sum = vec![0.0; t * latent];
+            let mut starts = vec![0u32; t + 1];
+            let mut weights = Vec::with_capacity(r.device_pairs.len());
+            let mut h = host.chunks(latent);
+            for &(token, e, weight) in &r.uses {
+                if moe.slot[e].is_some() {
+                    weights.push(weight);
+                    starts[token + 1] += 1;
+                } else {
+                    let into = &mut sum[token * latent..(token + 1) * latent];
+                    for (s, y) in into.iter_mut().zip(h.next().unwrap_or_default()) {
+                        *s += weight * y;
+                    }
+                }
+            }
+            for tok in 0..t {
+                starts[tok + 1] += starts[tok];
+            }
+            self.dev.buf_write_async(&w.latent, &bytes_of(&sum))?;
+            let done_on_device = if weights.is_empty() {
+                true
+            } else {
+                self.dev.combine_experts(
+                    &w.experts_out,
+                    &starts,
+                    &weights,
+                    &w.combine_meta,
+                    &w.latent,
+                    t,
+                    latent,
+                )?
+            };
+            if done_on_device {
+                self.dev.rms_norm(
+                    &w.latent,
+                    &moe.routed_norm.buf,
+                    &w.routed_sum,
+                    t,
+                    latent,
+                    self.cfg.rms_eps,
+                )?;
+                self.mul(&moe.latent_up, &w.routed_sum, &w.routed_out, t)?;
+                return Ok(Vec::new());
+            }
+        }
+
+        let td = self.prof.enabled.then(std::time::Instant::now);
         let device = if r.device_pairs.is_empty() {
             Vec::new()
         } else {
             read_floats(&self.dev, &w.experts_out, r.device_pairs.len() * latent)?
         };
+        if let Some(td) = td {
+            *d2h_s += td.elapsed().as_secs_f64();
+        }
 
         // summed in the router's order, as the reference
         let mut sum = vec![0.0; t * latent];

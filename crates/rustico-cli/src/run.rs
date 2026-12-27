@@ -119,7 +119,10 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     let t_load = Instant::now();
     #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
-        return run_nemochonk(a, t_load, threads);
+        let nemo_threads = a
+            .threads
+            .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
+        return run_nemochonk(a, t_load, nemo_threads);
     }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     if a.cpu && crate::cpu::reference() {
@@ -502,6 +505,8 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             max_draft,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
             adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
+            cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
+            cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
         },
         dev,
     )?;

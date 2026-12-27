@@ -29,6 +29,17 @@ unsafe extern "C" {
         n: c_int,
         ns: c_int,
     ) -> c_int;
+    fn rsycl_nc_stream_read_rms_norm(
+        c: *mut RawCtx,
+        streams: *const f32,
+        w: *const f32,
+        norm: *const f32,
+        y: *mut f32,
+        tokens: c_int,
+        n: c_int,
+        ns: c_int,
+        eps: f32,
+    ) -> c_int;
     fn rsycl_nc_stream_write(
         c: *mut RawCtx,
         streams: *mut f32,
@@ -50,6 +61,25 @@ unsafe extern "C" {
         eps: f32,
     ) -> c_int;
     fn rsycl_nc_add(c: *mut RawCtx, a: *const f32, b: *const f32, y: *mut f32, n: c_int) -> c_int;
+    fn rsycl_nc_combine_experts(
+        c: *mut RawCtx,
+        experts_out: *const f32,
+        starts: *const u32,
+        weights: *const f32,
+        latent: *mut f32,
+        tokens: c_int,
+        dim: c_int,
+    ) -> c_int;
+    fn rsycl_argmax_rows(
+        c: *mut RawCtx,
+        x: *const f32,
+        part_vals: *mut f32,
+        part_ids: *mut u32,
+        out_pairs: *mut u32,
+        cols: c_int,
+        rows: c_int,
+        chunk: c_int,
+    ) -> c_int;
 }
 
 fn ptr(b: &DeviceBuf) -> *const f32 {
@@ -126,6 +156,14 @@ impl NemoDevice for SyclDevice {
         SyclDevice::wait(self)
     }
 
+    fn keep_input(&self, x: &DeviceBuf, rows: usize, cols: usize) {
+        SyclDevice::keep_q8(self, x, rows, cols);
+    }
+
+    fn release_input(&self) {
+        SyclDevice::release_q8(self);
+    }
+
     fn weight_type_supported(&self, ty: GgmlType) -> bool {
         quant(ty).is_some()
     }
@@ -186,6 +224,34 @@ impl NemoDevice for SyclDevice {
                 ptr_mut(x),
                 n as c_int,
                 ns as c_int,
+            )
+        })
+    }
+
+    fn stream_read_rms_norm(
+        &self,
+        streams: &DeviceBuf,
+        w: &DeviceBuf,
+        norm: &DeviceBuf,
+        _sum: &DeviceBuf,
+        y: &DeviceBuf,
+        tokens: usize,
+        n: usize,
+        ns: usize,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: see above.
+        chk("stream_read_rms_norm", unsafe {
+            rsycl_nc_stream_read_rms_norm(
+                self.ctx.0,
+                ptr(streams),
+                ptr(w),
+                ptr(norm),
+                ptr_mut(y),
+                tokens as c_int,
+                n as c_int,
+                ns as c_int,
+                eps,
             )
         })
     }
@@ -256,6 +322,22 @@ impl NemoDevice for SyclDevice {
         SyclDevice::gdp(self, dims, b, tokens)
     }
 
+    fn kv_type_supported(&self, ty: GgmlType) -> bool {
+        crate::mqa::kv_code(ty).is_some()
+    }
+
+    fn kv_store(
+        &self,
+        src: &DeviceBuf,
+        dst: &DeviceBuf,
+        pos: usize,
+        rows: usize,
+        dim: usize,
+        ty: GgmlType,
+    ) -> Result<()> {
+        SyclDevice::kv_store(self, src, dst, pos, rows, dim, ty)
+    }
+
     fn indexer_scores(
         &self,
         q: &DeviceBuf,
@@ -267,6 +349,20 @@ impl NemoDevice for SyclDevice {
         cells: usize,
     ) -> Result<()> {
         SyclDevice::indexer_scores(self, q, weights, index, score, heads, dim, cells)
+    }
+
+    fn indexer_scores_kv(
+        &self,
+        q: &DeviceBuf,
+        weights: &DeviceBuf,
+        index: &DeviceBuf,
+        score: &DeviceBuf,
+        heads: usize,
+        dim: usize,
+        cells: usize,
+        index_ty: GgmlType,
+    ) -> Result<()> {
+        SyclDevice::indexer_scores_kv(self, q, weights, index, score, heads, dim, cells, index_ty)
     }
 
     fn mqa_attend(
@@ -282,6 +378,26 @@ impl NemoDevice for SyclDevice {
         dim: usize,
     ) -> Result<()> {
         SyclDevice::mqa_attend(self, q, keys, values, cells, ids, scratch, out, heads, dim)
+    }
+
+    fn mqa_attend_kv(
+        &self,
+        q: &DeviceBuf,
+        keys: &DeviceBuf,
+        values: &DeviceBuf,
+        cells: Option<&[u32]>,
+        n: usize,
+        ids: &DeviceBuf,
+        scratch: &DeviceBuf,
+        out: &DeviceBuf,
+        heads: usize,
+        dim: usize,
+        k_ty: GgmlType,
+        v_ty: GgmlType,
+    ) -> Result<()> {
+        SyclDevice::mqa_attend_kv(
+            self, q, keys, values, cells, n, ids, scratch, out, heads, dim, k_ty, v_ty,
+        )
     }
 
     fn mxfp4_scratch_bytes(&self, latent: usize, hidden: usize, n: usize, tokens: usize) -> usize {
@@ -305,5 +421,73 @@ impl NemoDevice for SyclDevice {
         SyclDevice::mxfp4_experts(
             self, up, down, latent, hidden, pairs, tokens, x, out, pair_buf, scratch, limit,
         )
+    }
+
+    fn combine_experts(
+        &self,
+        experts_out: &DeviceBuf,
+        starts: &[u32],
+        weights: &[f32],
+        meta: &DeviceBuf,
+        latent: &DeviceBuf,
+        tokens: usize,
+        dim: usize,
+    ) -> Result<bool> {
+        let mut raw = Vec::with_capacity(4 * (starts.len() + weights.len()));
+        for &s in starts {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        for &w in weights {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        if meta.bytes < raw.len() {
+            return Err(SyclError::Shape("combine_meta too small".into()));
+        }
+        meta.write_async(&raw)?;
+        let starts_ptr = meta.ptr as *const u32;
+        // SAFETY: `meta.bytes >= 4 * (starts.len() + weights.len())` checked above; `experts_out`
+        // and `latent` are sized by the caller for `tokens` and `dim`.
+        chk("combine_experts", unsafe {
+            let weights_ptr = starts_ptr.add(starts.len()) as *const f32;
+            rsycl_nc_combine_experts(
+                self.ctx.0,
+                ptr(experts_out),
+                starts_ptr,
+                weights_ptr,
+                ptr_mut(latent),
+                tokens as c_int,
+                dim as c_int,
+            )
+        })?;
+        Ok(true)
+    }
+
+    fn argmax_row(&self, x: &DeviceBuf, cols: usize, scratch: &DeviceBuf) -> Result<Option<u32>> {
+        const CHUNK: usize = 16384;
+        let parts = cols.div_ceil(CHUNK);
+        let need_u32 = 2 * parts + 2;
+        if scratch.bytes < 4 * need_u32 {
+            return Err(SyclError::Shape("argmax scratch too small".into()));
+        }
+        let base = scratch.ptr as *mut u32;
+        // SAFETY: `scratch.bytes >= 4 * (2 * parts + 2)` checked above; `x` holds `cols` f32.
+        chk("argmax_rows", unsafe {
+            let part_vals = base as *mut f32;
+            let part_ids = base.add(parts);
+            let out_pairs = base.add(2 * parts);
+            rsycl_argmax_rows(
+                self.ctx.0,
+                ptr(x),
+                part_vals,
+                part_ids,
+                out_pairs,
+                cols as c_int,
+                1,
+                CHUNK as c_int,
+            )
+        })?;
+        let mut raw = [0u8; 8];
+        scratch.read_at(4 * 2 * parts, &mut raw)?;
+        Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
     }
 }

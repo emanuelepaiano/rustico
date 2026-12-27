@@ -454,6 +454,8 @@ fn plan_nemochonk(m: &GgufModel, a: &PlanArgs) -> Result<()> {
         ctx: a.ctx,
         n_seq: a.seqs,
         reserve: NEMOCHONK_RESERVE,
+        cache_k: cache_type(&a.cache_type_k)?,
+        cache_v: cache_type(&a.cache_type_v)?,
     };
     let split = rustico_moe::nemochonk::split(m.tensors(), &cfg, &o)?;
     print!("{}", split.to_markdown(&cfg, &o));

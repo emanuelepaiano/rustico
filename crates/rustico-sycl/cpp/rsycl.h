@@ -295,18 +295,28 @@ int rsycl_gdp(rsycl_ctx* c, const rsycl_gdp_dims* dims, const rsycl_gdp_buffers*
 // NemoChonk's sparse attention (mqa.cpp). All buffers but `ids` are f32 device memory.
 int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const float* index, float* score, int heads,
                          int dim, int cells);
+int rsycl_indexer_scores_kv(rsycl_ctx* c, const float* q, const float* w, const void* index, float* score, int heads,
+                            int dim, int cells, int index_ty);
 int rsycl_mqa_attend(rsycl_ctx* c, const float* q, const float* keys, const float* values, const uint32_t* ids,
                      float* scratch, float* out, int heads, int dim, int n);
+int rsycl_mqa_attend_kv(rsycl_ctx* c, const float* q, const void* keys, const void* values, const uint32_t* ids,
+                        float* scratch, float* out, int heads, int dim, int n, int k_ty, int v_ty);
+// Stores `rows` f32 vectors of `dim` into `dst` at row `pos` in KV type `ty` (0=F32, 1=F16, 2=Q8_0).
+int rsycl_kv_store(rsycl_ctx* c, const float* src, void* dst, int pos, int rows, int dim, int ty);
 
 // NemoChonk's elementwise steps (nemo.cpp), one token, f32 device memory.
 int rsycl_nc_stream_init(rsycl_ctx* c, const float* x, float* streams, int n, int ns);
 int rsycl_nc_stream_read(rsycl_ctx* c, const float* streams, const float* w, float* x, int n, int ns);
+int rsycl_nc_stream_read_rms_norm(rsycl_ctx* c, const float* streams, const float* w, const float* norm, float* y,
+                                  int tokens, int n, int ns, float eps);
 int rsycl_nc_stream_write(rsycl_ctx* c, float* streams, const float* mix, const float* write, const float* u, int n,
                           int ns);
 int rsycl_nc_relu_sqr(rsycl_ctx* c, float* x, int n, float limit);
 int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, int rows,
                         float eps);
 int rsycl_nc_add(rsycl_ctx* c, const float* a, const float* b, float* y, int n);
+int rsycl_nc_combine_experts(rsycl_ctx* c, const float* experts_out, const uint32_t* starts, const float* weights,
+                             float* latent, int tokens, int dim);
 
 #ifdef __cplusplus
 }
