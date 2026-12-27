@@ -123,8 +123,13 @@ pub fn device_memory(index: usize) -> Option<(u64, u64)> {
     (rc == 0 && total > 0).then_some((total, free))
 }
 
-/// Owner of the C++ context (queue); shared by the device handle and its buffers.
-struct Ctx(*mut RawCtx);
+/// Owner of the C++ context (queue) plus live VRAM allocation counters `(in_use, peak, budget)`.
+struct Ctx(
+    *mut RawCtx,
+    std::sync::atomic::AtomicU64,
+    std::sync::atomic::AtomicU64,
+    u64,
+);
 
 // SAFETY: the queue is in-order and the C++ side serializes through it; the handle is only used
 // through calls into thread-safe SYCL APIs.
@@ -157,9 +162,24 @@ impl SyclDevice {
             return Err(SyclError::NoDevice(index));
         }
         prof::CTX.store(ctx, std::sync::atomic::Ordering::Relaxed);
+        let budget = device_memory(index).map_or(0, |(t, _)| t);
         Ok(Self {
-            ctx: Arc::new(Ctx(ctx)),
+            ctx: Arc::new(Ctx(
+                ctx,
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                budget,
+            )),
         })
+    }
+
+    /// `(in_use_bytes, peak_bytes, total_device_bytes)` tracked across live [`DeviceBuf`]s.
+    pub fn memory_stats(&self) -> (u64, u64, u64) {
+        (
+            self.ctx.1.load(std::sync::atomic::Ordering::Relaxed),
+            self.ctx.2.load(std::sync::atomic::Ordering::Relaxed),
+            self.ctx.3,
+        )
     }
 
     pub fn alloc(&self, bytes: usize) -> Result<DeviceBuf> {
@@ -168,6 +188,14 @@ impl SyclDevice {
         if p.is_null() {
             return Err(SyclError::Alloc(bytes));
         }
+        let cur = self
+            .ctx
+            .1
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed)
+            + bytes as u64;
+        self.ctx
+            .2
+            .fetch_max(cur, std::sync::atomic::Ordering::Relaxed);
         Ok(DeviceBuf {
             ctx: self.ctx.clone(),
             ptr: p,
@@ -484,6 +512,9 @@ static FREES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
         FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ctx
+            .1
+            .fetch_sub(self.bytes as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: allocated by `rsycl_alloc` on this context, freed once.
         unsafe { rsycl_free(self.ctx.0, self.ptr) }
     }
