@@ -8,13 +8,15 @@
 use crate::Usage;
 
 /// Tokens after which a use counts half.
-const HALF_LIFE: f32 = 100.0;
+const HALF_LIFE: f32 = 200.0;
 /// Tokens of the previous runs' average use an expert's floor is worth.
 const PRIOR_TOKENS: f32 = 10.0;
 /// Uses by which the newcomer has to beat the expert it replaces. On an Arc Pro B60 behind
-/// Thunderbolt a swap costs as much as eight uses on the host.
-const MARGIN: f32 = 10.0;
-/// Most swaps of a call, for each of its tokens and in all.
+/// Thunderbolt a swap costs ~1.5–2 ms (~10–12 uses on the host).
+const MARGIN: f32 = 12.0;
+/// Most swaps of a single decode token (spreads Thunderbolt transfers so each hides behind CPU
+/// experts without stalling a token) and of a prefill call.
+const SWAPS_PER_DECODE: usize = 2;
 const SWAPS_PER_TOKEN: usize = 8;
 const SWAPS_PER_CALL: usize = 64;
 
@@ -78,8 +80,13 @@ impl Adaptive {
         // the residents of a layer, worst last, listed when the layer first has a candidate
         let mut worst: Vec<Option<Vec<usize>>> = vec![None; self.score.len()];
         let mut out = Vec::new();
+        let limit = if tokens == 1 {
+            SWAPS_PER_DECODE
+        } else {
+            (SWAPS_PER_TOKEN * tokens).min(SWAPS_PER_CALL)
+        };
         for (il, e) in candidates {
-            if out.len() >= (SWAPS_PER_TOKEN * tokens).min(SWAPS_PER_CALL) {
+            if out.len() >= limit {
                 break;
             }
             let worst = worst[il].get_or_insert_with(|| {
@@ -148,7 +155,7 @@ mod tests {
         let host: Vec<_> = (20..40).flat_map(|e| [(0, e); 2]).collect();
         let swaps = a.swaps(host.clone(), 1, |_, e| e < 20);
         let incoming: Vec<_> = swaps.iter().map(|s| s.incoming).collect();
-        assert_eq!(incoming, [39, 38, 37, 36, 35, 34, 33, 32]);
+        assert_eq!(incoming, [39, 38]);
         assert_eq!(a.swaps(host.clone(), 64, |_, e| e < 20).len(), 20);
         // nobody to replace
         assert!(a.swaps(host, 64, |_, _| false).is_empty());

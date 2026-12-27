@@ -399,4 +399,16 @@ pub trait NemoDevice {
     ) -> Result<Option<u32>, Self::Error> {
         Ok(None)
     }
+    /// Argmax of each of `rows` consecutive `cols`-element f32 rows on the device, writing the
+    /// winning column indices into `out[..rows]`. Returns `Ok(false)` when unsupported.
+    fn argmax_rows(
+        &self,
+        _x: &Self::Buf,
+        _cols: usize,
+        _rows: usize,
+        _scratch: &Self::Buf,
+        _out: &mut [u32],
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
 }

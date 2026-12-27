@@ -61,20 +61,24 @@ fn half_scale(e: u8) -> f32 {
 /// Added to the table to make it unsigned for `vpdpbusd`.
 const OFFSET: i8 = 12;
 
-/// `12 · Σ qs` of every group of four activations of a block: what the offset adds to a sum.
+/// `−12 · Σ qs` of every group of four activations of a block: pre-negated so it feeds directly as
+/// the initial accumulator of `vpdpbusd` (eliminating a vector subtraction per pair).
 pub type Correction = [i32; 8];
 
 fn correction(y: &BlockQ8) -> Correction {
     std::array::from_fn(|l| {
-        y.qs[4 * l..4 * l + 4]
+        -y.qs[4 * l..4 * l + 4]
             .iter()
             .map(|&q| q as i32 * OFFSET as i32)
-            .sum()
+            .sum::<i32>()
     })
 }
 
 /// Four consecutive weight rows against the same activations.
 pub type Dot4 = fn(rows: &[u8], y: &[BlockQ8], c: &[Correction]) -> [f32; 4];
+
+/// Eight consecutive weight rows against the same activations (2× less activation load, higher ILP).
+pub type Dot8 = fn(rows: &[u8], y: &[BlockQ8], c: &[Correction]) -> [f32; 8];
 
 /// Four consecutive weight rows against up to 4 activation vectors (decodes weights once).
 pub type Dot4Multi = fn(rows: &[u8], ys: &[&[BlockQ8]], cs: &[&[Correction]], out: &mut [[f32; 4]]);
@@ -198,7 +202,7 @@ mod x86 {
                 let both = _mm512_inserti64x4(wide, _mm256_srli_epi16(codes, 4), 1);
                 let idx = _mm512_and_si512(_mm512_shuffle_i64x2(both, both, 0b11_01_10_00), low);
                 let w = _mm512_shuffle_epi8(table, idx);
-                let sums = _mm512_sub_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), w, q), c);
+                let sums = _mm512_dpbusd_epi32(c, w, q);
                 let s = _mm512_mask_blend_ps(
                     0xff00,
                     _mm512_set1_ps(half_scale(h0) * y.d),
@@ -215,6 +219,52 @@ mod x86 {
             ]
         });
         [a[0], a[1], b[0], b[1]]
+    }
+
+    /// Eight consecutive rows at once (4 × `__m512` accumulators): halves activation loads and
+    /// hides DDR4 latency across 8 independent row streams. Bit-identical to [`dot_scalar`].
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+    pub fn dot8_avx512(rows: &[u8], y: &[BlockQ8], c: &[Correction]) -> [f32; 8] {
+        let rb = y.len() * BLOCK_BYTES;
+        assert!(rows.len() == 8 * rb && c.len() == y.len());
+        let table: [i8; 16] = std::array::from_fn(|i| TABLE[i] + OFFSET);
+        // SAFETY: `table` is 16 bytes.
+        let table = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(table.as_ptr().cast()) });
+        let low = _mm512_set1_epi8(0x0f);
+        let mut acc = [_mm512_setzero_ps(); 4];
+        let p = rows.as_ptr();
+        for (b, (y, c)) in y.iter().zip(c).enumerate() {
+            let q = _mm512_broadcast_i64x4(activations(y));
+            // SAFETY: 32 bytes.
+            let c = _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(c.as_ptr().cast()) });
+            for (pair, acc) in acc.iter_mut().enumerate() {
+                let at = 2 * pair * rb + b * BLOCK_BYTES;
+                // SAFETY: rows `2*pair` and `2*pair + 1` of block `b` are inside `rows` (checked).
+                let (h0, h1, codes) = unsafe {
+                    let (a, z) = (p.add(at), p.add(at + rb));
+                    let codes = _mm256_loadu2_m128i(z.add(1).cast(), a.add(1).cast());
+                    (*a, *z, codes)
+                };
+                let wide = _mm512_castsi256_si512(codes);
+                let both = _mm512_inserti64x4(wide, _mm256_srli_epi16(codes, 4), 1);
+                let idx = _mm512_and_si512(_mm512_shuffle_i64x2(both, both, 0b11_01_10_00), low);
+                let w = _mm512_shuffle_epi8(table, idx);
+                let sums = _mm512_dpbusd_epi32(c, w, q);
+                let s = _mm512_mask_blend_ps(
+                    0xff00,
+                    _mm512_set1_ps(half_scale(h0) * y.d),
+                    _mm512_set1_ps(half_scale(h1) * y.d),
+                );
+                *acc = _mm512_add_ps(*acc, _mm512_mul_ps(_mm512_cvtepi32_ps(sums), s));
+            }
+        }
+        let mut out = [0.0f32; 8];
+        for (i, v) in acc.into_iter().enumerate() {
+            let high = _mm512_extractf64x4_pd(_mm512_castps_pd(v), 1);
+            out[2 * i] = finish(_mm512_castps512_ps256(v));
+            out[2 * i + 1] = finish(_mm256_castpd_ps(high));
+        }
+        out
     }
 
     /// Four consecutive rows against `M` activation vectors (`M <= 4`): decodes each MXFP4 weight
@@ -261,10 +311,7 @@ mod x86 {
                 let c =
                     _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(cs[m][b].as_ptr().cast()) });
                 for pair in 0..2 {
-                    let sums = _mm512_sub_epi32(
-                        _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_pair[pair], q),
-                        c,
-                    );
+                    let sums = _mm512_dpbusd_epi32(c, w_pair[pair], q);
                     let (s0, s1) = h_pair[pair];
                     let s = _mm512_mask_blend_ps(
                         0xff00,
@@ -374,6 +421,16 @@ pub fn implementation4() -> Option<Dot4> {
     None
 }
 
+/// The eight-row kernel, if this CPU has one.
+pub fn implementation8() -> Option<Dot8> {
+    #[cfg(target_arch = "x86_64")]
+    if super::avx512::available() {
+        // SAFETY: the features of `dot8_avx512` were detected.
+        return Some(|r, y, c| unsafe { x86::dot8_avx512(r, y, c) });
+    }
+    None
+}
+
 /// The four-row multi-token kernel (up to 4 tokens per weight decode), if this CPU has one.
 pub fn implementation4_multi() -> Option<Dot4Multi> {
     #[cfg(target_arch = "x86_64")]
@@ -398,10 +455,12 @@ pub fn relu_sqr(v: f32, limit: f32) -> f32 {
     c * c
 }
 
-/// Rows claimed at a time.
+/// Rows claimed at a time in `down` (`TILE`) and `up` (`TILE_UP`, 4 Q8_0 blocks per tile to cut
+/// atomic contention 4× and engage the DDR4 hardware prefetcher).
 const TILE: usize = 32;
+const TILE_UP: usize = 128;
 /// Rows prefetched ahead.
-const PREFETCH_ROWS: usize = 4;
+const PREFETCH_ROWS: usize = 8;
 
 /// The rows of expert `e` (`rb` bytes each).
 fn expert<'a>(t: &ExpertTensor<'a>, e: u32, rb: usize) -> &'a [u8] {
@@ -421,6 +480,7 @@ pub struct LatentExperts {
     pool: ThreadPool,
     dot: Dot,
     dot4: Option<Dot4>,
+    dot8: Option<Dot8>,
     dot4_multi: Option<Dot4Multi>,
     name: &'static str,
     work: Mutex<Work>,
@@ -433,6 +493,7 @@ impl LatentExperts {
             pool,
             dot,
             dot4: implementation4(),
+            dot8: implementation8(),
             dot4_multi: implementation4_multi(),
             name,
             work: Mutex::new(Work::default()),
@@ -498,7 +559,7 @@ impl LatentExperts {
         hq.resize(pairs.len() * bh, BlockQ8::default());
         hc.resize(pairs.len() * bh, [0; 8]);
 
-        let (dot, dot4, dot4_multi) = (self.dot, self.dot4, self.dot4_multi);
+        let (dot, dot4, dot8, dot4_multi) = (self.dot, self.dot4, self.dot8, self.dot4_multi);
         // rows `r0..r1` of the matrix `w` against `q`, each handed to `put`
         let tile = |w: &[u8],
                     rb: usize,
@@ -513,6 +574,14 @@ impl LatentExperts {
                 }
             };
             let mut r = r0;
+            if let Some(dot8) = dot8 {
+                while r + 8 <= r1 {
+                    (r..r + 8).for_each(ahead);
+                    let v = dot8(&w[r * rb..(r + 8) * rb], q, c);
+                    v.into_iter().enumerate().for_each(|(i, v)| put(r + i, v));
+                    r += 8;
+                }
+            }
             if let Some(dot4) = dot4 {
                 while r + 4 <= r1 {
                     (r..r + 4).for_each(ahead);
@@ -569,13 +638,13 @@ impl LatentExperts {
             .chunk_by(|&a, &b| pairs[a].expert == pairs[b].expert)
             .collect();
 
-        // Single-barrier pipeline (`up` → `down`): each `up` tile is `TILE = BLOCK = 32`
-        // consecutive rows, computing one complete `BlockQ8` + `Correction` in L1/registers.
-        // As soon as all `up` tiles of an expert group finish, workers immediately claim its
-        // `down` tiles without waiting for `beside` (device enqueueing) to return.
-        const _: () = assert!(TILE == BLOCK);
+        // Single-barrier pipeline (`up` → `down`): each `up` tile is `TILE_UP = 128` rows (4
+        // consecutive `BLOCK = 32` Q8_0 blocks) computed in L1/registers. As soon as all `up` tiles
+        // of an expert group finish, workers immediately claim its `down` tiles without waiting
+        // for `beside` (device enqueueing) to return.
+        const _: () = assert!(TILE == BLOCK && TILE_UP.is_multiple_of(BLOCK));
         let n_groups = groups.len();
-        let up_tiles = hidden.div_ceil(TILE);
+        let up_tiles = hidden.div_ceil(TILE_UP);
         let down_tiles = latent.div_ceil(TILE);
         let total_up = n_groups * up_tiles;
         let next_up = AtomicUsize::new(0);
@@ -594,8 +663,8 @@ impl LatentExperts {
                     let t = next_up.fetch_add(1, Ordering::Relaxed);
                     if t < total_up {
                         let g = t / up_tiles;
-                        let r0 = (t % up_tiles) * TILE;
-                        let range = (r0, (r0 + TILE).min(hidden));
+                        let r0 = (t % up_tiles) * TILE_UP;
+                        let r_end = (r0 + TILE_UP).min(hidden);
                         let grp = groups[g];
                         let w = expert(up, pairs[grp[0]].expert, rbu);
                         if grp.len() > 1 && dot4_multi.is_some() {
@@ -608,55 +677,58 @@ impl LatentExperts {
                                     ys[k] = &xq[tok * bl..(tok + 1) * bl];
                                     cs[k] = &xc[tok * bl..(tok + 1) * bl];
                                 }
-                                let mut bufs = [[0.0f32; BLOCK]; 4];
-                                tile_multi(
-                                    w,
-                                    rbu,
-                                    hidden,
-                                    range,
-                                    &ys[..m],
-                                    &cs[..m],
-                                    &mut |k, r, v| {
-                                        bufs[k][r - r0] = relu_sqr(v, relu_clamp);
-                                    },
-                                );
-                                for (k, &p) in chunk.iter().enumerate() {
-                                    let mut blk = BlockQ8::default();
-                                    quantize_q8(&bufs[k], std::slice::from_mut(&mut blk));
-                                    let corr = correction(&blk);
-                                    let idx = p * bh + r0 / BLOCK;
-                                    // SAFETY: `(p, r0 / BLOCK)` belongs to this tile only.
-                                    unsafe {
-                                        *hqp.at(idx) = blk;
-                                        *hcp.at(idx) = corr;
+                                let mut b0 = r0;
+                                while b0 < r_end {
+                                    let b1 = (b0 + BLOCK).min(r_end);
+                                    let mut bufs = [[0.0f32; BLOCK]; 4];
+                                    tile_multi(
+                                        w,
+                                        rbu,
+                                        hidden,
+                                        (b0, b1),
+                                        &ys[..m],
+                                        &cs[..m],
+                                        &mut |k, r, v| {
+                                            bufs[k][r - b0] = relu_sqr(v, relu_clamp);
+                                        },
+                                    );
+                                    for (k, &p) in chunk.iter().enumerate() {
+                                        let mut blk = BlockQ8::default();
+                                        quantize_q8(&bufs[k], std::slice::from_mut(&mut blk));
+                                        let corr = correction(&blk);
+                                        let idx = p * bh + b0 / BLOCK;
+                                        // SAFETY: `(p, b0 / BLOCK)` belongs to this tile only.
+                                        unsafe {
+                                            *hqp.at(idx) = blk;
+                                            *hcp.at(idx) = corr;
+                                        }
                                     }
+                                    b0 = b1;
                                 }
                             }
                         } else {
                             for &p in grp {
                                 let tok = pairs[p].token as usize;
                                 let q = &xq[tok * bl..(tok + 1) * bl];
-                                let mut buf = [0.0f32; BLOCK];
-                                tile(
-                                    w,
-                                    rbu,
-                                    hidden,
-                                    range,
-                                    q,
-                                    &xc[tok * bl..(tok + 1) * bl],
-                                    &mut |r, v| {
-                                        buf[r - r0] = relu_sqr(v, relu_clamp);
-                                    },
-                                );
-                                let mut blk = BlockQ8::default();
-                                quantize_q8(&buf, std::slice::from_mut(&mut blk));
-                                let corr = correction(&blk);
-                                let idx = p * bh + r0 / BLOCK;
-                                // SAFETY: `(p, r0 / BLOCK)` belongs to this tile only, and
-                                // `hq`/`hc` hold `pairs.len() * bh` elements.
-                                unsafe {
-                                    *hqp.at(idx) = blk;
-                                    *hcp.at(idx) = corr;
+                                let c = &xc[tok * bl..(tok + 1) * bl];
+                                let mut b0 = r0;
+                                while b0 < r_end {
+                                    let b1 = (b0 + BLOCK).min(r_end);
+                                    let mut buf = [0.0f32; BLOCK];
+                                    tile(w, rbu, hidden, (b0, b1), q, c, &mut |r, v| {
+                                        buf[r - b0] = relu_sqr(v, relu_clamp);
+                                    });
+                                    let mut blk = BlockQ8::default();
+                                    quantize_q8(&buf, std::slice::from_mut(&mut blk));
+                                    let corr = correction(&blk);
+                                    let idx = p * bh + b0 / BLOCK;
+                                    // SAFETY: `(p, b0 / BLOCK)` belongs to this tile only, and
+                                    // `hq`/`hc` hold `pairs.len() * bh` elements.
+                                    unsafe {
+                                        *hqp.at(idx) = blk;
+                                        *hcp.at(idx) = corr;
+                                    }
+                                    b0 = b1;
                                 }
                             }
                         }
@@ -818,6 +890,25 @@ mod tests {
             quantize_q8(&activations(&mut s, blocks), &mut q);
             let c: Vec<Correction> = q.iter().map(correction).collect();
             let got = dot4(&w, &q, &c);
+            for (r, row) in w.chunks_exact(blocks * BLOCK_BYTES).enumerate() {
+                let want = dot_scalar(row, &q);
+                assert_eq!(got[r].to_bits(), want.to_bits(), "row {r}, {blocks} blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn the_eight_row_kernel_matches_the_scalar_one() {
+        let Some(dot8) = implementation8() else {
+            return;
+        };
+        let mut s = 29u64;
+        for blocks in [1, 3, 24, 128] {
+            let w = weights(&mut s, 8 * blocks);
+            let mut q = vec![BlockQ8::default(); blocks];
+            quantize_q8(&activations(&mut s, blocks), &mut q);
+            let c: Vec<Correction> = q.iter().map(correction).collect();
+            let got = dot8(&w, &q, &c);
             for (r, row) in w.chunks_exact(blocks * BLOCK_BYTES).enumerate() {
                 let want = dot_scalar(row, &q);
                 assert_eq!(got[r].to_bits(), want.to_bits(), "row {r}, {blocks} blocks");

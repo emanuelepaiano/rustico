@@ -84,7 +84,43 @@ Modifiche:
 
 ## Correttezza e test
 
-- `cargo test --release -p rustico-cpu --lib`: 56 verdi, 0 falliti (inclusi i 5 test MXFP4 bit-identici).
+- `cargo test --release -p rustico-cpu --lib`: 58 verdi, 0 falliti (inclusi i 7 test MXFP4 bit-identici, con `dot8_avx512`).
 - `cargo test --release -p rustico-nemochonk --lib`: 4 verdi, 0 falliti.
-- `cargo test --release -p rustico-sycl --test nemochonk toy_model`: verde (errore max `1.8e-6` su 0/7/16 residenti, split multipli, checkpoint/restore, verify/keep bit-identico, esperti adattivi).
-- `cargo clippy -p rustico-cpu -p rustico-nemochonk -p rustico-sycl -p rustico-cli --features sycl --all-targets -- -D warnings` e `--no-default-features`: puliti.
+- `cargo test --release -p rustico-sycl --test nemochonk`: 2/2 verdi (errore max `1.8e-6` su 0/7/16 residenti, split multipli, checkpoint/restore, `verify`/keep bit-identico con matvec `output` batched, `verify_argmax` su dispositivo identico a `verify`, esperti adattivi, `KV F16` `2.29e-3`).
+- `cargo clippy -p rustico-cpu -p rustico-moe -p rustico-nemochonk -p rustico-sycl -p rustico-cuda -p rustico-vulkan -p rustico-cli --features sycl --all-targets -- -D warnings` e `--no-default-features`: puliti.
+
+## Ottimizzazione decode v3 e analisi speculative (`feature/nemochonk-decode-v3`)
+
+Modifiche:
+1. **Kernel CPU MXFP4 (`crates/rustico-cpu/src/kernels/mxfp4.rs`)**: `Correction` pre-negata come accumulatore diretto di `vpdpbusd` (elimina `_mm512_sub_epi32`), nuovo kernel `dot8_avx512` (8 righe/iterazione, 4 accumulatori `__m512`, bit-identico allo scalare), `TILE_UP = 128` (4× meno contesa atomica in `up`), `PREFETCH_ROWS = 8`.
+2. **Esperti adattivi (`crates/rustico-nemochonk/src/adapt.rs`)**: `HALF_LIFE = 200.0`, `MARGIN = 12.0` (uno swap su Thunderbolt costa ~1,5–2 ms), `SWAPS_PER_DECODE = 2` (nasconde i trasferimenti dietro gli esperti CPU senza fermare il decode).
+3. **`verify` veloce + `bench --verify`**: `NemoDevice::argmax_rows` + `NemoChonk::verify_argmax` (zero D2H dei logit in greedy), matvec `output` batched in `Logits::All`/`AllDevice`, supporto `--verify` / `--verify-text` / `--verify-reps` in `rustico bench` per NemoChonk.
+4. **Fix `repack_matrix` (`crates/rustico-sycl/src/nemochonk.rs`)**: escluso `GgmlType::F32` dal repacking `int8` per mantenere esatti i router e le proiezioni `F32`.
+
+### Micro-benchmark CPU MXFP4 (`mxfp4_latent_bench`, i7-11800H a macchina scarica)
+
+| configurazione | banda | latenza |
+|---|---:|---:|
+| 8 thread, 2 esperti/call | **18,8 GB/s** | 0,36 ms/call |
+| 8 thread, 6 esperti/call | **17,9 GB/s** (da ~12,6 GB/s, **+42%**) | 1,12 ms/call |
+| 8 thread, 128 usi / 32 esperti | **27,5 GB/s** | — |
+| 8 thread, 128 usi / 8 esperti | **31,9 GB/s** | — |
+
+### Decode 64k su B60 (`--ctx 65536`, `KV Q8_0/Q8_0`, 128 tok, prompt codice Rust 32 tok)
+
+| modalità | prompt (tok/s) | decode (tok/s) | quota su scheda | swap | `host+enq` (ms/call) | `follow` (ms/call) |
+|---|---:|---:|---:|---:|---:|---:|
+| fisso (`--expert-cache 0`) | 47,55 | 23,61 | 63,7% | 0 | 34,63 | 0,00 |
+| **adattivo (nuovo tuning)** | **48,88** | **27,05** (**+14,6%**) | **69,4%** | 113 | **29,19** | **0,41** |
+| adattivo warm (`--spec ngram`, 0 match) | 43,26 | **28,23** | 67,0% | 0 | 29,53 | 0,00 |
+
+### Curva `verify k=1..4` (`rustico bench --ctx 4096 --expert-cache 0 --verify 1,2,3,4 --verify-text adapt.rs`, 50,3% su scheda)
+
+| `k` | `ms/pass` | moltiplicatore vs `k=1` | `ms/token` (tetto accettazione 100%) |
+|---:|---:|---:|---:|
+| 1 | 61,12 | 1,00× | 61,12 |
+| 2 | 93,58 | **1,53×** | **46,79** (tetto 1,31×) |
+| 3 | 157,79 | 2,58× | 52,60 (tetto 1,16×) |
+| 4 | 197,95 | 3,24× | 49,49 (tetto 1,24×) |
+
+**Conclusione MTP**: su MoE offloaded in RAM (128 esperti, top-10), `k` token attivano quasi `k×` esperti host distinti in DDR4 (`verify k=4` costa `3,24×`, non `1,1×` come su modello intero in VRAM). Anche con `k=2` (`1,53×`) il tetto teorico è `1,31×` prima del costo di draft della testa MTP (`mtp_layers.0` è a sua volta un layer MoE da 128 esperti): implementare MTP su 24 GB non paga il costo. Il miglioramento reale sul decode viene dall'adattivo (+14,6%) e dalla banda CPU MXFP4 (+42%).

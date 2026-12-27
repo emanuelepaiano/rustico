@@ -507,6 +507,19 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
         Ok(())
     }
 
+    fn verify_argmax(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+        ids: &mut [u32],
+    ) -> Result<bool, D::Error> {
+        let ok = self.net.verify_argmax(st, tokens, ids)?;
+        if ok {
+            self.unsaved += tokens.len();
+        }
+        Ok(ok)
+    }
+
     fn spec_restore(
         &mut self,
         st: &mut Self::State,

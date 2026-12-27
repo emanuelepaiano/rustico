@@ -199,7 +199,9 @@ impl NemoDevice for SyclDevice {
         rows: usize,
         cols: usize,
     ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
-        if std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_some()
+        // Never quantize F32 tensors (routers / small projections / toy models) down to int8.
+        if ty == GgmlType::F32
+            || std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_some()
             || !(16..=32768).contains(&rows)
             || cols < 128
             || cols % 128 != 0
@@ -586,18 +588,38 @@ impl NemoDevice for SyclDevice {
     }
 
     fn argmax_row(&self, x: &DeviceBuf, cols: usize, scratch: &DeviceBuf) -> Result<Option<u32>> {
+        let mut id = [0u32; 1];
+        if <Self as NemoDevice>::argmax_rows(self, x, cols, 1, scratch, &mut id)? {
+            Ok(Some(id[0]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn argmax_rows(
+        &self,
+        x: &DeviceBuf,
+        cols: usize,
+        rows: usize,
+        scratch: &DeviceBuf,
+        out: &mut [u32],
+    ) -> Result<bool> {
         const CHUNK: usize = 16384;
+        if rows == 0 || out.len() < rows {
+            return Err(SyclError::Shape("argmax_rows output too small".into()));
+        }
         let parts = cols.div_ceil(CHUNK);
-        let need_u32 = 2 * parts + 2;
+        let need_u32 = rows * (2 * parts + 2);
         if scratch.bytes < 4 * need_u32 {
-            return Err(SyclError::Shape("argmax scratch too small".into()));
+            return Err(SyclError::Shape("argmax_rows scratch too small".into()));
         }
         let base = scratch.ptr as *mut u32;
-        // SAFETY: `scratch.bytes >= 4 * (2 * parts + 2)` checked above; `x` holds `cols` f32.
+        // SAFETY: `scratch.bytes >= 4 * rows * (2 * parts + 2)` checked above; `x` holds
+        // `rows * cols` f32.
         chk("argmax_rows", unsafe {
             let part_vals = base as *mut f32;
-            let part_ids = base.add(parts);
-            let out_pairs = base.add(2 * parts);
+            let part_ids = base.add(rows * parts);
+            let out_pairs = base.add(2 * rows * parts);
             rsycl_argmax_rows(
                 self.ctx.0,
                 ptr(x),
@@ -605,12 +627,16 @@ impl NemoDevice for SyclDevice {
                 part_ids,
                 out_pairs,
                 cols as c_int,
-                1,
+                rows as c_int,
                 CHUNK as c_int,
             )
         })?;
-        let mut raw = [0u8; 8];
-        scratch.read_at(4 * 2 * parts, &mut raw)?;
-        Ok(Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])))
+        let mut raw = vec![0u8; 8 * rows];
+        scratch.read_at(4 * 2 * rows * parts, &mut raw)?;
+        for (r, slot) in out.iter_mut().take(rows).enumerate() {
+            *slot =
+                u32::from_le_bytes([raw[8 * r], raw[8 * r + 1], raw[8 * r + 2], raw[8 * r + 3]]);
+        }
+        Ok(true)
     }
 }

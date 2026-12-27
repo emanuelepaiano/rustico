@@ -218,6 +218,8 @@ struct Undo<B> {
     layers: Vec<UndoGdp<B>>,
     /// The logits of every token.
     logits: B,
+    /// Scratch for device-side `argmax_rows` across `max_tokens` rows.
+    argmax_scratch: B,
     max_tokens: usize,
     /// Position before the call, and its tokens.
     pos: usize,
@@ -242,6 +244,8 @@ enum Logits {
     Last,
     /// Of every token, in a call that can be undone.
     All,
+    /// Like `All`, keeping logits on the device (caller runs `argmax_rows`).
+    AllDevice,
 }
 
 /// A sequence at one position: the recurrent states, copied to the host. The attention caches
@@ -1172,9 +1176,11 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 })
             })
             .collect::<Result<Vec<_>, D::Error>>()?;
+        let parts = (self.cfg.n_vocab as usize).div_ceil(16384);
         self.undo = Some(Undo {
             layers,
             logits: floats(max_tokens * self.cfg.n_vocab as usize)?,
+            argmax_scratch: floats(max_tokens * (2 * parts + 2))?,
             max_tokens,
             pos: 0,
             tokens: 0,
@@ -1204,6 +1210,76 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         }
         let logits = self.run(st, tokens, Logits::All, None, None)?;
         Ok(logits.unwrap_or_default())
+    }
+
+    /// Like [`Self::verify`], returning only the argmax token id of every position selected on the
+    /// device (zero logits D2H, batched `output` matvec). Returns `Ok(false)` if the backend does
+    /// not support device-side `argmax_rows`.
+    pub fn verify_argmax(
+        &mut self,
+        st: &mut State<D::Buf>,
+        tokens: &[u32],
+        ids: &mut [u32],
+    ) -> Result<bool, D::Error> {
+        let copy = |from: &D::Buf, to: &D::Buf| {
+            let bytes = self.dev.buf_len(from);
+            self.dev.copy(from, 0, to, 0, bytes)
+        };
+        let Some(undo) = self.undo.as_ref().filter(|u| tokens.len() <= u.max_tokens) else {
+            return Err(D::shape_error(format!(
+                "no room to verify {}",
+                tokens.len()
+            )));
+        };
+        for (saved, (conv, ssm)) in undo.layers.iter().zip(st.recurrent()) {
+            copy(conv, &saved.conv)?;
+            copy(ssm, &saved.ssm)?;
+        }
+        if let Some(undo) = &mut self.undo {
+            (undo.pos, undo.tokens) = (st.pos, tokens.len());
+        }
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
+        let mut uses = Vec::new();
+        self.run_layers(st, tokens, Logits::AllDevice, None, None, &mut uses)?;
+        let n_vocab = self.cfg.n_vocab as usize;
+        let t = tokens.len();
+        let ok = if let Some(undo) = &self.undo {
+            let th = self.prof.enabled.then(std::time::Instant::now);
+            let done = self.dev.argmax_rows(
+                &undo.logits,
+                n_vocab,
+                t,
+                &undo.argmax_scratch,
+                &mut ids[..t],
+            )?;
+            if !done {
+                let logits = read_floats(&self.dev, &undo.logits, t * n_vocab)?;
+                for (row, dst) in logits.chunks_exact(n_vocab).zip(ids.iter_mut().take(t)) {
+                    *dst = (0..row.len())
+                        .max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a)))
+                        .unwrap_or(0) as u32;
+                }
+            }
+            if let Some(th) = th {
+                self.prof.head_s += th.elapsed().as_secs_f64();
+            }
+            true
+        } else {
+            false
+        };
+        let tf = self.prof.enabled.then(std::time::Instant::now);
+        self.follow(&uses, t);
+        if let (Some(t0), Some(tf)) = (t0, tf) {
+            if t == 1 {
+                self.prof.decode_calls += 1;
+            } else {
+                self.prof.prefill_calls += 1;
+                self.prof.prefill_tokens += t as u64;
+            }
+            self.prof.follow_s += tf.elapsed().as_secs_f64();
+            self.prof.total_s += t0.elapsed().as_secs_f64();
+        }
+        Ok(ok)
     }
 
     /// Takes `st` back to where it was after the first `kept` tokens of the last
@@ -1311,7 +1387,10 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         self.dev.stream_init(&self.w.embd, &self.w.streams, n, ns)?;
 
         // where the recurrent layers leave their inputs
-        let undo = self.undo.as_ref().filter(|_| logits == Logits::All);
+        let undo = self
+            .undo
+            .as_ref()
+            .filter(|_| matches!(logits, Logits::All | Logits::AllDevice));
         let mut saved = undo.iter().flat_map(|u| &u.layers);
         let mut pending = std::mem::take(&mut self.pending);
         let n_layers = self.layers.len();
@@ -1488,13 +1567,14 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             self.mul(&self.output, &self.w.last, &self.w.out, 1)
         };
         let res = if let Some(undo) = undo {
-            for row in 0..t {
-                head(row)?;
-                let to = 4 * row * n_vocab;
-                self.dev
-                    .copy(&self.w.out, 0, &undo.logits, to, 4 * n_vocab)?;
+            // Batched multi-token `output` matvec: reads `output.weight` ONCE for all `t` tokens
+            // (bit-identical per row on SYCL for `t <= 15`).
+            self.mul(&self.output, &self.w.x, &undo.logits, t)?;
+            if logits == Logits::AllDevice {
+                Ok(None)
+            } else {
+                read_floats(&self.dev, &undo.logits, t * n_vocab).map(Some)
             }
-            read_floats(&self.dev, &undo.logits, t * n_vocab).map(Some)
         } else {
             head(t - 1)?;
             read_floats(&self.dev, &self.w.out, n_vocab).map(Some)
