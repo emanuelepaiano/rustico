@@ -34,6 +34,19 @@
 
 ## Log sessioni
 
+### 2026-12-27 (parte 4) — NemoChonk su B60: decode v3 (CPU MXFP4 `dot8`, tuning adattivo, `verify_argmax` + `bench --verify`) (`feature/nemochonk-decode-v3`)
+- Merge di `feature/nemochonk-perf-v2` in `develop` (`35d7e12`, locale senza push), poi nuovo branch `feature/nemochonk-decode-v3`.
+- **Modifiche**:
+  - `rustico-cpu/src/kernels/mxfp4.rs`: `Correction` pre-negata per `vpdpbusd`, nuovo kernel `dot8_avx512` (8 righe/iterazione, bit-identico allo scalare), `TILE_UP = 128`, `PREFETCH_ROWS = 8`.
+  - `rustico-nemochonk/src/adapt.rs`: `HALF_LIFE = 200.0`, `MARGIN = 12.0`, `SWAPS_PER_DECODE = 2` (riduce churn Thunderbolt in decode).
+  - `rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/src/nemochonk.rs`, `rustico-cli/src/{nemochonk,bench}.rs`: `argmax_rows` + `verify_argmax` su dispositivo, matvec `output` batched in `verify`, supporto `--verify` in `rustico bench` per NemoChonk.
+  - `rustico-sycl/src/nemochonk.rs`: fix `repack_matrix` per escludere `GgmlType::F32` (mantiene esatti i router `F32` e il toy model).
+- **Misure** (`docs/bench/2026-12-27-nemochonk-sycl-perf.md`):
+  - CPU MXFP4 `mxfp4_latent_bench` (8 thread): **`18,8 GB/s`** (2 esperti/call) e **`17,9 GB/s`** (6 esperti/call, **+42%** vs ~12,6 GB/s, vicino al tetto DDR4 19,2 GB/s).
+  - Decode 64k su B60 (`KV Q8_0/Q8_0`, prompt Rust 32 tok): adattivo **`27,05 tok/s`** (**+14,6%** vs fisso `23,61 tok/s`, quota su scheda `63,7% → 69,4%`, 113 swap, `follow 0,41 ms/call`); warm **`28,23 tok/s`**.
+  - `rustico bench --verify 1,2,3,4` (codice Rust, 50,3% su scheda): `k=1` 61,12 ms (`1,00×`), `k=2` 93,58 ms (`1,53×`, tetto `1,31×`), `k=3` 157,79 ms (`2,58×`), `k=4` 197,95 ms (`3,24×`). **Decisione**: non implementare MTP su 24 GB (su MoE offloaded 128 esperti `k` token attivano quasi `k×` esperti host distinti in DDR4, annullando il margine dopo il costo del draft MoE).
+- **Test**: `rustico-cpu --lib` 58/58, `rustico-nemochonk --lib` 4/4, `rustico-sycl --test nemochonk` 2/2 (errore `1.8e-6`, `verify` bit-identico, `verify_argmax` verificato), `clippy -D warnings` pulito (SYCL e no-default-features).
+
 ### 2026-12-27 (parte 3) — NemoChonk su B60: batched MQA, MXFP4 M=8, fusioni e XMX/DPAS (`feature/nemochonk-perf-v2`)
 - Merge di `feature/nemochonk-prefill` in `develop` (`170d33b`, locale senza push), poi nuovo branch `feature/nemochonk-perf-v2`.
 - **Modifiche**:
