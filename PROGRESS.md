@@ -34,6 +34,24 @@
 
 ## Log sessioni
 
+### 2026-12-27 — NemoChonk su B60: prestazioni SYCL/CPU e `rustico bench` (`feature/nemochonk-perf`)
+- **Profilo e ottimizzazioni SYCL** (`rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/src/nemochonk.rs`, `rustico-sycl/cpp/{nemo.cpp,rsycl.h}`):
+  - `keep_input`/`release_input` (`keep_q8`) sui matvec con input condiviso in `gdp`, `attention` e `route` (~212 `quantize_q8_1` in meno/token).
+  - Kernel fuso `rsycl_nc_stream_read_rms_norm` (−101 lanci/token).
+  - Riduzione esperti residenti su GPU (`rsycl_nc_combine_experts`): elimina i 28 D2H sincroni di `experts_out` per token (`combine d2h` `1,73 → 0,00 ms/call`).
+  - `argmax` su dispositivo (`NemoDevice::argmax_row` + `Forward::forward_argmax`, `rsycl_argmax_rows`): elimina il download da 1 MiB di logit in greedy (`head` `2,90 → 2,17 ms/call`).
+  - Zero-copy in `attention()` per `t == 1`; profiler a fasi `RUSTICO_NEMO_PROFILE=1` e `rustico_sycl::print_profile()` su `Runner::drop`.
+- **Esperti CPU MXFP4** (`rustico-cpu/src/kernels/mxfp4.rs`): fusi `relu_sqr + quantize_q8 + correction` dentro lo stage `up` per tile `32` (eliminati il buffer `h` e il passo seriale) e pipeline `up → down` a barriera singola in `run_beside` (i worker avviano `down` senza attendere `enqueue()`).
+- **Supporto CLI/server** (`rustico-cli/src/{nemochonk,run,serve,bench}.rs`): default thread CPU ai core fisici (8 invece di 16) con pinning nel `ThreadPool`; margine RAM 6 GiB per il pre-warming adattivo; aggiunto `rustico bench` per NemoChonk.
+- **Misure B60** (`docs/bench/2026-12-27-nemochonk-sycl-perf.md`, `--sycl 0 -t 8 --ctx 4096 --temp 0 --expert-cache 0 -n 64`): `23,18 → 27,61 → 31,96 tok/s` (quota su scheda 57,6% → 60,3% → 68,0% con `.usage` aggiornato); `rustico bench` su token casuali (34,2% su scheda): `pp256 26,4 tok/s`, `tg64 17,16 tok/s`.
+- **KV cache quantizzata (`f16`/`q8_0`)** (`rustico-moe/src/nemochonk.rs`, `rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/cpp/mqa.cpp`, `rustico-sycl/src/{mqa,nemochonk}.rs`, `rustico-cli/src/{nemochonk,inspect,run,serve,bench}.rs`):
+  - Supporto `--cache-type-k`/`--cache-type-v` (`f32`, `f16`, `q8_0` layout GGUF 34 B/32 val, chiavi indexer `f16`; default `q8_0` su SYCL, fallback automatico a `f32` su CUDA/Vulkan) + percorso denso senza upload di `ids` quando `cells <= 2048`.
+  - VRAM a 64k (`--vram-budget 22G`): stato `1,30 → 0,44 GiB` (**+276 esperti residenti**, 5.607 totali); a 128k `0,83 GiB` (5.482 esperti, più che a 64k in f32).
+  - B60 end-to-end a `--ctx 65536` (`KV Q8_0/Q8_0`, `--expert-cache 0`): prompt **54,62 tok/s**, decode **33,67 tok/s** (18,8 GiB esperti residenti, 66,4% usi su scheda).
+  - Test `rustico-sycl --test mqa` (`dim = 256`): indexer `F16` `2,20e-4`, MQA `F16` `1,92e-4`, MQA `Q8_0` `3,21e-3` (denso) / `4,29e-3` (sparso); `toy_model` `F16` `2,29e-3` + `export_rows`/`import_rows` identici.
+- **Test**: `rustico-cpu` 56 verdi, `rustico-moe` 3 verdi, `rustico-nemochonk` 4 verdi, `rustico-sycl` `mqa` 2 verdi + `nemochonk` 2 verdi, `clippy -D warnings` pulito (SYCL+CUDA e solo CPU).
+- **Aperti / prossimi passi**: confronto A/B con `.usage` congelato; prefill > 2048 token (selezione top-k dell'indexer su GPU invece di sync per token in `attention()`); `mxfp4` multi-token decode-once in prefill/verify; KV quantizzata anche su CUDA/Vulkan.
+
 ### 2026-12-25 — Solo CPU veloce (`feature/cpu-performance`, M14c)
 - Nuovo `FastCpuBackend` (`crates/rustico-cpu/src/fast/`), usato da `--cpu` in `run`, `serve` e `bench`; il riferimento f32
   non è cambiato (`RUSTICO_CPU_REFERENCE=1`, e i test). Kernel nuovi: `kernels/{float,q8,kquants}.rs`.
