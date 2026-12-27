@@ -11,6 +11,7 @@ use rustico_cpu::threads::ThreadPool;
 use rustico_gguf::{GgmlType, GgufModel};
 use rustico_model::nemochonk::NemoChonkConfig;
 use rustico_moe::nemochonk::{Options, split};
+use rustico_nemochonk::{NemoDevice, kv_row_bytes};
 use rustico_vulkan::nemochonk::VulkanNemo;
 use rustico_vulkan::nemochonk::{Checkpoint, NemoChonkVk, first_experts};
 
@@ -487,4 +488,165 @@ fn device() -> VulkanNemo {
     let dev = VulkanNemo::new(index).expect("Vulkan device");
     eprintln!("device {index}: {}", dev.device().info().name);
     dev
+}
+
+#[test]
+fn quantized_kv_f16_and_q8_0_match_reference() {
+    if rustico_vulkan::enumerate().map_or(true, |d| d.is_empty()) {
+        eprintln!("no device, skipped");
+        return;
+    }
+    const TOKENS: [u32; 12] = [1, 17, 5, 42, 9, 63, 2, 2, 30, 11, 54, 7];
+    let path = std::env::temp_dir().join(format!("rustico-nc-vk-kv-{}.gguf", std::process::id()));
+    std::fs::write(&path, nemochonk_toy::toy(true)).unwrap();
+    let model = GgufModel::open(&path).unwrap();
+    let cfg = NemoChonkConfig::from_header(model.header()).unwrap();
+
+    ggml_round::set_enabled(true);
+    let mut reference = NemoChonk::new(cfg.clone(), &model);
+    let mut want_logits = Vec::new();
+    for &t in &TOKENS {
+        want_logits.extend(reference.forward(t, &mut |_, _, _| {}).unwrap());
+    }
+
+    let dev = device();
+    let ids: Vec<u32> = (0..7).map(|i| (i * 3 + 2) % 16).collect();
+    let layers = vec![ids; cfg.layers.len()];
+    let mut net = NemoChonkVk::new_with_kv(
+        dev,
+        cfg.clone(),
+        &model,
+        &layers,
+        32,
+        12,
+        GgmlType::F16,
+        GgmlType::F16,
+        ThreadPool::new(4, None),
+    )
+    .unwrap();
+    let mut st = net.new_state().unwrap();
+    let mut got_logits = Vec::new();
+    for &t in &TOKENS {
+        got_logits.extend(
+            net.forward(&mut st, &[t], true, None, None)
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let err = worst_error(&got_logits, &want_logits, TOKENS.len());
+    eprintln!("Vulkan KV F16/F16 toy model worst logits err: {err:.2e}");
+    assert!(err <= 3e-2, "Vulkan KV F16/F16 err {err}");
+    std::fs::remove_file(&path).unwrap();
+
+    // Direct kernel test at real NemoChonk head_dim = 256 for F16 and Q8_0 (dense & sparse).
+    let dev = device();
+    let (heads, dim, n_rows) = (4usize, 256usize, 12usize);
+    let mut rng = 0x1234_5678u64;
+    let mut next_f32 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((rng >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let q_host: Vec<f32> = (0..heads * dim).map(|_| next_f32()).collect();
+    let k_host: Vec<f32> = (0..n_rows * dim).map(|_| next_f32()).collect();
+    let v_host: Vec<f32> = (0..n_rows * dim).map(|_| next_f32()).collect();
+    let w_host: Vec<f32> = (0..heads).map(|_| next_f32().abs() + 0.1).collect();
+    let write_f32 = |d: &VulkanNemo, vals: &[f32]| {
+        let b = d.alloc(4 * vals.len()).unwrap();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        d.buf_write_at(&b, 0, &bytes).unwrap();
+        b
+    };
+    let read_f32 = |d: &VulkanNemo, b: &_, n: usize| {
+        let mut raw = vec![0u8; 4 * n];
+        d.buf_read_at(b, 0, &mut raw).unwrap();
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>()
+    };
+    let q_buf = write_f32(&dev, &q_host);
+    let k_src = write_f32(&dev, &k_host);
+    let v_src = write_f32(&dev, &v_host);
+    let w_buf = write_f32(&dev, &w_host);
+    let ids_buf = dev.alloc(4 * n_rows).unwrap();
+    let scratch = dev.alloc(4 * heads * n_rows).unwrap();
+    let out_f32 = dev.alloc(4 * heads * dim).unwrap();
+    let out_q = dev.alloc(4 * heads * dim).unwrap();
+    let score_f32 = dev.alloc(4 * n_rows).unwrap();
+    let score_f16 = dev.alloc(4 * n_rows).unwrap();
+
+    // Indexer F16 vs F32
+    let idx_f16 = dev
+        .alloc(n_rows * kv_row_bytes(dim, GgmlType::F16).unwrap())
+        .unwrap();
+    dev.kv_store(&k_src, &idx_f16, 0, n_rows, dim, GgmlType::F16)
+        .unwrap();
+    dev.indexer_scores_kv(
+        &q_buf,
+        &w_buf,
+        &k_src,
+        &score_f32,
+        heads,
+        dim,
+        n_rows,
+        GgmlType::F32,
+    )
+    .unwrap();
+    dev.indexer_scores_kv(
+        &q_buf,
+        &w_buf,
+        &idx_f16,
+        &score_f16,
+        heads,
+        dim,
+        n_rows,
+        GgmlType::F16,
+    )
+    .unwrap();
+    let idx_err = worst_error(
+        &read_f32(&dev, &score_f16, n_rows),
+        &read_f32(&dev, &score_f32, n_rows),
+        1,
+    );
+    eprintln!("Vulkan indexer F16 err: {idx_err:.2e}");
+    assert!(idx_err < 2e-3, "indexer F16 err {idx_err}");
+
+    let sparse: Vec<u32> = vec![0, 2, 5, 7, 11];
+    for (ty, tol) in [(GgmlType::F16, 2e-3f32), (GgmlType::Q8_0, 2e-2f32)] {
+        let rb = kv_row_bytes(dim, ty).unwrap();
+        let k_q = dev.alloc(n_rows * rb).unwrap();
+        let v_q = dev.alloc(n_rows * rb).unwrap();
+        dev.kv_store(&k_src, &k_q, 0, n_rows, dim, ty).unwrap();
+        dev.kv_store(&v_src, &v_q, 0, n_rows, dim, ty).unwrap();
+        for (label, cells, n) in [
+            ("dense", None, n_rows),
+            ("sparse", Some(sparse.as_slice()), sparse.len()),
+        ] {
+            dev.mqa_attend_kv(
+                &q_buf,
+                &k_src,
+                &v_src,
+                cells,
+                n,
+                &ids_buf,
+                &scratch,
+                &out_f32,
+                heads,
+                dim,
+                GgmlType::F32,
+                GgmlType::F32,
+            )
+            .unwrap();
+            dev.mqa_attend_kv(
+                &q_buf, &k_q, &v_q, cells, n, &ids_buf, &scratch, &out_q, heads, dim, ty, ty,
+            )
+            .unwrap();
+            let err = worst_error(
+                &read_f32(&dev, &out_q, heads * dim),
+                &read_f32(&dev, &out_f32, heads * dim),
+                heads,
+            );
+            eprintln!("Vulkan MQA {ty:?} {label} err: {err:.2e}");
+            assert!(err < tol, "Vulkan MQA {ty:?} {label} err {err}");
+        }
+    }
 }

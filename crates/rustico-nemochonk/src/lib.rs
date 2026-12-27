@@ -587,7 +587,8 @@ impl<'m, D: NemoDevice> Loader<'_, 'm, D> {
     }
 }
 
-fn kv_row_bytes(dim: usize, ty: GgmlType) -> Option<usize> {
+/// Bytes per row of `dim` elements in KV cache type `ty` (`F32`, `F16`, or `Q8_0`).
+pub fn kv_row_bytes(dim: usize, ty: GgmlType) -> Option<usize> {
     match ty {
         GgmlType::F32 => Some(4 * dim),
         GgmlType::F16 => Some(2 * dim),

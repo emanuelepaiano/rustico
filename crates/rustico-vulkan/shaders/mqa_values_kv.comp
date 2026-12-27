@@ -1,0 +1,36 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// v_ty: 0 = F32, 1 = F16, 2 = Q8_0; dense != 0 uses row = i instead of ids[i].
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer V { uint v[]; };
+layout(std430, binding = 1) readonly buffer I { uint ids[]; };
+layout(std430, binding = 2) readonly buffer S { float s[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint dim; uint v_ty; uint dense; } p;
+
+float v_elem(uint row, uint col) {
+    if (p.v_ty == 0u) {
+        return uintBitsToFloat(v[row * p.dim + col]);
+    }
+    if (p.v_ty == 1u) {
+        const uint o = (row * p.dim + col) * 2u;
+        const uint u16 = (v[o >> 2] >> ((o & 2u) * 8u)) & 0xFFFFu;
+        return unpackHalf2x16(u16).x;
+    }
+    const uint bo = (row * (p.dim >> 5) + (col >> 5)) * 34u;
+    const float d = unpackHalf2x16((v[bo >> 2] >> ((bo & 2u) * 8u)) & 0xFFFFu).x;
+    const uint qo = bo + 2u + (col & 31u);
+    const int qv = bitfieldExtract(int(v[qo >> 2]), int((qo & 3u) * 8u), 8);
+    return d * float(qv);
+}
+
+void main() {
+    const uint j = gl_WorkGroupID.x * 32u + gl_SubgroupInvocationID, h = gl_WorkGroupID.y;
+    if (j >= p.dim) return;
+    float sum = 0.0;
+    for (uint i = 0u; i < p.n; i++) {
+        const uint row = (p.dense != 0u) ? i : ids[i];
+        sum += s[h * p.n + i] * v_elem(row, j);
+    }
+    o[h * p.dim + j] = sum;
+}

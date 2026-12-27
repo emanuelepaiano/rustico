@@ -34,6 +34,17 @@
 
 ## Log sessioni
 
+### 2026-12-27 (parte 5) — Chiusura M21 (NemoChonk): KV cache quantizzata (`f16` / `q8_0`) su CUDA e Vulkan (`feature/nemochonk-kv-cuda-vulkan`)
+- **Modifiche**:
+  - `rustico-nemochonk/src/lib.rs`: esportato `pub fn kv_row_bytes`.
+  - `rustico-cuda/kernels/nemochonk.cu`, `rustico-cuda/src/nemochonk.rs`: kernel PTX `nc_kv_store_f16`, `nc_kv_store_q8_0`, `nc_mqa_index_kv`, `nc_mqa_logits_kv`, `nc_mqa_values_kv` (supporto `F32`/`F16`/`Q8_0` e percorso denso senza upload di `ids`).
+  - `rustico-vulkan/shaders/{nc_kv_store_f16,nc_kv_store_q8_0,mqa_index_kv,mqa_logits_kv,mqa_values_kv}.comp`, `rustico-vulkan/src/nemochonk.rs`: stessi percorsi KV quantizzati in GLSL 450 puro (`packHalf2x16`/`unpackHalf2x16`, Q8_0 a coppie di blocchi da 68 byte = 17 `uint32` allineati senza dipendenze da subgroup size).
+  - `MILESTONES.md`: chiusa **M21** (spuntato `F9` + `F9c`).
+- **Test reali GPU**:
+  - CUDA (RTX 3060 Laptop): `rustico-cuda --test nemochonk` 2/2 verdi (`KV F16/F16` toy `2.29e-3`, `indexer F16` `1.88e-4`, `MQA F16` `2.27e-4` denso / `2.37e-4` sparso, `MQA Q8_0` `4.80e-3` denso / `4.71e-3` sparso).
+  - Vulkan (Intel TGL GT1): `rustico-vulkan --test nemochonk` 2/2 verdi con errori identici a CUDA (`2.29e-3`, `1.88e-4`, `2.27e-4`/`2.37e-4`, `4.80e-3`/`4.71e-3`).
+  - `clippy -p rustico-nemochonk -p rustico-cuda -p rustico-vulkan --all-targets -- -D warnings`: pulito.
+
 ### 2026-12-27 (parte 4) — NemoChonk su B60: decode v3 (CPU MXFP4 `dot8`, tuning adattivo, `verify_argmax` + `bench --verify`) (`feature/nemochonk-decode-v3`)
 - Merge di `feature/nemochonk-perf-v2` in `develop` (`35d7e12`, locale senza push), poi nuovo branch `feature/nemochonk-decode-v3`.
 - **Modifiche**:
