@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-27 (parte 7) — M14c CPU multi-token (`Q8_0`/`Q4_0`/`BF16`), M16 gauge memoria SYCL + tooltip grafici, verifica M6/M0
+- **M14c (`feature/m14c-cpu-multitoken`, mergiato in `develop`)**:
+  - `rustico-cpu/src/kernels/q8.rs`: kernel decode-once multi-token (`M = 1..=8`) AVX-512 VNNI e AVX2 per `Q8_0` e `Q4_0`, bit-identici al singolo token (`multi_token_is_bit_identical_to_single_token` verde).
+  - `rustico-cpu/src/kernels/float.rs`: `dot_bf16_multi` (`M = 2..=8`, `per_isa!` AVX-512/AVX2/scalare) con test di accuratezza (`1e-5`).
+  - `rustico-cpu/src/fast/matrix.rs`: collegati `q8::dot_multi_fn` e `float::dot_bf16_multi` in `FastMatrix::tile`.
+  - Test: `rustico-cpu --lib` 59/59 verdi, `clippy -D warnings` pulito.
+- **M16 (`feature/m16-dashboard-sycl-mem`)**:
+  - `rustico-sycl/src/{lib,backend}.rs`: tracciamento atomico `in_use`/`peak`/`budget` sui `DeviceBuf` (`SyclDevice::memory_stats`) esposto via `SyclBackend::report` (`vram_pool_in_use_bytes`, `vram_pool_peak_bytes`, `vram_pool_budget_bytes`).
+  - `web/js/dashboard.js`: tooltip hover sui grafici `<canvas>` (`chart()`) e riga `experts uploaded to VRAM` condizionale.
+  - Test: `rustico-server --lib` 104/104 verdi, `clippy -p rustico-sycl -p rustico-server --all-targets -- -D warnings` pulito.
+- **M6 / M0**: verificati `rustico-kv` L2 disco versionato (`RKVB` v1 + `zstd` opzionale) e `LICENSE` (`Apache-2.0`) già presenti; spuntati in `MILESTONES.md`.
+
 ### 2026-12-27 (parte 6) — Chiusura M15 Vision: `rustico inspect --mmproj` (`feature/m15-inspect-mmproj`)
 - **Modifiche**:
   - `rustico-cli/src/{main,inspect}.rs`: aggiunto `--mmproj` a `rustico inspect --vram-budget …` che mostra architettura, pesi transitori (`852,54 MiB` su `mmproj-BF16.gguf`), attivazioni stimate (1k/4k patch), scelta automatica di placement (`GPU resident` / `GPU transient` / `CPU fallback`) e conferma `0 B` sottratti alla cache esperti MoE.

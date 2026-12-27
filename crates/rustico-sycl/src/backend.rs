@@ -1006,6 +1006,21 @@ impl Backend for SyclBackend {
         &self.name
     }
 
+    fn report(&self) -> rustico_backend::DeviceReport {
+        let (in_use, peak, budget) = self.dev.memory_stats();
+        let mut g = vec![
+            ("vram_pool_in_use_bytes".to_string(), in_use as f64),
+            ("vram_pool_peak_bytes".to_string(), peak as f64),
+        ];
+        if budget > 0 {
+            g.push(("vram_pool_budget_bytes".to_string(), budget as f64));
+        }
+        rustico_backend::DeviceReport {
+            gauges: g,
+            heatmap: None,
+        }
+    }
+
     fn alloc(&self, len: usize) -> Result<SyclBuf> {
         let buf = self.dev.alloc(4 * len.max(1))?;
         self.dev.zero(&buf)?;
