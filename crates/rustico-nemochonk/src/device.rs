@@ -88,6 +88,32 @@ pub trait NemoDevice {
         cols: usize,
         tokens: usize,
     ) -> Result<(), Self::Error>;
+    /// Optional load-time repack of a 2D weight matrix (`rows × cols`) into a faster device
+    /// representation (e.g. XMX/DPAS VNNI int8 + per-row scale). Returns `Ok(None)` to keep `raw`.
+    #[allow(clippy::type_complexity)]
+    fn repack_matrix(
+        &self,
+        _ty: GgmlType,
+        _raw: &Self::Buf,
+        _rows: usize,
+        _cols: usize,
+    ) -> Result<Option<(Self::Buf, Self::Buf)>, Self::Error> {
+        Ok(None)
+    }
+    /// `y[t] = W x[t]` on a matrix returned by [`Self::repack_matrix`].
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_repacked(
+        &self,
+        _w: &Self::Buf,
+        _scale: &Self::Buf,
+        _x: &Self::Buf,
+        _y: &Self::Buf,
+        _rows: usize,
+        _cols: usize,
+        _tokens: usize,
+    ) -> Result<(), Self::Error> {
+        Err(Self::shape_error("repacked matvec not supported".into()))
+    }
     /// RMS norm of `tokens` rows of `n` values, times `weight` (n values).
     fn rms_norm(
         &self,
@@ -158,6 +184,22 @@ pub trait NemoDevice {
     ) -> Result<(), Self::Error>;
     fn add(&self, a: &Self::Buf, b: &Self::Buf, y: &Self::Buf, n: usize)
     -> Result<(), Self::Error>;
+    /// Fused [`Self::add`] + [`Self::stream_write`]. Default runs the two operations via `y`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_stream_write(
+        &self,
+        streams: &Self::Buf,
+        mix: &Self::Buf,
+        write: &Self::Buf,
+        a: &Self::Buf,
+        b: &Self::Buf,
+        y: &Self::Buf,
+        n: usize,
+        ns: usize,
+    ) -> Result<(), Self::Error> {
+        self.add(a, b, y, n)?;
+        self.stream_write(streams, mix, write, y, n, ns)
+    }
 
     /// `tokens` tokens of a GDP layer from the input projections to the input of the output
     /// one, updating both states.
@@ -287,6 +329,29 @@ pub trait NemoDevice {
                 "KV cache types {k_ty:?}/{v_ty:?} not supported by this backend"
             )))
         }
+    }
+    /// Batched MQA attention for `t` consecutive tokens starting at `pos` (reading `q` and writing
+    /// `out` at `tok_offset`). Returns `Ok(false)` when unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn mqa_attend_prefill_kv(
+        &self,
+        _q: &Self::Buf,
+        _tok_offset: usize,
+        _keys: &Self::Buf,
+        _values: &Self::Buf,
+        _cells: Option<&[u32]>,
+        _pos: usize,
+        _t: usize,
+        _n: usize,
+        _ids: &Self::Buf,
+        _scratch: &Self::Buf,
+        _out: &Self::Buf,
+        _heads: usize,
+        _dim: usize,
+        _k_ty: GgmlType,
+        _v_ty: GgmlType,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
     }
     /// Scratch bytes [`Self::mxfp4_experts`] needs for `n` pairs over `tokens` vectors.
     fn mxfp4_scratch_bytes(&self, latent: usize, hidden: usize, n: usize, tokens: usize) -> usize;

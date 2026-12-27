@@ -46,6 +46,22 @@ unsafe extern "C" {
         k_ty: c_int,
         v_ty: c_int,
     ) -> c_int;
+    fn rsycl_mqa_attend_prefill_kv(
+        c: *mut RawCtx,
+        q: *const f32,
+        keys: *const c_void,
+        values: *const c_void,
+        ids: *const u32,
+        scratch: *mut f32,
+        out: *mut f32,
+        heads: c_int,
+        dim: c_int,
+        pos: c_int,
+        t: c_int,
+        n: c_int,
+        k_ty: c_int,
+        v_ty: c_int,
+    ) -> c_int;
     fn rsycl_kv_store(
         c: *mut RawCtx,
         src: *const f32,
@@ -339,6 +355,87 @@ impl SyclDevice {
                 out.ptr as *mut f32,
                 heads as c_int,
                 dim as c_int,
+                n as c_int,
+                kc,
+                vc,
+            )
+        })
+    }
+
+    /// Batched MQA attention for `t` consecutive tokens starting at `pos` (reading `q` and writing
+    /// `out` at token offset `tok_offset`).
+    /// - `cells = None`: dense causal, token `tok` attends to `0 .. pos + tok + 1` (stride `pos + t`).
+    /// - `cells = Some(flat)`: sparse, `flat` has `t * n` u32 cell ids (`n` per token).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mqa_attend_prefill_kv(
+        &self,
+        q: &DeviceBuf,
+        tok_offset: usize,
+        keys: &DeviceBuf,
+        values: &DeviceBuf,
+        cells: Option<&[u32]>,
+        pos: usize,
+        t: usize,
+        n: usize,
+        ids: &DeviceBuf,
+        scratch: &DeviceBuf,
+        out: &DeviceBuf,
+        heads: usize,
+        dim: usize,
+        k_ty: GgmlType,
+        v_ty: GgmlType,
+    ) -> Result<()> {
+        let kc = kv_code(k_ty).ok_or_else(|| SyclError::Shape(format!("K type {k_ty:?}")))?;
+        let vc = kv_code(v_ty).ok_or_else(|| SyclError::Shape(format!("V type {v_ty:?}")))?;
+        let krb = kv_row_bytes(dim, k_ty)
+            .ok_or_else(|| SyclError::Shape(format!("K dim {dim} for {k_ty:?}")))?;
+        let vrb = kv_row_bytes(dim, v_ty)
+            .ok_or_else(|| SyclError::Shape(format!("V dim {dim} for {v_ty:?}")))?;
+        if heads == 0 || dim == 0 || dim % 16 != 0 || t == 0 || n == 0 {
+            return Err(SyclError::Shape(format!(
+                "attention prefill: {heads} heads of {dim}, t {t}, n {n}"
+            )));
+        }
+        let cached = (keys.bytes / krb).min(values.bytes / vrb);
+        let (stride, ids_ptr) = match cells {
+            Some(flat) => {
+                if flat.len() != t * n || flat.iter().any(|&id| id as usize >= cached) {
+                    return Err(SyclError::Shape(format!("prefill cell outside {cached}")));
+                }
+                need(ids, t * n, "attention prefill ids")?;
+                let raw: Vec<u8> = flat.iter().flat_map(|id| id.to_le_bytes()).collect();
+                ids.write_async(&raw)?;
+                (n, ids.ptr as *const u32)
+            }
+            None => {
+                if pos + t > cached {
+                    return Err(SyclError::Shape(format!(
+                        "dense prefill {} outside {cached}",
+                        pos + t
+                    )));
+                }
+                (pos + t, std::ptr::null())
+            }
+        };
+        need(q, (tok_offset + t) * heads * dim, "attention prefill q")?;
+        need(scratch, t * heads * stride, "attention prefill scratch")?;
+        need(out, (tok_offset + t) * heads * dim, "attention prefill out")?;
+        // SAFETY: sizes checked above; all buffers belong to this context.
+        chk("mqa_attend_prefill", unsafe {
+            let qp = (q.ptr as *const f32).add(tok_offset * heads * dim);
+            let op = (out.ptr as *mut f32).add(tok_offset * heads * dim);
+            rsycl_mqa_attend_prefill_kv(
+                self.ctx.0,
+                qp,
+                keys.ptr,
+                values.ptr,
+                ids_ptr,
+                scratch.ptr as *mut f32,
+                op,
+                heads as c_int,
+                dim as c_int,
+                pos as c_int,
+                t as c_int,
                 n as c_int,
                 kc,
                 vc,

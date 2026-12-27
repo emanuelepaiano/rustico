@@ -39,9 +39,9 @@ unsafe extern "C" {
 /// Scratch bytes [`SyclDevice::mxfp4_experts`] needs for `n` pairs over `tokens` vectors.
 pub fn mxfp4_scratch_bytes(latent: usize, hidden: usize, n: usize, tokens: usize) -> usize {
     let blocks = tokens * (latent / 32) + n * (hidden / 32);
-    // h (f32), one f32 scale and 32 int8 per block, plus aligned tail for grouped metadata (40 B/pair)
+    // h (f32), one f32 scale and 32 int8 per block, plus aligned tail for grouped metadata (72 B/pair)
     let base = 4 * n * hidden + 4 * blocks + 32 * blocks;
-    base.next_multiple_of(16) + 40 * n
+    base.next_multiple_of(16) + 72 * n
 }
 
 impl SyclDevice {
@@ -89,21 +89,21 @@ impl SyclDevice {
             return Err(SyclError::Shape("buffer too small".into()));
         }
         if tokens > 1 && n > 1 {
-            // Group pairs by expert into chunks of up to 4 tokens so the GPU decodes each MXFP4
+            // Group pairs by expert into chunks of up to 8 tokens so the GPU decodes each MXFP4
             // weight block once per group instead of once per pair.
             let mut order: Vec<usize> = (0..n).collect();
             order.sort_unstable_by_key(|&p| pairs[p].0);
-            let mut groups: Vec<u32> = Vec::with_capacity(10 * n);
+            let mut groups: Vec<u32> = Vec::with_capacity(18 * n);
             let mut n_groups = 0usize;
             for expert_run in order.chunk_by(|&a, &b| pairs[a].0 == pairs[b].0) {
                 let expert = pairs[expert_run[0]].0;
-                for chunk in expert_run.chunks(4) {
-                    let mut entry = [0u32; 10];
+                for chunk in expert_run.chunks(8) {
+                    let mut entry = [0u32; 18];
                     entry[0] = expert;
                     entry[1] = chunk.len() as u32;
                     for (k, &p) in chunk.iter().enumerate() {
                         entry[2 + k] = pairs[p].1;
-                        entry[6 + k] = p as u32;
+                        entry[10 + k] = p as u32;
                     }
                     groups.extend_from_slice(&entry);
                     n_groups += 1;
@@ -113,7 +113,7 @@ impl SyclDevice {
             let meta_off = (4 * n * hidden + 4 * blocks + 32 * blocks).next_multiple_of(16);
             let raw: Vec<u8> = groups.iter().flat_map(|v| v.to_le_bytes()).collect();
             scratch.write_at_async(meta_off, &raw)?;
-            // SAFETY: `scratch.bytes >= meta_off + 40 * n` checked above; all buffers belong to
+            // SAFETY: `scratch.bytes >= meta_off + 72 * n` checked above; all buffers belong to
             // this context.
             return chk("mxfp4_experts_grouped", unsafe {
                 let grp_ptr = (scratch.ptr as *const u8).add(meta_off) as *const u32;

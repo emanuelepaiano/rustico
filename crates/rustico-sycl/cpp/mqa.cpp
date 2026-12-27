@@ -22,6 +22,10 @@ int rsycl_mqa_attend_kv(rsycl_ctx*, const float*, const void*, const void*, cons
                         int, int, int) {
     return 3;
 }
+int rsycl_mqa_attend_prefill_kv(rsycl_ctx*, const float*, const void*, const void*, const uint32_t*, float*, float*,
+                                int, int, int, int, int, int, int) {
+    return 3;
+}
 int rsycl_kv_store(rsycl_ctx*, const float*, void*, int, int, int, int) { return 3; }
 #else
 
@@ -221,5 +225,77 @@ int rsycl_mqa_attend_kv(rsycl_ctx* c, const float* q, const void* keys, const vo
 int rsycl_mqa_attend(rsycl_ctx* c, const float* q, const float* keys, const float* values, const uint32_t* ids,
                      float* scratch, float* out, int heads, int dim, int n) {
     return rsycl_mqa_attend_kv(c, q, keys, values, ids, scratch, out, heads, dim, n, KV_F32, KV_F32);
+}
+
+// Batched MQA attention for `t` consecutive tokens starting at `pos`.
+// - Dense causal (`ids == nullptr`): token `tok` attends to `0 .. pos + tok + 1`; `stride = pos + t`.
+// - Sparse (`ids != nullptr`): token `tok` attends to `n` cells `ids[tok * n + i]`; `stride = n`.
+int rsycl_mqa_attend_prefill_kv(rsycl_ctx* c, const float* q, const void* keys, const void* values,
+                                const uint32_t* ids, float* scratch, float* out, int heads, int dim, int pos, int t,
+                                int n, int k_ty, int v_ty) {
+    if (dim % SG != 0 || heads < 1 || t < 1 || n < 1) return 2;
+    if (k_ty < 0 || k_ty > KV_Q8_0 || v_ty < 0 || v_ty > KV_Q8_0) return 2;
+    const int stride = ids ? n : (pos + t);
+    const uint8_t* kb = static_cast<const uint8_t*>(keys);
+    const uint8_t* vb = static_cast<const uint8_t*>(values);
+    try {
+        // 1. Logits: one sub-group per (tok, head, cell_slot)
+        rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)t * heads * stride * SG, SG),
+                                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const size_t g = it.get_group(0);
+            const int lane = (int)it.get_local_id(0);
+            const int i = (int)(g % stride);
+            const size_t th = g / stride;
+            const int tok = (int)(th / heads), h = (int)(th % heads);
+            const int n_tok = ids ? n : (pos + tok + 1);
+            if (i >= n_tok) return;
+            const int cell = ids ? (int)ids[(size_t)tok * n + i] : i;
+            const float* qh = q + ((size_t)tok * heads + h) * dim;
+            float dot = 0.0f;
+            for (int j = lane; j < dim; j += SG) dot += qh[j] * kv_load(kb, cell, j, dim, k_ty);
+            const float d = sycl::reduce_over_group(it.get_group(), dot, sycl::plus<float>());
+            if (lane == 0) scratch[g] = d / sycl::sqrt((float)dim);
+        }));
+        // 2. Softmax: one work-group per (tok, head)
+        const size_t wg = 8 * SG;
+        rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)t * heads * wg, wg),
+                                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto group = it.get_group();
+            const size_t th = it.get_group(0);
+            const int tok = (int)(th / heads);
+            const int lane = (int)it.get_local_id(0);
+            const int n_tok = ids ? n : (pos + tok + 1);
+            float* l = scratch + th * stride;
+            float m = -3.402823e38f;
+            for (int i = lane; i < n_tok; i += (int)wg) m = sycl::fmax(m, l[i]);
+            m = sycl::reduce_over_group(group, m, sycl::maximum<float>());
+            float sum = 0.0f;
+            for (int i = lane; i < n_tok; i += (int)wg) {
+                l[i] = sycl::exp(l[i] - m);
+                sum += l[i];
+            }
+            sum = sycl::reduce_over_group(group, sum, sycl::plus<float>());
+            for (int i = lane; i < n_tok; i += (int)wg) l[i] /= sum;
+        }));
+        // 3. Weighted sum of values: one lane per (tok, head, col)
+        rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)t * heads * dim, SG),
+                                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const size_t at = it.get_global_id(0);
+            const int j = (int)(at % dim);
+            const size_t th = at / dim;
+            const int tok = (int)(th / heads);
+            const int n_tok = ids ? n : (pos + tok + 1);
+            const float* p = scratch + th * stride;
+            float sum = 0.0f;
+            for (int i = 0; i < n_tok; i++) {
+                const int cell = ids ? (int)ids[(size_t)tok * n + i] : i;
+                sum += p[i] * kv_load(vb, cell, j, dim, v_ty);
+            }
+            out[at] = sum;
+        }));
+    } catch (...) {
+        return 1;
+    }
+    return 0;
 }
 #endif

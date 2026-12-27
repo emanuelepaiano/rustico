@@ -25,12 +25,26 @@ const MIN_WEIGHT_SUM: f32 = 6.103_515_6e-5;
 /// Tokens whose indexer scores are fetched in one device pass during sparse prefill (`> top_k`).
 const INDEX_BATCH: usize = 16;
 
+enum WeightData<B> {
+    Raw(B),
+    Packed(B, B),
+}
+
 /// A weight matrix (or vector) on the device.
 struct Weight<B> {
-    buf: B,
+    data: WeightData<B>,
     ty: GgmlType,
     rows: usize,
     cols: usize,
+}
+
+impl<B> Weight<B> {
+    fn raw(&self) -> &B {
+        match &self.data {
+            WeightData::Raw(b) => b,
+            WeightData::Packed(_, _) => panic!("expected raw 1D/small weight buffer"),
+        }
+    }
 }
 
 struct Norm<B> {
@@ -496,11 +510,22 @@ impl<'m, D: NemoDevice> Loader<'_, 'm, D> {
         if !self.dev.weight_type_supported(ty) {
             return Err(weight_error::<D>(name, format!("type {ty:?} not handled")));
         }
+        let cols = dims[0] as usize;
+        let rows = dims.get(1).map_or(1, |&r| r as usize);
+        let raw = self.upload(data)?;
+        let wdata = if rows >= 16 && cols >= 128 {
+            match self.dev.repack_matrix(ty, &raw, rows, cols)? {
+                Some((w, scale)) => WeightData::Packed(w, scale),
+                None => WeightData::Raw(raw),
+            }
+        } else {
+            WeightData::Raw(raw)
+        };
         Ok(Weight {
-            buf: self.upload(data)?,
+            data: wdata,
             ty,
-            cols: dims[0] as usize,
-            rows: dims.get(1).map_or(1, |&r| r as usize),
+            cols,
+            rows,
         })
     }
 
@@ -786,8 +811,8 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             iq: z(t * index_heads * index_dim)?,
             weights: z(t * index_heads)?,
             score: z(t.min(INDEX_BATCH) * ctx)?,
-            ids: z(attended)?,
-            attn_scratch: z(heads * attended)?,
+            ids: z(t.min(INDEX_BATCH) * attended)?,
+            attn_scratch: z(t.min(INDEX_BATCH) * heads * attended)?,
             attn_out: z(t * heads * dim)?,
             logits: z(t * n_expert)?,
             latent: z(t * latent)?,
@@ -1207,10 +1232,10 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 alpha: &u.alpha,
                 beta: &u.beta,
                 gate: &u.gate,
-                conv: &g.conv.buf,
-                dt: &g.dt.buf,
-                a: &g.a.buf,
-                norm: &g.norm.buf,
+                conv: g.conv.raw(),
+                dt: g.dt.raw(),
+                a: g.a.raw(),
+                norm: g.norm.raw(),
                 conv_state: conv,
                 ssm,
                 scratch: &w.gdp_scratch,
@@ -1396,14 +1421,23 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                     if let Some(f) = &mut trace {
                         f("ffn_moe_out", il, &sum);
                     }
-                    self.dev
-                        .add(&self.w.shared, &self.w.routed_out, &self.w.y, n)?;
+                    self.dev.add_stream_write(
+                        &self.w.streams,
+                        f.io.mix.raw(),
+                        f.io.write.raw(),
+                        &self.w.shared,
+                        &self.w.routed_out,
+                        &self.w.y,
+                        n,
+                        self.cfg.streams as usize,
+                    )?;
                     if let Some(tc) = tc {
                         self.prof.combine_s += tc.elapsed().as_secs_f64();
                         self.prof.combine_d2h_s += d2h_s;
                     }
+                } else {
+                    self.write(&f.io, &self.w.y, t)?;
                 }
-                self.write(&f.io, &self.w.y, t)?;
             }
             self.stats.device_experts += stats.device_experts;
             self.stats.host_experts += stats.host_experts;
@@ -1510,7 +1544,10 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
     }
 
     fn mul(&self, w: &Weight<D::Buf>, x: &D::Buf, y: &D::Buf, t: usize) -> Result<(), D::Error> {
-        self.dev.matvec(w.ty, &w.buf, x, y, w.rows, w.cols, t)
+        match &w.data {
+            WeightData::Raw(buf) => self.dev.matvec(w.ty, buf, x, y, w.rows, w.cols, t),
+            WeightData::Packed(wv, sc) => self.dev.matvec_repacked(wv, sc, x, y, w.rows, w.cols, t),
+        }
     }
 
     /// One value per dimension out of the streams, then RMS norm.
@@ -1524,8 +1561,8 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         let n = self.cfg.n_embd as usize;
         self.dev.stream_read_rms_norm(
             &self.w.streams,
-            &weights.buf,
-            &norm.buf,
+            weights.raw(),
+            norm.raw(),
             &self.w.sum,
             x,
             t,
@@ -1538,8 +1575,8 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
     fn write(&self, io: &Streams<D::Buf>, update: &D::Buf, t: usize) -> Result<(), D::Error> {
         self.dev.stream_write(
             &self.w.streams,
-            &io.mix.buf,
-            &io.write.buf,
+            io.mix.raw(),
+            io.write.raw(),
             update,
             t * self.cfg.n_embd as usize,
             self.cfg.streams as usize,
@@ -1553,8 +1590,15 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         y: &D::Buf,
         rows: usize,
     ) -> Result<(), D::Error> {
-        self.dev
-            .layer_norm(x, &n.w.buf, &n.b.buf, y, n.w.cols, rows, self.cfg.norm_eps)
+        self.dev.layer_norm(
+            x,
+            n.w.raw(),
+            n.b.raw(),
+            y,
+            n.w.cols,
+            rows,
+            self.cfg.norm_eps,
+        )
     }
 
     fn gdp(
@@ -1596,10 +1640,10 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             alpha: &w.alpha,
             beta: &w.beta,
             gate: &w.gate,
-            conv: &g.conv.buf,
-            dt: &g.dt.buf,
-            a: &g.a.buf,
-            norm: &g.norm.buf,
+            conv: g.conv.raw(),
+            dt: g.dt.raw(),
+            a: g.a.raw(),
+            norm: g.norm.raw(),
             conv_state,
             ssm,
             scratch: &w.gdp_scratch,
@@ -1686,8 +1730,76 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 }
             }
         }
-        // every token sees the cells up to its own
-        for i in 0..t {
+        // Fast batched prefill path (`t > 1`): processes sub-batches of up to `INDEX_BATCH` tokens
+        // in one batched kernel launch (dense causal when `pos + i + 1 <= top_k`, sparse otherwise),
+        // eliminating per-token copies and thousands of kernel launches per chunk.
+        let mut batched_ok = false;
+        if t > 1 {
+            batched_ok = true;
+            let mut i = 0;
+            while i < t {
+                let dense = pos + i < top_k;
+                let max_len = if dense {
+                    (top_k - (pos + i)).min(t - i)
+                } else {
+                    t - i
+                };
+                let blen = max_len.min(INDEX_BATCH);
+                let bpos = pos + i;
+                let ok = if dense {
+                    self.dev.mqa_attend_prefill_kv(
+                        &w.aq,
+                        i,
+                        keys,
+                        values,
+                        None,
+                        bpos,
+                        blen,
+                        bpos + blen,
+                        &w.ids,
+                        &w.attn_scratch,
+                        &w.attn_out,
+                        heads,
+                        dim,
+                        self.cache_k,
+                        self.cache_v,
+                    )?
+                } else if !batched_chosen.is_empty() {
+                    let mut flat = Vec::with_capacity(blen * top_k);
+                    for j in 0..blen {
+                        if let Some(c) = &batched_chosen[i + j] {
+                            flat.extend_from_slice(c);
+                        }
+                    }
+                    self.dev.mqa_attend_prefill_kv(
+                        &w.aq,
+                        i,
+                        keys,
+                        values,
+                        Some(&flat),
+                        bpos,
+                        blen,
+                        top_k,
+                        &w.ids,
+                        &w.attn_scratch,
+                        &w.attn_out,
+                        heads,
+                        dim,
+                        self.cache_k,
+                        self.cache_v,
+                    )?
+                } else {
+                    false
+                };
+                if !ok {
+                    batched_ok = false;
+                    break;
+                }
+                i += blen;
+            }
+        }
+        // Fallback / single-token path: every token sees the cells up to its own
+        for i in if batched_ok { t..t } else { 0..t } {
             let cells = pos + i + 1;
             let chosen: Option<Vec<u32>> = if cells <= top_k {
                 None
@@ -1948,7 +2060,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             if done_on_device {
                 self.dev.rms_norm(
                     &w.latent,
-                    &moe.routed_norm.buf,
+                    moe.routed_norm.raw(),
                     &w.routed_sum,
                     t,
                     latent,
@@ -1986,7 +2098,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         self.dev.buf_write_async(&w.latent, &bytes_of(&sum))?;
         self.dev.rms_norm(
             &w.latent,
-            &moe.routed_norm.buf,
+            moe.routed_norm.raw(),
             &w.routed_sum,
             t,
             latent,

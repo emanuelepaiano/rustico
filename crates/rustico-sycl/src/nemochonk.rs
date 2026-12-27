@@ -61,6 +61,16 @@ unsafe extern "C" {
         eps: f32,
     ) -> c_int;
     fn rsycl_nc_add(c: *mut RawCtx, a: *const f32, b: *const f32, y: *mut f32, n: c_int) -> c_int;
+    fn rsycl_nc_add_stream_write(
+        c: *mut RawCtx,
+        streams: *mut f32,
+        mix: *const f32,
+        write: *const f32,
+        a: *const f32,
+        b: *const f32,
+        n: c_int,
+        ns: c_int,
+    ) -> c_int;
     fn rsycl_nc_combine_experts(
         c: *mut RawCtx,
         experts_out: *const f32,
@@ -180,6 +190,49 @@ impl NemoDevice for SyclDevice {
     ) -> Result<()> {
         let ty = quant(ty).ok_or_else(|| SyclError::Shape(format!("{ty:?} weights")))?;
         SyclDevice::matvec(self, ty, w, x, y, rows, cols, tokens, None)
+    }
+
+    fn repack_matrix(
+        &self,
+        ty: GgmlType,
+        raw: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Option<(DeviceBuf, DeviceBuf)>> {
+        if std::env::var_os("RUSTICO_SYCL_NO_DPAS").is_some()
+            || !(16..=32768).contains(&rows)
+            || cols < 128
+            || cols % 128 != 0
+        {
+            return Ok(None);
+        }
+        let Some(q) = quant(ty).filter(|q| !q.needs_tables()) else {
+            return Ok(None);
+        };
+        let n_pad = rows.div_ceil(16) * 16;
+        let w_vnni = SyclDevice::alloc(self, n_pad * cols)?;
+        let scale = SyclDevice::alloc(self, 4 * n_pad)?;
+        SyclDevice::repack_i8(self, q, raw, &w_vnni, &scale, rows, cols, None)?;
+        // Wait before caller drops `raw` (load-time only).
+        SyclDevice::wait(self)?;
+        Ok(Some((w_vnni, scale)))
+    }
+
+    fn matvec_repacked(
+        &self,
+        w: &DeviceBuf,
+        scale: &DeviceBuf,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+    ) -> Result<()> {
+        if tokens >= 16 && std::env::var_os("RUSTICO_SYCL_NO_PREFILL_XMX").is_none() {
+            SyclDevice::dpas_i8_prefill(self, w, scale, x, y, rows, cols, tokens)
+        } else {
+            SyclDevice::dpas_i8(self, w, scale, x, y, rows, cols, tokens, false)
+        }
     }
 
     fn rms_norm(
@@ -318,6 +371,32 @@ impl NemoDevice for SyclDevice {
         })
     }
 
+    fn add_stream_write(
+        &self,
+        streams: &DeviceBuf,
+        mix: &DeviceBuf,
+        write: &DeviceBuf,
+        a: &DeviceBuf,
+        b: &DeviceBuf,
+        _y: &DeviceBuf,
+        n: usize,
+        ns: usize,
+    ) -> Result<()> {
+        // SAFETY: see above.
+        chk("add_stream_write", unsafe {
+            rsycl_nc_add_stream_write(
+                self.ctx.0,
+                ptr_mut(streams),
+                ptr(mix),
+                ptr(write),
+                ptr(a),
+                ptr(b),
+                n as c_int,
+                ns as c_int,
+            )
+        })
+    }
+
     fn gdp(&self, dims: &GdpDims, b: &GdpBuffers<'_, DeviceBuf>, tokens: usize) -> Result<()> {
         SyclDevice::gdp(self, dims, b, tokens)
     }
@@ -417,6 +496,31 @@ impl NemoDevice for SyclDevice {
         SyclDevice::mqa_attend_kv(
             self, q, keys, values, cells, n, ids, scratch, out, heads, dim, k_ty, v_ty,
         )
+    }
+
+    fn mqa_attend_prefill_kv(
+        &self,
+        q: &DeviceBuf,
+        tok_offset: usize,
+        keys: &DeviceBuf,
+        values: &DeviceBuf,
+        cells: Option<&[u32]>,
+        pos: usize,
+        t: usize,
+        n: usize,
+        ids: &DeviceBuf,
+        scratch: &DeviceBuf,
+        out: &DeviceBuf,
+        heads: usize,
+        dim: usize,
+        k_ty: GgmlType,
+        v_ty: GgmlType,
+    ) -> Result<bool> {
+        SyclDevice::mqa_attend_prefill_kv(
+            self, q, tok_offset, keys, values, cells, pos, t, n, ids, scratch, out, heads, dim,
+            k_ty, v_ty,
+        )?;
+        Ok(true)
     }
 
     fn mxfp4_scratch_bytes(&self, latent: usize, hidden: usize, n: usize, tokens: usize) -> usize {

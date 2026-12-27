@@ -37,26 +37,22 @@ int rsycl_gdp(rsycl_ctx* c, const rsycl_gdp_dims* dims, const rsycl_gdp_buffers*
         return b.v[(size_t)t * nv + (ch - nq - nk)];
     };
     try {
-        // causal convolution over the tokens, then SiLU
-        rsycl_rec(c, c->q.parallel_for(sycl::range<2>(tokens, channels), [=](sycl::item<2> it) {
-            const int t = (int)it[0], ch = (int)it[1], k1 = kernel - 1;
-            float sum = 0.0f;
-            for (int i = 0; i < kernel; i++) {
-                const int at = t - k1 + i;
-                const float x = at >= 0 ? input(at, ch) : b.conv_state[(size_t)ch * k1 + i + t];
-                sum += x * b.conv[(size_t)ch * kernel + i];
-            }
-            mixed[(size_t)t * channels + ch] = silu(sum);
-        }));
-        // the history the next call starts from (read before written: `at` never moves back)
+        // Fused causal convolution + SiLU + conv_state update (one thread per channel, hist in registers).
         rsycl_rec(c, c->q.parallel_for(sycl::range<1>(channels), [=](sycl::id<1> id) {
             const int ch = (int)id[0], k1 = kernel - 1;
-            float next[8];
-            for (int i = 0; i < k1; i++) {
-                const int at = tokens - k1 + i;
-                next[i] = at >= 0 ? input(at, ch) : b.conv_state[(size_t)ch * k1 + i + tokens];
+            float hist[8];
+            for (int i = 0; i < k1; i++) hist[i] = b.conv_state[(size_t)ch * k1 + i];
+            const float* cw = b.conv + (size_t)ch * kernel;
+            for (int t = 0; t < tokens; t++) {
+                const float cur = input(t, ch);
+                float sum = 0.0f;
+                for (int i = 0; i < k1; i++) sum += hist[i] * cw[i];
+                sum += cur * cw[k1];
+                mixed[(size_t)t * channels + ch] = silu(sum);
+                for (int i = 0; i < k1 - 1; i++) hist[i] = hist[i + 1];
+                hist[k1 - 1] = cur;
             }
-            for (int i = 0; i < k1; i++) b.conv_state[(size_t)ch * k1 + i] = next[i];
+            for (int i = 0; i < k1; i++) b.conv_state[(size_t)ch * k1 + i] = hist[i];
         }));
         // L2 norm of every q and k (the k of one step and group)
         rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)tokens * groups * (1 + steps) * SG, SG),
