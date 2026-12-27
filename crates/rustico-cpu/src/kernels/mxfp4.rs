@@ -76,6 +76,9 @@ fn correction(y: &BlockQ8) -> Correction {
 /// Four consecutive weight rows against the same activations.
 pub type Dot4 = fn(rows: &[u8], y: &[BlockQ8], c: &[Correction]) -> [f32; 4];
 
+/// Four consecutive weight rows against up to 4 activation vectors (decodes weights once).
+pub type Dot4Multi = fn(rows: &[u8], ys: &[&[BlockQ8]], cs: &[&[Correction]], out: &mut [[f32; 4]]);
+
 /// Dot product of one weight row with the activations.
 pub type Dot = fn(row: &[u8], y: &[BlockQ8]) -> f32;
 
@@ -214,6 +217,100 @@ mod x86 {
         [a[0], a[1], b[0], b[1]]
     }
 
+    /// Four consecutive rows against `M` activation vectors (`M <= 4`): decodes each MXFP4 weight
+    /// block once and runs `dpbusd` against all `M` tokens in registers. Bit-identical to calling
+    /// [`dot4_avx512`] for each token.
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+    unsafe fn dot4_multi_const<const M: usize>(
+        rows: &[u8],
+        ys: &[&[BlockQ8]],
+        cs: &[&[Correction]],
+        out: &mut [[f32; 4]],
+    ) {
+        let nb = ys[0].len();
+        let rb = nb * BLOCK_BYTES;
+        assert!(rows.len() == 4 * rb && ys.len() == M && cs.len() == M && out.len() == M);
+        let table: [i8; 16] = std::array::from_fn(|i| TABLE[i] + OFFSET);
+        // SAFETY: `table` is 16 bytes.
+        let table = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(table.as_ptr().cast()) });
+        let low = _mm512_set1_epi8(0x0f);
+        let mut acc = [[_mm512_setzero_ps(); 2]; M];
+        let p = rows.as_ptr();
+        for b in 0..nb {
+            // Load and decode the 4 weight rows once for block `b`.
+            let mut w_pair = [_mm512_setzero_si512(); 2];
+            let mut h_pair = [(0.0f32, 0.0f32); 2];
+            for pair in 0..2 {
+                let at = 2 * pair * rb + b * BLOCK_BYTES;
+                // SAFETY: rows `2*pair` and `2*pair + 1` of block `b` are inside `rows` (checked).
+                let (h0, h1, codes) = unsafe {
+                    let (a, z) = (p.add(at), p.add(at + rb));
+                    let codes = _mm256_loadu2_m128i(z.add(1).cast(), a.add(1).cast());
+                    (*a, *z, codes)
+                };
+                let wide = _mm512_castsi256_si512(codes);
+                let both = _mm512_inserti64x4(wide, _mm256_srli_epi16(codes, 4), 1);
+                let idx = _mm512_and_si512(_mm512_shuffle_i64x2(both, both, 0b11_01_10_00), low);
+                w_pair[pair] = _mm512_shuffle_epi8(table, idx);
+                h_pair[pair] = (half_scale(h0), half_scale(h1));
+            }
+            for m in 0..M {
+                let y = &ys[m][b];
+                let q = _mm512_broadcast_i64x4(activations(y));
+                // SAFETY: `cs[m][b]` is 32 bytes.
+                let c =
+                    _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(cs[m][b].as_ptr().cast()) });
+                for pair in 0..2 {
+                    let sums = _mm512_sub_epi32(
+                        _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_pair[pair], q),
+                        c,
+                    );
+                    let (s0, s1) = h_pair[pair];
+                    let s = _mm512_mask_blend_ps(
+                        0xff00,
+                        _mm512_set1_ps(s0 * y.d),
+                        _mm512_set1_ps(s1 * y.d),
+                    );
+                    acc[m][pair] =
+                        _mm512_add_ps(acc[m][pair], _mm512_mul_ps(_mm512_cvtepi32_ps(sums), s));
+                }
+            }
+        }
+        for m in 0..M {
+            let [a, b] = acc[m].map(|v| {
+                let high = _mm512_extractf64x4_pd(_mm512_castps_pd(v), 1);
+                [
+                    finish(_mm512_castps512_ps256(v)),
+                    finish(_mm256_castpd_ps(high)),
+                ]
+            });
+            out[m] = [a[0], a[1], b[0], b[1]];
+        }
+    }
+
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+    pub fn dot4_multi_avx512(
+        rows: &[u8],
+        ys: &[&[BlockQ8]],
+        cs: &[&[Correction]],
+        out: &mut [[f32; 4]],
+    ) {
+        // SAFETY: AVX-512 VNNI target features are enabled on this function.
+        unsafe {
+            match ys.len() {
+                4 => dot4_multi_const::<4>(rows, ys, cs, out),
+                3 => dot4_multi_const::<3>(rows, ys, cs, out),
+                2 => dot4_multi_const::<2>(rows, ys, cs, out),
+                1 => out[0] = dot4_avx512(rows, ys[0], cs[0]),
+                _ => {
+                    for ((y, c), o) in ys.iter().zip(cs).zip(out) {
+                        *o = dot4_avx512(rows, y, c);
+                    }
+                }
+            }
+        }
+    }
+
     /// Two blocks per vector, VNNI.
     #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
     pub fn dot_avx512(row: &[u8], y: &[BlockQ8]) -> f32 {
@@ -277,6 +374,16 @@ pub fn implementation4() -> Option<Dot4> {
     None
 }
 
+/// The four-row multi-token kernel (up to 4 tokens per weight decode), if this CPU has one.
+pub fn implementation4_multi() -> Option<Dot4Multi> {
+    #[cfg(target_arch = "x86_64")]
+    if super::avx512::available() {
+        // SAFETY: the features of `dot4_multi_avx512` were detected.
+        return Some(|r, ys, cs, out| unsafe { x86::dot4_multi_avx512(r, ys, cs, out) });
+    }
+    None
+}
+
 /// ReLU with a tanh soft clamp at `limit` (none if 0), then squared, as llama.cpp.
 #[inline]
 pub fn relu_sqr(v: f32, limit: f32) -> f32 {
@@ -314,6 +421,7 @@ pub struct LatentExperts {
     pool: ThreadPool,
     dot: Dot,
     dot4: Option<Dot4>,
+    dot4_multi: Option<Dot4Multi>,
     name: &'static str,
     work: Mutex<Work>,
 }
@@ -325,6 +433,7 @@ impl LatentExperts {
             pool,
             dot,
             dot4: implementation4(),
+            dot4_multi: implementation4_multi(),
             name,
             work: Mutex::new(Work::default()),
         }
@@ -389,7 +498,7 @@ impl LatentExperts {
         hq.resize(pairs.len() * bh, BlockQ8::default());
         hc.resize(pairs.len() * bh, [0; 8]);
 
-        let (dot, dot4) = (self.dot, self.dot4);
+        let (dot, dot4, dot4_multi) = (self.dot, self.dot4, self.dot4_multi);
         // rows `r0..r1` of the matrix `w` against `q`, each handed to `put`
         let tile = |w: &[u8],
                     rb: usize,
@@ -415,6 +524,41 @@ impl LatentExperts {
             for r in r..r1 {
                 ahead(r);
                 put(r, dot(&w[r * rb..(r + 1) * rb], q));
+            }
+        };
+        // Same as `tile`, decoding each 4-row weight block once for `m` (2..=4) tokens at a time.
+        let tile_multi = |w: &[u8],
+                          rb: usize,
+                          rows: usize,
+                          (r0, r1): (usize, usize),
+                          ys: &[&[BlockQ8]],
+                          cs: &[&[Correction]],
+                          put: &mut dyn FnMut(usize, usize, f32)| {
+            let m = ys.len();
+            let ahead = |r: usize| {
+                if r + PREFETCH_ROWS < rows {
+                    prefetch(&w[(r + PREFETCH_ROWS) * rb..(r + PREFETCH_ROWS + 1) * rb]);
+                }
+            };
+            let mut r = r0;
+            if let Some(dot4_m) = dot4_multi {
+                let mut res = [[0.0f32; 4]; 4];
+                while r + 4 <= r1 {
+                    (r..r + 4).for_each(ahead);
+                    dot4_m(&w[r * rb..(r + 4) * rb], ys, cs, &mut res[..m]);
+                    for (k, vals) in res.iter().take(m).enumerate() {
+                        for (i, &v) in vals.iter().enumerate() {
+                            put(k, r + i, v);
+                        }
+                    }
+                    r += 4;
+                }
+            }
+            for r in r..r1 {
+                ahead(r);
+                for (k, q) in ys.iter().enumerate() {
+                    put(k, r, dot(&w[r * rb..(r + 1) * rb], q));
+                }
             }
         };
         // The pairs of one expert go together: a thread takes a tile of its rows and runs it
@@ -452,31 +596,68 @@ impl LatentExperts {
                         let g = t / up_tiles;
                         let r0 = (t % up_tiles) * TILE;
                         let range = (r0, (r0 + TILE).min(hidden));
-                        for &p in groups[g] {
-                            let (w, tok) =
-                                (expert(up, pairs[p].expert, rbu), pairs[p].token as usize);
-                            let q = &xq[tok * bl..(tok + 1) * bl];
-                            let mut buf = [0.0f32; BLOCK];
-                            tile(
-                                w,
-                                rbu,
-                                hidden,
-                                range,
-                                q,
-                                &xc[tok * bl..(tok + 1) * bl],
-                                &mut |r, v| {
-                                    buf[r - r0] = relu_sqr(v, relu_clamp);
-                                },
-                            );
-                            let mut blk = BlockQ8::default();
-                            quantize_q8(&buf, std::slice::from_mut(&mut blk));
-                            let corr = correction(&blk);
-                            let idx = p * bh + r0 / BLOCK;
-                            // SAFETY: `(p, r0 / BLOCK)` belongs to this tile only, and `hq`/`hc`
-                            // hold `pairs.len() * bh` elements.
-                            unsafe {
-                                *hqp.at(idx) = blk;
-                                *hcp.at(idx) = corr;
+                        let grp = groups[g];
+                        let w = expert(up, pairs[grp[0]].expert, rbu);
+                        if grp.len() > 1 && dot4_multi.is_some() {
+                            for chunk in grp.chunks(4) {
+                                let m = chunk.len();
+                                let mut ys: [&[BlockQ8]; 4] = [&[]; 4];
+                                let mut cs: [&[Correction]; 4] = [&[]; 4];
+                                for (k, &p) in chunk.iter().enumerate() {
+                                    let tok = pairs[p].token as usize;
+                                    ys[k] = &xq[tok * bl..(tok + 1) * bl];
+                                    cs[k] = &xc[tok * bl..(tok + 1) * bl];
+                                }
+                                let mut bufs = [[0.0f32; BLOCK]; 4];
+                                tile_multi(
+                                    w,
+                                    rbu,
+                                    hidden,
+                                    range,
+                                    &ys[..m],
+                                    &cs[..m],
+                                    &mut |k, r, v| {
+                                        bufs[k][r - r0] = relu_sqr(v, relu_clamp);
+                                    },
+                                );
+                                for (k, &p) in chunk.iter().enumerate() {
+                                    let mut blk = BlockQ8::default();
+                                    quantize_q8(&bufs[k], std::slice::from_mut(&mut blk));
+                                    let corr = correction(&blk);
+                                    let idx = p * bh + r0 / BLOCK;
+                                    // SAFETY: `(p, r0 / BLOCK)` belongs to this tile only.
+                                    unsafe {
+                                        *hqp.at(idx) = blk;
+                                        *hcp.at(idx) = corr;
+                                    }
+                                }
+                            }
+                        } else {
+                            for &p in grp {
+                                let tok = pairs[p].token as usize;
+                                let q = &xq[tok * bl..(tok + 1) * bl];
+                                let mut buf = [0.0f32; BLOCK];
+                                tile(
+                                    w,
+                                    rbu,
+                                    hidden,
+                                    range,
+                                    q,
+                                    &xc[tok * bl..(tok + 1) * bl],
+                                    &mut |r, v| {
+                                        buf[r - r0] = relu_sqr(v, relu_clamp);
+                                    },
+                                );
+                                let mut blk = BlockQ8::default();
+                                quantize_q8(&buf, std::slice::from_mut(&mut blk));
+                                let corr = correction(&blk);
+                                let idx = p * bh + r0 / BLOCK;
+                                // SAFETY: `(p, r0 / BLOCK)` belongs to this tile only, and
+                                // `hq`/`hc` hold `pairs.len() * bh` elements.
+                                unsafe {
+                                    *hqp.at(idx) = blk;
+                                    *hcp.at(idx) = corr;
+                                }
                             }
                         }
                         up_done[g].fetch_add(1, Ordering::Release);
@@ -494,21 +675,52 @@ impl LatentExperts {
                         if dt < down_tiles {
                             let r0 = dt * TILE;
                             let range = (r0, (r0 + TILE).min(latent));
-                            for &p in groups[g] {
-                                let w = expert(down, pairs[p].expert, rbd);
-                                // SAFETY: `up_done[g] == up_tiles` with Release/Acquire guarantees
-                                // all `hq`/`hc` blocks of group `g` are initialized and immutable.
-                                let (q, c) = unsafe {
-                                    (
-                                        std::slice::from_raw_parts(hqp.at(p * bh), bh),
-                                        std::slice::from_raw_parts(hcp.at(p * bh), bh),
-                                    )
-                                };
-                                tile(w, rbd, latent, range, q, c, &mut |r, v| {
-                                    // SAFETY: the slots are distinct and in range (checked above),
-                                    // and `(slot, r)` belongs to this tile only.
-                                    unsafe { *out.at(pairs[p].slot as usize * latent + r) = v }
-                                });
+                            let grp = groups[g];
+                            let w = expert(down, pairs[grp[0]].expert, rbd);
+                            if grp.len() > 1 && dot4_multi.is_some() {
+                                for chunk in grp.chunks(4) {
+                                    let m = chunk.len();
+                                    let mut ys: [&[BlockQ8]; 4] = [&[]; 4];
+                                    let mut cs: [&[Correction]; 4] = [&[]; 4];
+                                    for (k, &p) in chunk.iter().enumerate() {
+                                        // SAFETY: `up_done[g] == up_tiles` with Release/Acquire
+                                        // guarantees all `hq`/`hc` blocks of group `g` are ready.
+                                        unsafe {
+                                            ys[k] = std::slice::from_raw_parts(hqp.at(p * bh), bh);
+                                            cs[k] = std::slice::from_raw_parts(hcp.at(p * bh), bh);
+                                        }
+                                    }
+                                    tile_multi(
+                                        w,
+                                        rbd,
+                                        latent,
+                                        range,
+                                        &ys[..m],
+                                        &cs[..m],
+                                        &mut |k, r, v| {
+                                            let slot = pairs[chunk[k]].slot as usize;
+                                            // SAFETY: slots are distinct and in range, `(slot, r)`
+                                            // belongs to this tile only.
+                                            unsafe { *out.at(slot * latent + r) = v }
+                                        },
+                                    );
+                                }
+                            } else {
+                                for &p in grp {
+                                    // SAFETY: `up_done[g] == up_tiles` with Release/Acquire
+                                    // guarantees all `hq`/`hc` blocks of group `g` are ready.
+                                    let (q, c) = unsafe {
+                                        (
+                                            std::slice::from_raw_parts(hqp.at(p * bh), bh),
+                                            std::slice::from_raw_parts(hcp.at(p * bh), bh),
+                                        )
+                                    };
+                                    tile(w, rbd, latent, range, q, c, &mut |r, v| {
+                                        // SAFETY: the slots are distinct and in range (checked
+                                        // above), and `(slot, r)` belongs to this tile only.
+                                        unsafe { *out.at(pairs[p].slot as usize * latent + r) = v }
+                                    });
+                                }
                             }
                             down_done.fetch_add(1, Ordering::Release);
                             did_work = true;
@@ -609,6 +821,44 @@ mod tests {
             for (r, row) in w.chunks_exact(blocks * BLOCK_BYTES).enumerate() {
                 let want = dot_scalar(row, &q);
                 assert_eq!(got[r].to_bits(), want.to_bits(), "row {r}, {blocks} blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn the_four_row_multi_token_kernel_matches_the_scalar_one() {
+        let Some(dot4_m) = implementation4_multi() else {
+            return;
+        };
+        let mut s = 23u64;
+        for blocks in [1, 3, 24, 128] {
+            let w = weights(&mut s, 4 * blocks);
+            let qs: Vec<Vec<BlockQ8>> = (0..4)
+                .map(|_| {
+                    let mut q = vec![BlockQ8::default(); blocks];
+                    quantize_q8(&activations(&mut s, blocks), &mut q);
+                    q
+                })
+                .collect();
+            let cs: Vec<Vec<Correction>> = qs
+                .iter()
+                .map(|q| q.iter().map(correction).collect())
+                .collect();
+            for m in 1..=4 {
+                let y_refs: Vec<&[BlockQ8]> = qs[..m].iter().map(Vec::as_slice).collect();
+                let c_refs: Vec<&[Correction]> = cs[..m].iter().map(Vec::as_slice).collect();
+                let mut got = vec![[0.0f32; 4]; m];
+                dot4_m(&w, &y_refs, &c_refs, &mut got);
+                for tok in 0..m {
+                    for (r, row) in w.chunks_exact(blocks * BLOCK_BYTES).enumerate() {
+                        let want = dot_scalar(row, &qs[tok]);
+                        assert_eq!(
+                            got[tok][r].to_bits(),
+                            want.to_bits(),
+                            "m={m} tok={tok} row={r} blocks={blocks}"
+                        );
+                    }
+                }
             }
         }
     }
