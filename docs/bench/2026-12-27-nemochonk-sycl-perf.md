@@ -72,7 +72,15 @@ Modifiche:
 |---|---:|---:|---:|---:|---:|---:|
 | baseline (`develop`, chunk 64) | 60,0 | 49,9 | 39,8 | 49.208 | 43.208 | 4.354 |
 | + CPU multi-token + chunk 256 + indexer batch | 121,5 | 76,5 | 21,7 | 27.118 | 10.978 | 14.128 |
-| + SYCL MXFP4 raggruppato (`decode-once`) | **127,8** (**2,13×**) | **88,4** (**1,77×**) | **18,8** (**2,12×**) | **23.665** (**2,08×**) | **8.758** | **13.076** |
+| + SYCL MXFP4 raggruppato (`decode-once`, M=4) | 127,8 (2,13×) | 88,4 (1,77×) | 18,8 (2,12×) | 23.665 (2,08×) | 8.758 | 13.076 |
+| + `mqa_attend_prefill` batched + MXFP4 M=8 + fusioni GDP/nemo | 180,7 (3,01×) | 127,6 (2,56×) | 14,2 (2,80×) | 17.660 (2,79×) | 6.205 | 9.754 |
+| + **XMX/DPAS dense (`repack_i8` + `dpas_i8_prefill`, warm)** | **202,1** (**3,37×**) | **152,6** (**3,06×**) | **10,8** (**3,69×**) | ~13.500 (**3,6×**) | — | **6.142** |
+
+### Decode 64k adattivo (con margine RAM 6 GiB + XMX/DPAS + fusioni)
+
+- Stesso prompt codice, `--ctx 65536`, `KV Q8_0/Q8_0`, 128 token generati: **`28,10 tok/s`** (vs `13,13 tok/s` prima del fix margine RAM, **2,14×**; prompt 23 tok `37,25` vs `6,79 tok/s`, 66,6% esperti su scheda, 242 swap, `combine 2,23 ms/call`, `host+enq 27,10 ms/call`).
+- Testo greedy identico parola per parola prima e dopo `repack_i8` XMX/DPAS.
+- Shortlist `W4G128` per `output.weight` (`262k × 3072`) valutata e **non adottata** per ora: richiederebbe ~402 MiB di VRAM (~126 esperti residenti in meno sulla B60) per ~1,2–1,4 ms/token su `head` (`2,69 ms`), guadagno netto trascurabile su 24 GB.
 
 ## Correttezza e test
 
