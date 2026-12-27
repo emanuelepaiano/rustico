@@ -18,8 +18,8 @@ use crate::threads::ThreadPool;
 enum Kernel {
     /// Activations in Q8_K (the K and IQ types).
     K(DotFn, Option<DotMultiFn>),
-    /// Activations in Q8_0.
-    Q8(Dot, Option<q8::DotMulti>),
+    /// Activations in Q8_0: `(single-row, 4-row decode, multi-token prefill)`.
+    Q8(Dot, Option<q8::Dot4>, Option<q8::DotMulti>),
     Bf16,
     F32,
     /// Any other type: the row is dequantized, then multiplied in f32.
@@ -105,7 +105,7 @@ impl<'m> FastMatrix<'m> {
         {
             Kernel::K(f, dot_multi_fn(t.ty))
         } else if let Some(f) = q8::dot_fn(t.ty) {
-            Kernel::Q8(f, q8::dot_multi_fn(t.ty))
+            Kernel::Q8(f, q8::dot4_fn(t.ty), q8::dot_multi_fn(t.ty))
         } else {
             match t.ty {
                 GgmlType::BF16 => Kernel::Bf16,
@@ -211,6 +211,35 @@ impl<'m> FastMatrix<'m> {
             Kernel::Dequantize => vec![0f32; cols],
             _ => Vec::new(),
         };
+        if let Kernel::Q8(f, Some(f4), _) = self.kernel
+            && tokens.len() == 1
+        {
+            let t = tokens.start;
+            let b = cols / BLOCK;
+            let y = &acts.q8[t * b..(t + 1) * b];
+            let mut r = rows.start;
+            while r + 4 <= rows.end {
+                if let Some(next) = self
+                    .data
+                    .get((r + 4) * self.row_bytes..(r + 8) * self.row_bytes)
+                {
+                    prefetch(next);
+                }
+                let vals = f4(&self.data[r * self.row_bytes..(r + 4) * self.row_bytes], y);
+                for (i, v) in vals.into_iter().enumerate() {
+                    set(t, r + i, v);
+                }
+                r += 4;
+            }
+            for r in r..rows.end {
+                set(
+                    t,
+                    r,
+                    f(&self.data[r * self.row_bytes..(r + 1) * self.row_bytes], y),
+                );
+            }
+            return Ok(());
+        }
         for r in rows {
             let row = &self.data[r * self.row_bytes..(r + 1) * self.row_bytes];
             if tokens.start == 0
@@ -244,7 +273,7 @@ impl<'m> FastMatrix<'m> {
                         set(t, r, f(row, ys(t)));
                     }
                 }
-                Kernel::Q8(f, many) => {
+                Kernel::Q8(f, _, many) => {
                     let b = cols / BLOCK;
                     let ys = |t: usize| &acts.q8[t * b..(t + 1) * b];
                     let mut t = tokens.start;

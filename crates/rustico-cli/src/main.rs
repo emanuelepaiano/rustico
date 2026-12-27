@@ -16,6 +16,7 @@ mod hardware;
 mod inspect;
 mod load;
 mod log;
+mod minicpm;
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 mod nemochonk;
 mod ngram_build;

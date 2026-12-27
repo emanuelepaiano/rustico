@@ -8,7 +8,7 @@
 //! - one pool of pinned threads, that wait for the next op spinning (there are hundreds a token).
 
 mod attention;
-mod matrix;
+pub(crate) mod matrix;
 mod state;
 
 use std::sync::{Mutex, MutexGuard};
