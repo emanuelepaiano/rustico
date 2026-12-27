@@ -223,6 +223,25 @@ pub trait NemoDevice {
             )))
         }
     }
+    /// Batched [`Self::indexer_scores_kv`] for `t` tokens starting at `pos` (reading `q`/`weights`
+    /// from `tok_offset`): writes `t × (pos + t)` f32 scores into `score`. Returns `Ok(false)` when
+    /// unsupported (caller falls back to per-token calls).
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_scores_kv_batch(
+        &self,
+        _q: &Self::Buf,
+        _weights: &Self::Buf,
+        _tok_offset: usize,
+        _index: &Self::Buf,
+        _score: &Self::Buf,
+        _heads: usize,
+        _dim: usize,
+        _pos: usize,
+        _t: usize,
+        _index_ty: GgmlType,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     /// Multi-query attention of one token over `cells` (`ids` holds them on the device, f32 KV).
     #[allow(clippy::too_many_arguments)]
     fn mqa_attend(

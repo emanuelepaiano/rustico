@@ -22,6 +22,8 @@ use rustico_model::nemochonk::{Ffn, Mixer, NemoChonkConfig};
 
 /// Below this the sum of the chosen experts' probabilities is not divided by (as the reference).
 const MIN_WEIGHT_SUM: f32 = 6.103_515_6e-5;
+/// Tokens whose indexer scores are fetched in one device pass during sparse prefill (`> top_k`).
+const INDEX_BATCH: usize = 16;
 
 /// A weight matrix (or vector) on the device.
 struct Weight<B> {
@@ -783,7 +785,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             normed: z(t * n_embd)?,
             iq: z(t * index_heads * index_dim)?,
             weights: z(t * index_heads)?,
-            score: z(ctx)?,
+            score: z(t.min(INDEX_BATCH) * ctx)?,
             ids: z(attended)?,
             attn_scratch: z(heads * attended)?,
             attn_out: z(t * heads * dim)?,
@@ -1643,11 +1645,54 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             self.layer_norm(&w.x, &a.q_norm, &w.normed, t)?;
             self.mul(&a.q_b, &w.normed, &w.iq, t)?;
         }
+        // Pre-compute sparse top-k cell lists in batches of `INDEX_BATCH` tokens when `pos + t > top_k`
+        // (cuts synchronous D2H round-trips by up to 16× during long-context prefill).
+        let mut batched_chosen: Vec<Option<Vec<u32>>> = Vec::new();
+        if t > 1 && pos + t > top_k {
+            batched_chosen.resize(t, None);
+            let mut b0 = 0;
+            while b0 < t {
+                // Skip dense prefix tokens (`pos + i + 1 <= top_k`).
+                if pos + b0 < top_k {
+                    b0 += 1;
+                    continue;
+                }
+                let blen = (t - b0).min(INDEX_BATCH);
+                let bpos = pos + b0;
+                if self.dev.indexer_scores_kv_batch(
+                    &w.iq,
+                    &w.weights,
+                    b0,
+                    index,
+                    &w.score,
+                    index_heads,
+                    index_dim,
+                    bpos,
+                    blen,
+                    self.index_ty,
+                )? {
+                    let max_cells = bpos + blen;
+                    let all_scores = read_floats(&self.dev, &w.score, blen * max_cells)?;
+                    for j in 0..blen {
+                        let cells = bpos + j + 1;
+                        let row = &all_scores[j * max_cells..j * max_cells + cells];
+                        batched_chosen[b0 + j] =
+                            Some(top_cells(row, top_k).iter().map(|&c| c as u32).collect());
+                    }
+                    b0 += blen;
+                } else {
+                    batched_chosen.clear();
+                    break;
+                }
+            }
+        }
         // every token sees the cells up to its own
         for i in 0..t {
             let cells = pos + i + 1;
             let chosen: Option<Vec<u32>> = if cells <= top_k {
                 None
+            } else if !batched_chosen.is_empty() {
+                batched_chosen[i].take()
             } else {
                 let (iq, wt) = if t == 1 {
                     (&w.iq, &w.weights)

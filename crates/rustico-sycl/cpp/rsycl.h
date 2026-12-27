@@ -280,6 +280,9 @@ int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float*
 // out[p] = down[e_p] * relu^2(up[e_p] * x[t_p]) for the n pairs (e_p, t_p) in device memory.
 int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* pairs,
                         int n, int tokens, const float* x, float* out, void* scratch, float limit);
+int rsycl_mxfp4_experts_grouped(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden,
+                                const uint32_t* groups, int n_groups, int n, int tokens, const float* x, float* out,
+                                void* scratch, float limit);
 
 // NemoChonk's GDP layer (gdp.cpp). All buffers are f32 device memory.
 typedef struct {
@@ -297,6 +300,8 @@ int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const flo
                          int dim, int cells);
 int rsycl_indexer_scores_kv(rsycl_ctx* c, const float* q, const float* w, const void* index, float* score, int heads,
                             int dim, int cells, int index_ty);
+int rsycl_indexer_scores_kv_batch(rsycl_ctx* c, const float* q, const float* w, const void* index, float* score,
+                                  int heads, int dim, int pos, int t, int index_ty);
 int rsycl_mqa_attend(rsycl_ctx* c, const float* q, const float* keys, const float* values, const uint32_t* ids,
                      float* scratch, float* out, int heads, int dim, int n);
 int rsycl_mqa_attend_kv(rsycl_ctx* c, const float* q, const void* keys, const void* values, const uint32_t* ids,

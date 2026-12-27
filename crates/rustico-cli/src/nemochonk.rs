@@ -12,9 +12,10 @@ use rustico_model::nemochonk::NemoChonkConfig;
 use rustico_moe::nemochonk::{Options, split};
 use rustico_nemochonk::{Checkpoint, NemoChonk, NemoDevice, State, Usage, most_used_experts};
 
-/// Most tokens of one device pass: more would grow the activation buffers without a gain, the
-/// experts on the host dominate.
-pub const MAX_CHUNK: usize = 64;
+/// Most tokens of one device pass on GPUs with >= 8 GiB VRAM (64 on smaller GPUs): larger chunks
+/// let the multi-token MXFP4 CPU/GPU kernels reuse each expert's weights across more tokens.
+pub const MAX_CHUNK: usize = 256;
+const SMALL_GPU_CHUNK: usize = 64;
 /// Device memory left to the driver and the activations.
 const RESERVE: u64 = 1 << 30;
 
@@ -379,13 +380,18 @@ pub fn load<'m, D: NemoDevice>(
     let kept = most_used_experts(seen.as_ref().unwrap_or(&Vec::new()), &counts, n_expert);
     let cores = rustico_cpu::threads::physical_cores();
     let pin = (o.threads <= cores.len()).then_some(cores.as_slice());
+    let max_chunk = if vram >= (8u64 << 30) {
+        MAX_CHUNK
+    } else {
+        SMALL_GPU_CHUNK
+    };
     let mut net = NemoChonk::new_with_kv(
         dev,
         cfg,
         model,
         &kept,
         o.ctx,
-        o.chunk.clamp(1, MAX_CHUNK),
+        o.chunk.clamp(1, max_chunk),
         cache_k,
         cache_v,
         rustico_cpu::threads::ThreadPool::new(o.threads, pin),

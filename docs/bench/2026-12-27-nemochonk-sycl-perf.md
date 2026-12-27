@@ -58,6 +58,22 @@ Aggiunto supporto a `--cache-type-k` / `--cache-type-v` (`f32`, `f16`, `q8_0`; d
 - Prompt 23 token: **54,62 tok/s** (0,4 s); generazione 64 token: **33,67 tok/s** (66,4% esperti su scheda).
 - Accuratezza kernel MQA (`dim = 256`, `tests/mqa.rs`): indexer `F16` `2,20e-4`, MQA `F16` `1,92e-4` (denso) / `2,19e-4` (sparso), MQA `Q8_0` `3,21e-3` (denso) / `4,29e-3` (sparso); `toy_model` `F16` `2,29e-3` con `checkpoint`/`export_rows`/`import_rows` bit-identici.
 
+## Ottimizzazione prefill (`feature/nemochonk-prefill`)
+
+Modifiche:
+1. **Kernel CPU MXFP4 multi-token AVX-512 (`dot4_multi_avx512`)** in `crates/rustico-cpu/src/kernels/mxfp4.rs`: decodifica ogni blocco di 4 righe una sola volta per 2–4 token dello stesso esperto (sia `up` che `down`), bit-identico allo scalare.
+2. **`MAX_CHUNK = 256`** su GPU ≥ 8 GiB (64 sotto 8 GiB) per aumentare il riuso degli esperti per chunk.
+3. **Indexer a batch (`rsycl_indexer_scores_kv_batch`)**: calcola fino a 16 token per lancio/sync nel prefill sparso (`> 2048`).
+4. **Kernel SYCL MXFP4 raggruppato (`rsycl_mxfp4_experts_grouped`)** in `crates/rustico-sycl/cpp/mxfp4.cpp`: raggruppa le coppie `(esperto, token)` fino a 4 token per esperto e decodifica ogni blocco MXFP4 una volta sola in registri.
+
+### Misure `rustico bench --sycl 0 --ctx 4096 --expert-cache 0 --depth 0,2200 --pp 256 --tg 0`
+
+| versione | `pp256 @0` (tok/s) | `pp256 @2200` (tok/s) | `fill 2200` (s) | totale 2.712 tok (ms) | `host+enq` (ms) | `route` (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline (`develop`, chunk 64) | 60,0 | 49,9 | 39,8 | 49.208 | 43.208 | 4.354 |
+| + CPU multi-token + chunk 256 + indexer batch | 121,5 | 76,5 | 21,7 | 27.118 | 10.978 | 14.128 |
+| + SYCL MXFP4 raggruppato (`decode-once`) | **127,8** (**2,13×**) | **88,4** (**1,77×**) | **18,8** (**2,12×**) | **23.665** (**2,08×**) | **8.758** | **13.076** |
+
 ## Correttezza e test
 
 - `cargo test --release -p rustico-cpu --lib`: 56 verdi, 0 falliti (inclusi i 5 test MXFP4 bit-identici).

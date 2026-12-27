@@ -20,6 +20,18 @@ unsafe extern "C" {
         cells: c_int,
         index_ty: c_int,
     ) -> c_int;
+    fn rsycl_indexer_scores_kv_batch(
+        c: *mut RawCtx,
+        q: *const f32,
+        w: *const f32,
+        index: *const c_void,
+        score: *mut f32,
+        heads: c_int,
+        dim: c_int,
+        pos: c_int,
+        t: c_int,
+        index_ty: c_int,
+    ) -> c_int;
     fn rsycl_mqa_attend_kv(
         c: *mut RawCtx,
         q: *const f32,
@@ -171,6 +183,63 @@ impl SyclDevice {
                 heads as c_int,
                 dim as c_int,
                 cells as c_int,
+                code,
+            )
+        })
+    }
+
+    /// Batched indexer scores for `t` tokens starting at `pos` (`q` and `weights` offset by
+    /// `tok_offset` tokens): writes `t × (pos + t)` f32 scores into `score`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexer_scores_kv_batch(
+        &self,
+        q: &DeviceBuf,
+        weights: &DeviceBuf,
+        tok_offset: usize,
+        index: &DeviceBuf,
+        score: &DeviceBuf,
+        heads: usize,
+        dim: usize,
+        pos: usize,
+        t: usize,
+        index_ty: GgmlType,
+    ) -> Result<()> {
+        let code = match index_ty {
+            GgmlType::F32 => 0,
+            GgmlType::F16 => 1,
+            _ => return Err(SyclError::Shape(format!("indexer KV type {index_ty:?}"))),
+        };
+        let rb = kv_row_bytes(dim, index_ty)
+            .ok_or_else(|| SyclError::Shape(format!("indexer dim {dim}")))?;
+        let max_cells = pos + t;
+        if heads == 0 || heads > 64 || dim % 16 != 0 || t == 0 {
+            return Err(SyclError::Shape(format!(
+                "indexer batch: {heads} heads of {dim}, pos {pos}, t {t}"
+            )));
+        }
+        need(q, (tok_offset + t) * heads * dim, "indexer batch q")?;
+        need(weights, (tok_offset + t) * heads, "indexer batch weights")?;
+        if index.bytes < max_cells * rb {
+            return Err(SyclError::Shape(format!(
+                "indexer batch index: {} bytes for {max_cells} cells of {rb} B",
+                index.bytes
+            )));
+        }
+        need(score, t * max_cells, "indexer batch scores")?;
+        // SAFETY: sizes checked above; all buffers belong to this context.
+        chk("indexer_scores_batch", unsafe {
+            let qp = (q.ptr as *const f32).add(tok_offset * heads * dim);
+            let wp = (weights.ptr as *const f32).add(tok_offset * heads);
+            rsycl_indexer_scores_kv_batch(
+                self.ctx.0,
+                qp,
+                wp,
+                index.ptr,
+                score.ptr as *mut f32,
+                heads as c_int,
+                dim as c_int,
+                pos as c_int,
+                t as c_int,
                 code,
             )
         })

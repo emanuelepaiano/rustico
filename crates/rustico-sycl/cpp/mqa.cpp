@@ -10,6 +10,10 @@ int rsycl_indexer_scores(rsycl_ctx*, const float*, const float*, const float*, f
 int rsycl_indexer_scores_kv(rsycl_ctx*, const float*, const float*, const void*, float*, int, int, int, int) {
     return 3;
 }
+int rsycl_indexer_scores_kv_batch(rsycl_ctx*, const float*, const float*, const void*, float*, int, int, int, int,
+                                  int) {
+    return 3;
+}
 int rsycl_mqa_attend(rsycl_ctx*, const float*, const float*, const float*, const uint32_t*, float*, float*, int, int,
                      int) {
     return 3;
@@ -118,6 +122,44 @@ int rsycl_indexer_scores_kv(rsycl_ctx* c, const float* q, const float* w, const 
 int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const float* index, float* score, int heads,
                          int dim, int cells) {
     return rsycl_indexer_scores_kv(c, q, w, index, score, heads, dim, cells, KV_F32);
+}
+
+// Batched indexer scores for `t` consecutive tokens starting at `pos`:
+// score[tok * (pos + t) + cell] for cell <= pos + tok (0 beyond).
+int rsycl_indexer_scores_kv_batch(rsycl_ctx* c, const float* q, const float* w, const void* index, float* score,
+                                  int heads, int dim, int pos, int t, int index_ty) {
+    if (dim % SG != 0 || heads < 1 || heads > 64 || t < 1 || pos < 0) return 2;
+    if (index_ty != KV_F32 && index_ty != KV_F16) return 2;
+    const int max_cells = pos + t;
+    const uint8_t* idx_bytes = static_cast<const uint8_t*>(index);
+    try {
+        rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)t * max_cells * SG, SG),
+                                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const size_t g = it.get_group(0);
+            const int tok = (int)(g / max_cells), cell = (int)(g % max_cells);
+            const int lane = (int)it.get_local_id(0);
+            if (cell > pos + tok) {
+                if (lane == 0) score[g] = 0.0f;
+                return;
+            }
+            const float* qt = q + (size_t)tok * heads * dim;
+            const float* wt = w + (size_t)tok * heads;
+            const float scale = 1.0f / sycl::sqrt((float)(dim * heads));
+            float sum = 0.0f;
+            for (int h = 0; h < heads; h++) {
+                float dot = 0.0f;
+                for (int i = lane; i < dim; i += SG) {
+                    dot += qt[(size_t)h * dim + i] * kv_load(idx_bytes, cell, i, dim, index_ty);
+                }
+                const float d = sycl::reduce_over_group(it.get_group(), dot, sycl::plus<float>());
+                sum += sycl::fmax(d, 0.0f) * (wt[h] * scale);
+            }
+            if (lane == 0) score[g] = sum;
+        }));
+    } catch (...) {
+        return 1;
+    }
+    return 0;
 }
 
 // out[h] = sum_i softmax_i(q_h . keys[cell_i] / sqrt(dim)) * values[cell_i], over n cells

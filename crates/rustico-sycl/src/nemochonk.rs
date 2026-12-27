@@ -365,6 +365,25 @@ impl NemoDevice for SyclDevice {
         SyclDevice::indexer_scores_kv(self, q, weights, index, score, heads, dim, cells, index_ty)
     }
 
+    fn indexer_scores_kv_batch(
+        &self,
+        q: &DeviceBuf,
+        weights: &DeviceBuf,
+        tok_offset: usize,
+        index: &DeviceBuf,
+        score: &DeviceBuf,
+        heads: usize,
+        dim: usize,
+        pos: usize,
+        t: usize,
+        index_ty: GgmlType,
+    ) -> Result<bool> {
+        SyclDevice::indexer_scores_kv_batch(
+            self, q, weights, tok_offset, index, score, heads, dim, pos, t, index_ty,
+        )?;
+        Ok(true)
+    }
+
     fn mqa_attend(
         &self,
         q: &DeviceBuf,

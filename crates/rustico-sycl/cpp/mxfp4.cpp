@@ -10,6 +10,10 @@ int rsycl_mxfp4_experts(rsycl_ctx*, const void*, const void*, int, int, const ui
                         float*, void*, float) {
     return 3;
 }
+int rsycl_mxfp4_experts_grouped(rsycl_ctx*, const void*, const void*, int, int, const uint32_t*, int, int, int,
+                                const float*, float*, void*, float) {
+    return 3;
+}
 #else
 
 #include "ctx.h"
@@ -102,6 +106,59 @@ sycl::event matvec(sycl::queue& q, const uint8_t* w, const uint32_t* pairs, int 
     });
 }
 
+// Grouped multi-token MXFP4 matvec: each group packs 10 u32s:
+//   [expert, count (1..=4), tok0..tok3, p0..p3]
+// Decodes each 17-byte MXFP4 weight block ONCE and multiplies it against all `count` tokens in
+// registers, cutting VRAM bandwidth and weight decode work by up to 4x in prefill/verify.
+template <class Act>
+sycl::event matvec_grouped(sycl::queue& q, const uint8_t* w, const uint32_t* groups, int n_groups, int rows,
+                           int blocks, const int8_t* qs, const float* d, bool per_pair, float* y, Act act) {
+    const size_t row_bytes = (size_t)blocks * BYTES;
+    return q.parallel_for(sycl::nd_range<1>((size_t)n_groups * rows * SG, SG),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const size_t g = it.get_group(0);
+        const int gi = (int)(g / rows), r = (int)(g % rows), lane = (int)it.get_local_id(0);
+        const uint32_t* grp = groups + (size_t)gi * 10;
+        const uint32_t expert = grp[0];
+        const int cnt = (int)grp[1];
+        const uint32_t x_ids[4] = {per_pair ? grp[6] : grp[2], per_pair ? grp[7] : grp[3],
+                                   per_pair ? grp[8] : grp[4], per_pair ? grp[9] : grp[5]};
+        const uint32_t p_ids[4] = {grp[6], grp[7], grp[8], grp[9]};
+        const uint8_t* row = w + ((size_t)expert * rows + r) * row_bytes;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int b = lane; b < blocks; b += SG) {
+            const uint8_t* wb = row + (size_t)b * BYTES;
+            const uintptr_t at = reinterpret_cast<uintptr_t>(wb);
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(at & ~(uintptr_t)3);
+            const uint32_t shift = 8 * (uint32_t)(at & 3);
+            const uint32_t v[5] = {p[0], p[1], p[2], p[3], p[4]};
+            const float hs = half_scale((uint8_t)(v[0] >> shift));
+            int wlo[4], whi[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const uint32_t bytes = ((v[i] >> shift) >> 8) | (v[i + 1] << (24 - shift));
+                wlo[i] = (int)values(bytes & 0x0F0F0F0Fu);
+                whi[i] = (int)values((bytes >> 4) & 0x0F0F0F0Fu);
+            }
+            for (int k = 0; k < cnt; k++) {
+                const int xb = (int)x_ids[k] * blocks + b;
+                const int* qk = reinterpret_cast<const int*>(qs + (size_t)xb * BLOCK);
+                int sum = 0;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    sum = dp4a(wlo[i], qk[i], sum);
+                    sum = dp4a(whi[i], qk[4 + i], sum);
+                }
+                acc[k] += (float)sum * (hs * d[xb]);
+            }
+        }
+        for (int k = 0; k < cnt; k++) {
+            const float s = sycl::reduce_over_group(it.get_group(), acc[k], sycl::plus<float>());
+            if (lane == 0) y[(size_t)p_ids[k] * rows + r] = act(s);
+        }
+    });
+}
+
 }  // namespace
 
 int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* pairs,
@@ -125,6 +182,33 @@ int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int late
         rsycl_rec(c, quantize(c->q, h, hq, hd, n * bh));
         rsycl_rec(c, matvec(c->q, static_cast<const uint8_t*>(down), pairs, n, latent, bh, hq, hd, true, out,
                             [](float v) { return v; }));
+    } catch (...) {
+        return 1;
+    }
+    return 0;
+}
+
+int rsycl_mxfp4_experts_grouped(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden,
+                                const uint32_t* groups, int n_groups, int n, int tokens, const float* x, float* out,
+                                void* scratch, float limit) {
+    if (n < 1 || n_groups < 1 || tokens < 1) return 2;
+    const int bl = latent / BLOCK, bh = hidden / BLOCK;
+    float* h = static_cast<float*>(scratch);
+    float* xd = h + (size_t)n * hidden;
+    float* hd = xd + (size_t)tokens * bl;
+    int8_t* xq = reinterpret_cast<int8_t*>(hd + (size_t)n * bh);
+    int8_t* hq = xq + (size_t)tokens * bl * BLOCK;
+    try {
+        rsycl_rec(c, quantize(c->q, x, xq, xd, tokens * bl));
+        rsycl_rec(c, matvec_grouped(c->q, static_cast<const uint8_t*>(up), groups, n_groups, hidden, bl, xq, xd, false,
+                                    h, [=](float v) {
+            if (v <= 0.0f) return 0.0f;
+            const float s = limit > 0.0f ? limit * sycl::tanh(v / limit) : v;
+            return s * s;
+        }));
+        rsycl_rec(c, quantize(c->q, h, hq, hd, n * bh));
+        rsycl_rec(c, matvec_grouped(c->q, static_cast<const uint8_t*>(down), groups, n_groups, latent, bh, hq, hd, true,
+                                    out, [](float v) { return v; }));
     } catch (...) {
         return 1;
     }
