@@ -94,6 +94,61 @@ per_isa! {
 }
 
 per_isa! {
+    /// Multi-token `Σ w·x[m]` with BF16 weights decoded once per chunk for up to 8 tokens.
+    pub fn dot_bf16_multi(w: &[u8], xs: &[&[f32]], out: &mut [f32]) {
+        const CHUNK: usize = 32;
+        #[inline(always)]
+        fn run<const F: bool, const M: usize>(w: &[u8], xs: &[&[f32]], out: &mut [f32]) {
+            let n = xs[0].len();
+            assert!(w.len() == 2 * n && xs.len() == M && out.len() == M);
+            let up = |b: &[u8]| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
+            let mut acc = [[0f32; CHUNK]; M];
+            let chunks = n / CHUNK;
+            for c in 0..chunks {
+                let off = c * CHUNK;
+                let wb = &w[2 * off..2 * (off + CHUNK)];
+                let mut wf = [0f32; CHUNK];
+                for i in 0..CHUNK {
+                    wf[i] = up(&wb[2 * i..2 * i + 2]);
+                }
+                for m in 0..M {
+                    let xm = &xs[m][off..off + CHUNK];
+                    for i in 0..CHUNK {
+                        acc[m][i] = madd::<F>(wf[i], xm[i], acc[m][i]);
+                    }
+                }
+            }
+            let rem_start = chunks * CHUNK;
+            let mut tail = [0f32; M];
+            for i in rem_start..n {
+                let wf = up(&w[2 * i..2 * i + 2]);
+                for m in 0..M {
+                    tail[m] += wf * xs[m][i];
+                }
+            }
+            for m in 0..M {
+                out[m] = fold(acc[m]) + tail[m];
+            }
+        }
+        match xs.len() {
+            8 => run::<F, 8>(w, xs, out),
+            7 => run::<F, 7>(w, xs, out),
+            6 => run::<F, 6>(w, xs, out),
+            5 => run::<F, 5>(w, xs, out),
+            4 => run::<F, 4>(w, xs, out),
+            3 => run::<F, 3>(w, xs, out),
+            2 => run::<F, 2>(w, xs, out),
+            1 => out[0] = dot_bf16(w, xs[0]),
+            _ => {
+                for (x, o) in xs.iter().zip(out) {
+                    *o = dot_bf16(w, x);
+                }
+            }
+        }
+    }
+}
+
+per_isa! {
     /// `Σ w·x` with f32 weights as stored (little-endian bytes).
     pub fn dot_f32_bytes(w: &[u8], x: &[f32]) -> f32 {
         assert_eq!(w.len(), 4 * x.len());
@@ -377,6 +432,28 @@ mod tests {
                 .sum();
             assert!((dot_bf16(&half, &b) as f64 - want).abs() < 1e-5);
             assert_eq!(max(&a), a.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)));
+        }
+        // Multi-token BF16 dot matches single-token across all token counts 1..=8.
+        let n = 137;
+        let w = vals(n, 31, 1.0);
+        let half: Vec<u8> = w
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let xs: Vec<Vec<f32>> = (0..8).map(|t| vals(n, 40 + t as u32, 1.0)).collect();
+        let want: Vec<f32> = xs.iter().map(|x| dot_bf16(&half, x)).collect();
+        for m in 1..=8 {
+            let x_refs: Vec<&[f32]> = xs[..m].iter().map(Vec::as_slice).collect();
+            let mut got = vec![0f32; m];
+            dot_bf16_multi(&half, &x_refs, &mut got);
+            for t in 0..m {
+                assert!(
+                    (got[t] - want[t]).abs() <= 1e-5 * want[t].abs().max(1.0),
+                    "bf16 multi m={m} t={t}: {} vs {}",
+                    got[t],
+                    want[t]
+                );
+            }
         }
     }
 

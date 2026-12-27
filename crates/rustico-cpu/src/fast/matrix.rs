@@ -19,7 +19,7 @@ enum Kernel {
     /// Activations in Q8_K (the K and IQ types).
     K(DotFn, Option<DotMultiFn>),
     /// Activations in Q8_0.
-    Q8(Dot),
+    Q8(Dot, Option<q8::DotMulti>),
     Bf16,
     F32,
     /// Any other type: the row is dequantized, then multiplied in f32.
@@ -105,7 +105,7 @@ impl<'m> FastMatrix<'m> {
         {
             Kernel::K(f, dot_multi_fn(t.ty))
         } else if let Some(f) = q8::dot_fn(t.ty) {
-            Kernel::Q8(f)
+            Kernel::Q8(f, q8::dot_multi_fn(t.ty))
         } else {
             match t.ty {
                 GgmlType::BF16 => Kernel::Bf16,
@@ -158,7 +158,7 @@ impl<'m> FastMatrix<'m> {
                     quantize_q8k(&x[from..from + out.len() * QK_K], out)
                 });
             }
-            Kernel::Q8(_) => {
+            Kernel::Q8(..) => {
                 let b = cols / BLOCK;
                 acts.q8.resize(n * b, BlockQ8::default());
                 each_chunk(pool, &mut acts.q8, TOKENS * b, &|i, out| {
@@ -244,15 +244,47 @@ impl<'m> FastMatrix<'m> {
                         set(t, r, f(row, ys(t)));
                     }
                 }
-                Kernel::Q8(f) => {
+                Kernel::Q8(f, many) => {
                     let b = cols / BLOCK;
-                    for t in tokens.clone() {
-                        set(t, r, f(row, &acts.q8[t * b..(t + 1) * b]));
+                    let ys = |t: usize| &acts.q8[t * b..(t + 1) * b];
+                    let mut t = tokens.start;
+                    if let Some(many) = many {
+                        while t < tokens.end {
+                            let k = (tokens.end - t).min(8);
+                            let mut yk: [&[BlockQ8]; 8] = [&[]; 8];
+                            let mut o = [0f32; 8];
+                            for (j, y) in yk[..k].iter_mut().enumerate() {
+                                *y = ys(t + j);
+                            }
+                            many(row, &yk[..k], &mut o[..k]);
+                            for (j, &v) in o[..k].iter().enumerate() {
+                                set(t + j, r, v);
+                            }
+                            t += k;
+                        }
+                    }
+                    for t in t..tokens.end {
+                        set(t, r, f(row, ys(t)));
                     }
                 }
                 Kernel::Bf16 => {
-                    for t in tokens.clone() {
-                        set(t, r, float::dot_bf16(row, xs(t)));
+                    let mut t = tokens.start;
+                    while t < tokens.end {
+                        let k = (tokens.end - t).min(8);
+                        if k >= 2 {
+                            let mut xk: [&[f32]; 8] = [&[]; 8];
+                            let mut o = [0f32; 8];
+                            for (j, xm) in xk[..k].iter_mut().enumerate() {
+                                *xm = xs(t + j);
+                            }
+                            float::dot_bf16_multi(row, &xk[..k], &mut o[..k]);
+                            for (j, &v) in o[..k].iter().enumerate() {
+                                set(t + j, r, v);
+                            }
+                        } else {
+                            set(t, r, float::dot_bf16(row, xs(t)));
+                        }
+                        t += k;
                     }
                 }
                 Kernel::F32 => {
