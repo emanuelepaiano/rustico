@@ -34,6 +34,12 @@
 
 ## Log sessioni
 
+### 2026-12-27 (parte 6) — Chiusura M15 Vision: `rustico inspect --mmproj` (`feature/m15-inspect-mmproj`)
+- **Modifiche**:
+  - `rustico-cli/src/{main,inspect}.rs`: aggiunto `--mmproj` a `rustico inspect --vram-budget …` che mostra architettura, pesi transitori (`852,54 MiB` su `mmproj-BF16.gguf`), attivazioni stimate (1k/4k patch), scelta automatica di placement (`GPU resident` / `GPU transient` / `CPU fallback`) e conferma `0 B` sottratti alla cache esperti MoE.
+  - `MILESTONES.md`, `docs/piano-vision-sycl.md`: spuntato `V2.3` e chiuso il piano di memoria di **M15**.
+- **Test**: `rustico-cli inspect::tests` 3/3 verdi (`vision_plan_placement_modes`), `clippy -p rustico-cli --no-default-features -- -D warnings` pulito, verifica dal vivo su `Qwen4-35B-A3B-Q4_0` + `mmproj-BF16.gguf`.
+
 ### 2026-12-27 (parte 5) — Chiusura M21 (NemoChonk): KV cache quantizzata (`f16` / `q8_0`) su CUDA e Vulkan (`feature/nemochonk-kv-cuda-vulkan`)
 - **Modifiche**:
   - `rustico-nemochonk/src/lib.rs`: esportato `pub fn kv_row_bytes`.
