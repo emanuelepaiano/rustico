@@ -34,6 +34,19 @@
 
 ## Log sessioni
 
+### 2026-12-27 (parte 3) — NemoChonk su B60: batched MQA, MXFP4 M=8, fusioni e XMX/DPAS (`feature/nemochonk-perf-v2`)
+- Merge di `feature/nemochonk-prefill` in `develop` (`170d33b`, locale senza push), poi nuovo branch `feature/nemochonk-perf-v2`.
+- **Modifiche**:
+  - `rustico-sycl/cpp/mqa.cpp`, `rustico-sycl/src/{mqa,nemochonk}.rs`, `rustico-nemochonk/src/{device,lib}.rs`: `rsycl_mqa_attend_prefill_kv` batched (causale densa senza `ids` e sparsa a sub-batch da 16 token, elimina ~10.000 lanci/chunk e copie `q_one`/`out_one`).
+  - `rustico-sycl/cpp/mxfp4.cpp`, `rustico-sycl/src/mxfp4.rs`: `rsycl_mxfp4_experts_grouped` esteso da 4 a **8 token** per gruppo.
+  - `rustico-sycl/cpp/{nemo,gdp}.cpp`, `rustico-nemochonk/src/{device,lib}.rs`: fusi `add + stream_write` (`rsycl_nc_add_stream_write`, −28 lanci/token) e `conv + conv_state_update` in `gdp.cpp` (−32 lanci/token).
+  - `rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/src/nemochonk.rs`: `repack_matrix` (`repack_i8` al caricamento, liberando il buffer raw) + `matvec_repacked` (`dpas_i8_prefill` XMX per `tokens >= 16`, `dpas_i8` per decode; disattivabile con `RUSTICO_SYCL_NO_DPAS=1`).
+- **Misure B60** (`docs/bench/2026-12-27-nemochonk-sycl-perf.md`):
+  - `rustico bench --sycl 0 --ctx 4096 --expert-cache 0 --depth 0,2200 --pp 256 --tg 0` (warm): **`pp256 @0: 202,1 tok/s` (3,37× vs 60,0)**, **`pp256 @2200: 152,6 tok/s` (3,06× vs 49,9)**, **`fill 2200: 10,8 s` (3,69× vs 39,8 s)**.
+  - Decode 64k adattivo (128 tok, `KV Q8_0/Q8_0`): **`28,10 tok/s`** (**2,14×** vs `13,13` prima del fix margine RAM, prompt `37,25` vs `6,79 tok/s`, 66,6% esperti su scheda).
+  - Shortlist `W4G128` per `output` valutata e scartata su 24 GB (402 MiB ≈ 126 esperti in meno per ~1,3 ms).
+- **Test**: `rustico-sycl` `gdp` (2,8e-7), `mqa` (2/2), `mxfp4_experts` (1,6e-7), `nemochonk` `toy_model` (2/2) tutti verdi; `clippy -D warnings` pulito (SYCL+CUDA+Vulkan e solo CPU).
+
 ### 2026-12-27 (parte 2) — NemoChonk su B60: prefill 2× più veloce (`feature/nemochonk-prefill`)
 - Merge di `feature/nemochonk-perf` in `develop` (`5bcf34f`, locale senza push), poi nuovo branch `feature/nemochonk-prefill`.
 - **Modifiche**:

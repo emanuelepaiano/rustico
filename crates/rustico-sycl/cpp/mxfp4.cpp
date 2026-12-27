@@ -106,10 +106,10 @@ sycl::event matvec(sycl::queue& q, const uint8_t* w, const uint32_t* pairs, int 
     });
 }
 
-// Grouped multi-token MXFP4 matvec: each group packs 10 u32s:
-//   [expert, count (1..=4), tok0..tok3, p0..p3]
+// Grouped multi-token MXFP4 matvec: each group packs 18 u32s:
+//   [expert, count (1..=8), tok0..tok7, p0..p7]
 // Decodes each 17-byte MXFP4 weight block ONCE and multiplies it against all `count` tokens in
-// registers, cutting VRAM bandwidth and weight decode work by up to 4x in prefill/verify.
+// registers, cutting VRAM bandwidth and weight decode work by up to 8x in prefill/verify.
 template <class Act>
 sycl::event matvec_grouped(sycl::queue& q, const uint8_t* w, const uint32_t* groups, int n_groups, int rows,
                            int blocks, const int8_t* qs, const float* d, bool per_pair, float* y, Act act) {
@@ -118,14 +118,16 @@ sycl::event matvec_grouped(sycl::queue& q, const uint8_t* w, const uint32_t* gro
                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const size_t g = it.get_group(0);
         const int gi = (int)(g / rows), r = (int)(g % rows), lane = (int)it.get_local_id(0);
-        const uint32_t* grp = groups + (size_t)gi * 10;
+        const uint32_t* grp = groups + (size_t)gi * 18;
         const uint32_t expert = grp[0];
         const int cnt = (int)grp[1];
-        const uint32_t x_ids[4] = {per_pair ? grp[6] : grp[2], per_pair ? grp[7] : grp[3],
-                                   per_pair ? grp[8] : grp[4], per_pair ? grp[9] : grp[5]};
-        const uint32_t p_ids[4] = {grp[6], grp[7], grp[8], grp[9]};
+        uint32_t x_ids[8], p_ids[8];
+        for (int k = 0; k < cnt; k++) {
+            x_ids[k] = per_pair ? grp[10 + k] : grp[2 + k];
+            p_ids[k] = grp[10 + k];
+        }
         const uint8_t* row = w + ((size_t)expert * rows + r) * row_bytes;
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (int b = lane; b < blocks; b += SG) {
             const uint8_t* wb = row + (size_t)b * BYTES;
             const uintptr_t at = reinterpret_cast<uintptr_t>(wb);
