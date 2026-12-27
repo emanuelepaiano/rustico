@@ -14,6 +14,10 @@ use super::mxfp4::{BlockQ8, Dot};
 const Q8_0: usize = 34;
 const Q4_0: usize = 18;
 
+/// Multi-token dot product of one Q8_0/Q4_0 weight row with up to 8 Q8_0 activation vectors
+/// (decodes weights once per block, bit-identical to [`Dot`]).
+pub type DotMulti = fn(row: &[u8], ys: &[&[BlockQ8]], out: &mut [f32]);
+
 /// The fastest dot product of `ty` on this CPU, for the types with Q8_0 activations.
 pub fn dot_fn(ty: GgmlType) -> Option<Dot> {
     #[cfg(target_arch = "x86_64")]
@@ -38,6 +42,41 @@ pub fn dot_fn(ty: GgmlType) -> Option<Dot> {
         }
     }
     scalar_fn(ty)
+}
+
+/// The fastest decode-once multi-token dot product of `ty` on this CPU, for Q8_0/Q4_0 weights.
+pub fn dot_multi_fn(ty: GgmlType) -> Option<DotMulti> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if super::avx512::available() {
+            match ty {
+                // SAFETY: AVX-512 VL and VNNI checked by `available`.
+                GgmlType::Q8_0 => {
+                    return Some(|r, ys, o| unsafe { x86::q8_0_vnni_multi(r, ys, o) });
+                }
+                // SAFETY: as above.
+                GgmlType::Q4_0 => {
+                    return Some(|r, ys, o| unsafe { x86::q4_0_vnni_multi(r, ys, o) });
+                }
+                _ => {}
+            }
+        }
+        if super::avx2::available() {
+            match ty {
+                // SAFETY: AVX2 checked by `available`.
+                GgmlType::Q8_0 => {
+                    return Some(|r, ys, o| unsafe { x86::q8_0_avx2_multi(r, ys, o) });
+                }
+                // SAFETY: as above.
+                GgmlType::Q4_0 => {
+                    return Some(|r, ys, o| unsafe { x86::q4_0_avx2_multi(r, ys, o) });
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = ty;
+    None
 }
 
 /// The reference.
@@ -114,7 +153,7 @@ mod x86 {
 
     /// `acc + s · Σ₄ w·q`, the activations (never −128) signed by the weights.
     macro_rules! kernels {
-        ($bytes:ident, $values:ident, $avx2:ident, $vnni:ident) => {
+        ($bytes:ident, $values:ident, $avx2:ident, $vnni:ident, $avx2_m:ident, $vnni_m:ident) => {
             #[target_feature(enable = "avx2")]
             pub fn $avx2(row: &[u8], y: &[BlockQ8]) -> f32 {
                 assert_eq!(row.len(), y.len() * $bytes);
@@ -127,6 +166,51 @@ mod x86 {
                     acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_cvtepi32_ps(p), s));
                 }
                 sum(acc)
+            }
+
+            #[target_feature(enable = "avx2")]
+            pub fn $avx2_m(row: &[u8], ys: &[&[BlockQ8]], out: &mut [f32]) {
+                #[target_feature(enable = "avx2")]
+                unsafe fn run<const M: usize>(row: &[u8], ys: &[&[BlockQ8]], out: &mut [f32]) {
+                    let nb = ys[0].len();
+                    assert!(row.len() == nb * $bytes && ys.len() == M && out.len() == M);
+                    let ones = _mm256_set1_epi16(1);
+                    let mut acc = [_mm256_setzero_ps(); M];
+                    for (bi, b) in row.chunks_exact($bytes).enumerate() {
+                        let w = $values(b);
+                        let sw = scale(b);
+                        for m in 0..M {
+                            let y = &ys[m][bi];
+                            let q = activations(y);
+                            let p =
+                                _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(w, q));
+                            let p = _mm256_madd_epi16(p, ones);
+                            let s = _mm256_set1_ps(sw * y.d);
+                            acc[m] = _mm256_add_ps(acc[m], _mm256_mul_ps(_mm256_cvtepi32_ps(p), s));
+                        }
+                    }
+                    for m in 0..M {
+                        out[m] = sum(acc[m]);
+                    }
+                }
+                // SAFETY: AVX2 is enabled on this function.
+                unsafe {
+                    match ys.len() {
+                        8 => run::<8>(row, ys, out),
+                        7 => run::<7>(row, ys, out),
+                        6 => run::<6>(row, ys, out),
+                        5 => run::<5>(row, ys, out),
+                        4 => run::<4>(row, ys, out),
+                        3 => run::<3>(row, ys, out),
+                        2 => run::<2>(row, ys, out),
+                        1 => out[0] = $avx2(row, ys[0]),
+                        _ => {
+                            for (y, o) in ys.iter().zip(out) {
+                                *o = $avx2(row, y);
+                            }
+                        }
+                    }
+                }
             }
 
             #[target_feature(enable = "avx2,avx512f,avx512vl,avx512vnni")]
@@ -145,10 +229,71 @@ mod x86 {
                 }
                 sum(acc)
             }
+
+            #[target_feature(enable = "avx2,avx512f,avx512vl,avx512vnni")]
+            pub fn $vnni_m(row: &[u8], ys: &[&[BlockQ8]], out: &mut [f32]) {
+                #[target_feature(enable = "avx2,avx512f,avx512vl,avx512vnni")]
+                unsafe fn run<const M: usize>(row: &[u8], ys: &[&[BlockQ8]], out: &mut [f32]) {
+                    let nb = ys[0].len();
+                    assert!(row.len() == nb * $bytes && ys.len() == M && out.len() == M);
+                    let zero = _mm256_setzero_si256();
+                    let mut acc = [_mm256_setzero_ps(); M];
+                    for (bi, b) in row.chunks_exact($bytes).enumerate() {
+                        let w = $values(b);
+                        let sw = scale(b);
+                        for m in 0..M {
+                            let y = &ys[m][bi];
+                            let q = activations(y);
+                            let p = _mm256_dpbusd_epi32(
+                                zero,
+                                _mm256_abs_epi8(q),
+                                _mm256_sign_epi8(w, q),
+                            );
+                            let s = _mm256_set1_ps(sw * y.d);
+                            acc[m] = _mm256_add_ps(acc[m], _mm256_mul_ps(_mm256_cvtepi32_ps(p), s));
+                        }
+                    }
+                    for m in 0..M {
+                        out[m] = sum(acc[m]);
+                    }
+                }
+                // SAFETY: AVX-512 VL/VNNI are enabled on this function.
+                unsafe {
+                    match ys.len() {
+                        8 => run::<8>(row, ys, out),
+                        7 => run::<7>(row, ys, out),
+                        6 => run::<6>(row, ys, out),
+                        5 => run::<5>(row, ys, out),
+                        4 => run::<4>(row, ys, out),
+                        3 => run::<3>(row, ys, out),
+                        2 => run::<2>(row, ys, out),
+                        1 => out[0] = $vnni(row, ys[0]),
+                        _ => {
+                            for (y, o) in ys.iter().zip(out) {
+                                *o = $vnni(row, y);
+                            }
+                        }
+                    }
+                }
+            }
         };
     }
-    kernels!(Q8_0, q8_values, q8_0_avx2, q8_0_vnni);
-    kernels!(Q4_0, q4_values, q4_0_avx2, q4_0_vnni);
+    kernels!(
+        Q8_0,
+        q8_values,
+        q8_0_avx2,
+        q8_0_vnni,
+        q8_0_avx2_multi,
+        q8_0_vnni_multi
+    );
+    kernels!(
+        Q4_0,
+        q4_values,
+        q4_0_avx2,
+        q4_0_vnni,
+        q4_0_avx2_multi,
+        q4_0_vnni_multi
+    );
 }
 
 #[cfg(test)]
@@ -207,6 +352,50 @@ mod tests {
                     .sum();
                 let size: f32 = w.iter().map(|w| w.abs()).sum();
                 assert!((want as f64 - exact).abs() < 1e-5 * size as f64, "{ty:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_token_is_bit_identical_to_single_token() {
+        let mut s = 19u32;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        let n = 512;
+        let ys: Vec<Vec<BlockQ8>> = (0..8)
+            .map(|_| {
+                let x: Vec<f32> = (0..n)
+                    .map(|_| (next() % 2001) as f32 / 500.0 - 2.0)
+                    .collect();
+                let mut y = vec![BlockQ8::default(); n / BLOCK];
+                quantize_q8(&x, &mut y);
+                y
+            })
+            .collect();
+        for (ty, bytes) in [(GgmlType::Q8_0, Q8_0), (GgmlType::Q4_0, Q4_0)] {
+            let Some(fm) = dot_multi_fn(ty) else {
+                continue;
+            };
+            let mut row = Vec::new();
+            for _ in 0..n / BLOCK {
+                row.extend((0x2c00u16 + (next() % 1024) as u16).to_le_bytes());
+                row.extend((2..bytes).map(|_| match next() as u8 {
+                    0x80 if ty == GgmlType::Q8_0 => 0x81,
+                    b => b,
+                }));
+            }
+            let want: Vec<f32> = ys.iter().map(|y| scalar_fn(ty).unwrap()(&row, y)).collect();
+            for m in 1..=8 {
+                let y_refs: Vec<&[BlockQ8]> = ys[..m].iter().map(Vec::as_slice).collect();
+                let mut got = vec![0f32; m];
+                fm(&row, &y_refs, &mut got);
+                for t in 0..m {
+                    assert_eq!(got[t].to_bits(), want[t].to_bits(), "{ty:?} m={m} t={t}");
+                }
             }
         }
     }

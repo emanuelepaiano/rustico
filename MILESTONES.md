@@ -327,7 +327,7 @@ Trovato provando il Docker con `UD-Q4_K_M`: i kernel CPU degli esperti coprono s
 - [x] Misure (`docs/bench/2026-12-25-cpu-only.it.md`)
 - [x] Percorso ibrido CUDA rimisurato con i kernel nuovi: 14,7–14,9 → 17,8–18,4 tok/s (Q4_K, 6 GB), stesso testo
 - [ ] Perplexity del backend veloce contro il riferimento
-- [ ] Prodotti a più token per Q8_0/Q4_0 e BF16 (prompt dei modelli Q4_0)
+- [x] Prodotti a più token per Q8_0/Q4_0 e BF16 (prompt dei modelli Q4_0)
 
 ## M15 — Vision (Qwen4 `mmproj`, proiettore `qwen3vl_merger`)
 Trovato: `mmproj-BF16.gguf` (0.9 GB) in `/mnt/data/ai/models/llm/strata/Strata-data/models/qwen4-35b-a3b/`. ViT da 27 layer, hidden 1152,
