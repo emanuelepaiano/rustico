@@ -34,6 +34,20 @@
 
 ## Log sessioni
 
+### 2026-12-27 (parte 2) — NemoChonk su B60: prefill 2× più veloce (`feature/nemochonk-prefill`)
+- Merge di `feature/nemochonk-perf` in `develop` (`5bcf34f`, locale senza push), poi nuovo branch `feature/nemochonk-prefill`.
+- **Modifiche**:
+  - `rustico-cpu/src/kernels/mxfp4.rs`: kernel AVX-512 multi-token `dot4_multi_avx512` (decodifica ogni blocco di 4 righe una volta per 2–4 token dello stesso esperto, bit-identico allo scalare, sia `up` che `down`).
+  - `rustico-cli/src/nemochonk.rs`: `MAX_CHUNK` alzato a `256` su GPU ≥ 8 GiB (resta `64` sotto 8 GiB).
+  - `rustico-sycl/cpp/mqa.cpp`, `rustico-sycl/src/{mqa,nemochonk}.rs`, `rustico-nemochonk/src/{device,lib}.rs`: `rsycl_indexer_scores_kv_batch` (fino a 16 token per lancio/sync nel prefill sparso > 2048).
+  - `rustico-sycl/cpp/mxfp4.cpp`, `rustico-sycl/src/mxfp4.rs`: `rsycl_mxfp4_experts_grouped` (raggruppa per esperto fino a 4 token, decodifica ogni blocco MXFP4 una sola volta in registri).
+- **Misure B60** (`rustico bench --sycl 0 --ctx 4096 --expert-cache 0 --depth 0,2200 --pp 256 --tg 0`, `docs/bench/2026-12-27-nemochonk-sycl-perf.md`):
+  - `pp256 @ depth 0`: `60,0` → **`127,8 tok/s`** (**2,13×**).
+  - `pp256 @ depth 2200` (sparso > 2048): `49,9` → **`88,4 tok/s`** (**1,77×**).
+  - `fill 2200`: `39,8 s` → **`18,8 s`** (**2,12×**); `host+enq` `43,2 s → 8,8 s` (**4,9×**).
+- **Test**: `rustico-cpu` MXFP4 6/6 (incluso nuovo `the_four_row_multi_token_kernel_matches_the_scalar_one` bit-identico), `rustico-sycl` `mxfp4_experts` (`1,6e-7..2,5e-7`), `nemochonk` `toy_model` 2/2 (`1,8e-6` / `2,29e-3`), `clippy -D warnings` pulito (SYCL+CUDA+Vulkan e solo CPU).
+- **Aperto**: ora il collo nel prefill è il lato GPU denso + `mqa_attend` eseguito token-per-token (`route` 13,1 s su 23,7 s).
+
 ### 2026-12-27 — NemoChonk su B60: prestazioni SYCL/CPU e `rustico bench` (`feature/nemochonk-perf`)
 - **Profilo e ottimizzazioni SYCL** (`rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/src/nemochonk.rs`, `rustico-sycl/cpp/{nemo.cpp,rsycl.h}`):
   - `keep_input`/`release_input` (`keep_q8`) sui matvec con input condiviso in `gdp`, `attention` e `route` (~212 `quantize_q8_1` in meno/token).
