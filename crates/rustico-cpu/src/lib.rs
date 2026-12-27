@@ -9,6 +9,7 @@ pub mod engram;
 pub mod fast;
 pub mod hwbench;
 pub mod kernels;
+pub mod minicpm;
 pub mod pager;
 pub mod reference;
 pub mod threads;
