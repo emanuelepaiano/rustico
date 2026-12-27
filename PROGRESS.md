@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-27 (parte 8) — Supporto MiniCPM / Llama densi su CPU-only + kernel `dot4` Q4_0/Q8_0 (`feature/minicpm-cpu`)
+- **Modifiche**:
+  - `rustico-tokenizer/src/lib.rs`: aggiunto supporto SentencePiece `"llama"` (`tokenizer.ggml.scores`, `▁`, fallback byte `<0xXX>`).
+  - `rustico-model/src/minicpm.rs`, `rustico-cpu/src/minicpm.rs`, `rustico-cli/src/{minicpm,run,bench,serve,main}.rs`: configurazione GGUF e motore CPU veloce per `minicpm` (copre `MiniCPM4-0.5B` e `MiniCPM4/4.1-8B`) e `llama` densi, con `FastMatrix`, μP scaling (`embedding_scale`/`residual_scale`/`logit_scale`), LongRoPE `NORM`, attenzione GQA parallela con `float::dot` + `float::axpy` AVX-512/AVX2 FMA, integrato in `run`, `bench`, `serve`.
+  - `rustico-cpu/src/kernels/q8.rs`, `rustico-cpu/src/fast/matrix.rs`: kernel 4-righe `dot4` VNNI e AVX2 per `Q4_0` e `Q8_0` (bit-identici allo scalare).
+- **Misure CPU-only** (`docs/bench/2026-12-27-minicpm-cpu.md`, i7-11800H senza GPU, `MiniCPM4-0.5B-QAT-Int4_gptq_aware_q4_0.gguf`):
+  - `pp512 @0`: **`151,9 tok/s`**, `tg128 @0`: **`51,64 tok/s`**;
+  - `pp512 @1024`: **`96,0 tok/s`** (3,48× vs KV F16 scalare), `tg128 @1024`: **`40,82 tok/s`** (2,17×), `fill 1024`: **`7,1 s`** (2,73×).
+- **Test**: `rustico-tokenizer` 11/11, `rustico-cpu --lib` 59/59, `clippy -D warnings` pulito (CPU-only e SYCL).
+
 ### 2026-12-27 (parte 7) — M14c CPU multi-token (`Q8_0`/`Q4_0`/`BF16`), M16 gauge memoria SYCL + tooltip grafici, verifica M6/M0
 - **M14c (`feature/m14c-cpu-multitoken`, mergiato in `develop`)**:
   - `rustico-cpu/src/kernels/q8.rs`: kernel decode-once multi-token (`M = 1..=8`) AVX-512 VNNI e AVX2 per `Q8_0` e `Q4_0`, bit-identici al singolo token (`multi_token_is_bit_identical_to_single_token` verde).
