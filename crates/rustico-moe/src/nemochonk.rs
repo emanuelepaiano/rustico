@@ -6,12 +6,31 @@
 
 use std::fmt::Write as _;
 
-use rustico_gguf::TensorInfo;
+use rustico_gguf::{GgmlType, TensorInfo};
 use rustico_model::nemochonk::{Ffn, Mixer, NemoChonkConfig};
 
 use crate::plan::PlanError;
 
 const GIB: f64 = (1u64 << 30) as f64;
+
+/// Bytes of one `dim`-element row stored in KV type `ty` (`F32`, `F16`, `Q8_0`).
+pub fn kv_row_bytes(dim: usize, ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::F32 => Some(4 * dim),
+        GgmlType::F16 => Some(2 * dim),
+        GgmlType::Q8_0 if dim % 32 == 0 => Some((dim / 32) * 34),
+        _ => None,
+    }
+}
+
+/// Type used for the indexer keys given the K cache type: `F32` when K is `F32`, else `F16`.
+pub fn index_kv_type(cache_k: GgmlType) -> GgmlType {
+    if cache_k == GgmlType::F32 {
+        GgmlType::F32
+    } else {
+        GgmlType::F16
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -23,6 +42,9 @@ pub struct Options {
     pub n_seq: usize,
     /// Runtime context and work buffers, outside the weights and the state.
     pub reserve: u64,
+    /// KV cache types (`F32`, `F16`, `Q8_0`).
+    pub cache_k: GgmlType,
+    pub cache_v: GgmlType,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,13 +96,15 @@ impl Split {
             o.n_seq
         );
         let _ = writeln!(s, "| where | what | GiB |\n|---|---|---:|");
+        let kv_label = format!(
+            "recurrent (f32), KV ({:?}/{:?}) and indexer ({:?}) state",
+            o.cache_k,
+            o.cache_v,
+            index_kv_type(o.cache_k)
+        );
         for (place, what, bytes) in [
             ("device", "weights other than routed experts", self.weights),
-            (
-                "device",
-                "recurrent, KV and indexer state (f32)",
-                self.state,
-            ),
+            ("device", kv_label.as_str(), self.state),
             ("device", "reserve (runtime, work buffers)", self.reserve),
             ("device", "resident experts", self.device_experts),
             ("RAM", "other experts", self.host_experts),
@@ -103,8 +127,18 @@ impl Split {
     }
 }
 
-/// Device bytes of the state one sequence keeps over `ctx` tokens.
+/// Device bytes of the state one sequence keeps over `ctx` tokens (f32 KV).
 pub fn state_bytes(cfg: &NemoChonkConfig, ctx: usize) -> u64 {
+    state_bytes_kv(cfg, ctx, GgmlType::F32, GgmlType::F32).expect("F32 KV is always valid")
+}
+
+/// Device bytes of the state one sequence keeps over `ctx` tokens with KV types `cache_k`/`cache_v`.
+pub fn state_bytes_kv(
+    cfg: &NemoChonkConfig,
+    ctx: usize,
+    cache_k: GgmlType,
+    cache_v: GgmlType,
+) -> Result<u64, PlanError> {
     let groups = cfg.ssm_groups as u64;
     let state = cfg.ssm_state as u64;
     let inner = cfg.ssm_inner as u64;
@@ -112,14 +146,25 @@ pub fn state_bytes(cfg: &NemoChonkConfig, ctx: usize) -> u64 {
     let channels = groups * state + cfg.householder as u64 * (groups * state + inner);
     let gdp = 4 * (channels * (cfg.conv_kernel as u64 - 1) + groups * state * state);
     // one key/value head and the indexer key of every token
-    let cell = 4 * (2 * cfg.head_dim as u64 + cfg.indexer_head_dim as u64);
-    cfg.layers
+    let dim = cfg.head_dim as usize;
+    let idim = cfg.indexer_head_dim as usize;
+    let k_row = kv_row_bytes(dim, cache_k).ok_or_else(|| {
+        PlanError::Invalid(format!("unsupported NemoChonk K cache type {cache_k:?}"))
+    })?;
+    let v_row = kv_row_bytes(dim, cache_v).ok_or_else(|| {
+        PlanError::Invalid(format!("unsupported NemoChonk V cache type {cache_v:?}"))
+    })?;
+    let i_row = kv_row_bytes(idim, index_kv_type(cache_k))
+        .ok_or_else(|| PlanError::Invalid("unsupported NemoChonk indexer cache type".into()))?;
+    let cell = (k_row + v_row + i_row) as u64;
+    Ok(cfg
+        .layers
         .iter()
         .map(|l| match l.mixer {
             Mixer::Gdp => gdp,
             Mixer::Attention => cell * ctx as u64,
         })
-        .sum()
+        .sum())
 }
 
 /// The split for the model whose tensors are `tensors`.
@@ -153,7 +198,7 @@ pub fn split<'a>(
         )));
     }
     let expert_bytes = experts / (n_moe * n_expert);
-    let state = state_bytes(cfg, o.ctx) * o.n_seq as u64;
+    let state = state_bytes_kv(cfg, o.ctx, o.cache_k, o.cache_v)? * o.n_seq as u64;
     let fixed = weights + state + o.reserve;
     let Some(left) = o.vram_budget.checked_sub(fixed) else {
         return Err(PlanError::Invalid(format!(
@@ -277,6 +322,8 @@ mod tests {
             ctx: 1000,
             n_seq: 1,
             reserve: 50 << 20,
+            cache_k: GgmlType::F32,
+            cache_v: GgmlType::F32,
         }
     }
 
@@ -313,5 +360,9 @@ mod tests {
         let c = config();
         let cell = 4 * (2 * 256 + 128);
         assert_eq!(state_bytes(&c, 2000) - state_bytes(&c, 1000), 1000 * cell);
+        let q8 = state_bytes_kv(&c, 2000, GgmlType::Q8_0, GgmlType::Q8_0).unwrap()
+            - state_bytes_kv(&c, 1000, GgmlType::Q8_0, GgmlType::Q8_0).unwrap();
+        // 256 in Q8_0 = 8 * 34 = 272 B each for K and V, plus 128 in F16 = 256 B for index
+        assert_eq!(q8, 1000 * (272 + 272 + 256));
     }
 }

@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use rustico_cpu::reference::nemochonk::{indexer_scores, mqa_attend, top_cells};
+use rustico_gguf::GgmlType;
 use rustico_sycl::{DeviceBuf, SyclDevice, is_stub};
 use rustico_vulkan::testutil::Rng;
 
@@ -115,6 +116,79 @@ fn worst(got: &[f32], want: &[f32]) -> f32 {
         assert!(a.is_finite());
         m.max((a - b).abs() / scale)
     })
+}
+
+#[test]
+fn quantized_kv_matches_cpu_reference() {
+    if is_stub() {
+        eprintln!("skipped: built without oneAPI");
+        return;
+    }
+    let dev = SyclDevice::new(0).expect("device 0");
+    let mut rng = Rng(0x5eed_cafe);
+    let cells = 300;
+    let l = Layer::new(dev.clone(), &mut rng, cells);
+    let want_scores = indexer_scores(&l.iq, &l.weights, &l.index, INDEX_DIM);
+    let chosen_usize: Vec<usize> = (0..cells).collect();
+    let want_dense = mqa_attend(&l.q, &l.keys, &l.vals, &chosen_usize, DIM);
+    let sparse_usize: Vec<usize> = (0..cells).step_by(3).collect();
+    let sparse_u32: Vec<u32> = sparse_usize.iter().map(|&c| c as u32).collect();
+    let want_sparse = mqa_attend(&l.q, &l.keys, &l.vals, &sparse_usize, DIM);
+
+    let [q, k_f32, v_f32, iq, w, idx_f32] = &l.bufs;
+    let idx_f16 = dev.alloc(cells * INDEX_DIM * 2).unwrap();
+    dev.kv_store(idx_f32, &idx_f16, 0, cells, INDEX_DIM, GgmlType::F16)
+        .unwrap();
+    dev.indexer_scores_kv(
+        iq,
+        w,
+        &idx_f16,
+        &l.score,
+        INDEX_HEADS,
+        INDEX_DIM,
+        cells,
+        GgmlType::F16,
+    )
+    .unwrap();
+    let e_idx = worst(&floats(&l.score, cells), &want_scores);
+    eprintln!("indexer F16 err {e_idx:.2e}");
+    assert!(e_idx < 5e-3, "indexer F16 err {e_idx}");
+
+    for (ty, row_bytes, tol) in [
+        (GgmlType::F16, DIM * 2, 5e-3f32),
+        (GgmlType::Q8_0, (DIM / 32) * 34, 2e-2f32),
+    ] {
+        let kq = dev.alloc(cells * row_bytes).unwrap();
+        let vq = dev.alloc(cells * row_bytes).unwrap();
+        dev.kv_store(k_f32, &kq, 0, cells, DIM, ty).unwrap();
+        dev.kv_store(v_f32, &vq, 0, cells, DIM, ty).unwrap();
+        // dense (ids = None)
+        dev.mqa_attend_kv(
+            q, &kq, &vq, None, cells, &l.ids, &l.scratch, &l.out, HEADS, DIM, ty, ty,
+        )
+        .unwrap();
+        let e_dense = worst(&floats(&l.out, HEADS * DIM), &want_dense);
+        // sparse (ids = Some)
+        dev.mqa_attend_kv(
+            q,
+            &kq,
+            &vq,
+            Some(&sparse_u32),
+            sparse_u32.len(),
+            &l.ids,
+            &l.scratch,
+            &l.out,
+            HEADS,
+            DIM,
+            ty,
+            ty,
+        )
+        .unwrap();
+        let e_sparse = worst(&floats(&l.out, HEADS * DIM), &want_sparse);
+        eprintln!("MQA {ty:?}: dense err {e_dense:.2e}, sparse err {e_sparse:.2e}");
+        assert!(e_dense < tol, "MQA {ty:?} dense err {e_dense} >= {tol}");
+        assert!(e_sparse < tol, "MQA {ty:?} sparse err {e_sparse} >= {tol}");
+    }
 }
 
 #[test]

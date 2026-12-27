@@ -291,10 +291,9 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         // Before anything is printed: the Logs page shows the loading messages too.
         rustico_server::logs::install(a.log_lines)?;
     }
-    let threads = match a.threads {
-        Some(n) => n,
-        None => std::thread::available_parallelism()?.get(),
-    };
+    let threads = a
+        .threads
+        .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
     rustico_cpu::reference::set_threads(threads);
     let idle = match a.idle_unload {
         Some(s) if s > 0.0 => Some(Duration::from_secs_f64(s)),
@@ -563,10 +562,9 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
     }
     let n_slots = a.gpu.parallel.max(1);
     let n_ctx = a.gpu.slot_ctx();
-    let threads = match a.threads {
-        Some(n) => n,
-        None => std::thread::available_parallelism()?.get(),
-    };
+    let threads = a
+        .threads
+        .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
     let chat_defaults = a.chat_opts.defaults()?;
@@ -585,6 +583,8 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
             max_draft,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
             adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
+            cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
+            cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
         },
         dev,
     )?;

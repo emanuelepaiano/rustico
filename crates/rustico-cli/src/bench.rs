@@ -98,6 +98,10 @@ impl Tokens {
 }
 
 pub fn run(a: &Args) -> Result<()> {
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+    if crate::nemochonk::is_nemochonk(&a.model) {
+        return bench_nemochonk(a);
+    }
     if a.cpu {
         check(a)?;
         let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
@@ -352,6 +356,139 @@ where
             }
         }
         drop(st);
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn bench_nemochonk(a: &Args) -> Result<()> {
+    crate::nemochonk::refuse(&[(a.cpu, "--cpu")])?;
+    if !a.verify.is_empty() {
+        bail!("nemochonk bench does not support --verify yet");
+    }
+    check(a)?;
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let dev = rustico_vulkan::nemochonk::VulkanNemo::new(idx)?;
+            let memory = crate::gpu::device_memory(false, Some(idx), None);
+            return bench_nemochonk_on(a, dev, memory);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let dev = rustico_sycl::SyclDevice::new(idx)?;
+            let memory = crate::gpu::device_memory(false, None, Some(idx));
+            return bench_nemochonk_on(a, dev, memory);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let dev = rustico_cuda::nemochonk::CudaNemo::new(0)?;
+        let memory = crate::gpu::device_memory(false, None, None);
+        bench_nemochonk_on(a, dev, memory)
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: add --sycl N or --vulkan N")
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
+    a: &Args,
+    dev: D,
+    memory: Option<(u64, u64)>,
+) -> Result<()> {
+    use rustico_engine::scheduler::Forward;
+
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let threads = a
+        .gpu
+        .cpu_threads
+        .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
+    let chunk = a.batch.clamp(1, crate::nemochonk::MAX_CHUNK);
+    let mut runner = crate::nemochonk::load(
+        &m,
+        &crate::nemochonk::LoadOptions {
+            memory,
+            vram_budget: rustico_moe::parse_budget(&a.gpu.vram_budget)?,
+            ram_budget: a.gpu.ram_bytes()?,
+            ctx: a.gpu.ctx,
+            n_seq: 1,
+            chunk,
+            threads,
+            max_draft: 0,
+            usage: Some(crate::nemochonk::usage_path(&a.model)),
+            adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
+            cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
+            cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
+        },
+        dev,
+    )?;
+    let n_vocab = runner.n_vocab() as u32;
+    let mut logits = vec![0.0f32; runner.n_vocab()];
+    if !a.json {
+        println!(
+            "| depth | pp | pp tok/s | tg | tg tok/s | depth fill s | pool peak GB | device used GB |"
+        );
+        println!("|--:|--:|--:|--:|--:|--:|--:|--:|");
+    }
+    for &d in &a.depth {
+        let mut toks = Tokens(a.seed.wrapping_add(d as u64) | 1, n_vocab);
+        let mut st = runner.new_state()?;
+        let fill_t = Instant::now();
+        if d > 0 {
+            let b = toks.take(d);
+            runner.forward(&mut st, &b, None)?;
+        }
+        let fill = fill_t.elapsed().as_secs_f64();
+        let tg = if a.tg > 0 {
+            let t = Instant::now();
+            for _ in 0..a.tg {
+                let tok = [toks.next()];
+                if runner.forward_argmax(&mut st, &tok)?.is_none() {
+                    runner.forward(&mut st, &tok, Some(&mut logits))?;
+                }
+            }
+            a.tg as f64 / t.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        let pp = if a.pp > 0 {
+            let t = Instant::now();
+            let b = toks.take(a.pp);
+            runner.forward(&mut st, &b, None)?;
+            a.pp as f64 / t.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        if a.json {
+            println!(
+                "{}",
+                json!({
+                    "depth": d, "pp": a.pp, "pp_tok_s": pp, "tg": a.tg, "tg_tok_s": tg,
+                    "depth_fill_s": fill, "pool_peak_bytes": 0,
+                    "pool_reserved_bytes": 0, "device_used_bytes": 0,
+                    "verify_ms": [],
+                })
+            );
+        } else {
+            println!(
+                "| {d} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} | 0.00 | 0.00 |",
+                a.pp, a.tg
+            );
+        }
     }
     Ok(())
 }

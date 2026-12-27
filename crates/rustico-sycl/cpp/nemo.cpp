@@ -5,11 +5,15 @@
 
 #ifdef RSYCL_STUB
 int rsycl_nc_stream_read(rsycl_ctx*, const float*, const float*, float*, int, int) { return 3; }
+int rsycl_nc_stream_read_rms_norm(rsycl_ctx*, const float*, const float*, const float*, float*, int, int, int, float) {
+    return 3;
+}
 int rsycl_nc_stream_write(rsycl_ctx*, float*, const float*, const float*, const float*, int, int) { return 3; }
 int rsycl_nc_stream_init(rsycl_ctx*, const float*, float*, int, int) { return 3; }
 int rsycl_nc_relu_sqr(rsycl_ctx*, float*, int, float) { return 3; }
 int rsycl_nc_layer_norm(rsycl_ctx*, const float*, const float*, const float*, float*, int, int, float) { return 3; }
 int rsycl_nc_add(rsycl_ctx*, const float*, const float*, float*, int) { return 3; }
+int rsycl_nc_combine_experts(rsycl_ctx*, const float*, const uint32_t*, const float*, float*, int, int) { return 3; }
 #else
 
 #include "ctx.h"
@@ -40,6 +44,36 @@ int rsycl_nc_stream_read(rsycl_ctx* c, const float* streams, const float* w, flo
         for (int s = 0; s < ns; s++) sum += streams[i * ns + s] * w[s];
         x[i] = sum;
     });
+}
+
+// Fused stream_read + RMSNorm: y[tok, i] = (sum_s streams[(tok * n + i) * ns + s] * w[s]) * scale * norm[i]
+int rsycl_nc_stream_read_rms_norm(rsycl_ctx* c, const float* streams, const float* w, const float* norm, float* y,
+                                  int tokens, int n, int ns, float eps) {
+    if (ns > MAX_STREAMS) return 2;
+    try {
+        rsycl_rec(c, c->q.parallel_for(sycl::nd_range<1>((size_t)tokens * WG, WG),
+                                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto group = it.get_group();
+            const int lane = (int)it.get_local_id(0);
+            const size_t base = (size_t)it.get_group(0) * n;
+            float rw[MAX_STREAMS];
+            for (int s = 0; s < ns; s++) rw[s] = w[s];
+            float sq = 0.0f;
+            for (int i = lane; i < n; i += WG) {
+                const float* st = streams + (base + i) * ns;
+                float sum = 0.0f;
+                for (int s = 0; s < ns; s++) sum += st[s] * rw[s];
+                y[base + i] = sum;
+                sq += sum * sum;
+            }
+            const float mean = sycl::reduce_over_group(group, sq, sycl::plus<float>()) / (float)n;
+            const float scale = sycl::rsqrt(mean + eps);
+            for (int i = lane; i < n; i += WG) y[base + i] = y[base + i] * scale * norm[i];
+        }));
+    } catch (...) {
+        return 1;
+    }
+    return 0;
 }
 
 // streams[i] = mix . streams[i] + write * u[i]
@@ -94,5 +128,21 @@ int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const floa
 
 int rsycl_nc_add(rsycl_ctx* c, const float* a, const float* b, float* y, int n) {
     return run(c, (size_t)n, [=](size_t i) { y[i] = a[i] + b[i]; });
+}
+
+// latent[tok * dim + col] += sum_{p in starts[tok]..starts[tok+1]} weights[p] * experts_out[p * dim + col]
+int rsycl_nc_combine_experts(rsycl_ctx* c, const float* experts_out, const uint32_t* starts, const float* weights,
+                             float* latent, int tokens, int dim) {
+    return run(c, (size_t)tokens * dim, [=](size_t idx) {
+        const int tok = (int)(idx / dim);
+        const int col = (int)(idx % dim);
+        const uint32_t from = starts[tok];
+        const uint32_t to = starts[tok + 1];
+        float s = latent[idx];
+        for (uint32_t p = from; p < to; p++) {
+            s += weights[p] * experts_out[(size_t)p * dim + col];
+        }
+        latent[idx] = s;
+    });
 }
 #endif

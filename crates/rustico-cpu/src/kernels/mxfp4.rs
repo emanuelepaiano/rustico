@@ -306,7 +306,6 @@ fn expert<'a>(t: &ExpertTensor<'a>, e: u32, rb: usize) -> &'a [u8] {
 struct Work {
     xq: Vec<BlockQ8>,
     xc: Vec<Correction>,
-    h: Vec<f32>,
     hq: Vec<BlockQ8>,
     hc: Vec<Correction>,
 }
@@ -382,13 +381,13 @@ impl LatentExperts {
         }
 
         let mut w = self.work.lock().unwrap_or_else(|e| e.into_inner());
-        let Work { xq, xc, h, hq, hc } = &mut *w;
+        let Work { xq, xc, hq, hc } = &mut *w;
         xq.resize(tokens * bl, BlockQ8::default());
         quantize_q8(&x[..tokens * latent], xq);
         xc.clear();
         xc.extend(xq.iter().map(correction));
-        h.resize(pairs.len() * hidden, 0.0);
         hq.resize(pairs.len() * bh, BlockQ8::default());
+        hc.resize(pairs.len() * bh, [0; 8]);
 
         let (dot, dot4) = (self.dot, self.dot4);
         // rows `r0..r1` of the matrix `w` against `q`, each handed to `put`
@@ -425,61 +424,107 @@ impl LatentExperts {
         let groups: Vec<&[usize]> = order
             .chunk_by(|&a, &b| pairs[a].expert == pairs[b].expert)
             .collect();
-        // every `(pair, tile of rows)` of one stage, on the pool
-        let stage =
-            |rows: usize, beside: &mut dyn FnMut(), f: &(dyn Fn(usize, (usize, usize)) + Sync)| {
-                let tiles = rows.div_ceil(TILE);
-                let next = AtomicUsize::new(0);
-                self.pool.run_beside(
-                    &|_, _| {
-                        loop {
-                            let t = next.fetch_add(1, Ordering::Relaxed);
-                            if t >= groups.len() * tiles {
-                                break;
-                            }
-                            let r0 = (t % tiles) * TILE;
-                            for &p in groups[t / tiles] {
-                                f(p, (r0, (r0 + TILE).min(rows)));
+
+        // Single-barrier pipeline (`up` → `down`): each `up` tile is `TILE = BLOCK = 32`
+        // consecutive rows, computing one complete `BlockQ8` + `Correction` in L1/registers.
+        // As soon as all `up` tiles of an expert group finish, workers immediately claim its
+        // `down` tiles without waiting for `beside` (device enqueueing) to return.
+        const _: () = assert!(TILE == BLOCK);
+        let n_groups = groups.len();
+        let up_tiles = hidden.div_ceil(TILE);
+        let down_tiles = latent.div_ceil(TILE);
+        let total_up = n_groups * up_tiles;
+        let next_up = AtomicUsize::new(0);
+        let up_done: Vec<AtomicUsize> = (0..n_groups).map(|_| AtomicUsize::new(0)).collect();
+        let down_next: Vec<AtomicUsize> = (0..n_groups).map(|_| AtomicUsize::new(0)).collect();
+        let down_done = AtomicUsize::new(0);
+        let total_down = n_groups * down_tiles;
+
+        let hqp = Out(hq.as_mut_ptr());
+        let hcp = Out(hc.as_mut_ptr());
+        let out = Out(out.as_mut_ptr());
+
+        self.pool.run_beside(
+            &|_, _| {
+                loop {
+                    let t = next_up.fetch_add(1, Ordering::Relaxed);
+                    if t < total_up {
+                        let g = t / up_tiles;
+                        let r0 = (t % up_tiles) * TILE;
+                        let range = (r0, (r0 + TILE).min(hidden));
+                        for &p in groups[g] {
+                            let (w, tok) =
+                                (expert(up, pairs[p].expert, rbu), pairs[p].token as usize);
+                            let q = &xq[tok * bl..(tok + 1) * bl];
+                            let mut buf = [0.0f32; BLOCK];
+                            tile(
+                                w,
+                                rbu,
+                                hidden,
+                                range,
+                                q,
+                                &xc[tok * bl..(tok + 1) * bl],
+                                &mut |r, v| {
+                                    buf[r - r0] = relu_sqr(v, relu_clamp);
+                                },
+                            );
+                            let mut blk = BlockQ8::default();
+                            quantize_q8(&buf, std::slice::from_mut(&mut blk));
+                            let corr = correction(&blk);
+                            let idx = p * bh + r0 / BLOCK;
+                            // SAFETY: `(p, r0 / BLOCK)` belongs to this tile only, and `hq`/`hc`
+                            // hold `pairs.len() * bh` elements.
+                            unsafe {
+                                *hqp.at(idx) = blk;
+                                *hcp.at(idx) = corr;
                             }
                         }
-                    },
-                    beside,
-                );
-            };
-
-        let hp = Out(h.as_mut_ptr());
-        stage(hidden, beside, &|p, range| {
-            let (w, t) = (expert(up, pairs[p].expert, rbu), pairs[p].token as usize);
-            let q = &xq[t * bl..(t + 1) * bl];
-            tile(
-                w,
-                rbu,
-                hidden,
-                range,
-                q,
-                &xc[t * bl..(t + 1) * bl],
-                &mut |r, v| {
-                    // SAFETY: `(p, r)` belongs to this tile only, and `h` holds `pairs · hidden`
-                    // values.
-                    unsafe { *hp.at(p * hidden + r) = relu_sqr(v, relu_clamp) }
-                },
-            );
-        });
-        for (h, q) in h.chunks_exact(hidden).zip(hq.chunks_exact_mut(bh)) {
-            quantize_q8(h, q);
-        }
-        hc.clear();
-        hc.extend(hq.iter().map(correction));
-        let out = Out(out.as_mut_ptr());
-        stage(latent, &mut || {}, &|p, range| {
-            let w = expert(down, pairs[p].expert, rbd);
-            let (q, c) = (&hq[p * bh..(p + 1) * bh], &hc[p * bh..(p + 1) * bh]);
-            tile(w, rbd, latent, range, q, c, &mut |r, v| {
-                // SAFETY: the slots are distinct and in range (checked above), and `(slot, r)`
-                // belongs to this tile only.
-                unsafe { *out.at(pairs[p].slot as usize * latent + r) = v }
-            });
-        });
+                        up_done[g].fetch_add(1, Ordering::Release);
+                        continue;
+                    }
+                    if down_done.load(Ordering::Acquire) >= total_down {
+                        break;
+                    }
+                    let mut did_work = false;
+                    for g in 0..n_groups {
+                        if up_done[g].load(Ordering::Acquire) < up_tiles {
+                            continue;
+                        }
+                        let dt = down_next[g].fetch_add(1, Ordering::Relaxed);
+                        if dt < down_tiles {
+                            let r0 = dt * TILE;
+                            let range = (r0, (r0 + TILE).min(latent));
+                            for &p in groups[g] {
+                                let w = expert(down, pairs[p].expert, rbd);
+                                // SAFETY: `up_done[g] == up_tiles` with Release/Acquire guarantees
+                                // all `hq`/`hc` blocks of group `g` are initialized and immutable.
+                                let (q, c) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(hqp.at(p * bh), bh),
+                                        std::slice::from_raw_parts(hcp.at(p * bh), bh),
+                                    )
+                                };
+                                tile(w, rbd, latent, range, q, c, &mut |r, v| {
+                                    // SAFETY: the slots are distinct and in range (checked above),
+                                    // and `(slot, r)` belongs to this tile only.
+                                    unsafe { *out.at(pairs[p].slot as usize * latent + r) = v }
+                                });
+                            }
+                            down_done.fetch_add(1, Ordering::Release);
+                            did_work = true;
+                            break;
+                        }
+                    }
+                    if !did_work {
+                        if down_done.load(Ordering::Acquire) >= total_down {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            },
+            beside,
+        );
     }
 }
 

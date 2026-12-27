@@ -8,7 +8,7 @@ use std::time::Instant;
 use rustico_cpu::reference::ggml_round;
 use rustico_cpu::reference::nemochonk::NemoChonk;
 use rustico_cpu::threads::ThreadPool;
-use rustico_gguf::GgufModel;
+use rustico_gguf::{GgmlType, GgufModel};
 use rustico_model::nemochonk::NemoChonkConfig;
 use rustico_moe::nemochonk::{Options, split};
 use rustico_vulkan::nemochonk::VulkanNemo;
@@ -266,6 +266,8 @@ fn released_model_matches_llama_cpp() {
         ctx,
         n_seq: 1,
         reserve: 1 << 30,
+        cache_k: GgmlType::F32,
+        cache_v: GgmlType::F32,
     };
     let plan = split(model.tensors(), &cfg, &o).unwrap();
     let counts: Vec<usize> = plan.resident.iter().map(|&n| n as usize).collect();
@@ -437,6 +439,8 @@ fn long_context_matches_llama_cpp() {
             ctx: 8192,
             n_seq: 1,
             reserve: 1 << 30,
+            cache_k: GgmlType::F32,
+            cache_v: GgmlType::F32,
         },
     )
     .unwrap();
