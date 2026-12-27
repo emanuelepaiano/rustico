@@ -178,6 +178,9 @@ enum Cmd {
         /// Load the MTP block (speculative decoding).
         #[arg(long)]
         mtp: bool,
+        /// Multimodal projector (`mmproj-*.gguf`): include transient encoder memory in the plan.
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
     },
 }
 
@@ -280,6 +283,7 @@ fn main() -> Result<()> {
             batch,
             seqs,
             mtp,
+            mmproj,
             ..
         } => inspect::plan(
             &model,
@@ -294,6 +298,7 @@ fn main() -> Result<()> {
                 batch,
                 seqs,
                 mtp,
+                mmproj,
             },
         ),
         Cmd::Inspect {
