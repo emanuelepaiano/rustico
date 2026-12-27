@@ -363,9 +363,6 @@ where
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn bench_nemochonk(a: &Args) -> Result<()> {
     crate::nemochonk::refuse(&[(a.cpu, "--cpu")])?;
-    if !a.verify.is_empty() {
-        bail!("nemochonk bench does not support --verify yet");
-    }
     check(a)?;
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
@@ -418,6 +415,14 @@ fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
         .cpu_threads
         .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
     let chunk = a.batch.clamp(1, crate::nemochonk::MAX_CHUNK);
+    let max_draft = a
+        .verify
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    let text = verify_tokens(a, &m)?;
     let mut runner = crate::nemochonk::load(
         &m,
         &crate::nemochonk::LoadOptions {
@@ -428,7 +433,7 @@ fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             n_seq: 1,
             chunk,
             threads,
-            max_draft: 0,
+            max_draft,
             usage: Some(crate::nemochonk::usage_path(&a.model)),
             adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
             cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
@@ -473,6 +478,34 @@ fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
         } else {
             f64::NAN
         };
+        let mut curve = Vec::new();
+        let mut at = 0usize;
+        for &k in &a.verify {
+            let mut ids = vec![0u32; k];
+            let mut all = vec![0.0f32; k * runner.n_vocab()];
+            let mut pass = |st: &mut _| -> Result<()> {
+                let b = match &text {
+                    Some(t) => {
+                        at += k;
+                        t[at - k..at].to_vec()
+                    }
+                    None => toks.take(k),
+                };
+                if !runner.verify_argmax(st, &b, &mut ids)? {
+                    runner.verify(st, &b, &mut all)?;
+                }
+                Ok(())
+            };
+            pass(&mut st)?; // warm-up
+            let t = Instant::now();
+            for _ in 0..a.verify_reps {
+                pass(&mut st)?;
+            }
+            curve.push((
+                k,
+                t.elapsed().as_secs_f64() * 1e3 / a.verify_reps.max(1) as f64,
+            ));
+        }
         if a.json {
             println!(
                 "{}",
@@ -480,7 +513,7 @@ fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
                     "depth": d, "pp": a.pp, "pp_tok_s": pp, "tg": a.tg, "tg_tok_s": tg,
                     "depth_fill_s": fill, "pool_peak_bytes": 0,
                     "pool_reserved_bytes": 0, "device_used_bytes": 0,
-                    "verify_ms": [],
+                    "verify_ms": curve.iter().map(|&(k, ms)| json!({"k": k, "ms": ms})).collect::<Vec<_>>(),
                 })
             );
         } else {
@@ -488,6 +521,15 @@ fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
                 "| {d} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} | 0.00 | 0.00 |",
                 a.pp, a.tg
             );
+            if let Some(&(_, one)) = curve.iter().find(|x| x.0 == 1).or(curve.first()) {
+                for &(k, ms) in &curve {
+                    println!(
+                        "|   verify k={k} | {ms:.2} ms per pass | {:.2}× the first | {:.2} ms per token |",
+                        ms / one,
+                        ms / k as f64
+                    );
+                }
+            }
         }
     }
     Ok(())

@@ -186,7 +186,29 @@ fn toy_model_matches_the_cpu_reference_with_experts_on_both_sides() {
                 one(&mut net, &mut st, t);
             }
             let rows = net.verify(&mut st, &TOKENS[4..9]).unwrap();
+            let vocab = alone[4].len();
+            let want_argmax: Vec<u32> = rows
+                .chunks_exact(vocab)
+                .map(|r| {
+                    r.iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(i, _)| i as u32)
+                        .unwrap()
+                })
+                .collect();
             assert!(rows == alone[4..9].concat(), "a draft changes the logits");
+            net.keep(&mut st, 0).unwrap();
+            let mut got_argmax = vec![0u32; 5];
+            assert!(
+                net.verify_argmax(&mut st, &TOKENS[4..9], &mut got_argmax)
+                    .unwrap(),
+                "verify_argmax should run on SYCL"
+            );
+            assert_eq!(
+                got_argmax, want_argmax,
+                "verify_argmax disagrees with verify"
+            );
             net.keep(&mut st, kept).unwrap();
             for (t, alone) in alone.iter().enumerate().skip(4 + kept) {
                 let same = one(&mut net, &mut st, t) == *alone;
