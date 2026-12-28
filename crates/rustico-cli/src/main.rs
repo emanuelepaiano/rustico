@@ -8,12 +8,18 @@ mod bench_experts;
 mod chatopts;
 mod config_yaml;
 mod convert_dflash;
+mod convert_nemochonk;
+mod cpu;
 mod describe;
 mod drafter;
 mod gpu;
 mod hardware;
 mod inspect;
 mod load;
+mod log;
+mod minicpm;
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+mod nemochonk;
 mod ngram_build;
 mod perplexity;
 mod profile;
@@ -127,6 +133,8 @@ enum Cmd {
     },
     /// Convert a DFlash 2 block drafter (safetensors folder) to GGUF.
     ConvertDflash(convert_dflash::Args),
+    /// Convert Mistral's NemoChonk safetensors release into a GGUF.
+    ConvertNemochonk(convert_nemochonk::Args),
     /// Quantize a BF16 safetensors checkpoint to GGUF for a chosen backend.
     Quantize(quantize::Args),
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
@@ -187,10 +195,14 @@ enum Cmd {
         /// Load the MTP block (speculative decoding).
         #[arg(long)]
         mtp: bool,
+        /// Multimodal projector (`mmproj-*.gguf`): include transient encoder memory in the plan.
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
     },
 }
 
 fn main() -> Result<()> {
+    log::init();
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.cmd {
@@ -256,6 +268,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::ConvertDflash(a) => convert_dflash::run(&a),
+        Cmd::ConvertNemochonk(a) => convert_nemochonk::run(&a),
         Cmd::Quantize(a) => quantize::run(&a),
         Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
@@ -290,6 +303,7 @@ fn main() -> Result<()> {
             batch,
             seqs,
             mtp,
+            mmproj,
             ..
         } => inspect::plan(
             &model,
@@ -304,6 +318,7 @@ fn main() -> Result<()> {
                 batch,
                 seqs,
                 mtp,
+                mmproj,
             },
         ),
         Cmd::Inspect {

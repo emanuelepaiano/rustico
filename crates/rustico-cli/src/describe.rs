@@ -70,7 +70,7 @@ pub fn run(a: &Args) -> Result<()> {
 
     // 2. The model and the prompt.
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
-    let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+    let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg, BATCH)?;
     let tok = Tokenizer::from_gguf(m.header())?;
     let ct = ChatTemplate::from_gguf(m.header(), &tok)?.context("model has no chat template")?;
     let vars = serde_json::json!({

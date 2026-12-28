@@ -46,6 +46,12 @@ impl ThreadPool {
     /// so all physical cores contribute with zero core contention, K3.2). `n = 1` runs on the
     /// caller with no background threads.
     pub fn new(n: usize, cpus: Option<&[usize]>) -> Self {
+        Self::with_spin(n, cpus, Duration::ZERO)
+    }
+
+    /// [`Self::new`] with workers that wait `spin` for the next job before they park
+    /// (`RUSTICO_CPU_SPIN_US` overrides it).
+    pub fn with_spin(n: usize, cpus: Option<&[usize]>, spin: Duration) -> Self {
         let n = n.max(1);
         let n_workers = n - 1;
         let shared = Arc::new(Shared {
@@ -59,12 +65,10 @@ impl ThreadPool {
             // mixer gaps (~350–600 µs), cutting CPU power nearly in half and letting Intel laptops
             // sustain higher boost clocks (+1.6 tok/s overall, +9.4 tok/s burst, flat 51 tok/s at
             // 64k without thermal collapse to 1.6 GHz).
-            spin: Duration::from_micros(
-                std::env::var("RUSTICO_CPU_SPIN_US")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0),
-            ),
+            spin: std::env::var("RUSTICO_CPU_SPIN_US")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(spin, Duration::from_micros),
         });
         let cpus = cpus.map(<[usize]>::to_vec).unwrap_or_default();
         let workers = (0..n_workers)
@@ -103,8 +107,25 @@ impl ThreadPool {
     /// Runs `f(i, n)` on the calling thread (`i = 0`) and every background worker (`i = 1..n`)
     /// in parallel, returning when all are done.
     pub fn run(&self, f: &(dyn Fn(usize, usize) + Sync)) {
+        self.run_beside(f, &mut || {});
+    }
+
+    /// [`Self::run`] with the calling thread going through `beside` first: the workers start on
+    /// `f` at once and the caller joins them afterwards.
+    pub fn run_beside(&self, f: &(dyn Fn(usize, usize) + Sync), beside: &mut dyn FnMut()) {
+        /// Waits for the workers, also when the caller unwinds: they hold a pointer to `f`.
+        struct Wait<'a>(&'a AtomicUsize);
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                while self.0.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
         let n = self.threads();
         if n == 1 {
+            beside();
             f(0, 1);
             return;
         }
@@ -120,17 +141,18 @@ impl ThreadPool {
             *self.shared.job.get() = Some(p);
         }
         self.shared.pending.store(n_workers, Ordering::Relaxed);
-        self.shared.generation.fetch_add(1, Ordering::Release);
+        // SeqCst with the worker's `parked` store and `generation` load: either it sees the new job
+        // or it is seen here as parked (else it would sleep through the job until its timeout).
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         for (w_idx, p) in self.shared.parked.iter().enumerate() {
-            if p.load(Ordering::Acquire) {
+            if p.load(Ordering::SeqCst) {
                 self.workers[w_idx].thread().unpark();
             }
         }
+        let _wait = Wait(&self.shared.pending);
+        beside();
         // Host caller executes worker 0 directly instead of spinning idle on a core.
         f(0, n);
-        while self.shared.pending.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
-        }
     }
 }
 
@@ -146,9 +168,9 @@ fn worker(sh: &Shared, w_idx: usize, tid: usize, n: usize) {
             }
             spins = spins.wrapping_add(1);
             if (spins & 1023) == 0 && start.elapsed() > sh.spin {
-                sh.parked[w_idx].store(true, Ordering::Release);
+                sh.parked[w_idx].store(true, Ordering::SeqCst);
                 // Re-check after announcing: `run` unparks only threads marked parked.
-                if sh.generation.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Relaxed)
+                if sh.generation.load(Ordering::SeqCst) == seen && !sh.stop.load(Ordering::Relaxed)
                 {
                     std::thread::park_timeout(Duration::from_millis(50));
                 }
@@ -249,6 +271,44 @@ mod tests {
             hits[i].fetch_add(1, Ordering::Relaxed);
         });
         assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1001));
+    }
+
+    #[test]
+    fn the_caller_goes_through_beside_while_the_workers_run() {
+        for threads in [1, 4] {
+            let pool = ThreadPool::new(threads, None);
+            let (hits, mut beside) = (AtomicUsize::new(0), 0);
+            pool.run_beside(
+                &|_, _| {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                },
+                &mut || {
+                    beside += 1;
+                    // returns only because the workers do not wait for the caller
+                    while hits.load(Ordering::Relaxed) < threads - 1 {
+                        std::thread::yield_now();
+                    }
+                },
+            );
+            assert_eq!((hits.load(Ordering::Relaxed), beside), (threads, 1));
+        }
+    }
+
+    #[test]
+    fn a_panic_beside_waits_for_the_workers() {
+        let pool = ThreadPool::new(4, None);
+        let done = AtomicUsize::new(0);
+        let job = |_: usize, _: usize| {
+            std::thread::sleep(Duration::from_millis(5));
+            done.fetch_add(1, Ordering::Relaxed);
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run_beside(&job, &mut || panic!("beside"));
+        }));
+        assert!(caught.is_err());
+        assert_eq!(done.load(Ordering::Relaxed), 3);
+        pool.run(&job);
+        assert_eq!(done.load(Ordering::Relaxed), 7);
     }
 
     #[test]

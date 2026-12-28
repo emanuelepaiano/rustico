@@ -9,6 +9,8 @@ on:
 # shaderc-sys (crate rustico-vulkan) compila con cmake: i cmake recenti rifiutano i progetti vecchi senza questa soglia.
 env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  # I g++ recenti (ubuntu-latest è 26.04) non includono più <cstdint> da soli, e il glslang di shaderc-sys ci conta.
+  CXXFLAGS: "-include cstdint"
 
 jobs:
   cpu-only:

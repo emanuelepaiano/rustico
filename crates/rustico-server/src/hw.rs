@@ -88,9 +88,9 @@ fn cpu() -> Value {
         }
     }
     json!({
-        "mhz_mean": (n > 0).then(|| sum / n as f64 / 1000.0),
-        "mhz_peak": (n > 0).then(|| peak / 1000.0),
-        "mhz_limit": (n > 0).then(|| limit / 1000.0),
+        "mhz_mean": (n > 0).then_some(sum / n as f64 / 1000.0),
+        "mhz_peak": (n > 0).then_some(peak / 1000.0),
+        "mhz_limit": (n > 0).then_some(limit / 1000.0),
         "temp_c": temp,
     })
 }

@@ -1,0 +1,64 @@
+# Qwen4-35B su una scheda NVIDIA da 12 GB, con le opzioni più veloci misurate
+# (docs/bench/2026-12-23-qwen4-cuda-12gb.md, docs/bench/2026-12-23-bozze-lunghe-e-vulkan.md).
+#
+#   cp docker/.env.qwen4.example docker/.env.qwen4      # poi metti i tuoi percorsi
+#   docker compose -f docker/compose.qwen4.yaml --env-file docker/.env.qwen4 up -d --build
+#   docker compose -f docker/compose.qwen4.yaml --env-file docker/.env.qwen4 logs -f
+#
+# Serve l'NVIDIA Container Toolkit. La scheda deve essere libera: ferma prima un eventuale
+# `rustico serve` avviato a mano (stessa porta, stessa VRAM).
+name: rustico-qwen4
+
+services:
+  rustico:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        CUDA_ARCHS: ${CUDA_ARCHS:-86}
+    image: ${RUSTICO_IMAGE:-rustico:qwen4}
+    # Chi possiede STATS_DIR: il server vi riscrive le statistiche quando si ferma.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    command:
+      - serve
+      - --model=/models/${MODEL_FILE:?imposta MODEL_FILE}
+      - --ctx=${CTX:-128000}
+      - --cache-type-k=q4_0
+      # Nel container si ascolta ovunque: l'indirizzo dell'host è in `ports`.
+      - --host=0.0.0.0
+      - --port=8182
+      - --pre-fault
+      - --spec=mtp
+      - --spec-force
+      - --draft-max=48
+      - --expert-stats=/stats/${STATS_NAME:-iq3s}-experts.bin
+      - --engram-stats=/stats/${STATS_NAME:-iq3s}-engram.bin
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${PORT:-8182}:8182"
+    volumes:
+      # La cartella REALE: i link simbolici che ne escono, nel container sono rotti.
+      - ${MODELS_DIR:?imposta MODELS_DIR}:/models:ro
+      # Una cartella, non i singoli file: rustico li sostituisce con un file nuovo.
+      - ${STATS_DIR:?imposta STATS_DIR}:/stats
+    environment:
+      HOME: /stats
+      RUSTICO_API_KEY:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ulimits:
+      memlock: -1
+    # rustico salva le statistiche con SIGINT (Ctrl-C), non col SIGTERM predefinito di Docker.
+    stop_signal: SIGINT
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8182/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
+    restart: unless-stopped

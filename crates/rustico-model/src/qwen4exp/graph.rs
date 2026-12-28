@@ -422,6 +422,17 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         }
     }
 
+    /// Starts reading the Engram rows of `tokens`, which will follow the sequence's current
+    /// position (a hint: the pass that runs them reads whatever is missing).
+    pub fn prefetch_next(&self, st: &State<B>, tokens: &[u32]) -> Result<(), GraphError<B::Error>> {
+        if let (Some((_, p, w)), Some(es)) = (&self.engram, &st.engram) {
+            self.backend
+                .engram_prefetch(p, w, tokens, es)
+                .map_err(GraphError::Backend)?;
+        }
+        Ok(())
+    }
+
     /// Warms the Engram row cache from earlier runs' statistics; returns the rows loaded.
     pub fn engram_warm(&self, prior: &[(u32, u32)]) -> usize {
         match &self.engram {
@@ -443,7 +454,26 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
     }
 
     /// An empty sequence.
+    ///
+    /// On a device another program shares, the memory may be gone: the backend then gives some of
+    /// its own back, and the state is made again.
     pub fn new_state(&self) -> Result<State<B>, GraphError<B::Error>> {
+        let mut state = self.try_new_state();
+        for bytes in [256 << 20, 768 << 20] {
+            if state.is_ok() || !self.make_room(bytes)? {
+                break;
+            }
+            state = self.try_new_state();
+        }
+        state
+    }
+
+    /// See [`Backend::make_room`].
+    pub fn make_room(&self, bytes: usize) -> Result<bool, GraphError<B::Error>> {
+        self.backend.make_room(bytes).map_err(GraphError::Backend)
+    }
+
+    fn try_new_state(&self) -> Result<State<B>, GraphError<B::Error>> {
         let (b, d) = (&self.backend, &self.dims);
         let layers = self
             .layers
@@ -521,13 +551,20 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
         })
     }
 
-    /// Brings `st` back to `cp`, taken earlier from the same sequence (`cp.pos ≤ st.pos`).
+    /// Brings `st` back to `cp`, taken earlier from the same sequence (`cp.pos ≤ st.pos`), also
+    /// after a pass that failed half-way.
     pub fn rewind(&self, st: &mut State<B>, cp: &Checkpoint) -> Result<(), GraphError<B::Error>> {
         if cp.pos > st.pos || cp.layers.len() != st.layers.len() {
             return Err(GraphError::Usage(format!(
                 "checkpoint at {} for a sequence at {}",
                 cp.pos, st.pos
             )));
+        }
+        // A verification pass that failed left its capture on.
+        self.spec_capture(st, 0, false)?;
+        if let Some(spec) = st.spec.as_mut() {
+            spec.armed = false;
+            spec.snap_n = 0;
         }
         let b = &self.backend;
         let be = GraphError::Backend;

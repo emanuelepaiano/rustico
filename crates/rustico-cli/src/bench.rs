@@ -51,6 +51,9 @@ pub struct Args {
     /// Print one JSON object per depth instead of the markdown table.
     #[arg(long)]
     json: bool,
+    /// Run on the CPU alone, without a GPU.
+    #[arg(long, conflicts_with_all = ["vulkan", "sycl"])]
+    cpu: bool,
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
     #[arg(long, value_name = "INDEX")]
     vulkan: Option<usize>,
@@ -95,13 +98,37 @@ impl Tokens {
 }
 
 pub fn run(a: &Args) -> Result<()> {
+    if crate::minicpm::is_minicpm(&a.model) {
+        return bench_minicpm(a);
+    }
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+    if crate::nemochonk::is_nemochonk(&a.model) {
+        return bench_nemochonk(a);
+    }
+    if a.cpu {
+        check(a)?;
+        let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+        let backend = crate::cpu::backend(&a.gpu, None)?;
+        let model = rustico_model::qwen4exp::Model::load(backend, &m, &cfg)?;
+        return measure(
+            a,
+            &model,
+            verify_tokens(a, &m)?,
+            |_| None,
+            Hooks {
+                sync: |_| Ok(()),
+                profiler: |_, _, _, _| Ok(()),
+            },
+        );
+    }
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
             check(a)?;
             let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
             let model = rustico_model::qwen4exp::Model::load(
-                rustico_vulkan::VulkanBackend::new(idx)?,
+                rustico_vulkan::VulkanBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
                 &m,
                 &cfg,
             )?;
@@ -125,7 +152,8 @@ pub fn run(a: &Args) -> Result<()> {
             check(a)?;
             let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
             let model = rustico_model::qwen4exp::Model::load(
-                rustico_sycl::SyclBackend::new(idx)?,
+                rustico_sycl::SyclBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
                 &m,
                 &cfg,
             )?;
@@ -154,12 +182,12 @@ pub fn run(a: &Args) -> Result<()> {
         bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(not(feature = "cuda"))]
-    bail!("rustico bench needs the CUDA, Vulkan or SYCL build");
+    bail!("built without CUDA: use --cpu");
     #[cfg(feature = "cuda")]
     {
         check(a)?;
         let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
-        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
+        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg, a.batch)?;
         measure(
             a,
             &model,
@@ -331,6 +359,251 @@ where
             }
         }
         drop(st);
+    }
+    Ok(())
+}
+
+fn bench_minicpm(a: &Args) -> Result<()> {
+    check(a)?;
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let mut runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.gpu.cpu_threads)?;
+    let n_vocab = runner.net.config().n_vocab as u32;
+    let chunk = a.batch.clamp(1, crate::minicpm::MAX_CHUNK);
+    let mut st = runner.net.new_state();
+    if !a.json {
+        println!("| depth | pp | pp tok/s | tg | tg tok/s | depth fill s |");
+        println!("|--:|--:|--:|--:|--:|--:|");
+    }
+    for &depth in &a.depth {
+        let mut toks = Tokens(a.seed.wrapping_add(depth as u64) | 1, n_vocab);
+        st.reset();
+        let t_fill = Instant::now();
+        if depth > 0 {
+            let fill = toks.take(depth);
+            for part in fill.chunks(chunk) {
+                runner.net.forward(&mut st, part, false)?;
+            }
+        }
+        let fill = if depth > 0 {
+            t_fill.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        let tg = if a.tg > 0 {
+            let t0 = Instant::now();
+            for _ in 0..a.tg {
+                let tok = [toks.next()];
+                runner.net.forward(&mut st, &tok, true)?;
+            }
+            a.tg as f64 / t0.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        let pp = if a.pp > 0 {
+            st.truncate(depth);
+            let prompt = toks.take(a.pp);
+            let t0 = Instant::now();
+            for (i, part) in prompt.chunks(chunk).enumerate() {
+                let last = (i + 1) * chunk >= prompt.len();
+                runner.net.forward(&mut st, part, last)?;
+            }
+            a.pp as f64 / t0.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        if a.json {
+            println!(
+                r#"{{"depth":{depth},"pp":{},"pp_tok_s":{pp:.2},"tg":{},"tg_tok_s":{tg:.2},"depth_fill_s":{fill:.3}}}"#,
+                a.pp, a.tg
+            );
+        } else {
+            println!(
+                "| {depth} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} |",
+                a.pp, a.tg
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn bench_nemochonk(a: &Args) -> Result<()> {
+    crate::nemochonk::refuse(&[(a.cpu, "--cpu")])?;
+    check(a)?;
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let dev = rustico_vulkan::nemochonk::VulkanNemo::new(idx)?;
+            let memory = crate::gpu::device_memory(false, Some(idx), None);
+            return bench_nemochonk_on(a, dev, memory);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let dev = rustico_sycl::SyclDevice::new(idx)?;
+            let memory = crate::gpu::device_memory(false, None, Some(idx));
+            return bench_nemochonk_on(a, dev, memory);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let dev = rustico_cuda::nemochonk::CudaNemo::new(0)?;
+        let memory = crate::gpu::device_memory(false, None, None);
+        bench_nemochonk_on(a, dev, memory)
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: add --sycl N or --vulkan N")
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
+    a: &Args,
+    dev: D,
+    memory: Option<(u64, u64)>,
+) -> Result<()> {
+    use rustico_engine::scheduler::Forward;
+
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let threads = a
+        .gpu
+        .cpu_threads
+        .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
+    let chunk = a.batch.clamp(1, crate::nemochonk::MAX_CHUNK);
+    let max_draft = a
+        .verify
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    let text = verify_tokens(a, &m)?;
+    let mut runner = crate::nemochonk::load(
+        &m,
+        &crate::nemochonk::LoadOptions {
+            memory,
+            vram_budget: rustico_moe::parse_budget(&a.gpu.vram_budget)?,
+            ram_budget: a.gpu.ram_bytes()?,
+            ctx: a.gpu.ctx,
+            n_seq: 1,
+            chunk,
+            threads,
+            max_draft,
+            usage: Some(crate::nemochonk::usage_path(&a.model)),
+            adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
+            cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
+            cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
+        },
+        dev,
+    )?;
+    let n_vocab = runner.n_vocab() as u32;
+    let mut logits = vec![0.0f32; runner.n_vocab()];
+    if !a.json {
+        println!(
+            "| depth | pp | pp tok/s | tg | tg tok/s | depth fill s | pool peak GB | device used GB |"
+        );
+        println!("|--:|--:|--:|--:|--:|--:|--:|--:|");
+    }
+    for &d in &a.depth {
+        let mut toks = Tokens(a.seed.wrapping_add(d as u64) | 1, n_vocab);
+        let mut st = runner.new_state()?;
+        let fill_t = Instant::now();
+        if d > 0 {
+            let b = toks.take(d);
+            runner.forward(&mut st, &b, None)?;
+        }
+        let fill = fill_t.elapsed().as_secs_f64();
+        let tg = if a.tg > 0 {
+            let t = Instant::now();
+            for _ in 0..a.tg {
+                let tok = [toks.next()];
+                if runner.forward_argmax(&mut st, &tok)?.is_none() {
+                    runner.forward(&mut st, &tok, Some(&mut logits))?;
+                }
+            }
+            a.tg as f64 / t.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        let pp = if a.pp > 0 {
+            let t = Instant::now();
+            let b = toks.take(a.pp);
+            runner.forward(&mut st, &b, None)?;
+            a.pp as f64 / t.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        let mut curve = Vec::new();
+        let mut at = 0usize;
+        for &k in &a.verify {
+            let mut ids = vec![0u32; k];
+            let mut all = vec![0.0f32; k * runner.n_vocab()];
+            let mut pass = |st: &mut _| -> Result<()> {
+                let b = match &text {
+                    Some(t) => {
+                        at += k;
+                        t[at - k..at].to_vec()
+                    }
+                    None => toks.take(k),
+                };
+                if !runner.verify_argmax(st, &b, &mut ids)? {
+                    runner.verify(st, &b, &mut all)?;
+                }
+                Ok(())
+            };
+            pass(&mut st)?; // warm-up
+            let t = Instant::now();
+            for _ in 0..a.verify_reps {
+                pass(&mut st)?;
+            }
+            curve.push((
+                k,
+                t.elapsed().as_secs_f64() * 1e3 / a.verify_reps.max(1) as f64,
+            ));
+        }
+        if a.json {
+            println!(
+                "{}",
+                json!({
+                    "depth": d, "pp": a.pp, "pp_tok_s": pp, "tg": a.tg, "tg_tok_s": tg,
+                    "depth_fill_s": fill, "pool_peak_bytes": 0,
+                    "pool_reserved_bytes": 0, "device_used_bytes": 0,
+                    "verify_ms": curve.iter().map(|&(k, ms)| json!({"k": k, "ms": ms})).collect::<Vec<_>>(),
+                })
+            );
+        } else {
+            println!(
+                "| {d} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} | 0.00 | 0.00 |",
+                a.pp, a.tg
+            );
+            if let Some(&(_, one)) = curve.iter().find(|x| x.0 == 1).or(curve.first()) {
+                for &(k, ms) in &curve {
+                    println!(
+                        "|   verify k={k} | {ms:.2} ms per pass | {:.2}× the first | {:.2} ms per token |",
+                        ms / one,
+                        ms / k as f64
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

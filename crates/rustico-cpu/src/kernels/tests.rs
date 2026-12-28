@@ -365,6 +365,20 @@ fn kernel_throughput() {
             );
             std::hint::black_box(&out);
         }
+        let Some(f) = dot_multi_fn(ty) else { continue };
+        for nt in [1, 8] {
+            let (ys, reps) = (vec![&y[..]; nt], 100);
+            let mut out = vec![0f32; nt];
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                for row in w.chunks_exact(rb) {
+                    f(row, &ys, &mut out);
+                    std::hint::black_box(&out);
+                }
+            }
+            let ns = t0.elapsed().as_secs_f64() * 1e9 / (rows * reps * nt) as f64;
+            eprintln!("{ty:?} avx512, {nt} tokens a row: {ns:.0} ns/row/token");
+        }
     }
 }
 

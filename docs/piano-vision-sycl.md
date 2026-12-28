@@ -30,7 +30,7 @@ del proiettore `qwen3vl_merger` esiste come riferimento CPU f32 (`rustico-vision
 - [x] V2.1 Il planner conta l'encoder (pesi f16 ~0,9 GB + attivazioni `n × 4·e`) come memoria **transitoria**, non
       sottratta alla cache esperti: caricare all'arrivo di una richiesta con immagine e liberare dopo.
 - [x] V2.2 Su GPU da 6 GB (CUDA) default: encoder sulla CPU se manca margine; flag `--vision-device cpu|gpu|auto`.
-- [~] V2.3 Test: `rustico inspect --mmproj` mostra la riga di memoria; richiesta con immagine non sposta la cache esperti.
+- [x] V2.3 Test: `rustico inspect --mmproj` mostra la riga di memoria; richiesta con immagine non sposta la cache esperti.
 
 - Fatto (2026-12-19): `serve --vision-device auto|gpu|cpu`; su SYCL l'encoder tiene i pesi (0,9 GB) sul dispositivo finché restano ≥ 4 GiB
   liberi, altrimenti li rilascia dopo ogni immagine (`VitSycl::release`; la prossima immagine paga ~0,4 s di caricamento); l'encoder

@@ -20,5 +20,6 @@ golden = []
 
 
 [dev-dependencies]
+memmap2.workspace = true
 rustico-engine = { path = "../rustico-engine" }
 rustico-tokenizer = { path = "../rustico-tokenizer" }

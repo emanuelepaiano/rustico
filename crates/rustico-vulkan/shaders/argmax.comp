@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Largest value of every row and its index (the lowest among equals): one workgroup per row.
+layout(local_size_x = 256) in;
+#include "red.glsl"
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer O { uint o[]; };
+layout(push_constant) uniform P { uint cols; } p;
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    float best = -1.0 / 0.0;
+    uint at = 0xffffffffu;
+    for (uint c = gl_LocalInvocationID.x; c < p.cols; c += 256u) {
+        const float v = x[row * p.cols + c];
+        if (at == 0xffffffffu || v > best) {
+            best = v;
+            at = c;
+        }
+    }
+    const float top = block_max(best);
+    // the lowest index, as the largest negated one (exact in f32 below 2^24)
+    const float low = block_max(best == top && at != 0xffffffffu ? -float(at) : -1.0 / 0.0);
+    if (gl_LocalInvocationIndex == 0u) {
+        o[2u * row] = uint(-low);
+        o[2u * row + 1u] = floatBitsToUint(top);
+    }
+}

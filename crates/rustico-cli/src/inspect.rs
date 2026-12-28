@@ -346,6 +346,7 @@ pub struct PlanArgs {
     pub batch: usize,
     pub seqs: usize,
     pub mtp: bool,
+    pub mmproj: Option<std::path::PathBuf>,
 }
 
 pub(crate) fn cache_type(s: &str) -> Result<GgmlType> {
@@ -383,9 +384,42 @@ pub(crate) fn plan_kv(
     }
 }
 
+/// Prompt batches tried for the plan with every expert in VRAM, largest first: more rows per
+/// pass read faster, but nothing can be evicted to make room for them.
+pub(crate) const RESIDENT_BATCHES: [usize; 5] = [8192, 4096, 2048, 1024, 512];
+
+/// The plan with every routed expert in VRAM, for the first of `rows` (prompt tokens per pass)
+/// that fits; `None`: the experts need the hybrid cache. An explicit `--expert-cache` or K/V rows
+/// in RAM ask for that cache. On success `o` holds the options of the plan.
+pub(crate) fn resident_plan(
+    kv: &str,
+    m: &rustico_gguf::GgufModel,
+    d: &rustico_model::qwen4exp::Dims,
+    o: &mut PlanOptions,
+    rows: &[usize],
+) -> Option<rustico_moe::Plan> {
+    if o.expert_cache.is_some() || kv.eq_ignore_ascii_case("ram") {
+        return None;
+    }
+    rows.iter().find_map(|&max_batch| {
+        let t = PlanOptions {
+            max_batch,
+            experts_vram: true,
+            kv_ram: false,
+            ..o.clone()
+        };
+        let p = rustico_moe::plan(m.tensors(), d, &t).ok()?;
+        *o = t;
+        Some(p)
+    })
+}
+
 /// Prints the memory placement plan (APP.md §5.1) for `path` (all splits).
 pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     let m = GgufModel::open(path).with_context(|| format!("opening {}", path.display()))?;
+    if m.header().architecture() == Some("nemochonk") {
+        return plan_nemochonk(&m, a);
+    }
     let cfg = ModelConfig::from_header(m.header())?;
     let dims = rustico_model::qwen4exp::Dims::from_config(&cfg);
     let mut o = PlanOptions::new(crate::gpu::resolve_vram(&a.vram_budget)?, a.ctx);
@@ -396,8 +430,97 @@ pub fn plan(path: &Path, a: &PlanArgs) -> Result<()> {
     o.max_batch = a.batch;
     o.n_seq = a.seqs;
     o.mtp = a.mtp;
-    let p = plan_kv(&a.kv_offload, &m, &dims, &mut o)?;
+    let rows: Vec<usize> = RESIDENT_BATCHES
+        .into_iter()
+        .filter(|&r| r > a.batch)
+        .chain([a.batch])
+        .collect();
+    let p = match resident_plan(&a.kv_offload, &m, &dims, &mut o, &rows) {
+        Some(p) => p,
+        None => plan_kv(&a.kv_offload, &m, &dims, &mut o)?,
+    };
     print!("{}", p.to_markdown());
+    if let Some(mmproj) = &a.mmproj {
+        let used = p.vram_fixed.saturating_add(p.expert_cache);
+        let free_after = o.vram_budget.saturating_sub(used);
+        print!("{}", format_vision_plan(mmproj, free_after)?);
+    }
+    Ok(())
+}
+
+/// Threshold above which the SYCL vision encoder stays resident on the device (`vision.rs`).
+const VISION_RESIDENT_MARGIN: u64 = 4 << 30;
+
+fn format_vision_plan_parts(
+    name: &str,
+    cfg: &rustico_vision::VisionConfig,
+    weights: u64,
+    free_vram: u64,
+) -> String {
+    // Working activations peak ~4 * n_embd floats per patch (QKV + FFN + attention tile).
+    let act_1k = 1024u64 * 4 * cfg.n_embd as u64 * 4;
+    let act_4k = 4096u64 * 4 * cfg.n_embd as u64 * 4;
+    let mode = if free_vram >= weights + VISION_RESIDENT_MARGIN {
+        "GPU resident (free VRAM >= weights + 4 GiB)"
+    } else if free_vram >= weights + act_1k {
+        "GPU transient (loaded per image, released after)"
+    } else {
+        "CPU fallback (preserves LLM expert cache)"
+    };
+    format!(
+        "\n## Vision encoder (`{name}`)\n\n\
+         | item | value |\n\
+         |---|---|\n\
+         | architecture | {} blocks, embd {}, {} heads, ff {}, patch {}, merge {}×{} → {} |\n\
+         | weights (transient) | {:.2} MiB ({:.2} GiB) |\n\
+         | activations (1k / 4k patches) | {:.1} / {:.1} MiB |\n\
+         | placement (free VRAM {:.2} GiB) | {} |\n\
+         | expert cache impact | 0 B (never subtracted from MoE cache) |\n",
+        cfg.n_layer,
+        cfg.n_embd,
+        cfg.n_head,
+        cfg.n_ff,
+        cfg.patch_size,
+        cfg.merge,
+        cfg.merge,
+        cfg.proj_dim,
+        weights as f64 / MIB,
+        weights as f64 / GIB,
+        act_1k as f64 / MIB,
+        act_4k as f64 / MIB,
+        free_vram as f64 / GIB,
+        mode,
+    )
+}
+
+/// Transient memory report for a multimodal projector (`mmproj-*.gguf`). The encoder is never
+/// subtracted from the expert cache budget: it stays resident only when free VRAM after the LLM
+/// plan exceeds `VISION_RESIDENT_MARGIN`, otherwise loads transiently on demand or runs on CPU.
+fn format_vision_plan(mmproj: &Path, free_vram: u64) -> Result<String> {
+    let f = GgufFile::open(mmproj).with_context(|| format!("opening {}", mmproj.display()))?;
+    let cfg = rustico_vision::VisionConfig::from_header(&f.header)?;
+    let weights = f.header.tensor_data_bytes();
+    let name = mmproj.file_name().unwrap_or_default().to_string_lossy();
+    Ok(format_vision_plan_parts(&name, &cfg, weights, free_vram))
+}
+
+/// Context and work buffers of the device runtime that will run NemoChonk (no backend yet).
+const NEMOCHONK_RESERVE: u64 = 1 << 30;
+
+fn plan_nemochonk(m: &GgufModel, a: &PlanArgs) -> Result<()> {
+    let cfg = rustico_model::nemochonk::NemoChonkConfig::from_header(m.header())?;
+    cfg.validate_tensors(m)?;
+    let o = rustico_moe::nemochonk::Options {
+        vram_budget: crate::gpu::resolve_vram(&a.vram_budget)?,
+        ram_budget: rustico_moe::parse_budget(&a.ram_budget)?,
+        ctx: a.ctx,
+        n_seq: a.seqs,
+        reserve: NEMOCHONK_RESERVE,
+        cache_k: cache_type(&a.cache_type_k)?,
+        cache_v: cache_type(&a.cache_type_v)?,
+    };
+    let split = rustico_moe::nemochonk::split(m.tensors(), &cfg, &o)?;
+    print!("{}", split.to_markdown(&cfg, &o));
     Ok(())
 }
 
@@ -425,5 +548,32 @@ mod tests {
         assert_eq!(role("output_norm.weight"), "norms");
         assert_eq!(role("per_layer_token_embd.weight"), "engram");
         assert_eq!(role("blk.1.ple_norm_key.weight"), "engram");
+    }
+
+    #[test]
+    fn vision_plan_placement_modes() {
+        let cfg = rustico_vision::VisionConfig {
+            n_embd: 1152,
+            n_head: 16,
+            n_ff: 4304,
+            n_layer: 27,
+            patch_size: 16,
+            merge: 2,
+            proj_dim: 2048,
+            eps: 1e-6,
+            n_pos_side: 48,
+            min_pixels: 256 * 256,
+            max_pixels: 1024 * 1024,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+        };
+        let weights = 900 << 20;
+        let res = format_vision_plan_parts("mmproj.gguf", &cfg, weights, 6 << 30);
+        assert!(res.contains("GPU resident"));
+        assert!(res.contains("0 B (never subtracted from MoE cache)"));
+        let tr = format_vision_plan_parts("mmproj.gguf", &cfg, weights, 2 << 30);
+        assert!(tr.contains("GPU transient"));
+        let cpu = format_vision_plan_parts("mmproj.gguf", &cfg, weights, 256 << 20);
+        assert!(cpu.contains("CPU fallback"));
     }
 }

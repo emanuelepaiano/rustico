@@ -489,6 +489,18 @@ unsafe extern "C" {
         nbmax: c_int,
         n: c_int,
     ) -> c_int;
+    fn rsycl_qsa_scores_prefill(
+        c: *mut RawCtx,
+        q: *const f32,
+        pooled: *const f32,
+        scores: *mut f32,
+        pos0: c_int,
+        idx_heads: c_int,
+        ihd: c_int,
+        kpool: c_int,
+        nbmax: c_int,
+        n: c_int,
+    ) -> c_int;
     fn rsycl_qsa_select(
         c: *mut RawCtx,
         scores: *mut f32,
@@ -730,6 +742,33 @@ unsafe extern "C" {
         hd: c_int,
         n: c_int,
         dense_pos0: c_int,
+    ) -> c_int;
+    fn rsycl_qsa_union(
+        c: *mut RawCtx,
+        cells: *const u32,
+        count: *const u32,
+        un: *mut u32,
+        pos0: c_int,
+        kpool: c_int,
+        stride: c_int,
+        un_stride: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsycl_qsa_attend_sparse_prefill(
+        c: *mut RawCtx,
+        q: *const f32,
+        kc: *const f32,
+        vc: *const f32,
+        un: *const u32,
+        gate: *const f32,
+        o: *mut f32,
+        n_head: c_int,
+        n_kv: c_int,
+        hd: c_int,
+        un_stride: c_int,
+        kpool: c_int,
+        n: c_int,
+        pos0: c_int,
     ) -> c_int;
     fn rsycl_dn_delta_norm_gate_prefill(
         c: *mut RawCtx,
@@ -1216,6 +1255,41 @@ impl SyclDevice {
         // SAFETY: sizes checked above.
         chk("qsa_scores", unsafe {
             rsycl_qsa_scores(
+                self.c(),
+                f(q),
+                f(pooled),
+                fm(scores),
+                ci(pos0),
+                ci(idx_heads),
+                ci(ihd),
+                ci(kpool),
+                ci(nbmax),
+                ci(n),
+            )
+        })
+    }
+
+    /// [`Self::qsa_scores`] for prefill (4 indexer heads of 128): the same f32 scores, many tokens per
+    /// read of the pooled keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_scores_prefill(
+        &self,
+        q: &DeviceBuf,
+        pooled: &DeviceBuf,
+        scores: &DeviceBuf,
+        pos0: usize,
+        idx_heads: usize,
+        ihd: usize,
+        kpool: usize,
+        nbmax: usize,
+        n: usize,
+    ) -> Result<()> {
+        need(q, n * idx_heads * ihd, "qsa_scores_pf q")?;
+        need(pooled, nbmax * ihd, "qsa_scores_pf pooled")?;
+        need(scores, n * nbmax, "qsa_scores_pf scores")?;
+        // SAFETY: sizes checked above.
+        chk("qsa_scores_pf", unsafe {
+            rsycl_qsa_scores_prefill(
                 self.c(),
                 f(q),
                 f(pooled),
@@ -3164,6 +3238,84 @@ impl SyclDevice {
                 ci(hd),
                 ci(n),
                 ci(dense_pos0),
+            )
+        })
+    }
+
+    /// Words per group of 8 tokens of [`Self::qsa_attend_sparse_prefill`]'s `un`: a count and at
+    /// most every block the 8 selected (their `top_k / kpool` and the incomplete one).
+    pub fn union_stride(stride: usize, kpool: usize) -> usize {
+        1 + 8 * (stride / kpool + 1)
+    }
+
+    /// [`Self::qsa_attend`] for prefill (`hd == 256`, at most 8 heads per KV head, `kpool` a divisor
+    /// of 16) on XMX: each 8 consecutive tokens walk the union of their selected blocks, so a K/V
+    /// row they share is read once. `cells` and `count` as [`Self::qsa_select`] writes them, `un`:
+    /// `n.div_ceil(8) × union_stride` words of scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attend_sparse_prefill(
+        &self,
+        q: &DeviceBuf,
+        kc: &DeviceBuf,
+        vc: &DeviceBuf,
+        cells: &DeviceBuf,
+        count: &DeviceBuf,
+        un: &DeviceBuf,
+        gate: &DeviceBuf,
+        o: &DeviceBuf,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        stride: usize,
+        kpool: usize,
+        n: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        if kpool == 0 || 16 % kpool != 0 || n_kv == 0 || (pos0 + n) / kpool >= 1 << 24 {
+            return Err(SyclError::Shape(format!(
+                "sparse prefill attention: pool {kpool}, {n_kv} KV heads, position {pos0}"
+            )));
+        }
+        let us = Self::union_stride(stride, kpool);
+        need(cells, n * stride, "qsa_union cells")?;
+        need(count, n, "qsa_union count")?;
+        need(un, n.div_ceil(8) * us, "qsa_union un")?;
+        need(q, n * n_head * hd, "qsa_attend_sp q")?;
+        need(kc, (pos0 + n) * n_kv * hd, "qsa_attend_sp kc")?;
+        need(vc, (pos0 + n) * n_kv * hd, "qsa_attend_sp vc")?;
+        need(gate, n * n_head * hd, "qsa_attend_sp gate")?;
+        need(o, n * n_head * hd, "qsa_attend_sp o")?;
+        // SAFETY: sizes checked above; the kernel stops at `us` words per group.
+        chk("qsa_union", unsafe {
+            rsycl_qsa_union(
+                self.c(),
+                um(cells),
+                um(count),
+                um(un),
+                ci(pos0),
+                ci(kpool),
+                ci(stride),
+                ci(us),
+                ci(n),
+            )
+        })?;
+        // SAFETY: sizes checked above; `un` names blocks of selected cells, all below `pos0 + n`.
+        chk("qsa_attend_sp", unsafe {
+            rsycl_qsa_attend_sparse_prefill(
+                self.c(),
+                f(q),
+                f(kc),
+                f(vc),
+                um(un),
+                f(gate),
+                fm(o),
+                ci(n_head),
+                ci(n_kv),
+                ci(hd),
+                ci(us),
+                ci(kpool),
+                ci(n),
+                ci(pos0),
             )
         })
     }

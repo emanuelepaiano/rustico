@@ -20,7 +20,7 @@ M0 Setup ─► M1 GGUF+Tokenizer ─► M2 CPU reference ─► M3 CUDA base �
 - [x] Installare Rust con `rustup` (stable 1.100.1); `cmake` già presente
 - [x] Installare CUDA Toolkit (`nvcc`): CUDA 13.2 dal repo apt NVIDIA (`cuda-toolkit-13-2`), driver Pop 595 invariato
 - [x] Inizializzare repo git, `.gitignore` (target/, modelli, cache)
-- [ ] Scegliere la licenza (provvisorio nel Cargo.toml: `MIT OR Apache-2.0`) e aggiungere i file LICENSE
+- [x] Scegliere la licenza (`Apache-2.0` in `Cargo.toml`) e aggiungere il file `LICENSE`
 - [x] Creare workspace Cargo con i crate vuoti di APP.md §4.1 (`cargo fmt`, `clippy -D warnings`, `test` verdi)
 - [x] Script CI locale (`scripts/check.sh`, opzione `--cpu`)
 - [x] Modello di riferimento presente in locale: GSQ-RCO-IQ3_XXS (2 split, MTP incluso) — D-013
@@ -157,7 +157,7 @@ Rimisurato con CPU in performance e ventole al massimo (nessun throttling): **39
 ## M6 — Cache in RAM e su disco
 - [~] Prefix cache: hash per blocco di token, radix/hash chain, riuso automatico — fatto l'indice (`rustico-kv::prefix`: hash chain, lookup al checkpoint più lungo, 10 test); fatto anche `Backend::export/import_attention` (CPU+CUDA, test bit-exact); mancano `Model::export_kv/import_kv` e l'integrazione nello scheduler
 - [~] Tier L1 RAM con eviction LRU e budget configurabile — fatta la struttura (`PrefixCache`: LRU sulle foglie, budget in byte, statistiche di hit); manca il flag `--prefix-cache-ram`
-- [ ] Tier L2 disco: formato versionato (header con hash modello, tipo KV, versione), zstd opzionale
+- [x] Tier L2 disco: formato versionato (`rustico-kv/src/disk.rs`, `RKVB` v1 con tag modello/KV/block, checksum, scritture atomiche, pruning), `zstd` opzionale (`--features zstd`)
 - [x] Checkpoint degli stati DeltaNet allineati ai blocchi (riuso del prefisso solo nei punti di checkpoint) — un checkpoint a ogni blocco (D-037); il prefill si ferma sui confini di blocco
 - [~] Engram: statistiche di accesso persistite e warm-up della cache RAM all'avvio (`--engram-stats`, `EngramRows::warm`) — fatto; **tier VRAM per le righe più calde non fatto** (opzionale)
 - [x] API slot save/restore (stile llama.cpp) — `POST /slots/{id}?action=save|restore|erase`, `--slot-save-path`
@@ -320,6 +320,15 @@ Trovato provando il Docker con `UD-Q4_K_M`: i kernel CPU degli esperti coprono s
 
 ---
 
+## M14c — Solo CPU veloce (`--cpu`)
+- [x] `FastCpuBackend`: prodotti sui blocchi GGUF, token a gruppi, un solo pool di thread; test contro il riferimento
+- [x] Kernel AVX-512 VNNI a più token per Q4_K, Q5_K, Q6_K; Q8_0 e Q4_0 (AVX2/VNNI)
+- [x] Ripristino dopo una bozza senza rifare il passaggio; `serve --cpu --spec mtp`
+- [x] Misure (`docs/bench/2026-12-25-cpu-only.it.md`)
+- [x] Percorso ibrido CUDA rimisurato con i kernel nuovi: 14,7–14,9 → 17,8–18,4 tok/s (Q4_K, 6 GB), stesso testo
+- [ ] Perplexity del backend veloce contro il riferimento
+- [x] Prodotti a più token per Q8_0/Q4_0 e BF16 (prompt dei modelli Q4_0)
+
 ## M15 — Vision (Qwen4 `mmproj`, proiettore `qwen3vl_merger`)
 Trovato: `mmproj-BF16.gguf` (0.9 GB) in `/mnt/data/ai/models/llm/strata/Strata-data/models/qwen4-35b-a3b/`. ViT da 27 layer, hidden 1152,
 16 teste, FFN 4304, patch 16, merge spaziale 2×2, proiezione a 2048; **nessun layer deepstack** (`is_deepstack_layers` tutti falsi).
@@ -332,7 +341,7 @@ Pipeline: smart-resize (multiplo di 32, bicubico, media/std 0.5) → patch embed
 - [x] Encoder su GPU (cuBLAS BF16→f16; 27 blocchi su ≤ ~4k patch) e confronto con il riferimento — fatto: `rustico-cuda/src/vision.rs` + `kernels/vision.cu`, differenza dalla CPU ≤ 1.3e-5, 0.9 s per 225 token (docs/bench/2026-12-11-vision-encoder-gpu.md)
 - [x] Lato LLM: `Media` nello stato (embedding al posto dei token, posizioni mRoPE t/h/w dalla griglia, il testo dopo l'immagine riparte da `p + max(gh, gw)`), `Backend::set_rope_positions` (CUDA; il riferimento CPU rifiuta); `rustico describe` per provarlo end to end. Non fatti: checkpoint su disco e prefix cache con immagini, MTP dopo un'immagine, immagini multiple per prompt nel CLI
 - [x] Server: `--mmproj`, parti `image_url` (solo URL `data:`) nelle chat, espansione di `<|image_pad|>`, `Request.media`; le richieste con immagini non usano né alimentano le cache (nessun riuso tra turni: da fare con l'hash dell'immagine nelle chiavi)
-- [ ] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti — **piano V1–V4 (encoder SYCL, memoria, cache immagini, URL e video): `docs/piano-vision-sycl.md`, branch `feature/sycl-vision`** (caricarlo a richiesta o girare sulla CPU)
+- [x] Piano di memoria: l'encoder non deve rubare VRAM alla cache esperti — **piano V1–V4 (`docs/piano-vision-sycl.md`) completato** (incluso `rustico inspect --mmproj` con riga memoria transitoria e `0 B` sottratti alla cache esperti)
 
 **Uscita:** una foto nella richiesta chat produce una descrizione corretta e il numero di token d'immagine coincide con llama.cpp.
 
@@ -351,8 +360,8 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 - [~] **M16b — Log:** fatti: buffer ad anello alimentato da una copia di **stderr** (non un layer `tracing`: il codice stampa con `eprintln!`, ADR-006) — `--log-lines`, `GET /api/logs?since=&level=&q=&tail=`, SSE `GET /api/logs/stream` (storia, poi live, riprendibile), protetti dalla API key; pagina Log con autoscroll che si ferma se si scorre in alto + "Jump to latest", pausa, livello, filtro testo/regex, a capo sì/no, colori per livello, copia, scarica, svuota. **Non fatti:** id richiesta nelle righe e filtro per richiesta; contatore delle righe perse; colori ANSI
 - [~] **M16c — Playground interattivo:** fatti: **Invio invia, Maiusc+Invio va a capo** (impostazione per Ctrl+Invio; non durante la composizione IME), textarea che cresce, pulsante invia ⇄ **Stop** (anche Esc; la risposta parziale resta), ↑ richiama l'ultimo messaggio; markdown sicuro (HTML sempre escapato) con copia per blocco di codice; `reasoning_content` e `<think>` in sezione comprimibile; per messaggio copia / modifica (e reinvia) / rigenera / reinvia / elimina da qui / continua (solo in modalità completion); storico in IndexedDB (rinomina, elimina, esporta/importa JSON); preset con nome (parametri + system prompt); parametri completi (min_p, penalità, stop, priority, top probabilities con tooltip); **indicatore di contesto** (barra «usato / massimo», esatto dopo ogni risposta da `prompt_n + cache_n + predicted_n`, stimato con `/tokenize` mentre si scrive, cresce in streaming; arancione > 80%, rosso > 95%); statistiche per messaggio (tok/s, token in cache, upstream, finish reason). **Non fatti:** continua in modalità chat, ramifica, vista del prompt dopo il template, completion modificabile in-place, allegati immagine, confronto A/B, tool call come schede, barra di avanzamento del prefill
 - [~] **M16d — Richieste:** fatti: tabella delle richieste **in corso** (stato, token, TTFT) con **Annulla** (`POST /api/requests/{id}/cancel`, anche dalla Dashboard), storico filtrabile/ordinabile con export CSV, cattura opzionale (`--capture-requests N`, **spenta di default**, solo in memoria, 256 KiB per testo) con vista di dettaglio (parametri, prompt come lo vede il modello, risposta, copia). **Non fatti:** "riapri nel playground", collegamento alle righe di log
-- [x] **M16e — Config, slot, hardware:** Config (`GET /api/config`, motore, gauge, `/props`); **stato degli slot esposto dallo scheduler** (`Telemetry::slots`: occupato/prefill/decode, `n_past`, richiesta, priorità, checkpoint) → `GET /slots` (forma llama.cpp + campi extra) e pagina **Slot** con barra di contesto e salva/ripristina/cancella; **throttling**: `hw.rs` campiona ogni 2 s frequenze e temperature CPU (`/sys`) e GPU NVIDIA (`nvidia-smi`: clock, potenza, motivi di throttle) e **Intel Arc/Battlemage** (driver `xe`: hwmon per temperature pkg/VRAM e ventola, energia della scheda → potenza, `freq0` per clock e motivi di throttle, `gtidle` → utilizzo); la scheda elenca tutte le GPU e marca quella su cui gira il motore (`backend` nello snapshot) → `GET /api/hardware` e scheda Hardware nella Dashboard con avviso (CPU: frequenza media < 60% del limite oltre 88 °C; GPU: motivi di `clocks_throttle_reasons`). **Aggiornamento regolabile** (Dashboard): periodo 0,5/1/2/5/10/30 s o in pausa, «Refresh now», ora dell'ultimo aggiornamento; vale per tutta la UI (`/api/stats/stream?interval=` in ms, 200–60000, ricordato in `localStorage`). Non fatti: `rustico hw`/piano di memoria nella pagina Config; sensori AMD; gauge di memoria dispositivo per SYCL (la scheda Memoria dice «no memory report from this backend»)
-- [~] **M16f — Rifinitura e prove:** fatti: scorciatoie (`g d|p|l|r|c`, `/` filtro, Esc), test Rust (anello, SSE/filtri, stderr→buffer, registro e cancellazione, file serviti, autenticazione, cattura end to end), prova a mano nel browser sul modello reale (GSQ-RCO-IQ3_XXS, CUDA): invio con Invio, streaming, blocco Thinking, Stop, Log, annullamento e cattura. **Non fatti:** tooltip/intervallo di tempo/pausa sui grafici, soglie evidenziate, `aria-live` curato, prova su telefono, schermate salvate in `docs/`
+- [x] **M16e — Config, slot, hardware:** Config (`GET /api/config`, motore, gauge, `/props`); **stato degli slot esposto dallo scheduler** (`Telemetry::slots`: occupato/prefill/decode, `n_past`, richiesta, priorità, checkpoint) → `GET /slots` (forma llama.cpp + campi extra) e pagina **Slot** con barra di contesto e salva/ripristina/cancella; **throttling**: `hw.rs` campiona ogni 2 s frequenze e temperature CPU (`/sys`) e GPU NVIDIA (`nvidia-smi`: clock, potenza, motivi di throttle) e **Intel Arc/Battlemage** (driver `xe`: hwmon per temperature pkg/VRAM e ventola, energia della scheda → potenza, `freq0` per clock e motivi di throttle, `gtidle` → utilizzo); la scheda elenca tutte le GPU e marca quella su cui gira il motore (`backend` nello snapshot) → `GET /api/hardware` e scheda Hardware nella Dashboard con avviso (CPU: frequenza media < 60% del limite oltre 88 °C; GPU: motivi di `clocks_throttle_reasons`). **Aggiornamento regolabile** (Dashboard): periodo 0,5/1/2/5/10/30 s o in pausa, «Refresh now», ora dell'ultimo aggiornamento; vale per tutta la UI (`/api/stats/stream?interval=` in ms, 200–60000, ricordato in `localStorage`). **Gauge memoria dispositivo SYCL**: `SyclDevice::memory_stats` + `SyclBackend::report` (`vram_pool_in_use_bytes`, `peak`, `budget`). Non fatti: `rustico hw`/piano di memoria nella pagina Config; sensori AMD
+- [~] **M16f — Rifinitura e prove:** fatti: scorciatoie (`g d|p|l|r|c`, `/` filtro, Esc), tooltip hover sui grafici della Dashboard, test Rust (anello, SSE/filtri, stderr→buffer, registro e cancellazione, file serviti, autenticazione, cattura end to end), prova a mano nel browser sul modello reale (GSQ-RCO-IQ3_XXS, CUDA): invio con Invio, streaming, blocco Thinking, Stop, Log, annullamento e cattura. **Non fatti:** intervallo di tempo/pausa sui grafici, soglie evidenziate, `aria-live` curato, prova su telefono, schermate salvate in `docs/`
 - [x] **M16g — Playground che non perde lo streaming, fase negli slot (2026-12-18):** limite di output di default 8192 (le chat salvate con il vecchio 1024 passano a 8192); la risposta in corso vive a livello di modulo (`live` in `playground.js`): cambiando pagina si stacca solo la vista, la generazione continua e al ritorno la vista si riaggancia (Stop incluso, anche se la risposta finisce mentre si è altrove); la pagina Logs ha una barra sopra i log con, per ogni slot da `/slots`, **prefill con percentuale** (`n_past / prompt_tokens`, che il server aggiorna a ogni batch) e velocità, oppure decode con token, velocità e contesto usato, più le richieste in coda. Provato a mano sul modello reale (B60, `serve --ui-dir web`). Resta: barra di avanzamento del prefill anche nel playground
 
 - [x] **M16h — Modello scaricabile, playground che segue (2026-12-19):** `GET /api/model`, `POST /api/model/load|unload`, tasto Unload/Load nella Dashboard, `serve --idle-unload SECONDI` (RAM e VRAM liberate, `posix_fadvise` sui file del modello), la richiesta a modello scaricato lo ricarica e attende; `Scheduler::attach` e `Client::detached` per ricollegare il client a ogni caricamento; `GET /api/requests/{id}/live` (SSE) e playground che segue una generazione avviata altrove; tasto Refresh allineato. Provato a mano sulla B60 (Q4_K): scarico a 8 s di inattività, ricarico in ~21 s. Non provato su CUDA/Vulkan
@@ -361,6 +370,50 @@ Priorità: **M16a–M16c** (base, log, playground) sono il risultato richiesto; 
 
 ---
 
+## M21 — Porting di NemoChonk Nano (`nemochonk`) sulla B60 (`docs/piano-nemochonk.md`, D-056)
+
+Branch `feature/nemochonk`: non mergiare senza richiesta esplicita dell'utente.
+
+- [x] F0 Sorgenti llama.cpp e header dei GGUF
+- [x] F1a Dequantizzazione MXFP4 con golden da ggml
+- [x] F1b `NemoChonkConfig` e forme dei tensori
+- [x] F1-conv Convertitore safetensors ufficiali → GGUF, senza template
+- [x] F1c Tokenizer `tekken-num3`
+- [x] F1d Blocchi di riferimento f32 (residuo, FFN, MoE latente, GDP, indexer, MQA)
+- [x] F1e Grafo completo, logit contro llama.cpp
+- [x] F2 Planner scheda/RAM e kernel CPU MXFP4
+- [x] F3a Costo degli scambi scheda–CPU a metà livello
+- [x] F3b Kernel SYCL degli esperti MXFP4
+- [x] F3c Kernel SYCL GDP
+- [x] F3d Kernel SYCL indexer e MQA
+- [x] F3e Forward completo sulla scheda con MoE divisa tra scheda e CPU
+- [x] F4 Server: template, reasoning effort, tool call, checkpoint (`rustico serve --sycl N`)
+    - [x] F4a Forward a blocchi di token con lo stato della sequenza separato (anticipato da F5)
+    - [x] F4b `Forward` per il motore e caricamento in `serve`
+    - [x] F4c Template Mistral: `[THINK]`, `[TOOL_CALLS]`, `reasoning_effort` low/high/max
+    - [x] F4d Checkpoint, cache dei prefissi, salvataggio degli slot
+- [x] F5 MTP e prestazioni
+    - [x] F5a Esperti residenti scelti in base all'uso (conteggi in `~/.cache/rustico/nemochonk/`; decode +35–40%)
+    - [x] F5b Contesti lunghi (oltre i 2048 token), confrontati con llama.cpp (3010 token: top-1 24/24)
+    - [x] F5c Profilo e ottimizzazione degli esperti su CPU (kernel a 4 righe; il limite in decode è la banda RAM)
+    - [x] F5d Profilo e ottimizzazione della lettura del prompt (CPU e scheda sovrapposte: +35–70%)
+    - [x] F5e Avvio a freddo (esperti su host letti in anticipo: 65 s su B60, e decode subito a regime)
+    - [x] F5f MTP: decisione con misure (non si fa: un passo da 4 token costa 2,7 volte quello da 1)
+    - [x] F5g `rustico run` (SYCL e Vulkan)
+    - [x] F5h Revisione delle prestazioni: kernel esperti SYCL a parole allineate, accodamento durante gli esperti su CPU,
+      residenti scelti su tutti gli strati (B60: decode 22–24 → 42 tok/s, `docs/bench/2026-12-22-nemochonk-revisione.md`)
+    - [x] F5i MTP rimisurato con il kernel nuovo: un passo da 4 token costa 2,1 volte quello da 1; guadagno atteso
+      sotto il 20% fino all'80% di accettazione, resta non implementato
+    - [x] F5j Speculazione n-gram (`--spec ngram` in `run` e `serve`): output greedy identico, ripristino in circa 1 ms;
+      codice 31 → 37–45 tok/s con statistiche d'uso adatte, nessun guadagno senza (`docs/bench/2026-12-22-nemochonk-ngram.md`)
+- [x] F6 Forward condiviso: la logica in un solo posto, ogni backend fornisce le operazioni
+- [x] F7 Vulkan (B60 e RTX 3060): kernel, test contro la CPU, `serve` e `run` (`docs/bench/2026-12-22-nemochonk-vulkan.md`)
+- [x] F8 CUDA (RTX 3060 6 GB): kernel, test contro la CPU, `serve` e `run` (gli esperti non stanno
+  nella RAM di questa macchina: 6,5–7 tok/s in generazione, `docs/bench/2026-12-22-nemochonk-cuda.md`)
+- [x] F9 Esperti sulla scheda che seguono il testo
+    - [x] F9a Scambi durante l'uso su CUDA, Vulkan e SYCL, con simulazione (`docs/bench/2026-12-24-nemochonk-esperti-adattivi.md`)
+    - [x] F9b Misura sulla B60 e taratura: 26,8 → 29,6 tok/s su testi diversi, dopo aver tolto letture dal disco e attese
+    - [x] F9c KV cache quantizzata (`f16` / `q8_0`, indexer `f16`) su SYCL, CUDA e Vulkan, prefill 3,37× e decode v3 (`docs/bench/2026-12-27-nemochonk-sycl-perf.md`)
 ## Piattaforma multi-modello e client agentic (branch `feature/platform-multimodel-roadmap`)
 Piano completo in `docs/piano-piattaforma-multimodello.md`; esempio di configurazione in `docs/config.example.yaml`.
 Obiettivo: sostituto di `llama-server` + `llama-swap` per modelli MoE, compatibile con Claude Code, OpenCode, Goose, `dsh` e OpenWebUI.

@@ -15,6 +15,7 @@ rustico-backend = { path = "../rustico-backend" }
 rustico-quant = { path = "../rustico-quant" }
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-moe = { path = "../rustico-moe" }
+rustico-nemochonk = { path = "../rustico-nemochonk" }
 thiserror.workspace = true
 
 [dev-dependencies]

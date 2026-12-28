@@ -1,0 +1,31 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// score[c] = sum_h max(0, q_h . k_c) * w_h / sqrt(dim * heads), with F32 (0) or F16 (1) index keys.
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer I { uint idx[]; };
+layout(std430, binding = 3) writeonly buffer S { float score[]; };
+layout(push_constant) uniform P { uint heads; uint dim; uint cells; uint index_ty; } p;
+
+float idx_elem(uint row, uint col) {
+    if (p.index_ty == 0u) {
+        return uintBitsToFloat(idx[row * p.dim + col]);
+    }
+    const uint o = (row * p.dim + col) * 2u;
+    const uint u16 = (idx[o >> 2] >> ((o & 2u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(u16).x;
+}
+
+void main() {
+    const uint cell = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u, lane = gl_SubgroupInvocationID;
+    if (cell >= p.cells) return;
+    const float scale = inversesqrt(float(p.dim * p.heads));
+    float sum = 0.0;
+    for (uint h = 0u; h < p.heads; h++) {
+        float d = 0.0;
+        for (uint i = lane; i < p.dim; i += 32u) d += q[h * p.dim + i] * idx_elem(cell, i);
+        sum += max(subgroupAdd(d), 0.0) * (w[h] * scale);
+    }
+    if (lane == 0u) score[cell] = sum;
+}

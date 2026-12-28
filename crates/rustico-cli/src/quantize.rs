@@ -561,7 +561,7 @@ fn to_bf16(x: &[f32]) -> Vec<u8> {
     out
 }
 
-fn encode_tensor(ty: GgmlType, x: &[f32], threads: usize) -> Result<Vec<u8>> {
+pub(crate) fn encode_tensor(ty: GgmlType, x: &[f32], threads: usize) -> Result<Vec<u8>> {
     match ty {
         GgmlType::F32 => Ok(x.iter().flat_map(|v| v.to_le_bytes()).collect()),
         GgmlType::BF16 => Ok(to_bf16(x)),

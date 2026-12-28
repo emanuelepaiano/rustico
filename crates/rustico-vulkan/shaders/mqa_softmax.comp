@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "red.glsl"
+// softmax of every head, in place
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer S { float s[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    const uint base = gl_WorkGroupID.x * p.n, lane = gl_LocalInvocationID.x;
+    float m = -3.402823e38;
+    for (uint i = lane; i < p.n; i += 256u) m = max(m, s[base + i]);
+    m = block_max(m);
+    float sum = 0.0;
+    for (uint i = lane; i < p.n; i += 256u) {
+        s[base + i] = exp(s[base + i] - m);
+        sum += s[base + i];
+    }
+    sum = block_sum(sum);
+    for (uint i = lane; i < p.n; i += 256u) s[base + i] /= sum;
+}

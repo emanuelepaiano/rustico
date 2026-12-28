@@ -1439,7 +1439,12 @@ async fn chat_completions(
     let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-    let open = reasoning::prompt_opens_thinking(&text);
+    let tags = if ct.mistral() {
+        reasoning::MISTRAL_THINK
+    } else {
+        reasoning::THINK
+    };
+    let open = reasoning::prompt_opens_thinking(&text, tags);
     let think = Think {
         open,
         split: format == reasoning::ReasoningFormat::Deepseek,
@@ -1483,8 +1488,13 @@ async fn respond(
     p: GenParams,
 ) -> Result<Response, ApiError> {
     let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
-    let mut splitter =
-        (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
+    let tags = if st.chat.as_ref().is_some_and(|c| c.mistral()) {
+        reasoning::MISTRAL_THINK
+    } else {
+        reasoning::THINK
+    };
+    let mut splitter = (think.split && kind == Kind::Chat)
+        .then(|| reasoning::Splitter::new(think.open).with_tags(tags));
     let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
         let d = st
             .chat_defaults

@@ -1,0 +1,16 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// a lane per column of the value
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer V { float v[]; };
+layout(std430, binding = 1) readonly buffer I { uint ids[]; };
+layout(std430, binding = 2) readonly buffer S { float s[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint dim; } p;
+void main() {
+    const uint j = gl_WorkGroupID.x * 32u + gl_SubgroupInvocationID, h = gl_WorkGroupID.y;
+    if (j >= p.dim) return;
+    float sum = 0.0;
+    for (uint i = 0u; i < p.n; i++) sum += s[h * p.n + i] * v[ids[i] * p.dim + j];
+    o[h * p.dim + j] = sum;
+}
