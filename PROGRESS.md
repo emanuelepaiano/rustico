@@ -34,6 +34,11 @@
 
 ## Log sessioni
 
+### 2026-12-28 (parte 4) — Convertitore universale GGUF → GGUF (`rustico requant`)
+- **Modifiche**:
+  - `rustico-cli/src/{requant,main}.rs`: aggiunto sottocomando `rustico requant --model <in.gguf> --out <out.gguf> --preset b60-q4_0|b60|q4_0|q8_0 [--type PAT=TYPE]`. Converte in streaming e multi-thread qualsiasi GGUF (singolo o multi-split) mantenendo tutti i metadati e i tensori 1D/sensibili intatti, quantizzando trunk ed esperti in `Q4_0` (o `Q4_K`), `output.weight` in `Q6_K`, router/piccoli gate in `Q8_0`.
+- **Verifica**: `requant::tests::requant_b60_q4_0_roundtrip` verde, `clippy -D warnings` (CPU-only, CUDA, SYCL) 0 warning, build `--release --features sycl` OK.
+
 ### 2026-12-28 (parte 3) — Supporto GPU `qwen35moe` (Qwen3.5/3.6-35B-A3B) + accelerazione `Backend::moe_ffn` nativo su `qwen3moe` (Qwen3-Coder-30B-A3B)
 - **Modifiche**:
   - `rustico-model/src/arch.rs`, `qwen35moe.rs`, `universal/qwen35moe.rs`: aggiunta architettura `Qwen35Moe` (`"qwen35moe"`) fedele a `llama.cpp/src/models/qwen35moe.cpp` (3:1 Gated DeltaNet + gated GQA con QK-norm + NeoX RoPE + MoE con shared expert gated via `Backend::prepare_moe`/`Backend::moe_ffn` nativo GPU e fallback per `ffn_gate_up_exps` fuso).

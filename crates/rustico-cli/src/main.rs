@@ -25,6 +25,7 @@ mod ngram_build;
 mod perplexity;
 mod profile;
 mod quantize;
+mod requant;
 mod run;
 mod safetensors;
 mod serve;
@@ -139,6 +140,8 @@ enum Cmd {
     ConvertNemochonk(convert_nemochonk::Args),
     /// Quantize a BF16 safetensors checkpoint to GGUF for a chosen backend.
     Quantize(quantize::Args),
+    /// Re-quantize any GGUF into a B60-friendly Q4_0 / Q4_K / Q8_0 GGUF (streaming, multi-threaded).
+    Requant(requant::Args),
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
     NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
@@ -272,6 +275,7 @@ fn main() -> Result<()> {
         Cmd::ConvertDflash(a) => convert_dflash::run(&a),
         Cmd::ConvertNemochonk(a) => convert_nemochonk::run(&a),
         Cmd::Quantize(a) => quantize::run(&a),
+        Cmd::Requant(a) => requant::run(&a),
         Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {
