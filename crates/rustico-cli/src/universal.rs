@@ -18,11 +18,13 @@ use rustico_model::inkling2::Inkling2Config;
 use rustico_model::lfm2::Lfm2Config;
 use rustico_model::minicpm::MiniCpmConfig;
 use rustico_model::moe_arch::GeneralMoeConfig;
+use rustico_model::qwen35moe::Qwen35MoeConfig;
 use rustico_model::universal::UniversalError;
 use rustico_model::universal::dense::{DenseGpu, DenseState};
 use rustico_model::universal::inkling2::{Inkling2Gpu, Inkling2State};
 use rustico_model::universal::lfm2::{Lfm2Gpu, Lfm2State};
 use rustico_model::universal::moe::{GeneralMoeGpu, GeneralMoeGpuState};
+use rustico_model::universal::qwen35moe::{Qwen35MoeGpu, Qwen35MoeState};
 
 pub const MAX_CHUNK: usize = 256;
 
@@ -45,6 +47,7 @@ pub fn wants_gpu(cpu: bool, vulkan: Option<usize>, sycl: Option<usize>) -> bool 
 pub enum UniversalNet<'m, B: Backend + 'm> {
     Dense(Box<DenseGpu<'m, B>>),
     Moe(Box<GeneralMoeGpu<'m, B>>),
+    Qwen35Moe(Box<Qwen35MoeGpu<'m, B>>),
     Lfm2(Box<Lfm2Gpu<'m, B>>),
     Inkling2(Box<Inkling2Gpu<'m, B>>),
 }
@@ -53,6 +56,7 @@ pub enum UniversalNet<'m, B: Backend + 'm> {
 pub enum UniversalState {
     Dense(DenseState),
     Moe(GeneralMoeGpuState),
+    Qwen35Moe(Qwen35MoeState),
     Lfm2(Lfm2State),
     Inkling2(Inkling2State),
 }
@@ -62,6 +66,7 @@ impl UniversalState {
         match self {
             Self::Dense(s) => s.reset(),
             Self::Moe(s) => s.reset(),
+            Self::Qwen35Moe(s) => s.reset(),
             Self::Lfm2(s) => s.reset(),
             Self::Inkling2(s) => s.reset(),
         }
@@ -126,6 +131,31 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                     device_name,
                 })
             }
+            a if a.is_qwen35moe() => {
+                let cfg = Qwen35MoeConfig::from_header(m.header())?;
+                cfg.validate_tensors(m)?;
+                let ctx = req_ctx.min(cfg.n_ctx_train);
+                let n_vocab = cfg.n_vocab;
+                let n_dn = cfg.is_recr.iter().filter(|&&r| r).count();
+                eprintln!(
+                    "universal/qwen35moe: {} layers ({} DeltaNet + {} GQA), {} embd, {} experts ({} used), ctx {}, on {}",
+                    cfg.n_layer,
+                    n_dn,
+                    cfg.n_layer - n_dn,
+                    cfg.n_embd,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                    ctx,
+                    device_name
+                );
+                let net = Qwen35MoeGpu::new(backend, cfg, m, ctx)?;
+                Ok(Self {
+                    net: UniversalNet::Qwen35Moe(Box::new(net)),
+                    n_ctx: ctx,
+                    n_vocab,
+                    device_name,
+                })
+            }
             a if a.is_lfm2() => {
                 let cfg = Lfm2Config::from_header(m.header())?;
                 cfg.validate_tensors(m)?;
@@ -182,6 +212,7 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
         match &self.net {
             UniversalNet::Dense(n) => UniversalState::Dense(n.new_state()),
             UniversalNet::Moe(n) => UniversalState::Moe(n.new_state()),
+            UniversalNet::Qwen35Moe(n) => UniversalState::Qwen35Moe(n.new_state()),
             UniversalNet::Lfm2(n) => UniversalState::Lfm2(n.new_state()),
             UniversalNet::Inkling2(n) => UniversalState::Inkling2(n.new_state()),
         }
@@ -196,6 +227,9 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
         match (&mut self.net, st) {
             (UniversalNet::Dense(n), UniversalState::Dense(s)) => n.forward(s, tokens, want_logits),
             (UniversalNet::Moe(n), UniversalState::Moe(s)) => n.forward(s, tokens, want_logits),
+            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe(s)) => {
+                n.forward(s, tokens, want_logits)
+            }
             (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.forward(s, tokens, want_logits),
             (UniversalNet::Inkling2(n), UniversalState::Inkling2(s)) => {
                 n.forward(s, tokens, want_logits)
@@ -233,9 +267,9 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
         match st {
             UniversalState::Dense(s) => Ok(UniversalCheckpoint::Pos(s.pos())),
             UniversalState::Moe(s) => Ok(UniversalCheckpoint::Pos(s.pos())),
-            UniversalState::Lfm2(_) | UniversalState::Inkling2(_) => {
-                Ok(UniversalCheckpoint::Full(Box::new(st.clone())))
-            }
+            UniversalState::Qwen35Moe(_)
+            | UniversalState::Lfm2(_)
+            | UniversalState::Inkling2(_) => Ok(UniversalCheckpoint::Full(Box::new(st.clone()))),
         }
     }
 

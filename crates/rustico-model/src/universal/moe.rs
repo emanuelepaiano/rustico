@@ -1,9 +1,10 @@
 //! Universal GPU/CPU engine for general MoE architectures (`qwen3moe`, `mixtral`, `deepseek2`).
 
+use rustico_backend::blocks::{MoeDims, MoeViews};
 use rustico_backend::{Backend, QTensor};
 use rustico_gguf::GgufModel;
 
-use crate::moe_arch::{AttentionKind, GeneralMoeConfig};
+use crate::moe_arch::{AttentionKind, GeneralMoeConfig, RouterKind};
 
 use super::{
     DeviceScratch, UniversalError, apply_rope, axpy, gqa_attend, load_expert_matrices,
@@ -54,6 +55,9 @@ struct MoeFfn<'m, B: Backend + 'm> {
 
 enum FfnWeights<'m, B: Backend + 'm> {
     Dense(DenseFfn<'m, B>),
+    /// Fast path: native GPU `Backend::moe_ffn` (used by `qwen3moe` / Qwen3-Coder-30B-A3B and
+    /// `mixtral` with softmax top-k normalized routing, DPAS/XMX on B60, MMQ + expert cache on CUDA).
+    NativeMoe(B::Moe<'m>),
     Moe(Box<MoeFfn<'m, B>>),
 }
 
@@ -177,6 +181,30 @@ impl<'m, B: Backend + 'm> GeneralMoeGpu<'m, B> {
                     wdown: load_matrix(&backend, m, &format!("blk.{i}.ffn_down.weight"))?.0,
                     n_ff,
                 })
+            } else if matches!(
+                cfg.router,
+                RouterKind::Softmax {
+                    norm_topk_prob: true
+                }
+            ) && cfg.n_ff_shared == 0
+                && m.tensor(&format!("blk.{i}.ffn_exp_probs_b.bias")).is_none()
+            {
+                let moe_dims = MoeDims {
+                    n_expert: cfg.n_expert,
+                    n_used: cfg.n_expert_used,
+                };
+                let views = MoeViews {
+                    router: QTensor::from_model(m, &format!("blk.{i}.ffn_gate_inp.weight"))?,
+                    up: QTensor::from_model(m, &format!("blk.{i}.ffn_up_exps.weight"))?,
+                    gate: QTensor::from_model(m, &format!("blk.{i}.ffn_gate_exps.weight"))?,
+                    down: QTensor::from_model(m, &format!("blk.{i}.ffn_down_exps.weight"))?,
+                    shared: None,
+                };
+                FfnWeights::NativeMoe(
+                    backend
+                        .prepare_moe(&moe_dims, &views)
+                        .map_err(UniversalError::Backend)?,
+                )
             } else {
                 let shared = if cfg.n_ff_shared > 0
                     && m.tensor(&format!("blk.{i}.ffn_gate_shexp.weight"))
@@ -540,6 +568,15 @@ impl<'m, B: Backend + 'm> GeneralMoeGpu<'m, B> {
                     swiglu_inplace(&mut g, &u);
                     self.scratch
                         .matmul(&self.backend, &d.wdown, &g, &mut o, t)?;
+                    axpy(1.0, &o, &mut x);
+                }
+                FfnWeights::NativeMoe(moe) => {
+                    let moe_dims = MoeDims {
+                        n_expert: self.cfg.n_expert,
+                        n_used: self.cfg.n_expert_used,
+                    };
+                    self.scratch
+                        .moe_ffn(&self.backend, &moe_dims, moe, &h, &mut o, t)?;
                     axpy(1.0, &o, &mut x);
                 }
                 FfnWeights::Moe(moe) => {

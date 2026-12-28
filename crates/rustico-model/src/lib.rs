@@ -8,6 +8,7 @@ pub mod lfm2;
 pub mod minicpm;
 pub mod moe_arch;
 pub mod nemochonk;
+pub mod qwen35moe;
 pub mod qwen4exp;
 pub mod universal;
 

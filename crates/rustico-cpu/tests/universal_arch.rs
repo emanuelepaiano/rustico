@@ -5,8 +5,12 @@ use rustico_cpu::CpuBackend;
 use rustico_gguf::{GgmlType, GgufModel, Value, ValueType, writer::GgufWriter};
 use rustico_model::inkling2::Inkling2Config;
 use rustico_model::lfm2::Lfm2Config;
+use rustico_model::moe_arch::GeneralMoeConfig;
+use rustico_model::qwen35moe::Qwen35MoeConfig;
 use rustico_model::universal::inkling2::Inkling2Gpu;
 use rustico_model::universal::lfm2::Lfm2Gpu;
+use rustico_model::universal::moe::GeneralMoeGpu;
+use rustico_model::universal::qwen35moe::Qwen35MoeGpu;
 
 fn f32_bytes(n: usize, seed: u64, scale: f32) -> Vec<u8> {
     let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
@@ -627,4 +631,449 @@ fn toy_inkling2_and_inkling2_loop_prefill_equals_decode() {
             "{name}: prefill vs decode max_diff={max_diff}"
         );
     }
+}
+
+fn build_toy_qwen35moe(fused_exps: bool) -> Vec<u8> {
+    let arch = "qwen35moe";
+    let e = 16usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 4usize;
+    let vocab = 12usize;
+    let n_exp = 4usize;
+    let n_used = 2usize;
+    let ff_exp = 16usize;
+    let ff_shexp = 16usize;
+    let d_conv = 3usize;
+    let nk = 2usize;
+    let nv = 4usize;
+    let hk = 4usize;
+    let hv = 4usize;
+    let d_inner = nv * hv;
+    let conv_dim = 2 * nk * hk + d_inner;
+
+    let mut w = GgufWriter::new();
+    w.add_kv("general.architecture", Value::String(arch.into()))
+        .add_kv(format!("{arch}.block_count"), Value::U32(2))
+        .add_kv(format!("{arch}.embedding_length"), Value::U32(e as u32))
+        .add_kv(
+            format!("{arch}.attention.head_count"),
+            Value::U32(nh as u32),
+        )
+        .add_kv(
+            format!("{arch}.attention.head_count_kv"),
+            Value::U32(nkv as u32),
+        )
+        .add_kv(
+            format!("{arch}.attention.key_length"),
+            Value::U32(hd as u32),
+        )
+        .add_kv(format!("{arch}.context_length"), Value::U32(64))
+        .add_kv(
+            format!("{arch}.attention.layer_norm_rms_epsilon"),
+            Value::F32(1e-5),
+        )
+        .add_kv(format!("{arch}.rope.freq_base"), Value::F32(10000.0))
+        .add_kv(
+            format!("{arch}.rope.dimension_count"),
+            Value::U32(hd as u32),
+        )
+        .add_kv(format!("{arch}.ssm.conv_kernel"), Value::U32(d_conv as u32))
+        .add_kv(format!("{arch}.ssm.inner_size"), Value::U32(d_inner as u32))
+        .add_kv(format!("{arch}.ssm.state_size"), Value::U32(hk as u32))
+        .add_kv(format!("{arch}.ssm.time_step_rank"), Value::U32(nv as u32))
+        .add_kv(format!("{arch}.ssm.group_count"), Value::U32(nk as u32))
+        .add_kv(
+            format!("{arch}.attention.recurrent_layers"),
+            Value::Array(ValueType::Bool, vec![Value::Bool(true), Value::Bool(false)]),
+        )
+        .add_kv(format!("{arch}.expert_count"), Value::U32(n_exp as u32))
+        .add_kv(
+            format!("{arch}.expert_used_count"),
+            Value::U32(n_used as u32),
+        )
+        .add_kv(
+            format!("{arch}.expert_feed_forward_length"),
+            Value::U32(ff_exp as u32),
+        )
+        .add_kv(
+            format!("{arch}.expert_shared_feed_forward_length"),
+            Value::U32(ff_shexp as u32),
+        )
+        .add_kv(format!("{arch}.vocab_size"), Value::U32(vocab as u32));
+
+    add_t(
+        &mut w,
+        "token_embd.weight",
+        &[e as u64, vocab as u64],
+        f32_bytes(e * vocab, 1, 0.2),
+    );
+    add_t(&mut w, "output_norm.weight", &[e as u64], ones_bytes(e));
+    add_t(
+        &mut w,
+        "output.weight",
+        &[e as u64, vocab as u64],
+        f32_bytes(e * vocab, 2, 0.2),
+    );
+
+    for il in 0..2usize {
+        let b = (il as u64 + 1) * 200;
+        add_t(
+            &mut w,
+            format!("blk.{il}.attn_norm.weight"),
+            &[e as u64],
+            ones_bytes(e),
+        );
+        add_t(
+            &mut w,
+            format!("blk.{il}.post_attention_norm.weight"),
+            &[e as u64],
+            ones_bytes(e),
+        );
+        if il == 0 {
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_qkv.weight"),
+                &[e as u64, conv_dim as u64],
+                f32_bytes(e * conv_dim, b + 1, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_gate.weight"),
+                &[e as u64, d_inner as u64],
+                f32_bytes(e * d_inner, b + 2, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.ssm_conv1d.weight"),
+                &[d_conv as u64, conv_dim as u64],
+                f32_bytes(d_conv * conv_dim, b + 3, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.ssm_dt.bias"),
+                &[nv as u64],
+                f32_bytes(nv, b + 4, 0.1),
+            );
+            let mut neg_a = Vec::with_capacity(nv * 4);
+            for _ in 0..nv {
+                neg_a.extend_from_slice(&(-0.5f32).to_le_bytes());
+            }
+            add_t(&mut w, format!("blk.{il}.ssm_a"), &[nv as u64], neg_a);
+            add_t(
+                &mut w,
+                format!("blk.{il}.ssm_beta.weight"),
+                &[e as u64, nv as u64],
+                f32_bytes(e * nv, b + 5, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.ssm_alpha.weight"),
+                &[e as u64, nv as u64],
+                f32_bytes(e * nv, b + 6, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.ssm_norm.weight"),
+                &[hv as u64],
+                ones_bytes(hv),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.ssm_out.weight"),
+                &[d_inner as u64, e as u64],
+                f32_bytes(d_inner * e, b + 7, 0.15),
+            );
+        } else {
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_q.weight"),
+                &[e as u64, (2 * nh * hd) as u64],
+                f32_bytes(e * 2 * nh * hd, b + 1, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_k.weight"),
+                &[e as u64, (nkv * hd) as u64],
+                f32_bytes(e * nkv * hd, b + 2, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_v.weight"),
+                &[e as u64, (nkv * hd) as u64],
+                f32_bytes(e * nkv * hd, b + 3, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_output.weight"),
+                &[(nh * hd) as u64, e as u64],
+                f32_bytes(nh * hd * e, b + 4, 0.15),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_q_norm.weight"),
+                &[hd as u64],
+                ones_bytes(hd),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.attn_k_norm.weight"),
+                &[hd as u64],
+                ones_bytes(hd),
+            );
+        }
+        add_t(
+            &mut w,
+            format!("blk.{il}.ffn_gate_inp.weight"),
+            &[e as u64, n_exp as u64],
+            f32_bytes(e * n_exp, b + 10, 0.2),
+        );
+        if fused_exps {
+            add_t(
+                &mut w,
+                format!("blk.{il}.ffn_gate_up_exps.weight"),
+                &[e as u64, (2 * ff_exp) as u64, n_exp as u64],
+                f32_bytes(e * 2 * ff_exp * n_exp, b + 11, 0.1),
+            );
+        } else {
+            add_t(
+                &mut w,
+                format!("blk.{il}.ffn_gate_exps.weight"),
+                &[e as u64, ff_exp as u64, n_exp as u64],
+                f32_bytes(e * ff_exp * n_exp, b + 11, 0.1),
+            );
+            add_t(
+                &mut w,
+                format!("blk.{il}.ffn_up_exps.weight"),
+                &[e as u64, ff_exp as u64, n_exp as u64],
+                f32_bytes(e * ff_exp * n_exp, b + 12, 0.1),
+            );
+        }
+        add_t(
+            &mut w,
+            format!("blk.{il}.ffn_down_exps.weight"),
+            &[ff_exp as u64, e as u64, n_exp as u64],
+            f32_bytes(ff_exp * e * n_exp, b + 13, 0.1),
+        );
+        add_t(
+            &mut w,
+            format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+            &[e as u64],
+            f32_bytes(e, b + 14, 0.15),
+        );
+        add_t(
+            &mut w,
+            format!("blk.{il}.ffn_gate_shexp.weight"),
+            &[e as u64, ff_shexp as u64],
+            f32_bytes(e * ff_shexp, b + 15, 0.15),
+        );
+        add_t(
+            &mut w,
+            format!("blk.{il}.ffn_up_shexp.weight"),
+            &[e as u64, ff_shexp as u64],
+            f32_bytes(e * ff_shexp, b + 16, 0.15),
+        );
+        add_t(
+            &mut w,
+            format!("blk.{il}.ffn_down_shexp.weight"),
+            &[ff_shexp as u64, e as u64],
+            f32_bytes(ff_shexp * e, b + 17, 0.15),
+        );
+    }
+    w.to_bytes()
+}
+
+#[test]
+fn toy_qwen35moe_native_and_fused_prefill_equals_decode() {
+    let prompt = [1u32, 4, 2, 7, 5];
+    for fused in [false, true] {
+        let tag = if fused { "fused" } else { "native" };
+        let path = std::env::temp_dir().join(format!(
+            "rustico-toy-qwen35moe-{tag}-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, build_toy_qwen35moe(fused)).unwrap();
+        let m = GgufModel::open(&path).unwrap();
+        let cfg = Qwen35MoeConfig::from_header(m.header()).unwrap();
+        cfg.validate_tensors(&m).unwrap();
+        let mut net = Qwen35MoeGpu::new(CpuBackend::new(), cfg, &m, 32).unwrap();
+
+        let mut st_batch = net.new_state();
+        let batch = net.forward(&mut st_batch, &prompt, true).unwrap().unwrap();
+        let mut st_seq = net.new_state();
+        let mut seq = Vec::new();
+        for (i, &tok) in prompt.iter().enumerate() {
+            if let Some(l) = net
+                .forward(&mut st_seq, &[tok], i + 1 == prompt.len())
+                .unwrap()
+            {
+                seq = l;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        let max_diff = batch
+            .iter()
+            .zip(&seq)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "qwen35moe ({tag}): prefill vs decode max_diff={max_diff}"
+        );
+    }
+}
+
+#[test]
+fn toy_qwen3moe_native_backend_moe_prefill_equals_decode() {
+    let arch = "qwen3moe";
+    let e = 16usize;
+    let nh = 4usize;
+    let nkv = 2usize;
+    let hd = 4usize;
+    let vocab = 12usize;
+    let n_exp = 4usize;
+    let n_used = 2usize;
+    let ff = 16usize;
+    let mut w = GgufWriter::new();
+    w.add_kv("general.architecture", Value::String(arch.into()))
+        .add_kv(format!("{arch}.block_count"), Value::U32(1))
+        .add_kv(format!("{arch}.embedding_length"), Value::U32(e as u32))
+        .add_kv(format!("{arch}.feed_forward_length"), Value::U32(ff as u32))
+        .add_kv(
+            format!("{arch}.attention.head_count"),
+            Value::U32(nh as u32),
+        )
+        .add_kv(
+            format!("{arch}.attention.head_count_kv"),
+            Value::U32(nkv as u32),
+        )
+        .add_kv(
+            format!("{arch}.attention.key_length"),
+            Value::U32(hd as u32),
+        )
+        .add_kv(format!("{arch}.context_length"), Value::U32(64))
+        .add_kv(
+            format!("{arch}.attention.layer_norm_rms_epsilon"),
+            Value::F32(1e-5),
+        )
+        .add_kv(format!("{arch}.rope.freq_base"), Value::F32(10000.0))
+        .add_kv(format!("{arch}.expert_count"), Value::U32(n_exp as u32))
+        .add_kv(
+            format!("{arch}.expert_used_count"),
+            Value::U32(n_used as u32),
+        )
+        .add_kv(
+            format!("{arch}.expert_feed_forward_length"),
+            Value::U32(ff as u32),
+        )
+        .add_kv(format!("{arch}.vocab_size"), Value::U32(vocab as u32));
+    add_t(
+        &mut w,
+        "token_embd.weight",
+        &[e as u64, vocab as u64],
+        f32_bytes(e * vocab, 1, 0.2),
+    );
+    add_t(&mut w, "output_norm.weight", &[e as u64], ones_bytes(e));
+    add_t(
+        &mut w,
+        "output.weight",
+        &[e as u64, vocab as u64],
+        f32_bytes(e * vocab, 2, 0.2),
+    );
+    add_t(&mut w, "blk.0.attn_norm.weight", &[e as u64], ones_bytes(e));
+    add_t(&mut w, "blk.0.ffn_norm.weight", &[e as u64], ones_bytes(e));
+    add_t(
+        &mut w,
+        "blk.0.attn_q.weight",
+        &[e as u64, (nh * hd) as u64],
+        f32_bytes(e * nh * hd, 3, 0.15),
+    );
+    add_t(
+        &mut w,
+        "blk.0.attn_k.weight",
+        &[e as u64, (nkv * hd) as u64],
+        f32_bytes(e * nkv * hd, 4, 0.15),
+    );
+    add_t(
+        &mut w,
+        "blk.0.attn_v.weight",
+        &[e as u64, (nkv * hd) as u64],
+        f32_bytes(e * nkv * hd, 5, 0.15),
+    );
+    add_t(
+        &mut w,
+        "blk.0.attn_output.weight",
+        &[(nh * hd) as u64, e as u64],
+        f32_bytes(nh * hd * e, 6, 0.15),
+    );
+    add_t(
+        &mut w,
+        "blk.0.attn_q_norm.weight",
+        &[hd as u64],
+        ones_bytes(hd),
+    );
+    add_t(
+        &mut w,
+        "blk.0.attn_k_norm.weight",
+        &[hd as u64],
+        ones_bytes(hd),
+    );
+    add_t(
+        &mut w,
+        "blk.0.ffn_gate_inp.weight",
+        &[e as u64, n_exp as u64],
+        f32_bytes(e * n_exp, 7, 0.2),
+    );
+    add_t(
+        &mut w,
+        "blk.0.ffn_gate_exps.weight",
+        &[e as u64, ff as u64, n_exp as u64],
+        f32_bytes(e * ff * n_exp, 8, 0.1),
+    );
+    add_t(
+        &mut w,
+        "blk.0.ffn_up_exps.weight",
+        &[e as u64, ff as u64, n_exp as u64],
+        f32_bytes(e * ff * n_exp, 9, 0.1),
+    );
+    add_t(
+        &mut w,
+        "blk.0.ffn_down_exps.weight",
+        &[ff as u64, e as u64, n_exp as u64],
+        f32_bytes(ff * e * n_exp, 10, 0.1),
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "rustico-toy-qwen3moe-gpu-{}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&path, w.to_bytes()).unwrap();
+    let m = GgufModel::open(&path).unwrap();
+    let cfg = GeneralMoeConfig::from_header(m.header()).unwrap();
+    cfg.validate_tensors(&m).unwrap();
+    let mut net = GeneralMoeGpu::new(CpuBackend::new(), cfg, &m, 32).unwrap();
+
+    let prompt = [1u32, 3, 5, 7];
+    let mut st_batch = net.new_state();
+    let batch = net.forward(&mut st_batch, &prompt, true).unwrap().unwrap();
+    let mut st_seq = net.new_state();
+    let mut seq = Vec::new();
+    for (i, &tok) in prompt.iter().enumerate() {
+        if let Some(l) = net
+            .forward(&mut st_seq, &[tok], i + 1 == prompt.len())
+            .unwrap()
+        {
+            seq = l;
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let max_diff = batch
+        .iter()
+        .zip(&seq)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "qwen3moe GPU native moe: max_diff={max_diff}"
+    );
 }

@@ -22,6 +22,8 @@ pub enum Arch {
     Qwen3,
     /// Qwen3 MoE / Qwen3-Next (GQA + QK-norm + softmax top-k MoE).
     Qwen3Moe,
+    /// Qwen3.5 / Qwen3.6 MoE (3:1 Gated DeltaNet + gated GQA + MoE with gated shared expert).
+    Qwen35Moe,
     /// DeepSeek-V2 / V3 / R1 & GLM-4.5-Air (MLA + decoupled RoPE + sigmoid MoE).
     DeepSeek2,
     /// Mixtral / GPT-OSS (GQA + sliding window + softmax top-k MoE).
@@ -47,6 +49,7 @@ impl Arch {
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
             "qwen3moe" | "qwen3next" => Some(Self::Qwen3Moe),
+            "qwen35moe" => Some(Self::Qwen35Moe),
             "deepseek2" => Some(Self::DeepSeek2),
             "mixtral" | "gpt-oss" => Some(Self::Mixtral),
             "lfm2" => Some(Self::Lfm2),
@@ -72,6 +75,7 @@ impl Arch {
             Self::Qwen2 => "qwen2",
             Self::Qwen3 => "qwen3",
             Self::Qwen3Moe => "qwen3moe",
+            Self::Qwen35Moe => "qwen35moe",
             Self::DeepSeek2 => "deepseek2",
             Self::Mixtral => "mixtral",
             Self::Lfm2 => "lfm2",
@@ -92,6 +96,11 @@ impl Arch {
     /// General MoE architectures handled by the M20 P4.1–P4.3 MoE engine.
     pub fn is_general_moe(self) -> bool {
         matches!(self, Self::Qwen3Moe | Self::DeepSeek2 | Self::Mixtral)
+    }
+
+    /// Qwen3.5 / Qwen3.6 hybrid DeltaNet + GQA MoE architecture.
+    pub fn is_qwen35moe(self) -> bool {
+        matches!(self, Self::Qwen35Moe)
     }
 
     /// Liquid AI LFM2 / LFM2.5 hybrid ShortConv + GQA architectures.
@@ -125,6 +134,7 @@ mod tests {
             ("qwen3", Arch::Qwen3),
             ("qwen3moe", Arch::Qwen3Moe),
             ("qwen3next", Arch::Qwen3Moe),
+            ("qwen35moe", Arch::Qwen35Moe),
             ("deepseek2", Arch::DeepSeek2),
             ("mixtral", Arch::Mixtral),
             ("gpt-oss", Arch::Mixtral),

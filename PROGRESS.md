@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-28 (parte 3) — Supporto GPU `qwen35moe` (Qwen3.5/3.6-35B-A3B) + accelerazione `Backend::moe_ffn` nativo su `qwen3moe` (Qwen3-Coder-30B-A3B)
+- **Modifiche**:
+  - `rustico-model/src/arch.rs`, `qwen35moe.rs`, `universal/qwen35moe.rs`: aggiunta architettura `Qwen35Moe` (`"qwen35moe"`) fedele a `llama.cpp/src/models/qwen35moe.cpp` (3:1 Gated DeltaNet + gated GQA con QK-norm + NeoX RoPE + MoE con shared expert gated via `Backend::prepare_moe`/`Backend::moe_ffn` nativo GPU e fallback per `ffn_gate_up_exps` fuso).
+  - `rustico-model/src/universal/{mod,moe}.rs`: aggiunto `DeviceScratch::moe_ffn`; `GeneralMoeGpu<B>` ora instrada `qwen3moe` (**Qwen3-Coder-30B-A3B**) e `mixtral` direttamente sui kernel GPU nativi `Backend::moe_ffn` (DPAS/XMX su B60 SYCL, MMQ + cache esperti su RTX 3060 CUDA, Vulkan).
+  - `rustico-cli/src/universal.rs`: cablato `Qwen35Moe` in `run`, `bench`, `serve` su SYCL, CUDA, Vulkan e CPU.
+  - `rustico-cpu/tests/universal_arch.rs`: aggiunti test `toy_qwen35moe_native_and_fused_prefill_equals_decode` e `toy_qwen3moe_native_backend_moe_prefill_equals_decode`.
+- **Verifica**: `universal_arch` 4/4 verdi, `rustico-model --lib` 12/12 verdi, `clippy -D warnings` (CPU-only, CUDA, SYCL) 0 warning, build `--release --features sycl` OK.
+
 ### 2026-12-28 (parte 2) — Motore universale GPU (SYCL/CUDA/Vulkan) per M20 + LFM2.5 (`lfm2`/`lfm2moe`) + Inkling 2 (`inkling2`/`inkling2_loop`)
 - **Modifiche**:
   - `rustico-model/src/arch.rs`, `lfm2.rs`, `inkling2.rs`: aggiunte le architetture `Lfm2`, `Lfm2Moe`, `Inkling2`, `Inkling2Loop` con parser GGUF e validazione tensori fedeli ai sorgenti `llama.cpp` (`lfm2.cpp`, `lfm2moe.cpp`, `lfm-base.cpp`, `inkling2.cpp`, `inkling2-loop.cpp`).

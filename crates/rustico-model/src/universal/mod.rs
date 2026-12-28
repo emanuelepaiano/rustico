@@ -10,6 +10,7 @@ pub mod dense;
 pub mod inkling2;
 pub mod lfm2;
 pub mod moe;
+pub mod qwen35moe;
 
 use rustico_backend::{Backend, QTensor, ViewError};
 use rustico_gguf::{GgmlType, GgufModel};
@@ -203,6 +204,30 @@ impl<B: Backend> DeviceScratch<B> {
             .map_err(UniversalError::Backend)?;
         backend
             .download(&self.out_buf, out)
+            .map_err(UniversalError::Backend)?;
+        Ok(())
+    }
+
+    /// Runs native GPU `Backend::moe_ffn` (`n` rows) using pre-allocated device buffers.
+    pub fn moe_ffn(
+        &mut self,
+        backend: &B,
+        dims: &rustico_backend::blocks::MoeDims,
+        w: &B::Moe<'_>,
+        x: &[f32],
+        y: &mut [f32],
+        n: usize,
+    ) -> Result<(), UniversalError<B::Error>> {
+        self.ensure_in(backend, x.len())?;
+        self.ensure_out(backend, y.len())?;
+        backend
+            .upload(x, &mut self.in_buf)
+            .map_err(UniversalError::Backend)?;
+        backend
+            .moe_ffn(dims, w, &self.in_buf, &mut self.out_buf, n)
+            .map_err(UniversalError::Backend)?;
+        backend
+            .download(&self.out_buf, y)
             .map_err(UniversalError::Backend)?;
         Ok(())
     }
