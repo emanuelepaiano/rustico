@@ -10,14 +10,16 @@
 //! cancelled in the scheduler.
 
 mod advice;
+pub mod anthropic;
 pub mod api;
 mod embed;
 mod hw;
 mod inflight;
 pub mod lifecycle;
 pub mod logs;
+pub mod manager;
+mod messages;
 mod monitor;
-mod quote;
 pub mod reasoning;
 pub mod router;
 pub mod toolcalls;
@@ -100,6 +102,8 @@ pub struct AppState {
     /// Name of the compute device the engine runs on (e.g. `cuda`, `sycl:Intel(R) Arc(TM) …`),
     /// so the dashboard can mark that GPU.
     pub device: String,
+    /// Origins allowed to call the API from a browser (`--cors-origin`); empty: no CORS headers.
+    cors: Vec<String>,
 }
 
 impl AppState {
@@ -156,7 +160,14 @@ impl AppState {
             requests: Arc::new(inflight::Registry::new(0)),
             ui_dir: None,
             device: String::new(),
+            cors: Vec::new(),
         }
+    }
+
+    /// Allows browsers to call the API from these origins (`*` for any); empty turns CORS off.
+    pub fn with_cors_origins(mut self, origins: Vec<String>) -> Self {
+        self.cors = origins;
+        self
     }
 
     /// Keeps the prompt, parameters and answer of the last `n` finished requests, for the
@@ -184,20 +195,6 @@ impl AppState {
     }
 
     /// Sets the chat defaults (`--chat-template-kwargs`, `--reasoning-*`).
-    /// Whether the model's template speaks Mistral's syntax.
-    fn mistral(&self) -> bool {
-        self.chat.as_ref().is_some_and(|c| c.mistral())
-    }
-
-    /// The model's thinking markers.
-    fn tags(&self) -> reasoning::Tags {
-        if self.mistral() {
-            reasoning::MISTRAL_THINK
-        } else {
-            reasoning::THINK
-        }
-    }
-
     pub fn with_chat_defaults(mut self, d: reasoning::ChatDefaults) -> Self {
         self.chat_defaults = d;
         self
@@ -223,7 +220,7 @@ impl AppState {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -307,6 +304,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     } else {
         api.route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/messages", post(anthropic::messages))
+            .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
             .route("/v1/embeddings", post(embed::embeddings))
             .route("/v1/rerank", post(embed::rerank))
             .route("/rerank", post(embed::rerank))
@@ -319,7 +318,75 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ui/", get(ui::index))
         .route("/ui/{*file}", get(ui::file))
         .merge(api)
+        .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
+}
+
+/// CORS for browser clients (`--cors-origin`): answers preflight requests before the key check
+/// and adds the allow headers to every other answer, errors included. The origin is echoed when
+/// it is in the list (`*` allows any); without the option nothing is added.
+async fn cors(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> Response {
+    cors_with(&st.cors, req, next).await
+}
+
+pub(crate) async fn cors_with(origins: &[String], req: HttpRequest, next: Next) -> Response {
+    if origins.is_empty() {
+        return next.run(req).await;
+    }
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let any = origins.iter().any(|o| o == "*");
+    let allowed = match &origin {
+        Some(o) if origins.iter().any(|c| c == o) => Some(o.clone()),
+        Some(_) if any => Some("*".to_owned()),
+        None if any => Some("*".to_owned()),
+        _ => None,
+    };
+    let preflight = req.method() == axum::http::Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let asked = req
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .cloned();
+    let mut res = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let Some(allow) = allowed else {
+        return res;
+    };
+    let h = res.headers_mut();
+    if let Ok(v) = allow.parse() {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    if allow != "*" {
+        h.append(header::VARY, header::HeaderValue::from_static("Origin"));
+    }
+    if preflight {
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            asked.unwrap_or_else(|| {
+                header::HeaderValue::from_static(
+                    "authorization, content-type, x-api-key, anthropic-version",
+                )
+            }),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            header::HeaderValue::from_static("600"),
+        );
+    }
+    res
 }
 
 /// Serves on `addr` until Ctrl-C, then asks the scheduler to stop. Blocks.
@@ -410,10 +477,12 @@ async fn auth(
     next: Next,
 ) -> Result<Response, ApiError> {
     if let Some(key) = &st.cfg.api_key {
+        // `Authorization: Bearer <key>`, or `x-api-key: <key>` (Anthropic clients).
         let given = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
         if given != Some(key.as_str()) {
             return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into()));
         }
@@ -479,6 +548,32 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
+/// What the model offers, for the clients that read it from `/v1/models` (OpenWebUI shows the
+/// context and the abilities; llama-swap style UIs the state).
+pub(crate) fn model_card(st: &AppState) -> Value {
+    let src = st.chat.as_ref().map_or("", |c| c.source());
+    let reasoning = ["enable_thinking", "reasoning_effort", "<think>"]
+        .iter()
+        .any(|k| src.contains(k));
+    json!({
+        "id": st.cfg.model_name,
+        "name": st.cfg.model_name,
+        "object": "model",
+        "created": st.created,
+        "owned_by": "rustico",
+        "status": st.model.state().name(),
+        "context_length": st.cfg.n_ctx,
+        "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
+        "capabilities": {
+            "chat": st.chat.is_some(),
+            "tools": st.chat.is_some(),
+            "reasoning": reasoning,
+            "vision": st.vision.is_some(),
+            "embeddings": true,
+        },
+    })
+}
+
 async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
     if let Some(r) = &st.router {
         let mut data = r.models(st.created);
@@ -486,20 +581,16 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
             .iter_mut()
             .find(|m| m["id"] == st.cfg.model_name.as_str())
         {
-            m["meta"] = json!({"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()});
+            let card = model_card(&st);
+            for (k, v) in card.as_object().into_iter().flatten() {
+                if k != "owned_by" {
+                    m[k] = v.clone();
+                }
+            }
         }
         return Json(json!({"object": "list", "data": data}));
     }
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": st.cfg.model_name,
-            "object": "model",
-            "created": st.created,
-            "owned_by": "rustico",
-            "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
-        }],
-    }))
+    Json(json!({"object": "list", "data": [model_card(&st)]}))
 }
 
 #[derive(serde::Deserialize)]
@@ -723,7 +814,6 @@ async fn start(
     think: &Think,
     p: &GenParams,
     kind: &'static str,
-    tools: bool,
 ) -> Result<UnboundedReceiver<Piece>, ApiError> {
     let n_vocab = st.tokenizer.n_vocab();
     if let Some(&t) = prompt.iter().find(|&&t| t as usize >= n_vocab) {
@@ -778,7 +868,7 @@ async fn start(
     let stops = p.stop.clone();
     let watch = think.budget.map(|b| (b, think.message.clone()));
     tokio::task::spawn_blocking(move || {
-        read_events(&st, h, req, n_prompt, stops, watch, tools, tx, guard)
+        read_events(&st, h, req, n_prompt, stops, watch, tx, guard)
     });
     Ok(rx)
 }
@@ -793,7 +883,6 @@ fn read_events(
     n_prompt: usize,
     stops: Vec<String>,
     budget: Option<(usize, String)>,
-    tools: bool,
     tx: UnboundedSender<Piece>,
     guard: inflight::Guard,
 ) {
@@ -808,26 +897,15 @@ fn read_events(
     let mut first: Option<std::time::Instant> = None;
     let mut staged = false;
     // The thinking budget: tokens so far, whether the block is still open, the ids to continue from.
-    let tags = st.tags();
-    let mut watch = reasoning::ThinkWatch::new(budget.is_some()).with_tags(tags);
+    let mut watch = reasoning::ThinkWatch::new(budget.is_some());
     let mut think_tokens = 0usize;
     let mut ids: Vec<u32> = Vec::new();
     let mut h = h;
-    // The thinking and call markers are tokens the detokenizer would hide: the split and the
-    // call parser need their text.
-    let markers: &[&str] = if st.mistral() {
-        &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
-    } else if tools {
-        &[
-            "<think>",
-            "</think>",
-            toolcalls::CALL_OPEN,
-            toolcalls::CALL_CLOSE,
-        ]
-    } else {
-        &["<think>", "</think>"]
-    };
-    let think_ids: Vec<u32> = markers.iter().filter_map(|t| tok.token_id(t)).collect();
+    // `<think>` and `</think>` are tokens the detokenizer would hide: the split needs their text.
+    let think_ids: Vec<u32> = ["<think>", "</think>"]
+        .iter()
+        .filter_map(|t| tok.token_id(t))
+        .collect();
     'stage: loop {
         let mut force: Option<String> = None;
         for ev in h.events.iter() {
@@ -897,7 +975,7 @@ fn read_events(
                         && pending.is_empty()
                         && think_tokens >= *b
                     {
-                        force = Some(format!("\n{msg}\n{}\n\n", tags.close));
+                        force = Some(format!("\n{msg}\n</think>\n\n"));
                         break;
                     }
                 }
@@ -952,7 +1030,6 @@ fn read_events(
                     return;
                 }
                 Event::Error(e) => {
-                    tracing::error!("request {} failed: {e}", guard.live.id());
                     let _ = tx.send(Piece::Error(e));
                     return;
                 }
@@ -1245,7 +1322,7 @@ async fn completions(
         prompt,
         Vec::new(),
         Think::off(),
-        None,
+        false,
         p,
     )
     .await
@@ -1255,7 +1332,7 @@ async fn chat_completions(
     State(st): State<Arc<AppState>>,
     JsonBody(r): JsonBody<ChatRequest>,
 ) -> Result<Response, ApiError> {
-    let p = r
+    let mut p = r
         .fields
         .params(st.tokenizer.n_vocab())
         .map_err(ApiError::bad)?;
@@ -1276,8 +1353,6 @@ async fn chat_completions(
         });
     }
     toolcalls::normalize_tool_arguments(&mut messages);
-    let choice =
-        toolcalls::choice(r.tool_choice.as_ref(), r.tools.as_ref()).map_err(ApiError::bad)?;
     let encoded = if images.is_empty() {
         Vec::new()
     } else {
@@ -1300,6 +1375,7 @@ async fn chat_completions(
     let Some(ct) = &st.chat else {
         return Err(ApiError::bad("the model has no chat template"));
     };
+    messages::normalize(&mut messages, ct.source());
     let d = &st.chat_defaults;
     let format = match r.reasoning_format.as_deref() {
         Some(f) => f.parse().map_err(ApiError::bad)?,
@@ -1309,11 +1385,30 @@ async fn chat_completions(
         Some(b) => reasoning::budget_from(b),
         None => d.budget,
     };
-    let quoted = quote::mark(&mut messages, &st.tokenizer, st.tags());
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
-    let tools = r.tools.filter(|_| choice != toolcalls::Choice::None);
-    if let Some(t) = &tools {
-        vars["tools"] = t.clone();
+    let choice =
+        toolcalls::ToolChoice::from_value(r.tool_choice.as_ref()).map_err(ApiError::bad)?;
+    // `tool_choice: "none"`: the model is not told about the tools and nothing is parsed as a call.
+    let tools = r.tools.filter(|_| choice != toolcalls::ToolChoice::None);
+    let has_tools = tools.is_some();
+    let dialect = d.tool_dialect.resolve(ct.source(), "");
+    if let Some(g) = toolcalls::tool_grammar(
+        dialect,
+        tools.as_ref(),
+        &choice,
+        r.parallel_tool_calls.unwrap_or(true),
+    )
+    .map_err(ApiError::bad)?
+    {
+        if p.grammar.is_some() {
+            return Err(ApiError::bad(
+                "tool_choice \"required\" or a named function cannot be combined with response_format, json_schema or grammar",
+            ));
+        }
+        p.grammar = Some(g);
+    }
+    if let Some(t) = tools {
+        vars["tools"] = t;
     }
     for (k, v) in &d.kwargs {
         vars[k] = v.clone();
@@ -1322,11 +1417,7 @@ async fn chat_completions(
         vars["enable_thinking"] = false.into();
     }
     if let Some(e) = &r.reasoning_effort {
-        vars["reasoning_effort"] = if ct.mistral() {
-            reasoning::mistral_effort(e).into()
-        } else {
-            reasoning::effort_alias(e).into()
-        };
+        vars["reasoning_effort"] = reasoning::effort_alias(e).into();
     }
     // Constrained output starts at the first token: with the thinking block open the grammar
     // would apply to the thoughts. Unless the request says how to think, it does not.
@@ -1345,25 +1436,15 @@ async fn chat_completions(
     for (k, v) in r.chat_template_kwargs.into_iter().flatten() {
         vars[k] = v;
     }
-    // A call the request demands: the server writes its start, the model goes on from there. A
-    // grammar has its own first token.
-    let opening = toolcalls::opening(&choice, st.mistral()).filter(|_| p.grammar.is_none());
-    if opening.is_some() {
-        vars["enable_thinking"] = false.into();
-        if let Some(v) = vars.as_object_mut() {
-            v.remove("reasoning_effort");
-        }
-    }
-    let mut text = ct
+    let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-    if let Some(o) = &opening {
-        if reasoning::prompt_opens_thinking(&text, st.tags()) {
-            text.push_str(st.tags().close);
-        }
-        text.push_str(o);
-    }
-    let open = reasoning::prompt_opens_thinking(&text, st.tags());
+    let tags = if ct.mistral() {
+        reasoning::MISTRAL_THINK
+    } else {
+        reasoning::THINK
+    };
+    let open = reasoning::prompt_opens_thinking(&text, tags);
     let think = Think {
         open,
         split: format == reasoning::ReasoningFormat::Deepseek,
@@ -1371,18 +1452,7 @@ async fn chat_completions(
         budget: budget.filter(|&b| b > 0 && open),
         message: d.budget_message.clone(),
     };
-    let mut prompt = if quoted {
-        quote::encode(&text, &st.tokenizer)
-    } else {
-        st.tokenizer.encode(&text, true, true)
-    };
-    // a template that writes the BOS itself, and a tokenizer that adds one
-    if let [a, b, ..] = prompt[..]
-        && a == b
-        && st.tokenizer.bos == Some(a)
-    {
-        prompt.remove(0);
-    }
+    let mut prompt = st.tokenizer.encode(&text, true, true);
     let mut media = Vec::new();
     if !encoded.is_empty() {
         let pad = st
@@ -1404,15 +1474,7 @@ async fn chat_completions(
             })
             .collect();
     }
-    let tools = tools.map(|declared| Tools { declared, opening });
-    respond(st, Kind::Chat, prompt, media, think, tools, p).await
-}
-
-/// The tools of a chat request.
-struct Tools {
-    declared: Value,
-    /// The start of a call the server wrote into the prompt.
-    opening: Option<String>,
+    respond(st, Kind::Chat, prompt, media, think, has_tools, p).await
 }
 
 async fn respond(
@@ -1422,56 +1484,74 @@ async fn respond(
     media: Vec<rustico_engine::scheduler::Media>,
     think: Think,
     // The request carried `tools`: parse the model's native call syntax out of the answer.
-    tools: Option<Tools>,
+    tools: bool,
     p: GenParams,
 ) -> Result<Response, ApiError> {
-    let mut rx = start(&st, prompt, media, &think, &p, kind.name(), tools.is_some()).await?;
-    let splitter = (think.split && kind == Kind::Chat)
-        .then(|| reasoning::Splitter::new(think.open).with_tags(st.tags()));
-    let opening = tools.as_ref().and_then(|t| t.opening.clone());
-    let parser = tools.map(|t| {
-        if st.mistral() {
-            toolcalls::Parser::mistral()
-        } else {
-            toolcalls::Parser::new().with_tools(&t.declared)
-        }
+    let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
+    let tags = if st.chat.as_ref().is_some_and(|c| c.mistral()) {
+        reasoning::MISTRAL_THINK
+    } else {
+        reasoning::THINK
+    };
+    let mut splitter = (think.split && kind == Kind::Chat)
+        .then(|| reasoning::Splitter::new(think.open).with_tags(tags));
+    let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
+        let d = st
+            .chat_defaults
+            .tool_dialect
+            .resolve(st.chat.as_ref().map_or("", |c| c.source()), "");
+        toolcalls::Parser::with_dialect(d)
     });
-    let mut answer = Answer::new(splitter, parser, st.mistral());
-    if let Some(o) = opening {
-        answer.text(o);
-    }
+    let mut calls: Vec<(String, String)> = Vec::new();
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
     if !p.stream {
         let mut text = String::new();
         let mut thinking = String::new();
-        let mut calls: Vec<(String, String)> = Vec::new();
-        let mut take = |outs: Vec<Out>| {
-            for o in outs {
-                match o {
-                    Out::Reasoning(t) => thinking.push_str(&t),
-                    Out::Content(t) => text.push_str(&t),
-                    Out::Call(name, args) => calls.push((name, args)),
-                }
-            }
-        };
         while let Some(piece) = rx.recv().await {
             match piece {
-                Piece::Text(t) => take(answer.text(t)),
+                Piece::Text(t) => {
+                    let parts = match &mut splitter {
+                        Some(sp) => sp.push(&t),
+                        None => vec![(reasoning::Part::Content, t)],
+                    };
+                    route(
+                        parts,
+                        &mut thinking,
+                        &mut text,
+                        &mut calls,
+                        &mut tool_parser,
+                    );
+                }
                 Piece::Probs { .. } => {}
                 Piece::Done {
                     reason,
                     usage,
                     timings,
                 } => {
-                    let (rest, reason) = answer.finish(reason);
-                    take(rest);
+                    if let Some(sp) = &mut splitter {
+                        route(
+                            sp.finish(),
+                            &mut thinking,
+                            &mut text,
+                            &mut calls,
+                            &mut tool_parser,
+                        );
+                    }
+                    if let Some(tp) = &mut tool_parser {
+                        tool_events(tp.finish(), &mut text, &mut calls);
+                    }
+                    let reason = if calls.is_empty() {
+                        reason
+                    } else {
+                        "tool_calls"
+                    };
                     let mut v = kind.full(&id, &model, text, reason, usage, timings);
                     if !calls.is_empty() {
                         v["choices"][0]["message"]["tool_calls"] =
                             toolcalls::tool_calls(calls).into();
                     }
-                    if think.split && !thinking.is_empty() {
+                    if splitter.is_some() && !thinking.is_empty() {
                         v["choices"][0]["message"]["reasoning_content"] = thinking.trim().into();
                     }
                     return Ok(Json(v).into_response());
@@ -1499,29 +1579,32 @@ async fn respond(
         if kind == Kind::Chat && !send(kind.chunk(&id, &model, None, None)) {
             return;
         }
-        let mut n_calls = 0;
-        let mut emit = |outs: Vec<Out>| {
-            outs.into_iter().all(|o| {
-                let mut c = kind.chunk(&id, &model, None, None);
-                match o {
-                    Out::Content(t) => c = kind.chunk(&id, &model, Some(&t), None),
-                    Out::Reasoning(t) => {
-                        c["choices"][0]["delta"] = json!({"reasoning_content": t});
-                    }
-                    Out::Call(name, args) => {
-                        let tc = toolcalls::delta_call(n_calls, &name, &args);
-                        n_calls += 1;
-                        c["choices"][0]["delta"] = json!({"tool_calls": [tc]});
-                    }
-                }
-                send(c)
-            })
-        };
         while let Some(piece) = rx.recv().await {
             match piece {
                 Piece::Text(t) => {
-                    if !emit(answer.text(t)) {
-                        return;
+                    let parts = match &mut splitter {
+                        Some(sp) => sp.push(&t),
+                        None => vec![(reasoning::Part::Content, t)],
+                    };
+                    for (part, t) in parts {
+                        if part == reasoning::Part::Reasoning {
+                            let mut c = kind.chunk(&id, &model, Some(&t), None);
+                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
+                            if !send(c) {
+                                return;
+                            }
+                        } else if let Some(tp) = &mut tool_parser {
+                            for ev in tp.push(&t) {
+                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let c = kind.chunk(&id, &model, Some(&t), None);
+                            if !send(c) {
+                                return;
+                            }
+                        }
                     }
                 }
                 Piece::Probs {
@@ -1543,10 +1626,39 @@ async fn respond(
                     usage,
                     timings,
                 } => {
-                    let (rest, reason) = answer.finish(reason);
-                    if !emit(rest) {
-                        return;
+                    let parts = splitter.as_mut().map(|s| s.finish()).unwrap_or_default();
+                    for (part, t) in parts {
+                        if part == reasoning::Part::Reasoning {
+                            let mut c = kind.chunk(&id, &model, Some(&t), None);
+                            c["choices"][0]["delta"] = json!({"reasoning_content": t});
+                            if !send(c) {
+                                return;
+                            }
+                        } else if let Some(tp) = &mut tool_parser {
+                            for ev in tp.push(&t) {
+                                if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let c = kind.chunk(&id, &model, Some(&t), None);
+                            if !send(c) {
+                                return;
+                            }
+                        }
                     }
+                    if let Some(tp) = &mut tool_parser {
+                        for ev in tp.finish() {
+                            if !emit_one(&send, kind, &id, &model, ev, &mut calls) {
+                                return;
+                            }
+                        }
+                    }
+                    let reason = if calls.is_empty() {
+                        reason
+                    } else {
+                        "tool_calls"
+                    };
                     let mut last = kind.chunk(&id, &model, None, Some(reason));
                     last["timings"] = json!(timings);
                     if !send(last) {
@@ -1575,121 +1687,57 @@ async fn respond(
         .into_response())
 }
 
-/// What a piece of generated text turned out to be.
-#[derive(Debug, PartialEq)]
-enum Out {
-    Reasoning(String),
-    Content(String),
-    /// The name and the arguments, a JSON object string.
-    Call(String, String),
-}
-
-/// Splits the generated text into thinking, answer and tool calls.
-struct Answer {
-    splitter: Option<reasoning::Splitter>,
-    parser: Option<toolcalls::Parser>,
-    /// The thinking not over yet, watched for calls.
-    thoughts: Option<toolcalls::ThoughtCalls>,
-    /// Calls made in the thinking, for the end of an answer that makes none.
-    thought: Vec<toolcalls::Event>,
-    called: bool,
-}
-
-impl Answer {
-    fn new(
-        splitter: Option<reasoning::Splitter>,
-        parser: Option<toolcalls::Parser>,
-        mistral: bool,
-    ) -> Self {
-        let thoughts = parser
-            .clone()
-            .filter(|_| splitter.is_some() && !mistral)
-            .map(toolcalls::ThoughtCalls::new);
-        Self {
-            splitter,
-            parser,
-            thoughts,
-            thought: Vec::new(),
-            called: false,
+/// Routes think-split parts into the accumulators, through the tool parser when there is one.
+fn route(
+    parts: Vec<(reasoning::Part, String)>,
+    thinking: &mut String,
+    text: &mut String,
+    calls: &mut Vec<(String, String)>,
+    tp: &mut Option<toolcalls::Parser>,
+) {
+    for (part, s) in parts {
+        match part {
+            reasoning::Part::Reasoning => thinking.push_str(&s),
+            reasoning::Part::Content => match tp {
+                Some(p) => tool_events(p.push(&s), text, calls),
+                None => text.push_str(&s),
+            },
         }
-    }
-
-    fn text(&mut self, t: String) -> Vec<Out> {
-        let parts = match &mut self.splitter {
-            Some(sp) => sp.push(&t),
-            None => vec![(reasoning::Part::Content, t)],
-        };
-        self.parts(parts)
-    }
-
-    fn parts(&mut self, parts: Vec<(reasoning::Part, String)>) -> Vec<Out> {
-        let mut out = Vec::new();
-        for (part, t) in parts {
-            if part == reasoning::Part::Reasoning {
-                let t = match &mut self.thoughts {
-                    Some(th) => th.push(&t),
-                    None => t,
-                };
-                if !t.is_empty() {
-                    out.push(Out::Reasoning(t));
-                }
-                continue;
-            }
-            self.end_thoughts(false, &mut out);
-            match &mut self.parser {
-                Some(p) => {
-                    let events = p.push(&t);
-                    self.events(events, &mut out);
-                }
-                None => out.push(Out::Content(t)),
-            }
-        }
-        out
-    }
-
-    fn end_thoughts(&mut self, cut: bool, out: &mut Vec<Out>) {
-        if let Some(mut th) = self.thoughts.take() {
-            let (rest, calls) = th.finish(cut);
-            if !rest.is_empty() {
-                out.push(Out::Reasoning(rest));
-            }
-            self.thought = calls;
-        }
-    }
-
-    fn events(&mut self, events: Vec<toolcalls::Event>, out: &mut Vec<Out>) {
-        for ev in events {
-            out.push(match ev {
-                toolcalls::Event::Content(c) => Out::Content(c),
-                toolcalls::Event::Call { name, arguments } => {
-                    self.called = true;
-                    Out::Call(name, arguments)
-                }
-            });
-        }
-    }
-
-    /// The end of the output: what was held, and the finish reason to report. An answer the
-    /// limit cut short says so even if it made calls: the last one may be missing.
-    fn finish(&mut self, reason: &'static str) -> (Vec<Out>, &'static str) {
-        let parts = self.splitter.as_mut().map(|s| s.finish());
-        let mut out = self.parts(parts.unwrap_or_default());
-        self.end_thoughts(reason != "stop", &mut out);
-        if let Some(p) = &mut self.parser {
-            let events = p.finish();
-            self.events(events, &mut out);
-        }
-        if !self.called {
-            let calls = std::mem::take(&mut self.thought);
-            self.events(calls, &mut out);
-        }
-        let reason = match reason {
-            "stop" if self.called => "tool_calls",
-            r => r,
-        };
-        (out, reason)
     }
 }
 
+/// Routes tool-parser events into the accumulators (non-streaming path).
+fn tool_events(ves: Vec<toolcalls::Event>, text: &mut String, calls: &mut Vec<(String, String)>) {
+    for ev in ves {
+        match ev {
+            toolcalls::Event::Content(c) => text.push_str(&c),
+            toolcalls::Event::Call { name, arguments } => calls.push((name, arguments)),
+        }
+    }
+}
+
+/// Emits one tool-parser event as an SSE chunk (streaming path). `false` = the client is gone.
+fn emit_one(
+    send: &dyn Fn(Value) -> bool,
+    kind: Kind,
+    id: &str,
+    model: &str,
+    ev: toolcalls::Event,
+    calls: &mut Vec<(String, String)>,
+) -> bool {
+    match ev {
+        toolcalls::Event::Content(c) => send(kind.chunk(id, model, Some(&c), None)),
+        toolcalls::Event::Call { name, arguments } => {
+            calls.push((name.clone(), arguments.clone()));
+            let tc = toolcalls::delta_call(calls.len() - 1, &name, &arguments);
+            let mut ch = kind.chunk(id, model, None, None);
+            ch["choices"][0]["delta"] = json!({"tool_calls": [tc]});
+            send(ch)
+        }
+    }
+}
+
+#[cfg(test)]
+mod client_compat;
 #[cfg(test)]
 mod tests;

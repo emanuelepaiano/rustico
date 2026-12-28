@@ -514,6 +514,39 @@ there is enough: at least one minute of uptime and 10 completed requests.
 
 They are **hints, not measurements**: they do not know whether your requests really share a prefix. To decide with numbers use `rustico tune`.
 
+## 4c. Several models and agentic clients
+
+### 4c.1 `serve --config models.yaml`
+
+One process, several models, llama-swap style. Start from [config.example.yaml](config.example.yaml) and check it before starting:
+
+```bash
+./target/release/rustico config check --config models.yaml          # errors, warnings, memory estimate
+./target/release/rustico serve --config models.yaml
+```
+
+- A request names its model in `model` (id, alias or **route**). The model is loaded on demand; requests for a model that is loading wait for it.
+- Models of a group with `swap: true` share one device: asking for another model unloads the one on it (requests in flight get up to `drain_timeout_s`, then they are cancelled). `pinned: true` keeps a model on the device: asking for another model of its group answers 409.
+- A model not used for `ttl_s` seconds is unloaded (`default_ttl_s`, `0` = never).
+- Before a swap the server checks that the device got its memory back (warning under 98% of the empty-group value, refusal under 90%).
+- Routes (`routes:`) give a name to a model plus defaults (`temperature`, `top_p`, `enable_thinking`, `system_prompt`) that fill only what the request leaves out.
+- `GET /v1/models` lists every name with its state; `GET /api/models` adds groups and device memory. `POST /api/models/load` and `/api/models/unload` take `{"model": "name"}`. `POST /api/config/reload` re-reads the file and replaces the **routes**; models added, removed or with other options are listed in `restart_needed` and need a restart.
+- `http://host:8182/models` is a small page with the same controls. `upstreams:` and a per-route `tool_parser` are accepted but not applied yet.
+
+### 4c.2 Clients
+
+Every client below talks to the same server; with `--api-key KEY` give the same key to the client. The payloads of these clients are reproduced by the tests in `crates/rustico-server/src/client_compat.rs` (tool calls, streaming, tool results in the next turn, errors); **the clients themselves have not been run against a real session yet**, so treat the settings as a starting point.
+
+| Client | Protocol | Settings |
+|---|---|---|
+| Claude Code | Anthropic `/v1/messages` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8182`, `ANTHROPIC_AUTH_TOKEN=KEY` (any text without `--api-key`), `ANTHROPIC_MODEL=<name>` |
+| OpenCode | OpenAI chat | an OpenAI-compatible provider in `opencode.json` with `baseURL` `http://127.0.0.1:8182/v1`, the key and the model names from `/v1/models` |
+| Goose | OpenAI chat | provider `openai`, `OPENAI_HOST=http://127.0.0.1:8182`, `OPENAI_API_KEY=KEY`, the model name |
+| `dsh` | OpenAI chat with `reasoning_content` | base URL `http://127.0.0.1:8182/v1`, key, model name; the reasoning of earlier turns is accepted back |
+| OpenWebUI | OpenAI chat | `OPENAI_API_BASE_URL=http://host:8182/v1`, `OPENAI_API_KEY=KEY`; start the server with `--cors-origin '*'` (or the page's origin) for browser access |
+
+Tips: with tool-calling clients keep `--ctx` large enough for the client's system prompt (Claude Code sends tens of thousands of tokens), and give the agent model a route with `enable_thinking: false` if its turns are too slow.
+
 ## 5. Router to other engines
 
 To send other models to llama.cpp, vLLM, Ollama or an OpenAI-compatible API over HTTP:

@@ -39,6 +39,15 @@ pub struct ChatArgs {
     /// closes the thinking block itself.
     #[arg(long, value_name = "N", default_value_t = -1, allow_negative_numbers = true)]
     pub reasoning_budget: i64,
+    /// Syntax of the model's tool calls: `auto` (from the chat template and architecture),
+    /// `qwen4`, `hermes_json`, `deepseek` or `mistral`.
+    #[arg(
+        long,
+        value_name = "DIALECT",
+        default_value = "auto",
+        env = "RUSTICO_TOOL_PARSER"
+    )]
+    pub tool_parser: String,
     /// Text written before the closing tag when the budget runs out.
     #[arg(long, value_name = "TEXT")]
     pub reasoning_budget_message: Option<String>,
@@ -102,7 +111,12 @@ impl ChatArgs {
             .reasoning_format
             .parse()
             .map_err(|e: String| anyhow::anyhow!(e))?;
+        let tool_dialect = self
+            .tool_parser
+            .parse()
+            .map_err(|e: String| anyhow::anyhow!(e))?;
         Ok(ChatDefaults {
+            tool_dialect,
             kwargs: self.kwargs()?,
             format,
             budget: rustico_server::reasoning::budget_from(self.reasoning_budget),

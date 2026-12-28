@@ -120,7 +120,7 @@ fn special_tokens() {
 fn unsupported_pre_tokenizer() {
     let bytes = GgufWriter::new()
         .add_kv(K_MODEL, s("gpt2"))
-        .add_kv(K_PRE, s("llama-bpe"))
+        .add_kv(K_PRE, s("unknown-future-pre"))
         .to_bytes();
     let h = GgufHeader::parse(&bytes, bytes.len() as u64).unwrap();
     assert!(matches!(

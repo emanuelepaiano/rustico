@@ -6,6 +6,7 @@
 mod bench;
 mod bench_experts;
 mod chatopts;
+mod config_yaml;
 mod convert_dflash;
 mod convert_nemochonk;
 mod cpu;
@@ -17,6 +18,7 @@ mod inspect;
 mod load;
 mod log;
 mod minicpm;
+mod moe_arch;
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 mod nemochonk;
 mod ngram_build;
@@ -27,6 +29,7 @@ mod run;
 mod safetensors;
 mod serve;
 mod tune;
+mod universal;
 mod vision;
 
 use std::path::PathBuf;
@@ -43,6 +46,18 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Validate a `models.yaml`: references, names, files, and the memory each model needs.
+    Check {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        /// Do not look for the model files (check the structure only).
+        #[arg(long)]
+        no_files: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -92,7 +107,7 @@ enum Cmd {
         text: String,
     },
     /// Generate text from one or more prompts (GPU with the hybrid MoE; --cpu: reference).
-    Run(run::Args),
+    Run(Box<run::Args>),
     /// Describe an image with the vision tower and the model (M15, experimental).
     Describe(describe::Args),
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
@@ -102,6 +117,9 @@ enum Cmd {
     Tune(tune::Args),
     /// List the usage profiles of `serve --profile` and the values they set.
     Profiles,
+    /// `models.yaml`: several models for one server (see docs/config.example.yaml).
+    #[command(subcommand)]
+    Config(ConfigCmd),
     /// Router alone: forwards OpenAI-style requests to the upstream engines of a router.toml
     /// (no model is loaded).
     Router {
@@ -191,6 +209,9 @@ fn main() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.cmd {
         Cmd::Tune(a) => tune::run(&a),
+        Cmd::Config(ConfigCmd::Check { config, no_files }) => {
+            config_yaml::check(&config, !no_files)
+        }
         Cmd::Profiles => {
             print!("{}\n{}", profile::table(), hardware::table());
             Ok(())
@@ -225,7 +246,7 @@ fn main() -> Result<()> {
             chat,
             &chat_opts,
         ),
-        Cmd::Run(a) => run::run(a, matches.subcommand_matches("run").expect("run matches")),
+        Cmd::Run(a) => run::run(*a, matches.subcommand_matches("run").expect("run matches")),
         Cmd::Describe(a) => describe::run(&a),
         Cmd::Serve(a) => serve::run(
             *a,

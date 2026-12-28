@@ -1,14 +1,12 @@
-//! Configuration and tensor validation for MiniCPM (and dense Llama-like) GGUF models.
-//!
-//! Covers `general.architecture == "minicpm"` (MiniCPM4-0.5B, MiniCPM4-8B, MiniCPM4.1-8B) as well
-//! as standard dense `"llama"` models (`embedding_scale = residual_scale = logit_scale = 1.0`).
+//! Configuration and tensor validation for dense GGUF models (`minicpm`, `llama`, `qwen2`,
+//! `qwen3`), covering MiniCPM4, Llama 2/3, Qwen2/2.5, and Qwen3 (M20 P4.4).
 //! Everything is read from GGUF metadata (AGENTS.md §2.4).
 
 use rustico_gguf::{GgufHeader, GgufModel};
 
 use crate::ConfigError;
 
-/// Hyperparameters of a MiniCPM / dense Transformer model.
+/// Hyperparameters of a dense Transformer model (`minicpm`, `llama`, `qwen2`, `qwen3`).
 #[derive(Clone, Debug)]
 pub struct MiniCpmConfig {
     pub arch: String,
@@ -28,6 +26,12 @@ pub struct MiniCpmConfig {
     pub rope_freq_base: f32,
     pub rope_dims: usize,
     pub rope_orig_ctx: usize,
+    /// `true` for NeoX half-split RoPE (`qwen2`, `qwen3`), `false` for NORM adjacent-pair RoPE (`minicpm`, `llama`).
+    pub rope_neox: bool,
+    /// `true` when Q/K/V projections have additive biases (`qwen2`).
+    pub has_qkv_bias: bool,
+    /// `true` when Q and K have per-head RMSNorm (`qwen3`).
+    pub has_qk_norm: bool,
     pub tied_output: bool,
     pub has_rope_factors_short: bool,
     pub has_rope_factors_long: bool,
@@ -35,7 +39,7 @@ pub struct MiniCpmConfig {
 
 impl MiniCpmConfig {
     pub fn is_supported_arch(arch: &str) -> bool {
-        matches!(arch, "minicpm" | "llama")
+        matches!(arch, "minicpm" | "llama" | "qwen2" | "qwen3")
     }
 
     pub fn from_header(h: &GgufHeader) -> Result<Self, ConfigError> {
@@ -105,6 +109,9 @@ impl MiniCpmConfig {
             rope_freq_base: f_opt("rope.freq_base", 10_000.0),
             rope_dims,
             rope_orig_ctx,
+            rope_neox: matches!(arch, "qwen2" | "qwen3"),
+            has_qkv_bias: h.tensor("blk.0.attn_q.bias").is_some(),
+            has_qk_norm: h.tensor("blk.0.attn_q_norm.weight").is_some(),
             tied_output: h.tensor("output.weight").is_none(),
             has_rope_factors_short: h.tensor("rope_factors_short.weight").is_some(),
             has_rope_factors_long: h.tensor("rope_factors_long.weight").is_some(),

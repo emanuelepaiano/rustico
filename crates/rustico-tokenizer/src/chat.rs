@@ -23,6 +23,7 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos_token: String,
     eos_token: String,
+    source: String,
     mistral: bool,
 }
 
@@ -42,6 +43,7 @@ impl ChatTemplate {
             env,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
+            source: source.into(),
             mistral: source.contains("[TOOL_CALLS]") || source.contains("[THINK]"),
         })
     }
@@ -72,6 +74,11 @@ impl ChatTemplate {
                 .to_owned()
         };
         Self::new(src, &text(tok.bos), &text(tok.eos))
+    }
+
+    /// The Jinja source of the template (for detecting the tool-call syntax it documents).
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// Whether the template speaks Mistral's syntax: `[THINK]…[/THINK]` reasoning and

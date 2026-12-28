@@ -507,6 +507,36 @@ fn reuses_the_slot_whose_tokens_prefix_the_prompt() {
 }
 
 #[test]
+fn an_unrelated_request_takes_the_slot_with_the_least_to_lose() {
+    let mut s = sched(2, 256, 16);
+    let c = s.client();
+    // Slot 0 ends up with a long conversation, slot 1 with a short one.
+    let long: Vec<u32> = (0..40).collect();
+    let h1 = c.submit(req(long, 3)).unwrap();
+    drain(&mut s);
+    collect(&h1).unwrap();
+    let h2 = c.submit(req(vec![41, 42], 2)).unwrap();
+    drain(&mut s);
+    collect(&h2).unwrap();
+    // A request that shares nothing (a title generation) replaces the short one, not the long.
+    let h3 = c.submit(req(vec![45, 46, 47], 2)).unwrap();
+    drain(&mut s);
+    assert!(matches!(
+        h3.events.recv().unwrap(),
+        Event::Started { slot: 1, cached: 0 }
+    ));
+    collect(&h3).unwrap();
+    // The long conversation is still there to be continued.
+    let again: Vec<u32> = (0..40).chain([44]).collect();
+    let h4 = c.submit(req(again, 2)).unwrap();
+    drain(&mut s);
+    assert!(matches!(
+        h4.events.recv().unwrap(),
+        Event::Started { slot: 0, cached } if cached >= 40
+    ));
+}
+
+#[test]
 fn cancel_queued_running_and_dropped() {
     let mut s = sched(1, 256, 4);
     let c = s.client();
@@ -1493,6 +1523,49 @@ fn image(start: usize, gh: usize, gw: usize) -> Media {
         gw,
         embeds: Arc::new(vec![0.0; gh * gw]),
     }
+}
+
+/// The prefix cache's disk tier keys images by content too: after a restart the same picture and
+/// text start from the saved blocks, another picture does not.
+#[test]
+fn images_reach_the_disk_tier_and_come_back_after_a_restart() {
+    let dir = rustico_kv::disk::scratch_dir("sched-img");
+    let img = |hash: u64| Media {
+        hash,
+        ..image(4, 2, 2)
+    };
+    let p: Vec<u32> = (0..40).collect();
+    let started = |s: &mut Scheduler<Fake>, media: Vec<Media>| {
+        let mut r = req(p.clone(), 3);
+        r.media = media;
+        let h = s.client().submit(r).unwrap();
+        drain(s);
+        let Event::Started { cached, .. } = h.events.recv().unwrap() else {
+            panic!("not started")
+        };
+        collect(&h).unwrap();
+        cached
+    };
+    {
+        let mut s = sched_media();
+        s.enable_prefix_cache(8, 1 << 20).unwrap();
+        s.enable_disk_cache(&dir, 7, 0, false).unwrap();
+        assert_eq!(started(&mut s, vec![img(7)]), 0);
+        s.flush_disk_cache();
+        assert!(s.disk_cache().unwrap().written_blocks > 0);
+    }
+    let mut s = sched_media();
+    s.enable_prefix_cache(8, 1 << 20).unwrap();
+    s.enable_disk_cache(&dir, 7, 0, false).unwrap();
+    assert_eq!(started(&mut s, vec![img(8)]), 0, "another picture");
+    assert_eq!(started(&mut s, vec![img(7)]), 32, "the same picture");
+    assert!(s.disk_cache().unwrap().read_hits > 0);
+    assert_eq!(
+        s.model().attached.len(),
+        2,
+        "the image is registered before the blocks"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

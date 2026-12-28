@@ -514,6 +514,39 @@ non ce ne sono abbastanza: almeno un minuto di uptime e 10 richieste concluse.
 
 Sono **indizi, non misure**: non sanno se le tue richieste condividono davvero un prefisso. Per decidere con i numeri usa `rustico tune`.
 
+## 4c. Più modelli e client agentici
+
+### 4c.1 `serve --config models.yaml`
+
+Un processo, più modelli, stile llama-swap. Parti da [config.example.yaml](config.example.yaml) e controllalo prima di avviare:
+
+```bash
+./target/release/rustico config check --config models.yaml          # errori, avvisi, stima della memoria
+./target/release/rustico serve --config models.yaml
+```
+
+- La richiesta indica il modello in `model` (id, alias o **route**). Il modello si carica su richiesta; le richieste per un modello in caricamento aspettano.
+- I modelli di un gruppo con `swap: true` condividono un device: chiedere un altro modello scarica quello presente (le richieste in corso hanno fino a `drain_timeout_s`, poi vengono annullate). `pinned: true` tiene il modello sul device: chiedere un altro modello del suo gruppo risponde 409.
+- Un modello non usato per `ttl_s` secondi viene scaricato (`default_ttl_s`, `0` = mai).
+- Prima di uno swap il server controlla che il device abbia restituito la memoria (avviso sotto il 98% del valore a gruppo vuoto, rifiuto sotto il 90%).
+- Le route (`routes:`) danno un nome a un modello più dei default (`temperature`, `top_p`, `enable_thinking`, `system_prompt`) che riempiono solo ciò che la richiesta non dice.
+- `GET /v1/models` elenca ogni nome con il suo stato; `GET /api/models` aggiunge gruppi e memoria del device. `POST /api/models/load` e `/api/models/unload` prendono `{"model": "nome"}`. `POST /api/config/reload` rilegge il file e sostituisce le **route**; modelli aggiunti, tolti o con altre opzioni compaiono in `restart_needed` e richiedono un riavvio.
+- `http://host:8182/models` è una piccola pagina con gli stessi comandi. `upstreams:` e `tool_parser` per route sono accettati ma non ancora applicati.
+
+### 4c.2 Client
+
+Tutti i client parlano con lo stesso server; con `--api-key CHIAVE` dai la stessa chiave al client. I payload di questi client sono riprodotti dai test in `crates/rustico-server/src/client_compat.rs` (tool call, streaming, risultati dei tool al turno dopo, errori); **i client veri non sono ancora stati provati in una sessione reale**: considera le impostazioni un punto di partenza.
+
+| Client | Protocollo | Impostazioni |
+|---|---|---|
+| Claude Code | Anthropic `/v1/messages` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8182`, `ANTHROPIC_AUTH_TOKEN=CHIAVE` (un testo qualsiasi senza `--api-key`), `ANTHROPIC_MODEL=<nome>` |
+| OpenCode | OpenAI chat | un provider compatibile OpenAI in `opencode.json` con `baseURL` `http://127.0.0.1:8182/v1`, la chiave e i nomi di `/v1/models` |
+| Goose | OpenAI chat | provider `openai`, `OPENAI_HOST=http://127.0.0.1:8182`, `OPENAI_API_KEY=CHIAVE`, il nome del modello |
+| `dsh` | OpenAI chat con `reasoning_content` | base URL `http://127.0.0.1:8182/v1`, chiave, nome del modello; il ragionamento dei turni precedenti viene riaccettato |
+| OpenWebUI | OpenAI chat | `OPENAI_API_BASE_URL=http://host:8182/v1`, `OPENAI_API_KEY=CHIAVE`; avvia il server con `--cors-origin '*'` (o l'origine della pagina) per l'accesso dal browser |
+
+Consigli: con i client che usano tool tieni `--ctx` abbastanza grande per il system prompt del client (Claude Code ne manda decine di migliaia di token) e dai al modello dell'agente una route con `enable_thinking: false` se i turni sono troppo lenti.
+
 ## 5. Router verso altri motori
 
 Per mandare altri modelli a llama.cpp, vLLM, Ollama o a un'API OpenAI-compatibile in HTTP:

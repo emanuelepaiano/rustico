@@ -87,3 +87,5 @@ pre.raw{white-space:pre-wrap;word-break:break-word;background:var(--code);border
 .think.on summary{color:var(--a)}.think.on summary::before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:var(--a);animation:pulse 1s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:scale(1.1)}}
 @media (prefers-reduced-motion:reduce){.think.on summary::before{animation:none}}
+
+th.l,td.l{text-align:left}
