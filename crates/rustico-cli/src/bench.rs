@@ -101,6 +101,9 @@ pub fn run(a: &Args) -> Result<()> {
     if crate::minicpm::is_minicpm(&a.model) {
         return bench_minicpm(a);
     }
+    if crate::moe_arch::is_general_moe(&a.model) {
+        return bench_general_moe(a);
+    }
     #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
         return bench_nemochonk(a);
@@ -376,6 +379,76 @@ fn bench_minicpm(a: &Args) -> Result<()> {
     let mut runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.gpu.cpu_threads)?;
     let n_vocab = runner.net.config().n_vocab as u32;
     let chunk = a.batch.clamp(1, crate::minicpm::MAX_CHUNK);
+    let mut st = runner.net.new_state();
+    if !a.json {
+        println!("| depth | pp | pp tok/s | tg | tg tok/s | depth fill s |");
+        println!("|--:|--:|--:|--:|--:|--:|");
+    }
+    for &depth in &a.depth {
+        let mut toks = Tokens(a.seed.wrapping_add(depth as u64) | 1, n_vocab);
+        st.reset();
+        let t_fill = Instant::now();
+        if depth > 0 {
+            let fill = toks.take(depth);
+            for part in fill.chunks(chunk) {
+                runner.net.forward(&mut st, part, false)?;
+            }
+        }
+        let fill = if depth > 0 {
+            t_fill.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        let tg = if a.tg > 0 {
+            let t0 = Instant::now();
+            for _ in 0..a.tg {
+                let tok = [toks.next()];
+                runner.net.forward(&mut st, &tok, true)?;
+            }
+            a.tg as f64 / t0.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        let pp = if a.pp > 0 {
+            st.truncate(depth);
+            let prompt = toks.take(a.pp);
+            let t0 = Instant::now();
+            for (i, part) in prompt.chunks(chunk).enumerate() {
+                let last = (i + 1) * chunk >= prompt.len();
+                runner.net.forward(&mut st, part, last)?;
+            }
+            a.pp as f64 / t0.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        if a.json {
+            println!(
+                r#"{{"depth":{depth},"pp":{},"pp_tok_s":{pp:.2},"tg":{},"tg_tok_s":{tg:.2},"depth_fill_s":{fill:.3}}}"#,
+                a.pp, a.tg
+            );
+        } else {
+            println!(
+                "| {depth} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} |",
+                a.pp, a.tg
+            );
+        }
+    }
+    Ok(())
+}
+
+fn bench_general_moe(a: &Args) -> Result<()> {
+    check(a)?;
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let mut runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.gpu.cpu_threads)?;
+    let n_vocab = runner.net.config().n_vocab as u32;
+    let chunk = a.batch.clamp(1, crate::moe_arch::MAX_CHUNK);
     let mut st = runner.net.new_state();
     if !a.json {
         println!("| depth | pp | pp tok/s | tg | tg tok/s | depth fill s |");

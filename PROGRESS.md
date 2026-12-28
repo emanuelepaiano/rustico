@@ -34,6 +34,21 @@
 
 ## Log sessioni
 
+### 2026-12-28 — Riallineamento `feature/platform-multimodel-roadmap` a `develop` + implementazione M20 (P4.0–P4.4)
+- **Riallineamento (`151a36e`)**: merge di `develop` (`8f9e04d`, con NemoChonk, MiniCPM, M14c, M15, M16) in `feature/platform-multimodel-roadmap` preservando sia tutte le ottimizzazioni di `develop` sia la piattaforma multi-modello (`ModelManager`, `config.yaml`, `/v1/messages`, `client_compat.rs`, multi-dialetto `toolcalls.rs`, `/models` UI).
+- **M20 (P4.0–P4.4) — zero impatto sul percorso caldo di `qwen4exp`, `nemochonk`, `minicpm`**:
+  - `rustico-model/src/arch.rs`: `enum Arch` (`Qwen4Exp`, `NemoChonk`, `MiniCpm`, `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe`, `DeepSeek2`, `Mixtral`).
+  - `rustico-model/src/minicpm.rs`, `rustico-cpu/src/minicpm.rs`: esteso il motore denso CPU a `qwen2` (QKV bias + NeoX RoPE) e `qwen3` (QK-norm per-head + NeoX RoPE) con `forward_hidden` per `/v1/embeddings`; test sintetico `toy_qwen2_and_qwen3_prefill_equals_decode_and_embeddings` verde.
+  - `rustico-model/src/moe_arch.rs`, `rustico-cpu/src/moe_arch.rs`, `rustico-cli/src/moe_arch.rs`: `GeneralMoeConfig` e `GeneralMoeCpu` per `qwen3moe` (GQA + QK-norm + softmax top-k `norm_topk_prob`), `mixtral` (GQA + sliding window + softmax top-k) e `deepseek2` (MLA con cache latente compressa + RoPE decoupled + sigmoid group-limited top-k con `exp_probs_b` + shared experts + leading dense layers), cablati in `run`, `bench`, `serve` con `Forward` e `checkpoint`/`rewind` O(1). Test sintetico `toy_qwen3moe_mixtral_and_deepseek2_prefill_equals_decode` verde su tutte e 3 le architetture.
+  - `rustico-tokenizer/src/lib.rs`, `rustico-tokenizer/src/tests.rs`: aggiunti i pre-tokenizer `qwen2`, `llama-bpe`, `llama3`, `deepseek-llm`, `deepseek-v3`, `default`; aggiornato il test `unsupported_pre_tokenizer` da `"llama-bpe"` (ora supportato) a `"unknown-future-pre"` (nota regola 6 `AGENTS.md`).
+- **Verifica test e zero regressioni**:
+  - Test unitari `--release`: `rustico-cpu` 61/61 (1 ignored), `rustico-model` 13/13, `rustico-server` 136/136, `rustico-tokenizer` 9/9 — **219/219 verdi**.
+  - `clippy --no-default-features --all-targets -- -D warnings` e `clippy -p rustico-cli --features sycl -- -D warnings`: **0 warning**; build release SYCL OK.
+  - Benchmark di regressione:
+    - `MiniCPM4-0.5B-QAT-Int4` (CPU, 8 thread, `--ctx 4096 --pp 512 --tg 128`): **`pp512 191,07 tok/s`, `tg128 55,61 tok/s`** (vs baseline 151,9 / 51,64 — nessuna regressione).
+    - `Qwen4-35B-A3B-Q4_0` (Intel Arc Pro B60, `--sycl 0 --ctx 8192 --pp 512 --tg 128`, plain): **`pp512 1167,64 tok/s`, `tg128 82,67 tok/s`** (invariato rispetto alla baseline).
+- **Aperto / futuro**: mancano GGUF reali in locale per `qwen3moe`/`deepseek2`/`mixtral` (golden test vs llama.cpp e futuri kernel GPU CUDA/SYCL se richiesti); branch `feature/platform-multimodel-roadmap` pronto per eventuale merge in `develop` su conferma dell'utente.
+
 ### 2026-12-27 (parte 8) — Supporto MiniCPM / Llama densi su CPU-only + kernel `dot4` Q4_0/Q8_0 (`feature/minicpm-cpu`)
 - **Modifiche**:
   - `rustico-tokenizer/src/lib.rs`: aggiunto supporto SentencePiece `"llama"` (`tokenizer.ggml.scores`, `▁`, fallback byte `<0xXX>`).

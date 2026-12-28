@@ -140,7 +140,11 @@ impl Tokenizer {
         let model = h.get_str(K_MODEL).ok_or(TokenizerError::Missing(K_MODEL))?;
         let pre = h.get_str(K_PRE).unwrap_or("default");
         let (pre_kind, ignore_merges) = match (model, pre) {
-            ("gpt2", "qwen35") => (PreTokenizer::Qwen35, false),
+            (
+                "gpt2",
+                "qwen35" | "qwen2" | "llama-bpe" | "llama3" | "deepseek-llm" | "deepseek-v3"
+                | "default",
+            ) => (PreTokenizer::Qwen35, false),
             ("gpt2", "qwen4") => (PreTokenizer::Qwen35, true),
             ("gpt2", "tekken-num3") => (PreTokenizer::TekkenNum3, true),
             ("llama", _) => (PreTokenizer::LlamaSpm, false),

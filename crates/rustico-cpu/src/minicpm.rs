@@ -22,6 +22,11 @@ struct Layer<'m> {
     wq: FastMatrix<'m>,
     wk: FastMatrix<'m>,
     wv: FastMatrix<'m>,
+    bq: Option<Vec<f32>>,
+    bk: Option<Vec<f32>>,
+    bv: Option<Vec<f32>>,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
     wo: FastMatrix<'m>,
     ffn_norm: Vec<f32>,
     wgate: FastMatrix<'m>,
@@ -105,6 +110,13 @@ fn load_vec(m: &GgufModel, name: &str) -> Result<Vec<f32>, WeightError> {
     Ok(out)
 }
 
+fn load_vec_opt(m: &GgufModel, name: &str) -> Result<Option<Vec<f32>>, WeightError> {
+    if m.tensor(name).is_none() {
+        return Ok(None);
+    }
+    load_vec(m, name).map(Some)
+}
+
 fn load_matrix<'m>(m: &'m GgufModel, name: &str) -> Result<FastMatrix<'m>, WeightError> {
     let (info, data) = load_tensor(m, name)?;
     let cols = info.dims[0] as usize;
@@ -164,6 +176,11 @@ impl<'m> MiniCpmCpu<'m> {
                 wq: load_matrix(m, &format!("blk.{il}.attn_q.weight"))?,
                 wk: load_matrix(m, &format!("blk.{il}.attn_k.weight"))?,
                 wv: load_matrix(m, &format!("blk.{il}.attn_v.weight"))?,
+                bq: load_vec_opt(m, &format!("blk.{il}.attn_q.bias"))?,
+                bk: load_vec_opt(m, &format!("blk.{il}.attn_k.bias"))?,
+                bv: load_vec_opt(m, &format!("blk.{il}.attn_v.bias"))?,
+                q_norm: load_vec_opt(m, &format!("blk.{il}.attn_q_norm.weight"))?,
+                k_norm: load_vec_opt(m, &format!("blk.{il}.attn_k_norm.weight"))?,
                 wo: load_matrix(m, &format!("blk.{il}.attn_output.weight"))?,
                 ffn_norm: load_vec(m, &format!("blk.{il}.ffn_norm.weight"))?,
                 wgate: load_matrix(m, &format!("blk.{il}.ffn_gate.weight"))?,
@@ -274,15 +291,30 @@ impl<'m> MiniCpmCpu<'m> {
                     &mut w.h[i * e..(i + 1) * e],
                 );
             }
-            // 2. Q, K, V projections
+            // 2. Q, K, V projections (+ optional QKV bias for Qwen2 + optional per-head QK-norm for Qwen3)
             layer.wq.mul(&self.pool, &mut w.acts, &w.h, &mut w.q, t)?;
             layer.wk.mul(&self.pool, &mut w.acts, &w.h, &mut w.k, t)?;
             layer.wv.mul(&self.pool, &mut w.acts, &w.h, &mut w.v, t)?;
+            if let Some(bq) = &layer.bq {
+                add_bias(&mut w.q[..t * q_dim], bq, t);
+            }
+            if let Some(bk) = &layer.bk {
+                add_bias(&mut w.k[..t * kv_dim], bk, t);
+            }
+            if let Some(bv) = &layer.bv {
+                add_bias(&mut w.v[..t * kv_dim], bv, t);
+            }
+            if let Some(qn) = &layer.q_norm {
+                rms_norm_heads(&mut w.q[..t * q_dim], t * nh, hd, qn, cfg.rms_eps);
+            }
+            if let Some(kn) = &layer.k_norm {
+                rms_norm_heads(&mut w.k[..t * kv_dim], t * nkv, hd, kn, cfg.rms_eps);
+            }
 
-            // 3. NORM RoPE on Q and K
+            // 3. RoPE (NORM for minicpm/llama, NeoX for qwen2/qwen3) on Q and K
             for i in 0..t {
                 let p = (pos0 + i) as f32;
-                apply_rope_norm(
+                apply_rope(
                     &mut w.q[i * q_dim..(i + 1) * q_dim],
                     nh,
                     hd,
@@ -290,8 +322,9 @@ impl<'m> MiniCpmCpu<'m> {
                     p,
                     cfg.rope_freq_base,
                     self.rope_factors.as_deref(),
+                    cfg.rope_neox,
                 );
-                apply_rope_norm(
+                apply_rope(
                     &mut w.k[i * kv_dim..(i + 1) * kv_dim],
                     nkv,
                     hd,
@@ -299,6 +332,7 @@ impl<'m> MiniCpmCpu<'m> {
                     p,
                     cfg.rope_freq_base,
                     self.rope_factors.as_deref(),
+                    cfg.rope_neox,
                 );
             }
 
@@ -417,9 +451,57 @@ impl<'m> MiniCpmCpu<'m> {
         }
         Ok(Some(w.logits.clone()))
     }
+
+    /// Runs `tokens` and returns the post-`output_norm` hidden state of the last token
+    /// (for `/v1/embeddings` on compact dense models, M20 P4.4).
+    pub fn forward_hidden(
+        &mut self,
+        st: &mut MiniCpmState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, WeightError> {
+        self.forward(st, tokens, false)?;
+        let e = self.cfg.n_embd;
+        let t = tokens.len();
+        let mut out = vec![0f32; e];
+        if t > 0 {
+            float::rms_norm(
+                &self.work.x[(t - 1) * e..t * e],
+                Some(&self.output_norm),
+                self.cfg.rms_eps,
+                &mut out,
+            );
+        }
+        Ok(out)
+    }
 }
 
-fn apply_rope_norm(
+fn add_bias(buf: &mut [f32], bias: &[f32], rows: usize) {
+    let dim = bias.len();
+    for r in 0..rows {
+        let row = &mut buf[r * dim..(r + 1) * dim];
+        for (v, &b) in row.iter_mut().zip(bias) {
+            *v += b;
+        }
+    }
+}
+
+fn rms_norm_heads(buf: &mut [f32], n_heads: usize, hd: usize, w: &[f32], eps: f32) {
+    let mut tmp = [0f32; 256];
+    let mut tmp_heap = if hd > 256 { vec![0f32; hd] } else { Vec::new() };
+    let scratch: &mut [f32] = if hd <= 256 {
+        &mut tmp[..hd]
+    } else {
+        &mut tmp_heap
+    };
+    for h in 0..n_heads {
+        let slice = &mut buf[h * hd..(h + 1) * hd];
+        float::rms_norm(slice, Some(w), eps, scratch);
+        slice.copy_from_slice(scratch);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rope(
     x: &mut [f32],
     n_head: usize,
     head_dim: usize,
@@ -427,6 +509,7 @@ fn apply_rope_norm(
     pos: f32,
     freq_base: f32,
     factors: Option<&[f32]>,
+    neox: bool,
 ) {
     let inv_dim = -2.0 / (2 * half) as f32;
     for h in 0..n_head {
@@ -438,11 +521,241 @@ fn apply_rope_norm(
             }
             let angle = pos * freq;
             let (s, c) = angle.sin_cos();
-            // GGUF `minicpm` and `llama` permute Q/K weights to LLAMA_ROPE_TYPE_NORM (adjacent pairs).
-            let a = head[2 * i];
-            let b = head[2 * i + 1];
-            head[2 * i] = a * c - b * s;
-            head[2 * i + 1] = a * s + b * c;
+            if neox {
+                let a = head[i];
+                let b = head[i + half];
+                head[i] = a * c - b * s;
+                head[i + half] = a * s + b * c;
+            } else {
+                // GGUF `minicpm` and `llama` permute Q/K weights to LLAMA_ROPE_TYPE_NORM (adjacent pairs).
+                let a = head[2 * i];
+                let b = head[2 * i + 1];
+                head[2 * i] = a * c - b * s;
+                head[2 * i + 1] = a * s + b * c;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustico_gguf::{GgmlType, GgufModel, Value, writer::GgufWriter};
+    use rustico_model::minicpm::MiniCpmConfig;
+
+    fn f32_bytes(n: usize, seed: u64, scale: f32) -> Vec<u8> {
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let v = ((s as i64 as f64) / (i64::MAX as f64)) as f32 * scale;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn ones_bytes(n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            out.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_toy_dense_gguf(arch: &str) -> Vec<u8> {
+        let embd = 16usize;
+        let n_head = 4usize;
+        let n_kv = 2usize;
+        let hd = 4usize;
+        let ff = 32usize;
+        let vocab = 12usize;
+        let mut w = GgufWriter::new();
+        w.add_kv("general.architecture", Value::String(arch.into()))
+            .add_kv(format!("{arch}.block_count"), Value::U32(1))
+            .add_kv(format!("{arch}.embedding_length"), Value::U32(embd as u32))
+            .add_kv(format!("{arch}.feed_forward_length"), Value::U32(ff as u32))
+            .add_kv(
+                format!("{arch}.attention.head_count"),
+                Value::U32(n_head as u32),
+            )
+            .add_kv(
+                format!("{arch}.attention.head_count_kv"),
+                Value::U32(n_kv as u32),
+            )
+            .add_kv(
+                format!("{arch}.attention.key_length"),
+                Value::U32(hd as u32),
+            )
+            .add_kv(
+                format!("{arch}.attention.value_length"),
+                Value::U32(hd as u32),
+            )
+            .add_kv(format!("{arch}.context_length"), Value::U32(64))
+            .add_kv(
+                format!("{arch}.attention.layer_norm_rms_epsilon"),
+                Value::F32(1e-5),
+            )
+            .add_kv(format!("{arch}.rope.freq_base"), Value::F32(10000.0))
+            .add_kv(format!("{arch}.vocab_size"), Value::U32(vocab as u32));
+        let add = |w: &mut GgufWriter, name: &str, dims: &[u64], data: Vec<u8>| {
+            w.add_tensor(name, dims, GgmlType::F32, data).unwrap();
+        };
+        add(
+            &mut w,
+            "token_embd.weight",
+            &[embd as u64, vocab as u64],
+            f32_bytes(embd * vocab, 1, 0.2),
+        );
+        add(
+            &mut w,
+            "output_norm.weight",
+            &[embd as u64],
+            ones_bytes(embd),
+        );
+        add(
+            &mut w,
+            "output.weight",
+            &[embd as u64, vocab as u64],
+            f32_bytes(embd * vocab, 2, 0.2),
+        );
+        add(
+            &mut w,
+            "blk.0.attn_norm.weight",
+            &[embd as u64],
+            ones_bytes(embd),
+        );
+        add(
+            &mut w,
+            "blk.0.ffn_norm.weight",
+            &[embd as u64],
+            ones_bytes(embd),
+        );
+        add(
+            &mut w,
+            "blk.0.attn_q.weight",
+            &[embd as u64, (n_head * hd) as u64],
+            f32_bytes(embd * n_head * hd, 3, 0.15),
+        );
+        add(
+            &mut w,
+            "blk.0.attn_k.weight",
+            &[embd as u64, (n_kv * hd) as u64],
+            f32_bytes(embd * n_kv * hd, 4, 0.15),
+        );
+        add(
+            &mut w,
+            "blk.0.attn_v.weight",
+            &[embd as u64, (n_kv * hd) as u64],
+            f32_bytes(embd * n_kv * hd, 5, 0.15),
+        );
+        add(
+            &mut w,
+            "blk.0.attn_output.weight",
+            &[(n_head * hd) as u64, embd as u64],
+            f32_bytes(n_head * hd * embd, 6, 0.15),
+        );
+        add(
+            &mut w,
+            "blk.0.ffn_gate.weight",
+            &[embd as u64, ff as u64],
+            f32_bytes(embd * ff, 7, 0.15),
+        );
+        add(
+            &mut w,
+            "blk.0.ffn_up.weight",
+            &[embd as u64, ff as u64],
+            f32_bytes(embd * ff, 8, 0.15),
+        );
+        add(
+            &mut w,
+            "blk.0.ffn_down.weight",
+            &[ff as u64, embd as u64],
+            f32_bytes(ff * embd, 9, 0.15),
+        );
+        if arch == "qwen2" {
+            add(
+                &mut w,
+                "blk.0.attn_q.bias",
+                &[(n_head * hd) as u64],
+                f32_bytes(n_head * hd, 10, 0.1),
+            );
+            add(
+                &mut w,
+                "blk.0.attn_k.bias",
+                &[(n_kv * hd) as u64],
+                f32_bytes(n_kv * hd, 11, 0.1),
+            );
+            add(
+                &mut w,
+                "blk.0.attn_v.bias",
+                &[(n_kv * hd) as u64],
+                f32_bytes(n_kv * hd, 12, 0.1),
+            );
+        }
+        if arch == "qwen3" {
+            add(
+                &mut w,
+                "blk.0.attn_q_norm.weight",
+                &[hd as u64],
+                ones_bytes(hd),
+            );
+            add(
+                &mut w,
+                "blk.0.attn_k_norm.weight",
+                &[hd as u64],
+                ones_bytes(hd),
+            );
+        }
+        w.to_bytes()
+    }
+
+    #[test]
+    fn toy_qwen2_and_qwen3_prefill_equals_decode_and_embeddings() {
+        for arch in ["qwen2", "qwen3"] {
+            let bytes = make_toy_dense_gguf(arch);
+            let tmp = std::env::temp_dir().join(format!(
+                "rustico_toy_dense_{arch}_{}.gguf",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, &bytes).unwrap();
+            let gguf = GgufModel::open(&tmp).unwrap();
+            let cfg = MiniCpmConfig::from_header(gguf.header()).unwrap();
+            let mut m = MiniCpmCpu::new(cfg, &gguf, 32, Some(2)).unwrap();
+
+            let prompt = [1u32, 3, 5, 7];
+            let mut st_prefill = m.new_state();
+            let logits_prefill = m.forward(&mut st_prefill, &prompt, true).unwrap().unwrap();
+
+            let mut st_decode = m.new_state();
+            let mut logits_decode = Vec::new();
+            for (i, &tok) in prompt.iter().enumerate() {
+                if let Some(l) = m
+                    .forward(&mut st_decode, &[tok], i + 1 == prompt.len())
+                    .unwrap()
+                {
+                    logits_decode = l;
+                }
+            }
+            assert_eq!(logits_prefill.len(), logits_decode.len());
+            let max_diff = logits_prefill
+                .iter()
+                .zip(&logits_decode)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "{arch}: prefill vs decode max_diff={max_diff}"
+            );
+
+            let mut st_emb = m.new_state();
+            let emb = m.forward_hidden(&mut st_emb, &prompt).unwrap();
+            assert_eq!(emb.len(), m.cfg.n_embd);
+            assert!(emb.iter().all(|v| v.is_finite()));
+            assert!(emb.iter().any(|&v| v.abs() > 1e-6));
+
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

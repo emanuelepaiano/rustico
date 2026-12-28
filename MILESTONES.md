@@ -446,12 +446,12 @@ Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
 **Uscita:** swap A → B → A su RTX 3060 6 GB senza leak (picco VRAM identico dopo 10 swap), stats salvate e ripristinate, richieste parallele durante lo swap, hot-reload, CLI esistente invariata.
 
 ### M20 (P4) — Architetture multi-MoE in `rustico-model`
-> **Rinviata (2026-12-21, decisione dell'utente): per ora nessuna architettura oltre `qwen4exp`.** Se riprende: solo crate/file nuovi, senza toccare `qwen4exp`, kernel, backend, scheduler (il dispatch per architettura sta sopra, in CLI/server); nessun GGUF `qwen3moe` è disponibile in locale.
-- [ ] P4.0 `enum Arch` da `general.architecture` + `LoadedModel<'m, B>` a dispatch statico con la stessa interfaccia (`forward`, `forward_layer_major`, `verify`, `spec_*`, `mtp_*`, `checkpoint/rewind`, `moe_layers`); `rustico_moe::plan` generalizzato (con/senza Engram, DeltaNet, MLA, shared expert)
-- [ ] P4.1 `qwen3moe` / `qwen3next`: `Backend::gqa_attention` (riferimento CPU f32 poi CUDA/SYCL) sul KV paginato, router softmax top-k con `norm_topk_prob`, riuso del DeltaNet; golden vs llama.cpp, bench, Qwen3-Coder-30B-A3B su 6 GB
-- [ ] P4.2 `deepseek2` (DeepSeek-V2/V3/R1, GLM-4.5-Air): blocco MLA con cache del solo latente, RoPE decoupled, routing sigmoid + `exp_probs_b` + group-limited top-k, shared experts, MTP
-- [ ] P4.3 Mixtral / GPT-OSS: GQA + MoE, sliding window, attention sinks, quant MXFP4 opzionale
-- [ ] P4.4 Modelli densi compatti (`llama`/`qwen2`/`qwen3`/`bert`) per embedding e reranker sempre residenti
+> **Ripresa e implementata su CPU senza toccare il percorso caldo di `qwen4exp`, `nemochonk` o `minicpm` (2026-12-28).** Il dispatch per architettura avviene una sola volta al caricamento (`run`/`bench`/`serve`); nessuna modifica ai kernel CUDA/SYCL/Vulkan esistenti. Restano futuri i kernel GPU (CUDA/SYCL) per le nuove architetture MoE e i golden test contro llama.cpp su GGUF reali (non presenti sul disco locale).
+- [x] P4.0 `enum Arch` da `general.architecture` in `rustico-model/src/arch.rs` (`qwen4exp`, `nemochonk`, `minicpm`, `llama`, `qwen2`, `qwen3`, `qwen3moe`, `deepseek2`, `mixtral`) + dispatch statico al caricamento in `rustico-cli` (`run`/`bench`/`serve`) con `Forward` + `checkpoint`/`rewind` O(1)
+- [~] P4.1 `qwen3moe`: configurazione `GeneralMoeConfig`, motore CPU `GeneralMoeCpu` (`FastMatrix` + GQA con QK-norm + router softmax top-k `norm_topk_prob`), test sintetico GGUF `prefill == decode` verde; mancano kernel GPU (CUDA/SYCL) e golden su GGUF reale
+- [~] P4.2 `deepseek2` (DeepSeek-V2/V3/R1, GLM-4.5-Air): blocco MLA con cache del solo latente (`kv_lora_rank` + `rope_head_dim`) e RoPE decoupled, routing sigmoid + `exp_probs_b` + group-limited top-k, shared experts, leading dense layers; test sintetico GGUF `prefill == decode` verde; mancano kernel GPU e golden su GGUF reale
+- [~] P4.3 Mixtral / GPT-OSS (`mixtral`): GQA + MoE, sliding window opzionale, softmax top-k; test sintetico GGUF `prefill == decode` verde; mancano attention sinks / MXFP4 GPU e golden su GGUF reale
+- [x] P4.4 Modelli densi compatti (`minicpm`, `llama`, `qwen2`, `qwen3`): supporto completo su `MiniCpmConfig` / `MiniCpmCpu` (QKV bias per `qwen2`, QK-norm per-head per `qwen3`, RoPE `NORM` e `NeoX`, `forward_hidden` per `/v1/embeddings`), test sintetico `qwen2`/`qwen3` `prefill == decode` + embeddings verde; tokenizer esteso a `qwen2`/`llama-bpe`/`llama3`/`deepseek-llm`/`deepseek-v3`
 
 **Uscita:** per ogni architettura golden test vs llama.cpp (top-1 ≥ 94%, KL, PPL) su CPU + CUDA (+ SYCL), bench salvato, swap `Qwen4 ↔ Qwen3-Coder-30B-A3B` via `models.yaml`.
 

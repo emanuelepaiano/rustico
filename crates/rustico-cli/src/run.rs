@@ -120,6 +120,9 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     if crate::minicpm::is_minicpm(&a.model) {
         return run_minicpm(a, t_load);
     }
+    if crate::moe_arch::is_general_moe(&a.model) {
+        return run_general_moe(a, t_load);
+    }
     #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
         let nemo_threads = a
@@ -451,6 +454,47 @@ fn run_minicpm(a: &Args, t_load: Instant) -> Result<()> {
         n_slots,
         n_ctx,
         prefill_chunk: crate::minicpm::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let sched = Scheduler::new(runner, cfg)?;
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on cpu; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        sparams.seed
+    );
+    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, &m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let n_ctx = runner.net.ctx();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::moe_arch::MAX_CHUNK,
         idle_chunk: 0,
         prompt_checkpoints: false,
         max_queue: 0,
