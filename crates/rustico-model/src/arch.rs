@@ -26,6 +26,14 @@ pub enum Arch {
     DeepSeek2,
     /// Mixtral / GPT-OSS (GQA + sliding window + softmax top-k MoE).
     Mixtral,
+    /// Liquid AI LFM2 / LFM2.5 dense (ShortConv + GQA hybrid).
+    Lfm2,
+    /// Liquid AI LFM2 / LFM2.5 MoE (ShortConv + GQA + MoE hybrid).
+    Lfm2Moe,
+    /// Thinking Machines Lab Inkling 2 (attention residuals + shortconv + rel-bias + SiTU MoE).
+    Inkling2,
+    /// Thinking Machines Lab Inkling 2 Looped (recurrent depth passes over core layers).
+    Inkling2Loop,
 }
 
 impl Arch {
@@ -41,6 +49,10 @@ impl Arch {
             "qwen3moe" | "qwen3next" => Some(Self::Qwen3Moe),
             "deepseek2" => Some(Self::DeepSeek2),
             "mixtral" | "gpt-oss" => Some(Self::Mixtral),
+            "lfm2" => Some(Self::Lfm2),
+            "lfm2moe" => Some(Self::Lfm2Moe),
+            "inkling2" => Some(Self::Inkling2),
+            "inkling2_loop" => Some(Self::Inkling2Loop),
             _ => None,
         }
     }
@@ -62,6 +74,10 @@ impl Arch {
             Self::Qwen3Moe => "qwen3moe",
             Self::DeepSeek2 => "deepseek2",
             Self::Mixtral => "mixtral",
+            Self::Lfm2 => "lfm2",
+            Self::Lfm2Moe => "lfm2moe",
+            Self::Inkling2 => "inkling2",
+            Self::Inkling2Loop => "inkling2_loop",
         }
     }
 
@@ -76,6 +92,21 @@ impl Arch {
     /// General MoE architectures handled by the M20 P4.1–P4.3 MoE engine.
     pub fn is_general_moe(self) -> bool {
         matches!(self, Self::Qwen3Moe | Self::DeepSeek2 | Self::Mixtral)
+    }
+
+    /// Liquid AI LFM2 / LFM2.5 hybrid ShortConv + GQA architectures.
+    pub fn is_lfm2(self) -> bool {
+        matches!(self, Self::Lfm2 | Self::Lfm2Moe)
+    }
+
+    /// Thinking Machines Lab Inkling 2 / Inkling 2 Loop architectures.
+    pub fn is_inkling2(self) -> bool {
+        matches!(self, Self::Inkling2 | Self::Inkling2Loop)
+    }
+
+    /// Any architecture handled by the universal GPU/CPU `<B: Backend>` engine.
+    pub fn is_universal(self) -> bool {
+        !matches!(self, Self::Qwen4Exp | Self::NemoChonk)
     }
 }
 
@@ -97,6 +128,10 @@ mod tests {
             ("deepseek2", Arch::DeepSeek2),
             ("mixtral", Arch::Mixtral),
             ("gpt-oss", Arch::Mixtral),
+            ("lfm2", Arch::Lfm2),
+            ("lfm2moe", Arch::Lfm2Moe),
+            ("inkling2", Arch::Inkling2),
+            ("inkling2_loop", Arch::Inkling2Loop),
         ] {
             assert_eq!(Arch::parse(name), Some(want));
         }
@@ -106,5 +141,12 @@ mod tests {
         assert!(Arch::Qwen3Moe.is_general_moe());
         assert!(Arch::DeepSeek2.is_general_moe());
         assert!(Arch::Mixtral.is_general_moe());
+        assert!(Arch::Lfm2.is_lfm2());
+        assert!(Arch::Lfm2Moe.is_lfm2());
+        assert!(Arch::Inkling2.is_inkling2());
+        assert!(Arch::Inkling2Loop.is_inkling2());
+        assert!(Arch::Lfm2.is_universal());
+        assert!(!Arch::Qwen4Exp.is_universal());
+        assert!(!Arch::NemoChonk.is_universal());
     }
 }

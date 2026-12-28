@@ -29,6 +29,7 @@ mod run;
 mod safetensors;
 mod serve;
 mod tune;
+mod universal;
 mod vision;
 
 use std::path::PathBuf;

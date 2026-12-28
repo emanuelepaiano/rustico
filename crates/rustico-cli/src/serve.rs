@@ -429,11 +429,16 @@ fn session(
     sup: &Supervisor,
     t_load: Instant,
 ) -> Result<Vec<PathBuf>> {
-    if crate::minicpm::is_minicpm(a.model_file()) {
-        return session_minicpm(a, sup, t_load);
+    if !crate::universal::wants_gpu(a.cpu, a.vulkan, a.sycl) {
+        if crate::minicpm::is_minicpm(a.model_file()) {
+            return session_minicpm(a, sup, t_load);
+        }
+        if crate::moe_arch::is_general_moe(a.model_file()) {
+            return session_general_moe(a, sup, t_load);
+        }
     }
-    if crate::moe_arch::is_general_moe(a.model_file()) {
-        return session_general_moe(a, sup, t_load);
+    if crate::universal::detect_arch(a.model_file()).is_some() {
+        return session_universal(a, sup, t_load);
     }
     #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(a.model_file()) {
@@ -715,6 +720,132 @@ fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Ve
     }
     eprintln!(
         "loaded in {:.1} s on cpu; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
+}
+
+fn session_universal(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(model_path)
+    } else {
+        let mut all = vec![model_path.to_path_buf()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", model_path.display()))?;
+    if a.cpu {
+        return session_universal_on(a, &m, CpuBackend::new(), sup, t_load);
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        return session_universal_on(a, &m, rustico_vulkan::VulkanBackend::new(idx)?, sup, t_load);
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        return session_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?, sup, t_load);
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        session_universal_on(
+            a,
+            &m,
+            rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+            sup,
+            t_load,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    session_universal_on(a, &m, CpuBackend::new(), sup, t_load)
+}
+
+fn session_universal_on<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    backend: B,
+    sup: &Supervisor,
+    t_load: Instant,
+) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    let n_slots = a.gpu.parallel.max(1);
+    let runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let n_ctx = runner.n_ctx;
+    let dev = runner.device_name.clone();
+    let batch = a.batch.clamp(1, crate::universal::MAX_CHUNK);
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: batch,
+            idle_chunk: 0,
+            prompt_checkpoints: false,
+            max_queue: a.max_queue,
+        },
+    )?;
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(&dev);
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on {dev}; {n_slots} slot(s) of {n_ctx} positions; listening on \
          http://{addr} (Ctrl-C to stop)",
         t_load.elapsed().as_secs_f64()
     );

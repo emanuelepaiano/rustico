@@ -34,6 +34,20 @@
 
 ## Log sessioni
 
+### 2026-12-28 (parte 2) — Motore universale GPU (SYCL/CUDA/Vulkan) per M20 + LFM2.5 (`lfm2`/`lfm2moe`) + Inkling 2 (`inkling2`/`inkling2_loop`)
+- **Modifiche**:
+  - `rustico-model/src/arch.rs`, `lfm2.rs`, `inkling2.rs`: aggiunte le architetture `Lfm2`, `Lfm2Moe`, `Inkling2`, `Inkling2Loop` con parser GGUF e validazione tensori fedeli ai sorgenti `llama.cpp` (`lfm2.cpp`, `lfm2moe.cpp`, `lfm-base.cpp`, `inkling2.cpp`, `inkling2-loop.cpp`).
+  - `rustico-model/src/universal/{mod,dense,moe,lfm2,inkling2}.rs`: motore generico `<B: Backend>` che prepara tutte le matrici quantizzate in VRAM (`B::prepare_matrix`) ed esegue tutti i matmul/embed sulla GPU (`B::matmul`, `B::embed`) su **SYCL (B60)**, **CUDA (RTX 3060)**, **Vulkan** e **CPU**, senza toccare `qwen4exp`, `nemochonk` o il percorso CPU di `minicpm`.
+  - `rustico-cli/src/{universal,run,bench,serve,main}.rs`: `UniversalRunner<B>` che implementa `Forward` con `checkpoint`/`rewind` per `run`, `bench` e `serve` su `--sycl`, `--vulkan`, CUDA (default) e `--cpu`.
+  - `rustico-cpu/tests/universal_arch.rs`: test end-to-end sintetici GGUF `prefill == decode` (< `1e-4`) per `lfm2`, `lfm2moe`, `inkling2`, `inkling2_loop`.
+- **Test e misure dal vivo su GPU reali**:
+  - `universal_arch`: 2/2 verdi (`lfm2`/`lfm2moe`, `inkling2`/`inkling2_loop`); `rustico-model --lib`: 12/12 verdi; `clippy -D warnings` (CPU-only, CUDA, SYCL): 0 warning; build `--release --features sycl`: OK.
+  - `MiniCPM4-0.5B-QAT-Int4` (`ctx 4096`, `pp256 / tg64`):
+    - Intel Arc Pro B60 (`--sycl 0`): **`pp 261,02 tok/s`, `tg 111,20 tok/s`** (`run --temp 0`: **`131,46 tok/s`**)
+    - NVIDIA RTX 3060 (CUDA): **`pp 256,71 tok/s`, `tg 162,85 tok/s`** (`run --temp 0`: **`155,76 tok/s`**)
+    - Output greedy **identico parola per parola** tra SYCL B60 e CUDA RTX 3060; CPU invariata (**`59,22 tok/s`**).
+  - `MiniCPM4.1-8B-Q4_K_M` su Intel Arc Pro B60 (`--sycl 0`, `ctx 4096`): **`tg 23,78 tok/s`** (6× rispetto ai 3,95 tok/s su CPU).
+
 ### 2026-12-28 — Riallineamento `feature/platform-multimodel-roadmap` a `develop` + implementazione M20 (P4.0–P4.4)
 - **Riallineamento (`151a36e`)**: merge di `develop` (`8f9e04d`, con NemoChonk, MiniCPM, M14c, M15, M16) in `feature/platform-multimodel-roadmap` preservando sia tutte le ottimizzazioni di `develop` sia la piattaforma multi-modello (`ModelManager`, `config.yaml`, `/v1/messages`, `client_compat.rs`, multi-dialetto `toolcalls.rs`, `/models` UI).
 - **M20 (P4.0–P4.4) — zero impatto sul percorso caldo di `qwen4exp`, `nemochonk`, `minicpm`**:

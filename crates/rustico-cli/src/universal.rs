@@ -1,0 +1,264 @@
+//! Unified GPU/CPU CLI & server runner for all universal architectures:
+//! - Dense (`minicpm`, `llama`, `qwen2`, `qwen3`)
+//! - General MoE (`qwen3moe`, `mixtral`/`gpt-oss`, `deepseek2`)
+//! - Liquid AI (`lfm2`, `lfm2moe` — LFM2 / LFM2.5)
+//! - Thinking Machines Lab (`inkling2`, `inkling2_loop`)
+//!
+//! Runs on **SYCL (Intel Arc B60)**, **CUDA (RTX 3060)**, **Vulkan**, and **CPU** via
+//! [`rustico_backend::Backend`], without touching the `qwen4exp` or `nemochonk` hot paths.
+
+use std::path::Path;
+
+use anyhow::{Result, bail};
+use rustico_backend::Backend;
+use rustico_engine::Forward;
+use rustico_gguf::{GgufFile, GgufModel};
+use rustico_model::Arch;
+use rustico_model::inkling2::Inkling2Config;
+use rustico_model::lfm2::Lfm2Config;
+use rustico_model::minicpm::MiniCpmConfig;
+use rustico_model::moe_arch::GeneralMoeConfig;
+use rustico_model::universal::UniversalError;
+use rustico_model::universal::dense::{DenseGpu, DenseState};
+use rustico_model::universal::inkling2::{Inkling2Gpu, Inkling2State};
+use rustico_model::universal::lfm2::{Lfm2Gpu, Lfm2State};
+use rustico_model::universal::moe::{GeneralMoeGpu, GeneralMoeGpuState};
+
+pub const MAX_CHUNK: usize = 256;
+
+/// Returns `Some(Arch)` when `path` is handled by the universal GPU/CPU engine.
+pub fn detect_arch(path: &Path) -> Option<Arch> {
+    GgufFile::open(path)
+        .ok()
+        .and_then(|f| Arch::from_header(&f.header))
+        .filter(|a| a.is_universal())
+}
+
+/// True when the CLI flags target a GPU backend (SYCL, Vulkan, or default CUDA).
+pub fn wants_gpu(cpu: bool, vulkan: Option<usize>, sycl: Option<usize>) -> bool {
+    if cpu {
+        return false;
+    }
+    vulkan.is_some() || sycl.is_some() || cfg!(feature = "cuda")
+}
+
+pub enum UniversalNet<'m, B: Backend + 'm> {
+    Dense(Box<DenseGpu<'m, B>>),
+    Moe(Box<GeneralMoeGpu<'m, B>>),
+    Lfm2(Box<Lfm2Gpu<'m, B>>),
+    Inkling2(Box<Inkling2Gpu<'m, B>>),
+}
+
+#[derive(Clone)]
+pub enum UniversalState {
+    Dense(DenseState),
+    Moe(GeneralMoeGpuState),
+    Lfm2(Lfm2State),
+    Inkling2(Inkling2State),
+}
+
+impl UniversalState {
+    pub fn reset(&mut self) {
+        match self {
+            Self::Dense(s) => s.reset(),
+            Self::Moe(s) => s.reset(),
+            Self::Lfm2(s) => s.reset(),
+            Self::Inkling2(s) => s.reset(),
+        }
+    }
+}
+
+pub struct UniversalRunner<'m, B: Backend + 'm> {
+    pub net: UniversalNet<'m, B>,
+    pub n_ctx: usize,
+    pub n_vocab: usize,
+    pub device_name: String,
+}
+
+impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
+    pub fn load(backend: B, m: &'m GgufModel, req_ctx: usize) -> Result<Self> {
+        let arch = Arch::from_header(m.header())
+            .ok_or_else(|| anyhow::anyhow!("unsupported architecture"))?;
+        let device_name = backend.name().to_owned();
+        match arch {
+            a if a.is_dense() => {
+                let cfg = MiniCpmConfig::from_header(m.header())?;
+                let ctx = req_ctx.min(cfg.n_ctx);
+                let n_vocab = cfg.n_vocab;
+                eprintln!(
+                    "universal/{} ({}): {} layers, {} embd, ctx {}, on {}",
+                    cfg.arch,
+                    arch.as_str(),
+                    cfg.n_layer,
+                    cfg.n_embd,
+                    ctx,
+                    device_name
+                );
+                let net = DenseGpu::new(backend, cfg, m, ctx)?;
+                Ok(Self {
+                    net: UniversalNet::Dense(Box::new(net)),
+                    n_ctx: ctx,
+                    n_vocab,
+                    device_name,
+                })
+            }
+            a if a.is_general_moe() => {
+                let cfg = GeneralMoeConfig::from_header(m.header())?;
+                cfg.validate_tensors(m)?;
+                let ctx = req_ctx.min(cfg.n_ctx);
+                let n_vocab = cfg.n_vocab;
+                eprintln!(
+                    "universal/{} ({}): {} layers, {} embd, {} experts ({} used), ctx {}, on {}",
+                    cfg.arch_prefix,
+                    arch.as_str(),
+                    cfg.n_layer,
+                    cfg.n_embd,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                    ctx,
+                    device_name
+                );
+                let net = GeneralMoeGpu::new(backend, cfg, m, ctx)?;
+                Ok(Self {
+                    net: UniversalNet::Moe(Box::new(net)),
+                    n_ctx: ctx,
+                    n_vocab,
+                    device_name,
+                })
+            }
+            a if a.is_lfm2() => {
+                let cfg = Lfm2Config::from_header(m.header())?;
+                cfg.validate_tensors(m)?;
+                let ctx = req_ctx.min(cfg.n_ctx_train);
+                let n_vocab = cfg.n_vocab;
+                let n_sc = (0..cfg.n_layer).filter(|&i| cfg.is_shortconv(i)).count();
+                eprintln!(
+                    "universal/{}: {} layers ({} shortconv + {} GQA), {} embd, ctx {}, on {}",
+                    cfg.arch,
+                    cfg.n_layer,
+                    n_sc,
+                    cfg.n_layer - n_sc,
+                    cfg.n_embd,
+                    ctx,
+                    device_name
+                );
+                let net = Lfm2Gpu::new(backend, cfg, m, ctx)?;
+                Ok(Self {
+                    net: UniversalNet::Lfm2(Box::new(net)),
+                    n_ctx: ctx,
+                    n_vocab,
+                    device_name,
+                })
+            }
+            a if a.is_inkling2() => {
+                let cfg = Inkling2Config::from_header(m.header())?;
+                cfg.validate_tensors(m)?;
+                let ctx = req_ctx.min(cfg.n_ctx_train);
+                let n_vocab = cfg.n_vocab_unpadded;
+                eprintln!(
+                    "universal/{}: {} phys layers ({} slots, passes={}), {} embd, {} experts, ctx {}, on {}",
+                    cfg.arch,
+                    cfg.n_phys,
+                    cfg.n_slots,
+                    cfg.n_passes,
+                    cfg.n_embd,
+                    cfg.n_expert,
+                    ctx,
+                    device_name
+                );
+                let net = Inkling2Gpu::new(backend, cfg, m, ctx)?;
+                Ok(Self {
+                    net: UniversalNet::Inkling2(Box::new(net)),
+                    n_ctx: ctx,
+                    n_vocab,
+                    device_name,
+                })
+            }
+            other => bail!("architecture {} is not universal", other.as_str()),
+        }
+    }
+
+    pub fn new_state_inner(&self) -> UniversalState {
+        match &self.net {
+            UniversalNet::Dense(n) => UniversalState::Dense(n.new_state()),
+            UniversalNet::Moe(n) => UniversalState::Moe(n.new_state()),
+            UniversalNet::Lfm2(n) => UniversalState::Lfm2(n.new_state()),
+            UniversalNet::Inkling2(n) => UniversalState::Inkling2(n.new_state()),
+        }
+    }
+
+    pub fn forward_inner(
+        &mut self,
+        st: &mut UniversalState,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        match (&mut self.net, st) {
+            (UniversalNet::Dense(n), UniversalState::Dense(s)) => n.forward(s, tokens, want_logits),
+            (UniversalNet::Moe(n), UniversalState::Moe(s)) => n.forward(s, tokens, want_logits),
+            (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.forward(s, tokens, want_logits),
+            (UniversalNet::Inkling2(n), UniversalState::Inkling2(s)) => {
+                n.forward(s, tokens, want_logits)
+            }
+            _ => unreachable!("state variant matches net variant"),
+        }
+    }
+}
+
+/// Checkpoint for [`UniversalRunner`]: O(1) position for pure-KV models, cloned state for
+/// recurrent/shortconv models (`lfm2`, `inkling2`).
+pub enum UniversalCheckpoint {
+    Pos(usize),
+    Full(Box<UniversalState>),
+}
+
+impl<B: Backend> Forward for UniversalRunner<'_, B> {
+    type State = UniversalState;
+    type Checkpoint = UniversalCheckpoint;
+    type Error = UniversalError<B::Error>;
+
+    fn n_vocab(&self) -> usize {
+        self.n_vocab
+    }
+
+    fn max_batch(&self) -> usize {
+        MAX_CHUNK
+    }
+
+    fn new_state(&mut self) -> Result<Self::State, Self::Error> {
+        Ok(self.new_state_inner())
+    }
+
+    fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error> {
+        match st {
+            UniversalState::Dense(s) => Ok(UniversalCheckpoint::Pos(s.pos())),
+            UniversalState::Moe(s) => Ok(UniversalCheckpoint::Pos(s.pos())),
+            UniversalState::Lfm2(_) | UniversalState::Inkling2(_) => {
+                Ok(UniversalCheckpoint::Full(Box::new(st.clone())))
+            }
+        }
+    }
+
+    fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error> {
+        match (st, cp) {
+            (UniversalState::Dense(s), UniversalCheckpoint::Pos(p)) => s.rewind(*p),
+            (UniversalState::Moe(s), UniversalCheckpoint::Pos(p)) => s.rewind(*p),
+            (s, UniversalCheckpoint::Full(saved)) => *s = (**saved).clone(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn forward(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), Self::Error> {
+        let out = self.forward_inner(st, tokens, logits.is_some())?;
+        if let (Some(dst), Some(src)) = (logits, out) {
+            dst[..src.len()].copy_from_slice(&src);
+        }
+        Ok(())
+    }
+}

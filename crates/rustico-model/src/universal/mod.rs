@@ -1,0 +1,468 @@
+//! Universal GPU/CPU forward engines built directly on [`rustico_backend::Backend`].
+//!
+//! Every weight matrix (`wq`, `wk`, `wv`, `wo`, FFN, routed experts, ShortConv projections,
+//! `lm_head`, Inkling2 loop controllers) is prepared once on the device via
+//! [`Backend::prepare_matrix`] and executed via [`Backend::matmul`], so every architecture here
+//! runs automatically on **SYCL (Intel Arc B60)**, **CUDA (RTX 3060)**, **Vulkan**, and **CPU**
+//! without modifying a single line of the `qwen4exp` or `nemochonk` hot paths.
+
+pub mod dense;
+pub mod inkling2;
+pub mod lfm2;
+pub mod moe;
+
+use rustico_backend::{Backend, QTensor, ViewError};
+use rustico_gguf::{GgmlType, GgufModel};
+
+use crate::moe_arch::RouterKind;
+
+#[derive(Debug, thiserror::Error)]
+pub enum UniversalError<E: std::error::Error + Send + Sync + 'static> {
+    #[error(transparent)]
+    View(#[from] ViewError),
+    #[error("backend error: {0}")]
+    Backend(E),
+    #[error("context full: {pos} + {add} > {max_ctx}")]
+    ContextFull {
+        pos: usize,
+        add: usize,
+        max_ctx: usize,
+    },
+    #[error("unsupported tensor type {ty} for {name}")]
+    UnsupportedType { name: String, ty: String },
+    #[error("invalid state: {0}")]
+    Invalid(String),
+}
+
+pub(crate) fn load_matrix<'m, B: Backend + 'm>(
+    backend: &B,
+    m: &'m GgufModel,
+    name: &str,
+) -> Result<(B::Matrix<'m>, usize, usize), UniversalError<B::Error>> {
+    let qt = QTensor::from_model(m, name)?;
+    let (cols, rows) = (qt.cols, qt.rows);
+    let mat = backend
+        .prepare_matrix(&qt)
+        .map_err(UniversalError::Backend)?;
+    Ok((mat, cols, rows))
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn load_expert_matrices<'m, B: Backend + 'm>(
+    backend: &B,
+    m: &'m GgufModel,
+    name: &str,
+) -> Result<(Vec<B::Matrix<'m>>, usize, usize), UniversalError<B::Error>> {
+    let qt = QTensor::from_model(m, name)?;
+    let (cols, rows, n) = (qt.cols, qt.rows, qt.n);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let slice = qt.matrix(i);
+        out.push(
+            backend
+                .prepare_matrix(&slice)
+                .map_err(UniversalError::Backend)?,
+        );
+    }
+    Ok((out, cols, rows))
+}
+
+pub(crate) fn load_f32_tensor<E: std::error::Error + Send + Sync + 'static>(
+    m: &GgufModel,
+    name: &str,
+) -> Result<Vec<f32>, UniversalError<E>> {
+    let qt = QTensor::from_model(m, name)?;
+    let bytes = qt.data();
+    let n = qt.len();
+    match qt.ty {
+        GgmlType::F32 => Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        GgmlType::BF16 => Ok(bytes
+            .chunks_exact(2)
+            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+            .collect()),
+        GgmlType::F16 => {
+            let mut out = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(2) {
+                out.push(f16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+            }
+            Ok(out)
+        }
+        other => Err(UniversalError::UnsupportedType {
+            name: name.to_owned(),
+            ty: other.name().to_owned(),
+        }),
+    }
+}
+
+pub(crate) fn load_f32_opt<E: std::error::Error + Send + Sync + 'static>(
+    m: &GgufModel,
+    name: &str,
+) -> Result<Option<Vec<f32>>, UniversalError<E>> {
+    if m.tensor(name).is_none() {
+        return Ok(None);
+    }
+    load_f32_tensor(m, name).map(Some)
+}
+
+#[inline]
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x03ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let v = (mant as f32) * (2.0f32).powi(-24);
+        return if sign != 0 { -v } else { v };
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+    }
+    let e = ((exp - 15 + 127) as u32) << 23;
+    f32::from_bits(sign | e | (mant << 13))
+}
+
+/// Reusable device scratch buffers (`in_buf`, `out_buf`) so decode performs zero device allocs.
+pub(crate) struct DeviceScratch<B: Backend> {
+    in_buf: B::Buffer,
+    in_cap: usize,
+    out_buf: B::Buffer,
+    out_cap: usize,
+}
+
+impl<B: Backend> DeviceScratch<B> {
+    pub fn new(
+        backend: &B,
+        in_cap: usize,
+        out_cap: usize,
+    ) -> Result<Self, UniversalError<B::Error>> {
+        let in_cap = in_cap.max(1);
+        let out_cap = out_cap.max(1);
+        Ok(Self {
+            in_buf: backend.alloc(in_cap).map_err(UniversalError::Backend)?,
+            in_cap,
+            out_buf: backend.alloc(out_cap).map_err(UniversalError::Backend)?,
+            out_cap,
+        })
+    }
+
+    pub fn ensure_in(&mut self, backend: &B, len: usize) -> Result<(), UniversalError<B::Error>> {
+        if len > self.in_cap {
+            self.in_buf = backend.alloc(len).map_err(UniversalError::Backend)?;
+            self.in_cap = len;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_out(&mut self, backend: &B, len: usize) -> Result<(), UniversalError<B::Error>> {
+        if len > self.out_cap {
+            self.out_buf = backend.alloc(len).map_err(UniversalError::Backend)?;
+            self.out_cap = len;
+        }
+        Ok(())
+    }
+
+    /// Runs `y = W x` on `backend` (`n` rows) using pre-allocated device buffers.
+    pub fn matmul(
+        &mut self,
+        backend: &B,
+        w: &B::Matrix<'_>,
+        x: &[f32],
+        y: &mut [f32],
+        n: usize,
+    ) -> Result<(), UniversalError<B::Error>> {
+        self.ensure_in(backend, x.len())?;
+        self.ensure_out(backend, y.len())?;
+        backend
+            .upload(x, &mut self.in_buf)
+            .map_err(UniversalError::Backend)?;
+        backend
+            .matmul(w, &self.in_buf, &mut self.out_buf, n)
+            .map_err(UniversalError::Backend)?;
+        backend
+            .download(&self.out_buf, y)
+            .map_err(UniversalError::Backend)?;
+        Ok(())
+    }
+
+    /// Runs `embed` on `backend` and downloads `tokens.len() * n_embd` floats into `out`.
+    pub fn embed(
+        &mut self,
+        backend: &B,
+        w: &B::Embedding<'_>,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<(), UniversalError<B::Error>> {
+        self.ensure_out(backend, out.len())?;
+        backend
+            .embed(w, tokens, &mut self.out_buf)
+            .map_err(UniversalError::Backend)?;
+        backend
+            .download(&self.out_buf, out)
+            .map_err(UniversalError::Backend)?;
+        Ok(())
+    }
+}
+
+// ---- Math helpers (pure f32, backend-neutral) --------------------------------------------------
+
+#[inline]
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+pub(crate) fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+pub(crate) fn rms_norm_rows(x: &[f32], w: Option<&[f32]>, eps: f32, out: &mut [f32], dim: usize) {
+    let rows = x.len() / dim;
+    for r in 0..rows {
+        let src = &x[r * dim..(r + 1) * dim];
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        let mut ss = 0.0f64;
+        for &v in src {
+            ss += (v as f64) * (v as f64);
+        }
+        let inv = (1.0 / ((ss / dim as f64) + eps as f64).sqrt()) as f32;
+        if let Some(weight) = w {
+            for ((d, &s), &wi) in dst.iter_mut().zip(src).zip(weight) {
+                *d = s * inv * wi;
+            }
+        } else {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s * inv;
+            }
+        }
+    }
+}
+
+pub(crate) fn rms_norm_inplace(x: &mut [f32], w: Option<&[f32]>, eps: f32, dim: usize) {
+    let rows = x.len() / dim;
+    for r in 0..rows {
+        let row = &mut x[r * dim..(r + 1) * dim];
+        let mut ss = 0.0f64;
+        for &v in row.iter() {
+            ss += (v as f64) * (v as f64);
+        }
+        let inv = (1.0 / ((ss / dim as f64) + eps as f64).sqrt()) as f32;
+        if let Some(weight) = w {
+            for (v, &wi) in row.iter_mut().zip(weight) {
+                *v = *v * inv * wi;
+            }
+        } else {
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+    }
+}
+
+pub(crate) fn add_bias_rows(buf: &mut [f32], bias: &[f32], rows: usize) {
+    let dim = bias.len();
+    for r in 0..rows {
+        let row = &mut buf[r * dim..(r + 1) * dim];
+        for (v, &b) in row.iter_mut().zip(bias) {
+            *v += b;
+        }
+    }
+}
+
+pub(crate) fn axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
+    if alpha == 1.0 {
+        for (d, &s) in y.iter_mut().zip(x) {
+            *d += s;
+        }
+    } else {
+        for (d, &s) in y.iter_mut().zip(x) {
+            *d += alpha * s;
+        }
+    }
+}
+
+pub(crate) fn swiglu_inplace(gate: &mut [f32], up: &[f32]) {
+    for (g, &u) in gate.iter_mut().zip(up) {
+        *g = silu(*g) * u;
+    }
+}
+
+/// Inkling2 SiTU activation: `beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)`.
+#[inline]
+pub(crate) fn situ(gate: f32, up: f32, beta: f32, lb: f32) -> f32 {
+    beta * (gate / beta).tanh() * sigmoid(gate) * lb * (up / lb).tanh()
+}
+
+/// Applies RoPE (`neox == true` for split halves, `false` for interleaved pairs) to `n_head` heads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_rope(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    pos: f32,
+    freq_base: f32,
+    factors: Option<&[f32]>,
+    neox: bool,
+) {
+    let half = rot_dim / 2;
+    let inv_dim = -2.0 / (2 * half) as f32;
+    for h in 0..n_head {
+        let head = &mut x[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let mut freq = freq_base.powf(i as f32 * inv_dim);
+            if let Some(f) = factors {
+                freq /= f[i];
+            }
+            let (s, c) = (pos * freq).sin_cos();
+            if neox {
+                let a = head[i];
+                let b = head[i + half];
+                head[i] = a * c - b * s;
+                head[i + half] = a * s + b * c;
+            } else {
+                let a = head[2 * i];
+                let b = head[2 * i + 1];
+                head[2 * i] = a * c - b * s;
+                head[2 * i + 1] = a * s + b * c;
+            }
+        }
+    }
+}
+
+/// Causal GQA attention over `k_cache` / `v_cache` (`[max_ctx, n_head_kv * head_dim]`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gqa_attend(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    out: &mut [f32],
+    pos: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    scale: f32,
+    sliding_window: Option<usize>,
+) {
+    let kv_row = n_head_kv * head_dim;
+    let group = (n_head / n_head_kv.max(1)).max(1);
+    let start = match sliding_window {
+        Some(w) if pos + 1 > w => pos + 1 - w,
+        _ => 0,
+    };
+    let len = pos + 1 - start;
+    let mut scores = vec![0f32; len];
+    for h in 0..n_head {
+        let kh = h / group;
+        let qh = &q[h * head_dim..(h + 1) * head_dim];
+        let mut max_s = f32::NEG_INFINITY;
+        for (idx, p) in (start..=pos).enumerate() {
+            let kp = &k_cache[p * kv_row + kh * head_dim..p * kv_row + (kh + 1) * head_dim];
+            let mut dot = 0.0f32;
+            for i in 0..head_dim {
+                dot += qh[i] * kp[i];
+            }
+            let sc = dot * scale;
+            scores[idx] = sc;
+            if sc > max_s {
+                max_s = sc;
+            }
+        }
+        let mut sum = 0.0f32;
+        for sc in &mut scores {
+            *sc = (*sc - max_s).exp();
+            sum += *sc;
+        }
+        let inv = 1.0 / sum.max(1e-20);
+        let oh = &mut out[h * head_dim..(h + 1) * head_dim];
+        oh.fill(0.0);
+        for (idx, p) in (start..=pos).enumerate() {
+            let w = scores[idx] * inv;
+            let vp = &v_cache[p * kv_row + kh * head_dim..p * kv_row + (kh + 1) * head_dim];
+            for i in 0..head_dim {
+                oh[i] += w * vp[i];
+            }
+        }
+    }
+}
+
+/// Expert routing (softmax top-k or sigmoid group-limited top-k with optional bias).
+pub(crate) fn route_experts(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    kind: RouterKind,
+    k: usize,
+) -> Vec<(usize, f32)> {
+    let n = logits.len();
+    let k = k.min(n);
+    match kind {
+        RouterKind::Softmax { norm_topk_prob } => {
+            let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs: Vec<(usize, f32)> = logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i, (v - max_v).exp()))
+                .collect();
+            let sum: f32 = probs.iter().map(|(_, p)| *p).sum();
+            let inv = 1.0 / sum.max(1e-20);
+            for (_, p) in &mut probs {
+                *p *= inv;
+            }
+            probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            probs.truncate(k);
+            if norm_topk_prob {
+                let s: f32 = probs.iter().map(|(_, p)| *p).sum();
+                if s > 0.0 {
+                    for (_, p) in &mut probs {
+                        *p /= s;
+                    }
+                }
+            }
+            probs
+        }
+        RouterKind::Sigmoid {
+            n_group,
+            topk_group,
+            scale,
+        } => {
+            let sig: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
+            let biased: Vec<f32> = match bias {
+                Some(b) => sig.iter().zip(b).map(|(&s, &bi)| s + bi).collect(),
+                None => sig.clone(),
+            };
+            let g_size = (n / n_group.max(1)).max(1);
+            let mut group_scores: Vec<(usize, f32)> = (0..n_group)
+                .map(|g| {
+                    let start = g * g_size;
+                    let end = (start + g_size).min(n);
+                    let mut vals: Vec<f32> = biased[start..end].to_vec();
+                    vals.sort_by(|a, b| b.total_cmp(a));
+                    let sc = vals.iter().take(2).sum::<f32>();
+                    (g, sc)
+                })
+                .collect();
+            group_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut allowed = vec![false; n_group];
+            for &(g, _) in group_scores.iter().take(topk_group) {
+                allowed[g] = true;
+            }
+            let mut cands: Vec<(usize, f32)> = (0..n)
+                .filter(|&i| allowed[(i / g_size).min(n_group.saturating_sub(1))])
+                .map(|i| (i, biased[i]))
+                .collect();
+            cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            cands.truncate(k);
+            let mut out: Vec<(usize, f32)> = cands.into_iter().map(|(i, _)| (i, sig[i])).collect();
+            let s: f32 = out.iter().map(|(_, w)| *w).sum();
+            let inv = if s > 1e-20 { scale / s } else { 0.0 };
+            for (_, w) in &mut out {
+                *w *= inv;
+            }
+            out
+        }
+    }
+}

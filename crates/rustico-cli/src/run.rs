@@ -117,11 +117,16 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     rustico_cpu::reference::set_threads(threads);
 
     let t_load = Instant::now();
-    if crate::minicpm::is_minicpm(&a.model) {
-        return run_minicpm(a, t_load);
+    if !crate::universal::wants_gpu(a.cpu, a.vulkan, a.sycl) {
+        if crate::minicpm::is_minicpm(&a.model) {
+            return run_minicpm(a, t_load);
+        }
+        if crate::moe_arch::is_general_moe(&a.model) {
+            return run_general_moe(a, t_load);
+        }
     }
-    if crate::moe_arch::is_general_moe(&a.model) {
-        return run_general_moe(a, t_load);
+    if crate::universal::detect_arch(&a.model).is_some() {
+        return run_universal(a, t_load);
     }
     #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
@@ -505,6 +510,82 @@ fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
         .collect();
     eprintln!(
         "loaded in {:.1} s on cpu; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        sparams.seed
+    );
+    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+fn run_universal(a: &Args, t_load: Instant) -> Result<()> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    if a.cpu {
+        return run_universal_on(a, &m, CpuBackend::new(), t_load);
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        return run_universal_on(a, &m, rustico_vulkan::VulkanBackend::new(idx)?, t_load);
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        return run_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?, t_load);
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        run_universal_on(
+            a,
+            &m,
+            rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+            t_load,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    run_universal_on(a, &m, CpuBackend::new(), t_load)
+}
+
+fn run_universal_on<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    backend: B,
+    t_load: Instant,
+) -> Result<()> {
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let n_ctx = runner.n_ctx;
+    let dev = runner.device_name.clone();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::universal::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let sched = Scheduler::new(runner, cfg)?;
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on {dev}; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
          positions; seed {}",
         t_load.elapsed().as_secs_f64(),
         inputs.len(),
