@@ -86,6 +86,8 @@ int rsycl_zero(rsycl_ctx*, void* dst, size_t bytes);
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w[r % w_rows]; w_rows == 0: no scale. One row = ncols.
 int rsycl_rms_norm(rsycl_ctx*, const float* x, const float* w, float* y, int rows, int ncols, int w_rows, float eps);
 int rsycl_swiglu(rsycl_ctx*, const float* g, const float* u, float* o, int n);
+// Inkling2 fused gate|up SiTU: gu is [slots, 2*ff], o is [slots, ff].
+int rsycl_situ_split(rsycl_ctx*, const float* gu, float* o, int slots, int ff, float beta, float lb);
 // NeoX / M-RoPE in place on x (tokens x heads x head_dim); pos = 4 int32 per token.
 int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, int head_dim, int n_dims,
                float theta_scale, int s0, int s1, int s2, int s3, int interleaved);

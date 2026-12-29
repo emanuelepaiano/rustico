@@ -791,6 +791,7 @@ impl Backend for VulkanBackend {
     type Attention<'m> = VkAttention<'m>;
     type Moe<'m> = VkMoe<'m>;
     type Engram<'m> = VkEngram<'m>;
+    type FusedMoe<'m> = ();
     type DeltaNetState = VkDeltaState;
     type AttentionState = VkAttnState;
     type EngramState = VkEngramState;

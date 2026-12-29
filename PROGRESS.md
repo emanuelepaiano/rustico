@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-29 (parte 2) — Kernel SYCL fuso `FusedMoe` (`rsycl_situ_split` + `matvec_ids` + `moe_combine`) per Inkling 2 su B60 (**16,41 tok/s**, **1,96×**)
+- **Modifiche**:
+  - `rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `rustico-sycl/src/kernels.rs`: aggiunto kernel SYCL `rsycl_situ_split` (`beta * tanh(g/beta) * sigmoid(g) * lb * tanh(u/lb)` su `gate|up` fuso).
+  - `rustico-backend/src/backend.rs`, `rustico-sycl/src/backend.rs`, `rustico-{cpu,cuda,vulkan}`: aggiunti hook opzionali `prepare_fused_moe` / `fused_moe_situ` (`SyclFusedMoe` tiene i 128 esperti in 2 buffer VRAM contigui per layer invece di 6.144 slice separati, eseguendo `matvec_ids → situ_split → matvec_ids → moe_combine` interamente su GPU).
+  - `rustico-model/src/universal/{mod,inkling2}.rs`: `Inkling2Gpu` usa automaticamente il percorso `Fused` su SYCL con fallback `Split` sugli altri backend.
+- **Misure su `Inkling-2-Mini-B60-Q4_0` (Intel Arc Pro B60, `--sycl 0`, `ctx 4096`)**:
+  - Caricamento: **11,6 s → 8,7 s**;
+  - Decode (`bench --pp 128 --tg 64`): **8,38 → 12,34 → 16,41 tok/s (1,96×)**, prefill **23,85 tok/s**, output greedy **bit-identico**.
+  - Test `universal_arch` 4/4 verdi, `clippy -D warnings` (SYCL/CUDA) pulito, zero impatto su `qwen4exp`/`nemochonk`/`minicpm`.
+
 ### 2026-12-29 — Test dal vivo `Inkling-2-Mini-B60-Q4_0` su Intel Arc Pro B60 + batching GPU `DeviceScratch` (+47%)
 - **Conversione e verifica dal vivo**:
   - `Inkling-2-Mini-Q8_0.gguf` (27,8 GB) convertito in `Inkling-2-Mini-B60-Q4_0.gguf` (`13,80 GiB`, 350 tensori riquantizzati `Q8_0→Q4_0`/`Q6_K`/`Q8_0`, 354 sensibili preservati `F32`) in **93,3 s** (`151 MB/s`) con `rustico requant --preset b60-q4_0`.

@@ -209,6 +209,7 @@ impl Backend for FastCpuBackend {
     type Attention<'m> = FastAttention<'m>;
     type Moe<'m> = FastMoe<'m>;
     type Engram<'m> = FastEngram<'m>;
+    type FusedMoe<'m> = ();
 
     type DeltaNetState = FastDeltaNetState;
     type AttentionState = QsaCache;

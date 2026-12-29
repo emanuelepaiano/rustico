@@ -2200,6 +2200,7 @@ impl Backend for CudaBackend {
     type Attention<'m> = AttentionWeights;
     type Moe<'m> = MoeWeights<'m>;
     type Engram<'m> = EngramWeights<'m>;
+    type FusedMoe<'m> = ();
 
     type DeltaNetState = DeltaNetState;
     type AttentionState = AttentionState;

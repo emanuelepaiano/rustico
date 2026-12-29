@@ -345,6 +345,45 @@ impl<B: Backend> DeviceScratch<B> {
             .map_err(UniversalError::Backend)?;
         Ok(())
     }
+
+    /// Runs fused device `Backend::fused_moe_situ` (`n` tokens × `n_used` experts) in one GPU call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_moe_situ(
+        &mut self,
+        backend: &B,
+        w: &B::FusedMoe<'_>,
+        x: &[f32],
+        ids: &[u32],
+        wts: &[f32],
+        y: &mut [f32],
+        n: usize,
+        n_used: usize,
+        beta: f32,
+        lb: f32,
+    ) -> Result<(), UniversalError<B::Error>> {
+        self.ensure_in(backend, x.len())?;
+        self.ensure_out(backend, y.len())?;
+        backend
+            .upload(x, &mut self.in_buf)
+            .map_err(UniversalError::Backend)?;
+        backend
+            .fused_moe_situ(
+                w,
+                &self.in_buf,
+                ids,
+                wts,
+                &mut self.out_buf,
+                n,
+                n_used,
+                beta,
+                lb,
+            )
+            .map_err(UniversalError::Backend)?;
+        backend
+            .download(&self.out_buf, y)
+            .map_err(UniversalError::Backend)?;
+        Ok(())
+    }
 }
 
 // ---- Math helpers (pure f32, backend-neutral) --------------------------------------------------

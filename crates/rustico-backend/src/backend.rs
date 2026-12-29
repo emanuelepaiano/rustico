@@ -85,6 +85,10 @@ pub trait Backend {
     type Engram<'m>
     where
         Self: 'm;
+    /// Optional fused gate|up + down MoE expert bank on device (used by Inkling2 SiTU MoE).
+    type FusedMoe<'m>
+    where
+        Self: 'm;
 
     /// Recurrent state of one DeltaNet layer for one sequence.
     type DeltaNetState;
@@ -167,6 +171,35 @@ pub trait Backend {
         p: &EngramParams,
         v: &EngramViews<'m>,
     ) -> Result<Self::Engram<'m>, Self::Error>;
+
+    /// Prepares a fused 3-D `[cols, 2*ff, n_expert]` gate|up and `[ff, cols, n_expert]` down
+    /// expert bank on device (optional; default returns `Ok(None)` so callers fall back to
+    /// per-expert `Matrix` slices).
+    fn prepare_fused_moe<'m>(
+        &self,
+        _gate_up: &QTensor<'m>,
+        _down: &QTensor<'m>,
+    ) -> Result<Option<Self::FusedMoe<'m>>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Executes `n` tokens × `n_used` routed experts with `SiTU` activation completely on device:
+    /// `ids` and `wts` have length `n * n_used`, `x` and `y` have length `n * n_embd`.
+    #[allow(clippy::too_many_arguments)]
+    fn fused_moe_situ(
+        &self,
+        _w: &Self::FusedMoe<'_>,
+        _x: &Self::Buffer,
+        _ids: &[u32],
+        _wts: &[f32],
+        _y: &mut Self::Buffer,
+        _n: usize,
+        _n_used: usize,
+        _beta: f32,
+        _lb: f32,
+    ) -> Result<(), Self::Error> {
+        unreachable!("fused_moe_situ called without prepare_fused_moe returning Some")
+    }
 
     // ---- per-sequence state -------------------------------------------------------------------
 

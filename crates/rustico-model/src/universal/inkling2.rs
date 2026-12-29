@@ -28,6 +28,16 @@ struct LoopLayerWeights<'m, B: Backend + 'm> {
     ctrl_forget: [B::Matrix<'m>; 4],
 }
 
+enum InklingMoe<'m, B: Backend + 'm> {
+    /// Fast path: single contiguous VRAM bank + GPU `matvec_ids` + `situ_split` + `moe_combine`.
+    Fused(B::FusedMoe<'m>),
+    /// Fallback: per-expert `B::Matrix` slices.
+    Split {
+        gate_up_exps: Vec<B::Matrix<'m>>,
+        down_exps: Vec<B::Matrix<'m>>,
+    },
+}
+
 struct PhysLayer<'m, B: Backend + 'm> {
     is_swa: bool,
     n_head: usize,
@@ -66,8 +76,7 @@ struct PhysLayer<'m, B: Backend + 'm> {
     ffn_norm: Vec<f32>,
     ffn_gate_inp: B::Matrix<'m>,
     ffn_exp_probs_b: Option<Vec<f32>>,
-    gate_up_exps: Vec<B::Matrix<'m>>,
-    down_exps: Vec<B::Matrix<'m>>,
+    moe: InklingMoe<'m, B>,
 }
 
 #[derive(Clone)]
@@ -225,18 +234,23 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
                 ffn_gate_inp: load_matrix(&backend, m, &format!("blk.{i}.ffn_gate_inp.weight"))?.0,
                 ffn_exp_probs_b: load_f32_opt(m, &format!("blk.{i}.exp_probs_b.bias"))?
                     .or(load_f32_opt(m, &format!("blk.{i}.ffn_exp_probs_b.bias"))?),
-                gate_up_exps: load_expert_matrices(
-                    &backend,
-                    m,
-                    &format!("blk.{i}.ffn_gate_up_exps.weight"),
-                )?
-                .0,
-                down_exps: load_expert_matrices(
-                    &backend,
-                    m,
-                    &format!("blk.{i}.ffn_down_exps.weight"),
-                )?
-                .0,
+                moe: {
+                    let gu_name = format!("blk.{i}.ffn_gate_up_exps.weight");
+                    let dn_name = format!("blk.{i}.ffn_down_exps.weight");
+                    let gu_qt = QTensor::from_model(m, &gu_name)?;
+                    let dn_qt = QTensor::from_model(m, &dn_name)?;
+                    if let Some(fused) = backend
+                        .prepare_fused_moe(&gu_qt, &dn_qt)
+                        .map_err(UniversalError::Backend)?
+                    {
+                        InklingMoe::Fused(fused)
+                    } else {
+                        InklingMoe::Split {
+                            gate_up_exps: load_expert_matrices(&backend, m, &gu_name)?.0,
+                            down_exps: load_expert_matrices(&backend, m, &dn_name)?.0,
+                        }
+                    }
+                },
             });
         }
 
@@ -844,58 +858,85 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         let ff_e = self.layers[ip].n_ff_exp;
         let k_used = self.layers[ip].n_expert_used;
         let mut moe_out = vec![0f32; t * e];
-        let mut gu_bufs = vec![vec![0f32; 2 * ff_e]; k_used];
-        let mut act_bufs = vec![vec![0f32; ff_e]; k_used];
-        let mut down_bufs = vec![vec![0f32; e]; k_used];
-        for tok in 0..t {
-            let chosen = route_experts(
-                &r_logits[tok * self.cfg.n_expert..(tok + 1) * self.cfg.n_expert],
-                self.layers[ip].ffn_exp_probs_b.as_deref(),
-                router_kind,
-                k_used,
-            );
-            let ht = &ffn_cur[tok * e..(tok + 1) * e];
-            let ot = &mut moe_out[tok * e..(tok + 1) * e];
-            // Stage 1: upload `ht` once, enqueue all k_used `gate_up_exps` back-to-back on GPU.
-            {
-                let mut ops: Vec<(&B::Matrix<'_>, &mut [f32])> = chosen
-                    .iter()
-                    .zip(gu_bufs.iter_mut())
-                    .map(|(&(exp_id, _), buf)| {
-                        (&self.layers[ip].gate_up_exps[exp_id], buf.as_mut_slice())
-                    })
-                    .collect();
-                self.scratch
-                    .matmul_shared_in(&self.backend, ht, &mut ops, 1)?;
-            }
-            for (gu, act) in gu_bufs.iter().zip(act_bufs.iter_mut()).take(chosen.len()) {
-                for i in 0..ff_e {
-                    act[i] = situ(
-                        gu[i],
-                        gu[ff_e + i],
-                        self.cfg.situ_beta,
-                        self.cfg.situ_linear_beta,
+        match &self.layers[ip].moe {
+            InklingMoe::Fused(fused) => {
+                let mut ids = Vec::with_capacity(t * k_used);
+                let mut wts = Vec::with_capacity(t * k_used);
+                for tok in 0..t {
+                    let chosen = route_experts(
+                        &r_logits[tok * self.cfg.n_expert..(tok + 1) * self.cfg.n_expert],
+                        self.layers[ip].ffn_exp_probs_b.as_deref(),
+                        router_kind,
+                        k_used,
                     );
+                    for (exp_id, weight) in chosen {
+                        ids.push(exp_id as u32);
+                        wts.push(weight);
+                    }
                 }
+                self.scratch.fused_moe_situ(
+                    &self.backend,
+                    fused,
+                    &ffn_cur,
+                    &ids,
+                    &wts,
+                    &mut moe_out,
+                    t,
+                    k_used,
+                    self.cfg.situ_beta,
+                    self.cfg.situ_linear_beta,
+                )?;
             }
-            // Stage 2: enqueue all k_used `down_exps` back-to-back on GPU, then accumulate.
-            {
-                let mut ops: Vec<(&B::Matrix<'_>, &[f32], &mut [f32])> = chosen
-                    .iter()
-                    .zip(act_bufs.iter())
-                    .zip(down_bufs.iter_mut())
-                    .map(|((&(exp_id, _), act), out)| {
-                        (
-                            &self.layers[ip].down_exps[exp_id],
-                            act.as_slice(),
-                            out.as_mut_slice(),
-                        )
-                    })
-                    .collect();
-                self.scratch.matmul_batch(&self.backend, &mut ops, 1)?;
-            }
-            for (&(_, weight), e_out) in chosen.iter().zip(down_bufs.iter()) {
-                axpy(weight, e_out, ot);
+            InklingMoe::Split {
+                gate_up_exps,
+                down_exps,
+            } => {
+                let mut gu_bufs = vec![vec![0f32; 2 * ff_e]; k_used];
+                let mut act_bufs = vec![vec![0f32; ff_e]; k_used];
+                let mut down_bufs = vec![vec![0f32; e]; k_used];
+                for tok in 0..t {
+                    let chosen = route_experts(
+                        &r_logits[tok * self.cfg.n_expert..(tok + 1) * self.cfg.n_expert],
+                        self.layers[ip].ffn_exp_probs_b.as_deref(),
+                        router_kind,
+                        k_used,
+                    );
+                    let ht = &ffn_cur[tok * e..(tok + 1) * e];
+                    let ot = &mut moe_out[tok * e..(tok + 1) * e];
+                    {
+                        let mut ops: Vec<(&B::Matrix<'_>, &mut [f32])> = chosen
+                            .iter()
+                            .zip(gu_bufs.iter_mut())
+                            .map(|(&(exp_id, _), buf)| (&gate_up_exps[exp_id], buf.as_mut_slice()))
+                            .collect();
+                        self.scratch
+                            .matmul_shared_in(&self.backend, ht, &mut ops, 1)?;
+                    }
+                    for (gu, act) in gu_bufs.iter().zip(act_bufs.iter_mut()).take(chosen.len()) {
+                        for i in 0..ff_e {
+                            act[i] = situ(
+                                gu[i],
+                                gu[ff_e + i],
+                                self.cfg.situ_beta,
+                                self.cfg.situ_linear_beta,
+                            );
+                        }
+                    }
+                    {
+                        let mut ops: Vec<(&B::Matrix<'_>, &[f32], &mut [f32])> = chosen
+                            .iter()
+                            .zip(act_bufs.iter())
+                            .zip(down_bufs.iter_mut())
+                            .map(|((&(exp_id, _), act), out)| {
+                                (&down_exps[exp_id], act.as_slice(), out.as_mut_slice())
+                            })
+                            .collect();
+                        self.scratch.matmul_batch(&self.backend, &mut ops, 1)?;
+                    }
+                    for (&(_, weight), e_out) in chosen.iter().zip(down_bufs.iter()) {
+                        axpy(weight, e_out, ot);
+                    }
+                }
             }
         }
 

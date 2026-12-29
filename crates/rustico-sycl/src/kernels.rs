@@ -310,6 +310,15 @@ unsafe extern "C" {
         eps: f32,
     ) -> c_int;
     fn rsycl_swiglu(c: *mut RawCtx, g: *const f32, u: *const f32, o: *mut f32, n: c_int) -> c_int;
+    fn rsycl_situ_split(
+        c: *mut RawCtx,
+        gu: *const f32,
+        o: *mut f32,
+        slots: c_int,
+        ff: c_int,
+        beta: f32,
+        lb: f32,
+    ) -> c_int;
     fn rsycl_rope(
         c: *mut RawCtx,
         x: *mut f32,
@@ -883,6 +892,24 @@ impl SyclDevice {
         // SAFETY: sizes checked above.
         chk("swiglu", unsafe {
             rsycl_swiglu(self.c(), f(g), f(u), fm(o), ci(n))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn situ_split(
+        &self,
+        gu: &DeviceBuf,
+        o: &DeviceBuf,
+        slots: usize,
+        ff: usize,
+        beta: f32,
+        lb: f32,
+    ) -> Result<()> {
+        need(gu, slots * 2 * ff, "situ_split gu")?;
+        need(o, slots * ff, "situ_split o")?;
+        // SAFETY: sizes checked above.
+        chk("situ_split", unsafe {
+            rsycl_situ_split(self.c(), f(gu), fm(o), ci(slots), ci(ff), beta, lb)
         })
     }
 

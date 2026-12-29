@@ -269,6 +269,16 @@ pub struct SyclMoe<'m> {
     host: MoeWeights<'m>,
 }
 
+/// Fused 3-D expert bank (`gate_up_exps` + `down_exps`) resident on SYCL device for Inkling2 SiTU MoE.
+pub struct SyclFusedMoe {
+    gate_up: DeviceBuf,
+    gu_ty: QuantType,
+    down: DeviceBuf,
+    dn_ty: QuantType,
+    hidden: usize,
+    inter: usize,
+}
+
 fn is_q4_0_g128(data: &[u8], n_expert: usize, rows: usize, cols: usize) -> bool {
     if cols % 128 != 0 {
         return false;
@@ -987,6 +997,7 @@ impl Backend for SyclBackend {
     type Attention<'m> = SyclAttention<'m>;
     type Moe<'m> = SyclMoe<'m>;
     type Engram<'m> = SyclEngram<'m>;
+    type FusedMoe<'m> = SyclFusedMoe;
     type DeltaNetState = SyclDeltaState;
     type AttentionState = SyclAttnState;
     type EngramState = SyclEngramState;
@@ -2540,6 +2551,98 @@ impl Backend for SyclBackend {
             n,
         )?;
         self.matmul_raw(&w.o, &o, &y.buf, n)
+    }
+
+    fn prepare_fused_moe<'m>(
+        &self,
+        gate_up: &QTensor<'m>,
+        down: &QTensor<'m>,
+    ) -> Result<Option<SyclFusedMoe>> {
+        if crate::is_stub() {
+            return Ok(None);
+        }
+        let (Some(gu_ty), Some(dn_ty)) = (quant_type(gate_up.ty), quant_type(down.ty)) else {
+            return Ok(None);
+        };
+        if gate_up.cols % gu_ty.block().1 != 0 || down.cols % dn_ty.block().1 != 0 {
+            return Ok(None);
+        }
+        let (Some(gu_buf), Some(dn_buf)) = (
+            self.upload_weights(gate_up.data())?,
+            self.upload_weights(down.data())?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(SyclFusedMoe {
+            gate_up: gu_buf,
+            gu_ty,
+            down: dn_buf,
+            dn_ty,
+            hidden: gate_up.cols,
+            inter: down.cols,
+        }))
+    }
+
+    fn fused_moe_situ(
+        &self,
+        w: &SyclFusedMoe,
+        x: &SyclBuf,
+        ids: &[u32],
+        wts: &[f32],
+        y: &mut SyclBuf,
+        n: usize,
+        n_used: usize,
+        beta: f32,
+        lb: f32,
+    ) -> Result<()> {
+        let slots = n * n_used;
+        let (e, ff) = (w.hidden, w.inter);
+        let b = |slot: usize, floats: usize| self.scratch(slot, floats);
+        let (ids_buf, wts_buf, gu_buf, act_buf, dn_buf) = (
+            b(1, slots)?,
+            b(2, slots)?,
+            b(3, slots * 2 * ff)?,
+            b(5, slots * ff)?,
+            b(6, slots * e)?,
+        );
+        let dummy = b(7, 1)?;
+        // SAFETY: `ids` (`u32`) and `wts` (`f32`) are POD slices with 4-byte little-endian elements.
+        let id_bytes =
+            unsafe { std::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), ids.len() * 4) };
+        let wt_bytes =
+            unsafe { std::slice::from_raw_parts(wts.as_ptr().cast::<u8>(), wts.len() * 4) };
+        ids_buf.write_async(id_bytes)?;
+        wts_buf.write_async(wt_bytes)?;
+        self.dev.matvec_ids(
+            w.gu_ty,
+            &w.gate_up,
+            &x.buf,
+            &gu_buf,
+            &ids_buf,
+            2 * ff,
+            e,
+            slots,
+            n_used,
+            Some(&self.tables),
+        )?;
+        self.dev
+            .situ_split(&gu_buf, &act_buf, slots, ff, beta, lb)?;
+        self.dev.matvec_ids(
+            w.dn_ty,
+            &w.down,
+            &act_buf,
+            &dn_buf,
+            &ids_buf,
+            e,
+            ff,
+            slots,
+            1,
+            Some(&self.tables),
+        )?;
+        self.dev.moe_combine(
+            &dn_buf, &wts_buf, &dummy, &dummy, &y.buf, e, n_used, false, n,
+        )?;
+        Ok(())
     }
 
     fn moe_ffn(
