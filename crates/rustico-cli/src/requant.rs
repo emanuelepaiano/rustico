@@ -77,6 +77,7 @@ fn is_sensitive_keep_type(name: &str, dims: &[u64]) -> bool {
         || name.ends_with(".bias")
         || name.contains("conv")
         || name.contains("res_query")
+        || name.contains("msg_query")
         || name.contains("rel_bias")
         || name.contains("_clip")
         || name.contains("ssm_a")

@@ -1157,7 +1157,10 @@ impl Backend for SyclBackend {
                     });
                 }
             }
-            if dpas_on && dpas_ty && t.cols % 16 == 0 && t.rows >= 64 {
+            // Skip INT8 DPAS expansion on MoE expert slices (`_exps`), which would double VRAM
+            // footprint from 4-bit to 8-bit across thousands of experts.
+            let is_expert_slice = t.name.contains("_exps");
+            if dpas_on && dpas_ty && !is_expert_slice && t.cols % 16 == 0 && t.rows >= 64 {
                 let n_pad = t.rows.div_ceil(16) * 16;
                 if let (Ok(w), Ok(scale)) =
                     (self.dev.alloc(n_pad * t.cols), self.dev.alloc(4 * n_pad))

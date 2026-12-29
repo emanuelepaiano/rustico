@@ -145,7 +145,7 @@ impl Tokenizer {
                 "qwen35" | "qwen2" | "llama-bpe" | "llama3" | "deepseek-llm" | "deepseek-v3"
                 | "default",
             ) => (PreTokenizer::Qwen35, false),
-            ("gpt2", "qwen4") => (PreTokenizer::Qwen35, true),
+            ("gpt2", "qwen4" | "inkling2") => (PreTokenizer::Qwen35, true),
             ("gpt2", "tekken-num3") => (PreTokenizer::TekkenNum3, true),
             ("llama", _) => (PreTokenizer::LlamaSpm, false),
             _ => {

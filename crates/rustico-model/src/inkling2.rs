@@ -274,10 +274,13 @@ fn read_u32_or_arr(h: &GgufHeader, key: &str, len: usize) -> Result<Vec<usize>, 
         }
         let mut out = Vec::with_capacity(len);
         for v in arr.iter().take(len) {
-            let n = v.as_u64().ok_or_else(|| ConfigError::Invalid {
-                key: key.to_owned(),
-                msg: "expected integer array".into(),
-            })?;
+            let n = v
+                .as_u64()
+                .or_else(|| v.as_i64().filter(|&x| x >= 0).map(|x| x as u64))
+                .ok_or_else(|| ConfigError::Invalid {
+                    key: key.to_owned(),
+                    msg: "expected integer array".into(),
+                })?;
             out.push(n as usize);
         }
         return Ok(out);

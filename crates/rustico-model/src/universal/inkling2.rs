@@ -223,7 +223,8 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
                 ffn_res_query: load_f32_tensor(m, &format!("blk.{i}.ffn_res_query.weight"))?,
                 ffn_norm: load_f32_tensor(m, &format!("blk.{i}.ffn_norm.weight"))?,
                 ffn_gate_inp: load_matrix(&backend, m, &format!("blk.{i}.ffn_gate_inp.weight"))?.0,
-                ffn_exp_probs_b: load_f32_opt(m, &format!("blk.{i}.ffn_exp_probs_b.bias"))?,
+                ffn_exp_probs_b: load_f32_opt(m, &format!("blk.{i}.exp_probs_b.bias"))?
+                    .or(load_f32_opt(m, &format!("blk.{i}.ffn_exp_probs_b.bias"))?),
                 gate_up_exps: load_expert_matrices(
                     &backend,
                     m,

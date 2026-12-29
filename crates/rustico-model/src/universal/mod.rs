@@ -91,6 +91,16 @@ pub(crate) fn load_f32_tensor<E: std::error::Error + Send + Sync + 'static>(
             }
             Ok(out)
         }
+        GgmlType::Q8_0 => {
+            let mut out = Vec::with_capacity(n);
+            for blk in bytes.chunks_exact(34) {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for &q in &blk[2..34] {
+                    out.push(d * (q as i8) as f32);
+                }
+            }
+            Ok(out)
+        }
         other => Err(UniversalError::UnsupportedType {
             name: name.to_owned(),
             ty: other.name().to_owned(),
