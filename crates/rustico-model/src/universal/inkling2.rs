@@ -603,7 +603,7 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
             );
         }
 
-        // Self-attention projections
+        // Self-attention projections — batched on GPU to minimize host↔device syncs.
         let mut q = vec![0f32; t * q_dim];
         let mut k = vec![0f32; t * kv_dim];
         let mut v = vec![0f32; t * kv_dim];
@@ -611,50 +611,63 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         let mut sinks = vec![0f32; t * nh];
         let mut gate = vec![0f32; t * q_dim];
 
-        self.scratch
-            .matmul(&self.backend, &self.layers[ip].wq, &inputs[0], &mut q, t)?;
-        self.scratch
-            .matmul(&self.backend, &self.layers[ip].wk, &inputs[1], &mut k, t)?;
-        self.scratch
-            .matmul(&self.backend, &self.layers[ip].wv, &inputs[2], &mut v, t)?;
-        self.scratch.matmul(
-            &self.backend,
-            &self.layers[ip].attn_rel,
-            &inputs[0],
-            &mut rel,
-            t,
-        )?;
-        self.scratch.matmul(
-            &self.backend,
-            &self.layers[ip].sink_proj,
-            &inputs[0],
-            &mut sinks,
-            t,
-        )?;
-        self.scratch.matmul(
-            &self.backend,
-            &self.layers[ip].wgate,
-            &inputs[0],
-            &mut gate,
-            t,
-        )?;
-
-        let k_dyn = if let Some(kp) = &self.layers[ip].k_conv_proj {
-            let mut buf = vec![0f32; t * n_conv * nkv];
-            self.scratch
-                .matmul(&self.backend, kp, &inputs[1], &mut buf, t)?;
-            Some(buf)
+        let mut k_dyn: Option<Vec<f32>> = None;
+        let mut v_dyn: Option<Vec<f32>> = None;
+        if is_swa && messages.is_none() {
+            // All 6 projections share `inputs[0]`: 1 upload, 6 back-to-back GPU matmuls.
+            self.scratch.matmul_shared_in(
+                &self.backend,
+                &inputs[0],
+                &mut [
+                    (&self.layers[ip].wq, &mut q),
+                    (&self.layers[ip].wk, &mut k),
+                    (&self.layers[ip].wv, &mut v),
+                    (&self.layers[ip].attn_rel, &mut rel),
+                    (&self.layers[ip].sink_proj, &mut sinks),
+                    (&self.layers[ip].wgate, &mut gate),
+                ],
+                t,
+            )?;
         } else {
-            None
-        };
-        let v_dyn = if let Some(vp) = &self.layers[ip].v_conv_proj {
-            let mut buf = vec![0f32; t * n_conv * nkv];
-            self.scratch
-                .matmul(&self.backend, vp, &inputs[2], &mut buf, t)?;
-            Some(buf)
-        } else {
-            None
-        };
+            self.scratch.matmul_shared_in(
+                &self.backend,
+                &inputs[0],
+                &mut [
+                    (&self.layers[ip].wq, &mut q),
+                    (&self.layers[ip].attn_rel, &mut rel),
+                    (&self.layers[ip].sink_proj, &mut sinks),
+                    (&self.layers[ip].wgate, &mut gate),
+                ],
+                t,
+            )?;
+            if let (Some(kp), Some(vp)) =
+                (&self.layers[ip].k_conv_proj, &self.layers[ip].v_conv_proj)
+            {
+                let mut kb = vec![0f32; t * n_conv * nkv];
+                let mut vb = vec![0f32; t * n_conv * nkv];
+                self.scratch.matmul_batch(
+                    &self.backend,
+                    &mut [
+                        (&self.layers[ip].wk, &inputs[1], &mut k),
+                        (kp, &inputs[1], &mut kb),
+                        (&self.layers[ip].wv, &inputs[2], &mut v),
+                        (vp, &inputs[2], &mut vb),
+                    ],
+                    t,
+                )?;
+                k_dyn = Some(kb);
+                v_dyn = Some(vb);
+            } else {
+                self.scratch.matmul_batch(
+                    &self.backend,
+                    &mut [
+                        (&self.layers[ip].wk, &inputs[1], &mut k),
+                        (&self.layers[ip].wv, &inputs[2], &mut v),
+                    ],
+                    t,
+                )?;
+            }
+        }
 
         k = shortconv_residual(
             &k,
@@ -831,9 +844,9 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         let ff_e = self.layers[ip].n_ff_exp;
         let k_used = self.layers[ip].n_expert_used;
         let mut moe_out = vec![0f32; t * e];
-        let mut gu_buf = vec![0f32; 2 * ff_e];
-        let mut act_buf = vec![0f32; ff_e];
-        let mut e_out = vec![0f32; e];
+        let mut gu_bufs = vec![vec![0f32; 2 * ff_e]; k_used];
+        let mut act_bufs = vec![vec![0f32; ff_e]; k_used];
+        let mut down_bufs = vec![vec![0f32; e]; k_used];
         for tok in 0..t {
             let chosen = route_experts(
                 &r_logits[tok * self.cfg.n_expert..(tok + 1) * self.cfg.n_expert],
@@ -843,30 +856,46 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
             );
             let ht = &ffn_cur[tok * e..(tok + 1) * e];
             let ot = &mut moe_out[tok * e..(tok + 1) * e];
-            for (exp_id, weight) in chosen {
-                self.scratch.matmul(
-                    &self.backend,
-                    &self.layers[ip].gate_up_exps[exp_id],
-                    ht,
-                    &mut gu_buf,
-                    1,
-                )?;
+            // Stage 1: upload `ht` once, enqueue all k_used `gate_up_exps` back-to-back on GPU.
+            {
+                let mut ops: Vec<(&B::Matrix<'_>, &mut [f32])> = chosen
+                    .iter()
+                    .zip(gu_bufs.iter_mut())
+                    .map(|(&(exp_id, _), buf)| {
+                        (&self.layers[ip].gate_up_exps[exp_id], buf.as_mut_slice())
+                    })
+                    .collect();
+                self.scratch
+                    .matmul_shared_in(&self.backend, ht, &mut ops, 1)?;
+            }
+            for (gu, act) in gu_bufs.iter().zip(act_bufs.iter_mut()).take(chosen.len()) {
                 for i in 0..ff_e {
-                    act_buf[i] = situ(
-                        gu_buf[i],
-                        gu_buf[ff_e + i],
+                    act[i] = situ(
+                        gu[i],
+                        gu[ff_e + i],
                         self.cfg.situ_beta,
                         self.cfg.situ_linear_beta,
                     );
                 }
-                self.scratch.matmul(
-                    &self.backend,
-                    &self.layers[ip].down_exps[exp_id],
-                    &act_buf,
-                    &mut e_out,
-                    1,
-                )?;
-                axpy(weight, &e_out, ot);
+            }
+            // Stage 2: enqueue all k_used `down_exps` back-to-back on GPU, then accumulate.
+            {
+                let mut ops: Vec<(&B::Matrix<'_>, &[f32], &mut [f32])> = chosen
+                    .iter()
+                    .zip(act_bufs.iter())
+                    .zip(down_bufs.iter_mut())
+                    .map(|((&(exp_id, _), act), out)| {
+                        (
+                            &self.layers[ip].down_exps[exp_id],
+                            act.as_slice(),
+                            out.as_mut_slice(),
+                        )
+                    })
+                    .collect();
+                self.scratch.matmul_batch(&self.backend, &mut ops, 1)?;
+            }
+            for (&(_, weight), e_out) in chosen.iter().zip(down_bufs.iter()) {
+                axpy(weight, e_out, ot);
             }
         }
 
@@ -915,18 +944,13 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
             &mut gate,
             t,
         )?;
-        self.scratch.matmul(
+        self.scratch.matmul_shared_in(
             &self.backend,
-            &self.loop_layers[loop_idx].ctrl_gain[ctrl],
             &gate,
-            &mut gain,
-            t,
-        )?;
-        self.scratch.matmul(
-            &self.backend,
-            &self.loop_layers[loop_idx].ctrl_forget[ctrl],
-            &gate,
-            &mut forget,
+            &mut [
+                (&self.loop_layers[loop_idx].ctrl_gain[ctrl], &mut gain),
+                (&self.loop_layers[loop_idx].ctrl_forget[ctrl], &mut forget),
+            ],
             t,
         )?;
 

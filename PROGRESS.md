@@ -34,6 +34,15 @@
 
 ## Log sessioni
 
+### 2026-12-29 — Test dal vivo `Inkling-2-Mini-B60-Q4_0` su Intel Arc Pro B60 + batching GPU `DeviceScratch` (+47%)
+- **Conversione e verifica dal vivo**:
+  - `Inkling-2-Mini-Q8_0.gguf` (27,8 GB) convertito in `Inkling-2-Mini-B60-Q4_0.gguf` (`13,80 GiB`, 350 tensori riquantizzati `Q8_0→Q4_0`/`Q6_K`/`Q8_0`, 354 sensibili preservati `F32`) in **93,3 s** (`151 MB/s`) con `rustico requant --preset b60-q4_0`.
+  - Fix da GGUF reale (`63e4758`): pre-tokenizer `"inkling2"` (`ignore_merges = true`), `arr[i32]` su `head_count`, decodifica `Q8_0` in `load_f32_tensor`, skip espansione `INT8` su `_exps` in `SyclBackend::prepare_matrix` (caricamento B60: **10,5 s**, 13,8 GiB compatti in VRAM).
+- **Ottimizzazione `DeviceScratch` (`matmul_shared_in`, `matmul_batch`)**:
+  - `rustico-model/src/universal/{mod,inkling2}.rs`: accodamento back-to-back sulla GPU per proiezioni di attenzione, 8 esperti MoE (`gate_up_exps` + `down_exps`) e loop control (`ctrl_gain` + `ctrl_forget`).
+  - **Risultato su `Inkling-2-Mini-B60-Q4_0` (B60 `--sycl 0`, `ctx 4096`, `--temp 0`)**: decode **8,38 → 12,34 tok/s (+47,3%)**, prompt **11,15 → 16,05 tok/s**, output greedy **bit-identico**.
+  - Test `universal_arch` 4/4 verdi, `clippy -D warnings` pulito.
+
 ### 2026-12-28 (parte 4) — Convertitore universale GGUF → GGUF (`rustico requant`)
 - **Modifiche**:
   - `rustico-cli/src/{requant,main}.rs`: aggiunto sottocomando `rustico requant --model <in.gguf> --out <out.gguf> --preset b60-q4_0|b60|q4_0|q8_0 [--type PAT=TYPE]`. Converte in streaming e multi-thread qualsiasi GGUF (singolo o multi-split) mantenendo tutti i metadati e i tensori 1D/sensibili intatti, quantizzando trunk ed esperti in `Q4_0` (o `Q4_K`), `output.weight` in `Q6_K`, router/piccoli gate in `Q8_0`.

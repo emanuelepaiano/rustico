@@ -137,12 +137,15 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | e | (mant << 13))
 }
 
-/// Reusable device scratch buffers (`in_buf`, `out_buf`) so decode performs zero device allocs.
+/// Reusable device scratch buffers so decode performs zero device allocs and can enqueue
+/// multiple matmuls back-to-back before synchronizing on download.
 pub(crate) struct DeviceScratch<B: Backend> {
     in_buf: B::Buffer,
     in_cap: usize,
     out_buf: B::Buffer,
     out_cap: usize,
+    extra_in: Vec<(B::Buffer, usize)>,
+    extra_out: Vec<(B::Buffer, usize)>,
 }
 
 impl<B: Backend> DeviceScratch<B> {
@@ -158,6 +161,8 @@ impl<B: Backend> DeviceScratch<B> {
             in_cap,
             out_buf: backend.alloc(out_cap).map_err(UniversalError::Backend)?,
             out_cap,
+            extra_in: Vec::new(),
+            extra_out: Vec::new(),
         })
     }
 
@@ -173,6 +178,40 @@ impl<B: Backend> DeviceScratch<B> {
         if len > self.out_cap {
             self.out_buf = backend.alloc(len).map_err(UniversalError::Backend)?;
             self.out_cap = len;
+        }
+        Ok(())
+    }
+
+    fn ensure_extra_in(
+        &mut self,
+        backend: &B,
+        idx: usize,
+        len: usize,
+    ) -> Result<(), UniversalError<B::Error>> {
+        while self.extra_in.len() <= idx {
+            let cap = len.max(1);
+            let b = backend.alloc(cap).map_err(UniversalError::Backend)?;
+            self.extra_in.push((b, cap));
+        }
+        if len > self.extra_in[idx].1 {
+            self.extra_in[idx] = (backend.alloc(len).map_err(UniversalError::Backend)?, len);
+        }
+        Ok(())
+    }
+
+    fn ensure_extra_out(
+        &mut self,
+        backend: &B,
+        idx: usize,
+        len: usize,
+    ) -> Result<(), UniversalError<B::Error>> {
+        while self.extra_out.len() <= idx {
+            let cap = len.max(1);
+            let b = backend.alloc(cap).map_err(UniversalError::Backend)?;
+            self.extra_out.push((b, cap));
+        }
+        if len > self.extra_out[idx].1 {
+            self.extra_out[idx] = (backend.alloc(len).map_err(UniversalError::Backend)?, len);
         }
         Ok(())
     }
@@ -197,6 +236,71 @@ impl<B: Backend> DeviceScratch<B> {
         backend
             .download(&self.out_buf, y)
             .map_err(UniversalError::Backend)?;
+        Ok(())
+    }
+
+    /// Uploads `x` once, enqueues `y_i = W_i x` for every `(W_i, y_i)` back-to-back on the GPU
+    /// with zero intermediate syncs, then downloads all outputs.
+    pub fn matmul_shared_in(
+        &mut self,
+        backend: &B,
+        x: &[f32],
+        outputs: &mut [(&B::Matrix<'_>, &mut [f32])],
+        n: usize,
+    ) -> Result<(), UniversalError<B::Error>> {
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        self.ensure_in(backend, x.len())?;
+        for (i, (_, y)) in outputs.iter().enumerate() {
+            self.ensure_extra_out(backend, i, y.len())?;
+        }
+        backend
+            .upload(x, &mut self.in_buf)
+            .map_err(UniversalError::Backend)?;
+        for (i, (w, _)) in outputs.iter().enumerate() {
+            backend
+                .matmul(w, &self.in_buf, &mut self.extra_out[i].0, n)
+                .map_err(UniversalError::Backend)?;
+        }
+        for (i, (_, y)) in outputs.iter_mut().enumerate() {
+            backend
+                .download(&self.extra_out[i].0, y)
+                .map_err(UniversalError::Backend)?;
+        }
+        Ok(())
+    }
+
+    /// Uploads all `x_i`, enqueues all `y_i = W_i x_i` back-to-back on the GPU with zero
+    /// intermediate syncs, then downloads all `y_i`.
+    pub fn matmul_batch(
+        &mut self,
+        backend: &B,
+        ops: &mut [(&B::Matrix<'_>, &[f32], &mut [f32])],
+        n: usize,
+    ) -> Result<(), UniversalError<B::Error>> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        for (i, (_, x, y)) in ops.iter().enumerate() {
+            self.ensure_extra_in(backend, i, x.len())?;
+            self.ensure_extra_out(backend, i, y.len())?;
+        }
+        for (i, (_, x, _)) in ops.iter().enumerate() {
+            backend
+                .upload(x, &mut self.extra_in[i].0)
+                .map_err(UniversalError::Backend)?;
+        }
+        for (i, (w, _, _)) in ops.iter().enumerate() {
+            backend
+                .matmul(w, &self.extra_in[i].0, &mut self.extra_out[i].0, n)
+                .map_err(UniversalError::Backend)?;
+        }
+        for (i, (_, _, y)) in ops.iter_mut().enumerate() {
+            backend
+                .download(&self.extra_out[i].0, y)
+                .map_err(UniversalError::Backend)?;
+        }
         Ok(())
     }
 
