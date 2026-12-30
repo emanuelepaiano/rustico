@@ -4,7 +4,7 @@
 
 use rustico_gguf::{GgmlType, GgufFile};
 
-use crate::{PreprocessedImage, VisionConfig};
+use crate::{PreprocessedImage, Projector, VisionConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncoderError {
@@ -27,19 +27,25 @@ struct Block {
     ln2: (Vec<f32>, Vec<f32>),
     qkv: (Vec<f32>, Vec<f32>),
     out: (Vec<f32>, Vec<f32>),
+    ls1: Option<Vec<f32>>,
+    ls2: Option<Vec<f32>>,
     up: (Vec<f32>, Vec<f32>),
     down: (Vec<f32>, Vec<f32>),
 }
 
-/// All weights as f32 (the file has BF16 matrices): about 1.8 GB for the Qwen4 tower.
+/// All weights as f32 (the file has BF16 matrices): about 1.8 GB for the Qwen4 tower,
+/// ~1.3 GB for Inkling 2.
 pub struct VisionEncoder {
     cfg: VisionConfig,
-    /// `patch_embd.weight + patch_embd.weight.1` (a still image is both temporal frames).
+    /// `patch_embd.weight` (+ `patch_embd.weight.1` for Qwen3-VL).
     patch_w: Vec<f32>,
     patch_b: Vec<f32>,
     pos: Vec<f32>,
+    /// Pre-summed `v.class_embd + v.class_position_embd.weight` for `Inkling2V`.
+    cls: Option<Vec<f32>>,
+    pre_ln: Option<(Vec<f32>, Vec<f32>)>,
     blocks: Vec<Block>,
-    post_ln: (Vec<f32>, Vec<f32>),
+    post_ln: Option<(Vec<f32>, Vec<f32>)>,
     mm0: (Vec<f32>, Vec<f32>),
     mm2: (Vec<f32>, Vec<f32>),
 }
@@ -73,49 +79,110 @@ fn load(f: &GgufFile, name: &str, want: usize) -> Result<Vec<f32>, EncoderError>
     Ok(out)
 }
 
+fn load_opt(f: &GgufFile, name: &str, want: usize) -> Result<Option<Vec<f32>>, EncoderError> {
+    if f.header.tensor(name).is_none() {
+        return Ok(None);
+    }
+    load(f, name, want).map(Some)
+}
+
 impl VisionEncoder {
     pub fn load(f: &GgufFile, cfg: &VisionConfig) -> Result<Self, EncoderError> {
         let (e, ff) = (cfg.n_embd, cfg.n_ff);
         let p = cfg.patch_size;
         let pn = 3 * p * p * e;
         let mut patch_w = load(f, "v.patch_embd.weight", pn)?;
-        for (a, b) in patch_w
-            .iter_mut()
-            .zip(load(f, "v.patch_embd.weight.1", pn)?)
-        {
-            *a += b;
+        if cfg.projector == Projector::Qwen3Vl {
+            for (a, b) in patch_w
+                .iter_mut()
+                .zip(load(f, "v.patch_embd.weight.1", pn)?)
+            {
+                *a += b;
+            }
         }
+        let patch_b = load_opt(f, "v.patch_embd.bias", e)?.unwrap_or_else(|| vec![0.0; e]);
         let pair = |w: &str, b: &str, n_in: usize, n_out: usize| -> Result<_, EncoderError> {
-            Ok((load(f, w, n_in * n_out)?, load(f, b, n_out)?))
+            let bw = load_opt(f, b, n_out)?.unwrap_or_else(|| vec![0.0; n_out]);
+            Ok((load(f, w, n_in * n_out)?, bw))
         };
         let norm =
             |w: &str, b: &str| -> Result<_, EncoderError> { Ok((load(f, w, e)?, load(f, b, e)?)) };
+        let cls = if cfg.projector == Projector::Inkling2V {
+            let mut c = load(f, "v.class_embd", e)?;
+            let cp = load(f, "v.class_position_embd.weight", e)?;
+            for (a, b) in c.iter_mut().zip(&cp) {
+                *a += b;
+            }
+            Some(c)
+        } else {
+            None
+        };
+        let pre_ln = if f.header.tensor("v.pre_ln.weight").is_some() {
+            Some(norm("v.pre_ln.weight", "v.pre_ln.bias")?)
+        } else {
+            None
+        };
         let mut blocks = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let n = |s: &str| format!("v.blk.{i}.{s}");
+            let qkv = if f.header.tensor(&n("attn_qkv.weight")).is_some() {
+                pair(&n("attn_qkv.weight"), &n("attn_qkv.bias"), e, 3 * e)?
+            } else {
+                let (qw, qb) = pair(&n("attn_q.weight"), &n("attn_q.bias"), e, e)?;
+                let (kw, kb) = pair(&n("attn_k.weight"), &n("attn_k.bias"), e, e)?;
+                let (vw, vb) = pair(&n("attn_v.weight"), &n("attn_v.bias"), e, e)?;
+                let mut w = Vec::with_capacity(3 * e * e);
+                w.extend_from_slice(&qw);
+                w.extend_from_slice(&kw);
+                w.extend_from_slice(&vw);
+                let mut b = Vec::with_capacity(3 * e);
+                b.extend_from_slice(&qb);
+                b.extend_from_slice(&kb);
+                b.extend_from_slice(&vb);
+                (w, b)
+            };
             blocks.push(Block {
                 ln1: norm(&n("ln1.weight"), &n("ln1.bias"))?,
                 ln2: norm(&n("ln2.weight"), &n("ln2.bias"))?,
-                qkv: pair(&n("attn_qkv.weight"), &n("attn_qkv.bias"), e, 3 * e)?,
+                qkv,
                 out: pair(&n("attn_out.weight"), &n("attn_out.bias"), e, e)?,
+                ls1: load_opt(f, &n("ls1.weight"), e)?,
+                ls2: load_opt(f, &n("ls2.weight"), e)?,
                 up: pair(&n("ffn_up.weight"), &n("ffn_up.bias"), e, ff)?,
                 down: pair(&n("ffn_down.weight"), &n("ffn_down.bias"), ff, e)?,
             });
         }
+        let post_ln = if f.header.tensor("v.post_ln.weight").is_some() {
+            Some(norm("v.post_ln.weight", "v.post_ln.bias")?)
+        } else {
+            None
+        };
         let m = cfg.merge * cfg.merge * e;
+        let (mm0, mm2) = match cfg.projector {
+            Projector::Qwen3Vl => (
+                pair("mm.0.weight", "mm.0.bias", m, m)?,
+                pair("mm.2.weight", "mm.2.bias", m, cfg.proj_dim)?,
+            ),
+            Projector::Inkling2V => (
+                pair("mm.1.weight", "mm.1.bias", m, m)?,
+                pair("mm.2.weight", "mm.2.bias", m, cfg.proj_dim)?,
+            ),
+        };
         Ok(Self {
             cfg: cfg.clone(),
             patch_w,
-            patch_b: load(f, "v.patch_embd.bias", e)?,
+            patch_b,
             pos: load(
                 f,
                 "v.position_embd.weight",
                 e * cfg.n_pos_side * cfg.n_pos_side,
             )?,
+            cls,
+            pre_ln,
             blocks,
-            post_ln: norm("v.post_ln.weight", "v.post_ln.bias")?,
-            mm0: pair("mm.0.weight", "mm.0.bias", m, m)?,
-            mm2: pair("mm.2.weight", "mm.2.bias", m, cfg.proj_dim)?,
+            post_ln,
+            mm0,
+            mm2,
         })
     }
 
@@ -145,15 +212,31 @@ impl VisionEncoder {
             });
         }
         let (nx, ny) = (img.w / p, img.h / p);
-        let n = nx * ny;
+        let n_patches = nx * ny;
+        let is_ink = c.projector == Projector::Inkling2V;
 
-        let coords = token_coords(nx, ny, m);
+        let coords: Vec<(usize, usize)> = if is_ink {
+            (0..ny)
+                .flat_map(|py| (0..nx).map(move |px| (py, px)))
+                .collect()
+        } else {
+            token_coords(nx, ny, m)
+        };
 
-        // Patch embedding (conv 16×16 stride 16) + bias + interpolated position embedding.
-        let pos = interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny);
+        // Patch embedding + bias + interpolated position embedding.
+        let pos = if is_ink {
+            interpolated_positions_half_pixel(&self.pos, c.n_pos_side, e, nx, ny)
+        } else {
+            interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny)
+        };
+        let n_cls = usize::from(self.cls.is_some());
+        let n = n_patches + n_cls;
         let mut x = vec![0f32; n * e];
+        if let Some(cls) = &self.cls {
+            x[..e].copy_from_slice(cls);
+        }
         let plane = img.w * img.h;
-        par_chunks(&mut x, e, |t, row| {
+        par_chunks(&mut x[n_cls * e..], e, |t, row| {
             let (py, px) = coords[t];
             let mut patch = vec![0f32; 3 * p * p];
             for ch in 0..3 {
@@ -169,11 +252,20 @@ impl VisionEncoder {
         });
 
         let hd = c.head_dim();
-        let half = hd / 2; // rotated pairs per head: (i, i + half)
-        let rope = rope_table(&coords, hd);
+        let half = hd / 2;
+        let rope = if is_ink {
+            rope_table_inkling2v(nx, ny, hd)
+        } else {
+            rope_table(&coords, hd)
+        };
 
         trace("inp_pos_emb", &x);
         let mut cur = vec![0f32; n * e];
+        if let Some(pre) = &self.pre_ln {
+            layer_norm(&x, pre, e, c.eps, &mut cur);
+            x.copy_from_slice(&cur);
+        }
+        let act = if is_ink { gelu_erf } else { gelu };
         for (li, b) in self.blocks.iter().enumerate() {
             // Attention.
             layer_norm(&x, &b.ln1, e, c.eps, &mut cur);
@@ -185,9 +277,15 @@ impl VisionEncoder {
                         let v = &mut qkv[t * 3 * e + part * e + h * hd..][..hd];
                         for i in 0..half {
                             let (cs, sn) = (rope[(t * half + i) * 2], rope[(t * half + i) * 2 + 1]);
-                            let (a, bb) = (v[i], v[i + half]);
-                            v[i] = a * cs - bb * sn;
-                            v[i + half] = a * sn + bb * cs;
+                            if is_ink {
+                                let (a, bb) = (v[2 * i], v[2 * i + 1]);
+                                v[2 * i] = a * cs - bb * sn;
+                                v[2 * i + 1] = a * sn + bb * cs;
+                            } else {
+                                let (a, bb) = (v[i], v[i + half]);
+                                v[i] = a * cs - bb * sn;
+                                v[i + half] = a * sn + bb * cs;
+                            }
                         }
                     }
                 }
@@ -195,6 +293,13 @@ impl VisionEncoder {
             let ctx = attention(&qkv, n, c.n_head, hd);
             let mut proj = vec![0f32; n * e];
             linear(&ctx, &b.out.0, &b.out.1, e, e, &mut proj);
+            if let Some(ls1) = &b.ls1 {
+                for row in proj.chunks_exact_mut(e) {
+                    for (v, &s) in row.iter_mut().zip(ls1) {
+                        *v *= s;
+                    }
+                }
+            }
             for (a, b) in x.iter_mut().zip(&proj) {
                 *a += b;
             }
@@ -202,21 +307,53 @@ impl VisionEncoder {
             layer_norm(&x, &b.ln2, e, c.eps, &mut cur);
             let mut h = vec![0f32; n * c.n_ff];
             linear(&cur, &b.up.0, &b.up.1, e, c.n_ff, &mut h);
-            h.iter_mut().for_each(|v| *v = gelu(*v));
+            h.iter_mut().for_each(|v| *v = act(*v));
             linear(&h, &b.down.0, &b.down.1, c.n_ff, e, &mut proj);
+            if let Some(ls2) = &b.ls2 {
+                for row in proj.chunks_exact_mut(e) {
+                    for (v, &s) in row.iter_mut().zip(ls2) {
+                        *v *= s;
+                    }
+                }
+            }
             for (a, b) in x.iter_mut().zip(&proj) {
                 *a += b;
             }
             trace(&format!("layer_out-{li}"), &x);
         }
 
-        layer_norm(&x, &self.post_ln, e, c.eps, &mut cur);
-        // Merge 2×2 neighbours: consecutive tokens, concatenated.
+        if let Some(post) = &self.post_ln {
+            layer_norm(&x, post, e, c.eps, &mut cur);
+        } else {
+            cur.copy_from_slice(&x);
+        }
+        // Merge m×m neighbours.
         let me = m * m * e;
-        let nt = n / (m * m);
+        let nt = n_patches / (m * m);
+        let merged = if is_ink {
+            let patches = &cur[n_cls * e..];
+            let mut buf = vec![0f32; nt * me];
+            let (gx, gy) = (nx / m, ny / m);
+            for ty in 0..gy {
+                for tx in 0..gx {
+                    let dst_tok = ty * gx + tx;
+                    for dy in 0..m {
+                        for dx in 0..m {
+                            let src_tok = (ty * m + dy) * nx + (tx * m + dx);
+                            let dst_off = dst_tok * me + (dy * m + dx) * e;
+                            buf[dst_off..dst_off + e]
+                                .copy_from_slice(&patches[src_tok * e..(src_tok + 1) * e]);
+                        }
+                    }
+                }
+            }
+            buf
+        } else {
+            cur
+        };
         let mut h = vec![0f32; nt * me];
-        linear(&cur, &self.mm0.0, &self.mm0.1, me, me, &mut h);
-        h.iter_mut().for_each(|v| *v = gelu(*v));
+        linear(&merged, &self.mm0.0, &self.mm0.1, me, me, &mut h);
+        h.iter_mut().for_each(|v| *v = act(*v));
         let mut out = vec![0f32; nt * c.proj_dim];
         linear(&h, &self.mm2.0, &self.mm2.1, me, c.proj_dim, &mut out);
         trace("out", &out);
@@ -257,6 +394,73 @@ pub fn rope_table(coords: &[(usize, usize)], hd: usize) -> Vec<f32> {
         .collect()
 }
 
+/// `(cos, sin)` for `Inkling2V` 2D RoPE (`build_rope_2d` with `pos_w` first half, `pos_h` second
+/// half, `freq_base = 10000`, `interleave_freq = false`). Token 0 is CLS at `(0, 0)`; patches are
+/// 1-indexed `(x + 1, y + 1)` in row-major order. Rotates adjacent pairs `(2i, 2i + 1)`.
+pub fn rope_table_inkling2v(nx: usize, ny: usize, hd: usize) -> Vec<f32> {
+    let half = hd / 2;
+    let sect = half / 2;
+    let theta_scale = 10000f32.powf(-2.0 / half as f32);
+    let mut out = Vec::with_capacity((nx * ny + 1) * half * 2);
+    // Token 0: CLS at (0, 0)
+    for _ in 0..half {
+        out.push(1.0);
+        out.push(0.0);
+    }
+    for y in 0..ny {
+        for x in 0..nx {
+            let (pw, ph) = (x + 1, y + 1);
+            for i in 0..half {
+                let (pos, k) = if i < sect { (pw, i) } else { (ph, i - sect) };
+                let th = pos as f32 * theta_scale.powi(k as i32);
+                out.push(th.cos());
+                out.push(th.sin());
+            }
+        }
+    }
+    out
+}
+
+/// Bilinear interpolation with `align_corners = false` (`pixel_offset = 0.5`), matching
+/// `ggml_interpolate(..., GGML_SCALE_MODE_BILINEAR)`.
+pub fn interpolated_positions_half_pixel(
+    pos: &[f32],
+    s: usize,
+    e: usize,
+    nx: usize,
+    ny: usize,
+) -> Vec<f32> {
+    if nx == s && ny == s {
+        return pos.to_vec();
+    }
+    let sfx = nx as f32 / s as f32;
+    let sfy = ny as f32 / s as f32;
+    let mut out = vec![0f32; nx * ny * e];
+    for y in 0..ny {
+        let fy = (y as f32 + 0.5) / sfy - 0.5;
+        let y0_i = fy.floor() as isize;
+        let y0 = y0_i.clamp(0, s as isize - 1) as usize;
+        let y1 = (y0_i + 1).clamp(0, s as isize - 1) as usize;
+        let dy = (fy - y0 as f32).clamp(0.0, 1.0);
+        for x in 0..nx {
+            let fx = (x as f32 + 0.5) / sfx - 0.5;
+            let x0_i = fx.floor() as isize;
+            let x0 = x0_i.clamp(0, s as isize - 1) as usize;
+            let x1 = (x0_i + 1).clamp(0, s as isize - 1) as usize;
+            let dx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let g = |yy: usize, xx: usize| &pos[(yy * s + xx) * e..][..e];
+            let (a, b, c, d) = (g(y0, x0), g(y0, x1), g(y1, x0), g(y1, x1));
+            for (i, o) in out[(y * nx + x) * e..][..e].iter_mut().enumerate() {
+                *o = a[i] * (1.0 - dx) * (1.0 - dy)
+                    + b[i] * dx * (1.0 - dy)
+                    + c[i] * (1.0 - dx) * dy
+                    + d[i] * dx * dy;
+            }
+        }
+    }
+    out
+}
+
 /// The learned `s × s` grid (`e` values each) resampled to `nx × ny` (bilinear, align-corners),
 /// row `y · nx + x`.
 pub fn interpolated_positions(pos: &[f32], s: usize, e: usize, nx: usize, ny: usize) -> Vec<f32> {
@@ -295,28 +499,44 @@ pub fn interpolated_positions(pos: &[f32], s: usize, e: usize, nx: usize, ny: us
     out
 }
 
-/// What the GPU tower takes (see `rustico_cuda::VitInput`): patches, position embeddings and
-/// rotary tables in token order.
+/// What the GPU tower takes (see `rustico_cuda::VitInput` / `rustico_sycl::VitInput`): patches,
+/// position embeddings and rotary tables in token order.
 pub struct TowerInput {
     pub n: usize,
+    pub nx: usize,
+    pub ny: usize,
     pub patches: Vec<f32>,
     pub pos: Vec<f32>,
+    pub cls: Option<Vec<f32>>,
     pub rope: Vec<f32>,
 }
 
-/// The host part of the GPU encoder: only the learned position grid is loaded here (10 MB); the
-/// matrices are streamed to the device from the file.
+/// The host part of the GPU encoder: only the learned position grid (and optional CLS token) is
+/// loaded here (~4–10 MB); the matrices are streamed to the device from the file.
 pub struct InputPrep {
     cfg: VisionConfig,
     pos: Vec<f32>,
+    cls: Option<Vec<f32>>,
 }
 
 impl InputPrep {
     pub fn load(f: &GgufFile, cfg: &VisionConfig) -> Result<Self, EncoderError> {
-        let want = cfg.n_embd * cfg.n_pos_side * cfg.n_pos_side;
+        let e = cfg.n_embd;
+        let want = e * cfg.n_pos_side * cfg.n_pos_side;
+        let cls = if cfg.projector == Projector::Inkling2V {
+            let mut c = load(f, "v.class_embd", e)?;
+            let cp = load(f, "v.class_position_embd.weight", e)?;
+            for (a, b) in c.iter_mut().zip(&cp) {
+                *a += b;
+            }
+            Some(c)
+        } else {
+            None
+        };
         Ok(Self {
             cfg: cfg.clone(),
             pos: load(f, "v.position_embd.weight", want)?,
+            cls,
         })
     }
 
@@ -331,7 +551,14 @@ impl InputPrep {
             });
         }
         let (nx, ny) = (img.w / p, img.h / p);
-        let coords = token_coords(nx, ny, m);
+        let is_ink = c.projector == Projector::Inkling2V;
+        let coords: Vec<(usize, usize)> = if is_ink {
+            (0..ny)
+                .flat_map(|py| (0..nx).map(move |px| (py, px)))
+                .collect()
+        } else {
+            token_coords(nx, ny, m)
+        };
         let plane = img.w * img.h;
         let mut patches = vec![0f32; coords.len() * 3 * p * p];
         for (t, &(py, px)) in coords.iter().enumerate() {
@@ -344,16 +571,28 @@ impl InputPrep {
             }
         }
         // Position rows in token order.
-        let grid = interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny);
+        let grid = if is_ink {
+            interpolated_positions_half_pixel(&self.pos, c.n_pos_side, e, nx, ny)
+        } else {
+            interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny)
+        };
         let mut pos = vec![0f32; coords.len() * e];
         for (t, &(py, px)) in coords.iter().enumerate() {
             pos[t * e..][..e].copy_from_slice(&grid[(py * nx + px) * e..][..e]);
         }
+        let rope = if is_ink {
+            rope_table_inkling2v(nx, ny, c.head_dim())
+        } else {
+            rope_table(&coords, c.head_dim())
+        };
         Ok(TowerInput {
             n: coords.len(),
+            nx,
+            ny,
             patches,
             pos,
-            rope: rope_table(&coords, c.head_dim()),
+            cls: self.cls.clone(),
+            rope,
         })
     }
 }
@@ -416,6 +655,19 @@ fn layer_norm(x: &[f32], wb: &(Vec<f32>, Vec<f32>), e: usize, eps: f32, out: &mu
     }
 }
 
+/// Exact erf-based GELU (`FFN_GELU_ERF` in llama.cpp): `0.5 * x * (1 + erf(x / sqrt(2)))`.
+/// Uses Abramowitz & Stegun 7.1.26 (max error < 1.5e-7).
+fn gelu_erf(x: f32) -> f32 {
+    let z = x * std::f32::consts::FRAC_1_SQRT_2;
+    let sign = if z < 0.0 { -1.0 } else { 1.0 };
+    let a = z.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let poly =
+        ((((1.0614054 * t - 1.453152) * t + 1.4214137) * t - 0.28449674) * t + 0.2548296) * t;
+    let erf = sign * (1.0 - poly * (-a * a).exp());
+    0.5 * x * (1.0 + erf)
+}
+
 /// ggml's `gelu` (tanh approximation); llama.cpp's CPU path looks it up in an f16 table.
 fn gelu(x: f32) -> f32 {
     if x <= -10.0 {
@@ -463,6 +715,23 @@ fn attention(qkv: &[f32], n: usize, heads: usize, hd: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling2v_rope_and_pos_interp_shapes() {
+        let rope = rope_table_inkling2v(4, 2, 64);
+        // 1 CLS + 8 patches = 9 tokens, 32 pairs × (cos, sin)
+        assert_eq!(rope.len(), 9 * 32 * 2);
+        // CLS token at (0, 0) has cos=1, sin=0 everywhere.
+        for i in 0..32 {
+            assert!((rope[2 * i] - 1.0).abs() < 1e-6);
+            assert!(rope[2 * i + 1].abs() < 1e-6);
+        }
+        // Half-pixel bilinear interpolation preserves constant grids.
+        let flat = vec![3.5f32; 4 * 4 * 8];
+        let res = interpolated_positions_half_pixel(&flat, 4, 8, 6, 2);
+        assert_eq!(res.len(), 6 * 2 * 8);
+        assert!(res.iter().all(|&v| (v - 3.5).abs() < 1e-6));
+    }
 
     /// Golden values from `llama-mtmd-debug -p encode` (llama.cpp, mmproj-BF16, f32 CPU):
     /// first and last values of some output rows. llama.cpp's GELU is an f16 table and its

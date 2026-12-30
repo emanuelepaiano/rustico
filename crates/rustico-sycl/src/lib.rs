@@ -21,7 +21,9 @@ mod mxfp4;
 pub mod nemochonk;
 pub use gdp::{GdpBuffers, gdp_scratch_len};
 pub use mxfp4::mxfp4_scratch_bytes;
-pub use vision::{VIT_MAX_TOKENS, VitDType, VitInput, VitSpec, VitSycl, VitWeights};
+pub use vision::{
+    VIT_MAX_TOKENS, VitDType, VitInklingInput, VitInput, VitSpec, VitSycl, VitWeights,
+};
 
 #[repr(C)]
 struct RawCtx {

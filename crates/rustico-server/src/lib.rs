@@ -1458,7 +1458,8 @@ async fn chat_completions(
         let pad = st
             .tokenizer
             .token_id("<|image_pad|>")
-            .ok_or_else(|| ApiError::bad("the model has no <|image_pad|> token"))?;
+            .or_else(|| st.tokenizer.token_id("<|unused_200054|>"))
+            .ok_or_else(|| ApiError::bad("the model has no image placeholder token"))?;
         let counts: Vec<usize> = encoded.iter().map(|e| e.gh * e.gw).collect();
         let (tokens, starts) = vision::expand_pads(&prompt, pad, &counts).map_err(ApiError::bad)?;
         prompt = tokens;

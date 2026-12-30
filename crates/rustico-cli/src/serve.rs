@@ -933,6 +933,28 @@ fn session_sycl_inkling2(
         .with_chat_defaults(chat_defaults)
         .with_capture(a.capture_requests)
         .with_device(&dev);
+        let state = match &a.mmproj {
+            Some(p) => {
+                let t = Instant::now();
+                let sycl_vis = if a.vision_device == VisionDevice::Cpu {
+                    None
+                } else {
+                    Some(device_idx)
+                };
+                let cache_bytes = rustico_moe::parse_size(&a.vision_cache_ram)? as usize;
+                let enc = crate::vision::ImageTower::load(p, false, sycl_vis, cache_bytes)?;
+                eprintln!(
+                    "vision: {} on the {}, loaded in {:.1} s",
+                    p.display(),
+                    if enc.on_gpu() { "GPU" } else { "CPU" },
+                    t.elapsed().as_secs_f64()
+                );
+                state
+                    .with_vision(std::sync::Arc::new(enc))
+                    .with_remote_media(a.allow_remote_media)
+            }
+            None => state,
+        };
         let state = match &a.ui_dir {
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,

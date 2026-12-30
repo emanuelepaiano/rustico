@@ -1367,17 +1367,67 @@ impl<'m> SyclInkling2<'m> {
         let emb_bytes =
             unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr().cast::<u8>(), te * 4) };
         self.scratch.cur.write_async(emb_bytes)?;
+        self.forward_loaded(st, t, true, want_logits)
+    }
 
+    /// Forward raw precomputed embeddings (`t * n_embd` floats), e.g. from `inkling2v` vision
+    /// encoder. When `apply_tok_norm` is `false` (required for image embeddings per
+    /// `llama.cpp/src/models/inkling2.cpp`), `token_embd_norm` is skipped.
+    pub fn forward_embeddings(
+        &mut self,
+        st: &mut SyclInkling2State,
+        embeds: &[f32],
+        apply_tok_norm: bool,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let e = self.cfg.n_embd;
+        if embeds.is_empty() {
+            return Ok(None);
+        }
+        if embeds.len() % e != 0 {
+            return Err(SyclError::Shape(format!(
+                "embeddings length {} is not a multiple of n_embd {e}",
+                embeds.len()
+            )));
+        }
+        let t = embeds.len() / e;
+        if st.pos + t > st.max_ctx {
+            return Err(SyclError::Shape(format!(
+                "context full: {} + {t} > {}",
+                st.pos, st.max_ctx
+            )));
+        }
+        if t > self.scratch.cap_t {
+            self.scratch = Scratch::new(&self.dev, &self.cfg, t)?;
+        }
+        // SAFETY: `embeds` is contiguous f32 POD.
+        let emb_bytes =
+            unsafe { std::slice::from_raw_parts(embeds.as_ptr().cast::<u8>(), embeds.len() * 4) };
+        self.scratch.cur.write_async(emb_bytes)?;
+        self.forward_loaded(st, t, apply_tok_norm, want_logits)
+    }
+
+    fn forward_loaded(
+        &mut self,
+        st: &mut SyclInkling2State,
+        t: usize,
+        apply_tok_norm: bool,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let e = self.cfg.n_embd;
+        let te = t * e;
         let cur = self.scratch.cur.ptr.cast::<f32>();
-        self.rms_norm_ptr(
-            cur,
-            self.tok_norm.ptr.cast::<f32>(),
-            cur,
-            t,
-            e,
-            1,
-            self.cfg.rms_eps,
-        )?;
+        if apply_tok_norm {
+            self.rms_norm_ptr(
+                cur,
+                self.tok_norm.ptr.cast::<f32>(),
+                cur,
+                t,
+                e,
+                1,
+                self.cfg.rms_eps,
+            )?;
+        }
 
         let mut n_blocks = 0usize;
         if !self.cfg.is_loop {
