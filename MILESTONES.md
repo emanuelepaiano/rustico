@@ -467,6 +467,29 @@ Ordine: P1 → P2 → P3 → P4.1 → P4.2–P4.4 → P5.
 
 ---
 
+## Piano Vision & Speculative Multi-Modello (`docs/piano-vision-speculative-multimodello.md`)
+
+Estensione di **Speculative Decoding** (M22) e **Vision multimodale (`--mmproj`)** (M23) a tutte le architetture supportate in `rustico-model/src/arch.rs` che non ne dispongono ancora, mantenendo invariato il percorso caldo di `qwen4exp`, `nemochonk`, `minicpm` e `SyclInkling2`.
+Ordine: **M22 S1 → M23 V1 → M23 V2 → M22 S2 → M23 V3–V5 / M22 S3**.
+
+### M22 — Speculative Decoding universale e MTP multi-modello
+- [ ] S1 N-gram / Prompt-Lookup su `SyclInklingRunner`, `UniversalRunner` e `MiniCpmCpu`: `forward_all_logits` per verifica batch multi-token, rollback leggero di `SyclInkling2State`, cablaggio `--spec ngram` in `serve`/`run`/`bench`, verifica **bit-identità greedy** su tutte le 12 architetture universali + `Inkling-2-Mini`
+- [ ] S2 Draft-Model Speculative universale (`--draft-model <gguf>`, `--draft-device auto|gpu|cpu`): `DraftModelDrafter` in `rustico-spec`, verifica esatta greedy (`temp = 0`) e speculative sampling esatto (`temp > 0`), rollback sincronizzato `target` + `draft`, budget VRAM nel planner, benchmark `MiniCPM4-0.5B → MiniCPM4.1-8B`
+- [ ] S3 MTP nativo su `deepseek2` (DeepSeek-V3/R1, GLM-4.5-Air) e `qwen35moe` (Qwen3.5/3.6 MoE): caricamento testa MTP opzionale dai GGUF e integrazione col drafter MTP di `rustico-engine`
+
+**Uscita:** `--spec ngram` attivo e bit-identico in greedy su tutti i modelli; `--draft-model` funzionante su CPU e GPU con benchmark salvato in `docs/bench/`.
+
+### M23 — Vision multi-architettura e multi-backend (`--mmproj`)
+- [ ] V1 Completamento `inkling2v` su CUDA (`rustico-cuda/kernels/vision.cu` + `VitGpu::encode_inkling2v`), `Inkling2Gpu::forward_embeddings` (senza `tok_norm` sulle posizioni immagine) e `UniversalRunner::{media_supported, attach_media}` per CUDA / Vulkan / CPU
+- [ ] V2 Riuso `qwen3vl_merger` + aggiunta `qwen2.5vl_merger` in `rustico-vision` / `VitSycl` / `VitGpu`, più `forward_embeddings` + mRoPE 3D in `Qwen35MoeGpu`, `GeneralMoeGpu` (`qwen3moe`) e `DenseGpu` (`qwen2`, `qwen3`) per Qwen3.5/3.6-VL, Qwen3-VL e Qwen2.5-VL
+- [ ] V3 Proiettore `lfm2` / `lfm3vl` (SigLIP2 NaFlex + pixel-unshuffle + MLP) in `rustico-vision` (CPU + SYCL/CUDA) + `Lfm2Gpu::forward_embeddings` per LFM2-VL / LFM2.5-VL
+- [ ] V4 Proiettore `minicpmv` (`resampler` / `minicpmv4_6`) in `rustico-vision` (CPU + SYCL/CUDA) + `forward_embeddings` in `MiniCpmCpu` e `DenseGpu` per MiniCPM-V 4.x
+- [ ] V5 Proiettore `pixtral` in `rustico-vision` (CPU + SYCL/CUDA) + `DenseGpu::forward_embeddings` per modelli vision su architettura `llama` (Pixtral / Mistral-Small-3.1). *(Nota: `nemochonk`, `deepseek2` e `mixtral` sono architetture testuali senza `mmproj` ufficiale)*
+
+**Uscita:** per ogni proiettore, implementazione CPU di riferimento verificata contro `llama.cpp` (`tools/mtmd/`), accelerazione GPU SYCL/CUDA, `rustico describe` e `rustico serve --mmproj` verdi.
+
+---
+
 ## Backlog (non pianificato)
 - [x] Grammar / JSON schema constrained decoding — `rustico-engine::grammar` (GBNF su byte, convertitore JSON schema, maschere per stato in cache), `response_format` / `json_schema` / `grammar` nelle API, thinking spento di default per le richieste vincolate; provato sulla B60 (Q4_K): JSON valido, 64 tok/s a stati noti (2026-12-19). Non fatto: `--grammar`/`--json-schema` in `rustico run`, `pattern` e `format` dello schema, classi con caratteri non ASCII
 - [x] Embeddings / reranking endpoint — `/v1/embeddings` (stato nascosto dell'ultimo token, `Logits::Hidden`) e `/v1/rerank` (sì/no per documento); provato sulla RTX 3060 Q4_K: rerank corretto, embeddings poco discriminanti (coseno 0,763 vs 0,762) — per la ricerca serve un modello dedicato dietro il router (2026-12-19)

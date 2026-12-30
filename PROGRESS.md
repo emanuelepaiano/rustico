@@ -34,6 +34,9 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 4) — Pianificazione M22 (Speculative universale/MTP) e M23 (Vision multi-architettura)
+- Creato `docs/piano-vision-speculative-multimodello.md` e aggiunte le milestone **M22** (`S1`–`S3`: n-gram su `SyclInklingRunner`/`UniversalRunner`/`MiniCpmCpu`, `--draft-model` universale, MTP per `deepseek2`/`qwen35moe`) e **M23** (`V1`–`V5`: `inkling2v` su CUDA/universale, `qwen3vl`/`qwen2.5vl` su `qwen35moe`/`qwen3`/`qwen3moe`/`qwen2`, `lfm2`/`lfm3vl`, `minicpmv`, `pixtral`) in `MILESTONES.md`.
+
 ### 2026-12-30 (parte 3) — Supporto Vision `inkling2v` per Inkling 2 (CPU + GPU SYCL su Intel Arc Pro B60)
 - **Modifiche**:
   - `rustico-vision/src/{config,preprocess,encoder,lib}.rs`: aggiunto proiettore `Projector::Inkling2V` (metadati `clip.vision.projector_type = "inkling2v"`, pre-processore padding `-1.0` senza resize sotto `max_pixels`, interpolazione posizionale bilineare half-pixel, token CLS `v.class_embd + v.class_position_embd.weight`, `v.pre_ln`, 2D RoPE a coppie adiacenti `(2i, 2i+1)`, LayerScale `ls1`/`ls2`, `gelu_erf`, patch merge 2×2 e proiettore `mm.1`/`mm.2`). Aggiunti test unitari in `preprocess.rs` e `encoder.rs`.
