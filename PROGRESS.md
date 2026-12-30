@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 6) — M23 V1: Completamento Vision `inkling2v` su CUDA e motore universale (`Inkling2Gpu`)
+- **Modifiche**:
+  - `rustico-cuda/{kernels/vision.cu,src/vision.rs,src/lib.rs}`: aggiunti 6 kernel CUDA (`vit_gelu_erf`, `vit_mul_row`, `vit_pack_qkv`, `vit_rope_norm`, `vit_prepend_cls`, `vit_merge_patches`) e `VitGpu::encode_inkling2v`.
+  - `rustico-model/src/universal/inkling2.rs`: aggiunto `Inkling2Gpu::forward_embeddings(..., apply_tok_norm: bool, ...)` (salta `tok_norm` sui token immagine).
+  - `rustico-cli/src/{vision,universal,serve}.rs`: cablato `VitGpu::encode_inkling2v` su CUDA e `UniversalRunner::{media_supported, attach_media}` + `--mmproj` in `session_universal_on` (coprendo CUDA, Vulkan e CPU).
+- **Verifica**: `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `rustico-vision` (6/6) e `universal_arch` (4/4) verdi.
+
 ### 2026-12-30 (parte 5) — M22 S1: Speculative Decoding N-gram su `SyclInkling2`, `UniversalRunner` (tutti i 12 modelli) e `MiniCpmCpu` (**+71,7%** su `Inkling-2-Mini` B60)
 - **Modifiche**:
   - `rustico-sycl/src/inkling2.rs`: aggiunti `SyclInkling2::verify` (logits per tutte le `t` posizioni del batch in un solo pass) e `spec_begin`/`spec_rollback` 100% GPU D2D (`SpecBackup` dei 48×4 buffer `conv_*`, zero trasferimenti host↔GPU).
