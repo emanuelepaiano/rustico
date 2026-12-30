@@ -99,7 +99,9 @@ sycl::event matvec(sycl::queue& q, const uint8_t* w, const uint32_t* pairs, int 
         float acc = 0.0f;
         for (int b = lane; b < blocks; b += SG) {
             const int xb = x0 + b;
-            acc += block_dot(row + (size_t)b * BYTES, reinterpret_cast<const int*>(qs + (size_t)xb * BLOCK), d[xb]);
+            const float db = d[xb];
+            if (db == 0.0f) continue;
+            acc += block_dot(row + (size_t)b * BYTES, reinterpret_cast<const int*>(qs + (size_t)xb * BLOCK), db);
         }
         const float s = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
         if (lane == 0) y[(size_t)p * rows + r] = act(s);
@@ -129,6 +131,11 @@ sycl::event matvec_grouped(sycl::queue& q, const uint8_t* w, const uint32_t* gro
         const uint8_t* row = w + ((size_t)expert * rows + r) * row_bytes;
         float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (int b = lane; b < blocks; b += SG) {
+            bool any_nz = false;
+            for (int k = 0; k < cnt; k++) {
+                any_nz |= (d[(int)x_ids[k] * blocks + b] != 0.0f);
+            }
+            if (!any_nz) continue;
             const uint8_t* wb = row + (size_t)b * BYTES;
             const uintptr_t at = reinterpret_cast<uintptr_t>(wb);
             const uint32_t* p = reinterpret_cast<const uint32_t*>(at & ~(uintptr_t)3);

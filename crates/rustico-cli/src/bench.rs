@@ -763,6 +763,7 @@ fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
             cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
             cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
+            adaptive_topk: None,
         },
         dev,
     )?;

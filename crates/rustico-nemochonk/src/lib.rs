@@ -430,6 +430,7 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     steer_scale: f32,
     steer_mode: u32,
     capture_last: Option<Vec<Vec<f32>>>,
+    adaptive_topk: Option<AdaptiveTopK>,
 }
 
 impl<D: NemoDevice> Drop for NemoChonk<'_, D> {
@@ -458,6 +459,53 @@ fn swap_slots<B>(layers: &mut [Layer<B>], swaps: &[Swap]) {
             moe.slot[s.incoming] = moe.slot[s.outgoing].take();
         }
     }
+}
+
+/// Adaptive top-k expert pruning (ported from Mistral5-Nano-Lean-NVFP4-DGX-Spark / 0x666c6f):
+/// keeps at least `min_k` experts per token and stops once cumulative normalized router weight
+/// reaches `cum_mass`, excluding sensitive layers (default: `0, 1, 27`).
+#[derive(Clone, Debug)]
+pub struct AdaptiveTopK {
+    pub min_k: usize,
+    pub cum_mass: f32,
+    pub exclude_layers: Vec<usize>,
+}
+
+impl Default for AdaptiveTopK {
+    fn default() -> Self {
+        Self {
+            min_k: 5,
+            cum_mass: 0.87,
+            exclude_layers: vec![0, 1, 27],
+        }
+    }
+}
+
+/// Prunes `(top, weights)` in-place according to [`AdaptiveTopK`].
+fn prune_adaptive_topk(top: &mut Vec<usize>, weights: &mut Vec<f32>, cfg: &AdaptiveTopK) {
+    let k = top.len();
+    if k <= cfg.min_k {
+        return;
+    }
+    let total = weights.iter().sum::<f32>();
+    if total <= MIN_WEIGHT_SUM {
+        return;
+    }
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+    let mut kept_top = Vec::with_capacity(k);
+    let mut kept_w = Vec::with_capacity(k);
+    let mut cum = 0.0f32;
+    let inv = 1.0 / total;
+    for (rank, &idx) in order.iter().enumerate() {
+        if rank < cfg.min_k || cum < cfg.cum_mass {
+            kept_top.push(top[idx]);
+            kept_w.push(weights[idx]);
+            cum += weights[idx] * inv;
+        }
+    }
+    *top = kept_top;
+    *weights = kept_w;
 }
 
 /// The `k` best scores, best first (ties to the lower index).
@@ -866,7 +914,13 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             steer_scale: 0.0,
             steer_mode: 0,
             capture_last: None,
+            adaptive_topk: None,
         })
+    }
+
+    /// Enables adaptive top-k expert pruning (fewer experts per token when router mass concentrates).
+    pub fn set_adaptive_topk(&mut self, cfg: AdaptiveTopK) {
+        self.adaptive_topk = Some(cfg);
     }
 
     /// Uploads a [`rustico_model::ControlVector`] to device memory for inference-time steering.
@@ -1452,7 +1506,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             // waiting.
             let tr = self.prof.enabled.then(std::time::Instant::now);
             let route = match layer.ffn.as_ref().and_then(|f| f.moe.as_ref()) {
-                Some(moe) => Some(self.route(moe, t)?),
+                Some(moe) => Some(self.route(il, moe, t)?),
                 None => None,
             };
             if let Some(tr) = tr {
@@ -2028,7 +2082,12 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
     }
 
     /// The router's choices for `t` tokens, from the streams as they are.
-    fn route<'a>(&self, moe: &'a Moe<D::Buf>, t: usize) -> Result<Route<'a, D::Buf>, D::Error> {
+    fn route<'a>(
+        &self,
+        il: usize,
+        moe: &'a Moe<D::Buf>,
+        t: usize,
+    ) -> Result<Route<'a, D::Buf>, D::Error> {
         let w = &self.w;
         let c = &self.cfg;
         let n_expert = c.n_expert as usize;
@@ -2052,8 +2111,13 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 .zip(&moe.bias)
                 .map(|(&v, b)| if c.router_bias_on_logits { v } else { prob(v) } + b)
                 .collect();
-            let top = top_experts(&score, c.n_expert_used as usize);
+            let mut top = top_experts(&score, c.n_expert_used as usize);
             let mut weights: Vec<f32> = top.iter().map(|&e| prob(logits[e])).collect();
+            if let Some(ak) = &self.adaptive_topk
+                && !ak.exclude_layers.contains(&il)
+            {
+                prune_adaptive_topk(&mut top, &mut weights, ak);
+            }
             if c.expert_norm {
                 let sum = weights.iter().sum::<f32>().max(MIN_WEIGHT_SUM);
                 weights.iter_mut().for_each(|w| *w /= sum);
@@ -2294,5 +2358,21 @@ mod tests {
         for k in [0, 1, 10, 511, 512, 600] {
             assert_eq!(top_experts(&score, k), want[..k.min(512)]);
         }
+    }
+
+    #[test]
+    fn adaptive_topk_pruning_respects_floor_and_mass() {
+        let mut top = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        // Strongly peaked distribution: top 5 hold >95% of mass.
+        let mut w = vec![0.40, 0.25, 0.15, 0.10, 0.06, 0.01, 0.01, 0.01, 0.005, 0.005];
+        super::prune_adaptive_topk(&mut top, &mut w, &super::AdaptiveTopK::default());
+        assert_eq!(top.len(), 5);
+        assert_eq!(top, vec![0, 1, 2, 3, 4]);
+
+        // Uniform distribution: needs 9 experts to reach 0.87 cumulative mass.
+        let mut top2: Vec<usize> = (0..10).collect();
+        let mut w2 = vec![0.1f32; 10];
+        super::prune_adaptive_topk(&mut top2, &mut w2, &super::AdaptiveTopK::default());
+        assert_eq!(top2.len(), 9);
     }
 }

@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 12) — Ottimizzazioni NemoChonk per B60: `ReLU²` zero-block skip (CPU+SYCL) + Adaptive Top-K (`--adaptive-topk`)
+- **Modifiche**:
+  - `crates/rustico-cpu/src/kernels/mxfp4.rs` + `crates/rustico-sycl/cpp/mxfp4.cpp`: salto dei blocchi Q8 con scala `0.0` (100% bit-identico, sfrutta gli zeri esatti di `ReLU²` nella proiezione `down` degli expert sia in RAM che in VRAM).
+  - `crates/rustico-nemochonk/src/lib.rs`: `AdaptiveTopK` (`min_k=5, cum_mass=0.87, exclude_layers=[0, 1, 27]`, portato da `Mistral5-Nano-Lean-NVFP4-DGX-Spark` / `0x666c6f`), con unit test `adaptive_topk_pruning_respects_floor_and_mass`.
+  - `crates/rustico-cli/src/{nemochonk,run,serve,bench,cvector}.rs`: flag `--adaptive-topk`, `--adaptive-topk-min`, `--adaptive-topk-mass` in `run` e `serve`.
+- **Verifica** (`docs/bench/2026-12-30-nemochonk-b60-adaptive-topk.md`):
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `rustico-nemochonk` 5/5 verdi, `rustico-cpu mxfp4` 7/7 verdi.
+  - Benchmark A/B live su Intel Arc Pro B60 (`NemoChonk-Nano-95B-A7B-balanced.gguf`, `--sycl 0`, `-n 64`, `--temp 0`):
+    - Standard (10 expert + zero-block skip): **21.56 tok/s** decode, 20.67 tok/s prefill.
+    - `--adaptive-topk` (`5 / 0.87`): **33.87 tok/s** decode (**1.57×**), 66.65 tok/s prefill, **output identico su tutti i 64 token**.
+    - `--adaptive-topk --adaptive-topk-min 6 --adaptive-topk-mass 0.90`: **34.80 tok/s** decode (**1.61×**), 61.92 tok/s prefill, **output identico su tutti i 64 token**.
+
 ### 2026-12-30 (parte 11) — Control Vectors (`add` & `project`) anche su Qwen4 (`qwen4exp`) e Mistral NemoChonk (`nemochonk`)
 - **Modifiche**:
   - `crates/rustico-backend/src/backend.rs` + `crates/rustico-sycl/src/backend.rs`: `Backend::steer_rows` (fallback host + override 100% GPU SYCL via `rsycl_ink_steer`).
