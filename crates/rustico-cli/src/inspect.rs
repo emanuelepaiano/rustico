@@ -553,6 +553,7 @@ mod tests {
     #[test]
     fn vision_plan_placement_modes() {
         let cfg = rustico_vision::VisionConfig {
+            projector: rustico_vision::Projector::Qwen3Vl,
             n_embd: 1152,
             n_head: 16,
             n_ff: 4304,

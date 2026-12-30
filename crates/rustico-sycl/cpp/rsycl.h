@@ -205,9 +205,14 @@ int rsycl_vit_layernorm(rsycl_ctx*, const float* x, const float* w, const float*
 int rsycl_vit_to_half(rsycl_ctx*, const void* src, int ty, void* dst, size_t n);
 int rsycl_vit_linear_xmx(rsycl_ctx*, const void* x, const void* w, const float* b, float* y, int n, int k, int m);
 int rsycl_vit_gelu(rsycl_ctx*, float* x, size_t n);
+int rsycl_vit_gelu_erf(rsycl_ctx*, float* x, size_t n);
 int rsycl_vit_add(rsycl_ctx*, float* y, const float* x, size_t n);
+int rsycl_vit_mul_row(rsycl_ctx*, float* x, const float* s, int rows, int e);
+int rsycl_vit_pack_qkv(rsycl_ctx*, const float* q, const float* k, const float* v, float* qkv, int n, int e);
 int rsycl_vit_rope(rsycl_ctx*, float* qkv, const float* rope, int n, int heads, int hd);
+int rsycl_vit_rope_norm(rsycl_ctx*, float* qkv, const float* rope, int n, int heads, int hd);
 int rsycl_vit_attention(rsycl_ctx*, const float* qkv, float* out, int n, int heads, int hd, float scale);
+int rsycl_vit_merge_patches(rsycl_ctx*, const float* src, float* dst, int nx, int ny, int merge, int e);
 
 // Load-time repacking + ESIMD XMX/DPAS bf16 kernels (cpp/dpas.cpp, Fase 1).
 // Repacks a GGUF matrix (`rows x cols`) into per-row symmetric int8 VNNI [128 k x 16 n] tiles

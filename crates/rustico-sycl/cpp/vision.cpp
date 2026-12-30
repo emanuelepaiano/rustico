@@ -11,9 +11,14 @@ int rsycl_vit_to_half(rsycl_ctx*, const void*, int, void*, size_t) { return 3; }
 int rsycl_vit_linear_xmx(rsycl_ctx*, const void*, const void*, const float*, float*, int, int, int) { return 3; }
 int rsycl_vit_layernorm(rsycl_ctx*, const float*, const float*, const float*, float*, int, int, float) { return 3; }
 int rsycl_vit_gelu(rsycl_ctx*, float*, size_t) { return 3; }
+int rsycl_vit_gelu_erf(rsycl_ctx*, float*, size_t) { return 3; }
 int rsycl_vit_add(rsycl_ctx*, float*, const float*, size_t) { return 3; }
+int rsycl_vit_mul_row(rsycl_ctx*, float*, const float*, int, int) { return 3; }
+int rsycl_vit_pack_qkv(rsycl_ctx*, const float*, const float*, const float*, float*, int, int) { return 3; }
 int rsycl_vit_rope(rsycl_ctx*, float*, const float*, int, int, int) { return 3; }
+int rsycl_vit_rope_norm(rsycl_ctx*, float*, const float*, int, int, int) { return 3; }
 int rsycl_vit_attention(rsycl_ctx*, const float*, float*, int, int, int, float) { return 3; }
+int rsycl_vit_merge_patches(rsycl_ctx*, const float*, float*, int, int, int, int) { return 3; }
 
 #else
 
@@ -350,6 +355,80 @@ int rsycl_vit_attention(rsycl_ctx* c, const float* qkv, float* out, int n, int h
                     out[(size_t)(q0 + row) * e + (size_t)hh * hd + i * 8 + sub] = o[i] * inv;
             }
         });
+    });
+}
+
+int rsycl_vit_gelu_erf(rsycl_ctx* c, float* x, size_t n) {
+    return items(c, n, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= n) return;
+        const float v = x[i];
+        x[i] = 0.5f * v * (1.f + sycl::erf(v * 0.7071067811865475f));
+    });
+}
+
+int rsycl_vit_mul_row(rsycl_ctx* c, float* x, const float* s, int rows, int e) {
+    const size_t n = (size_t)rows * (size_t)e;
+    return items(c, n, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i < n) x[i] *= s[i % (size_t)e];
+    });
+}
+
+int rsycl_vit_pack_qkv(rsycl_ctx* c, const float* q, const float* k, const float* v, float* qkv, int n, int e) {
+    const size_t total = (size_t)n * (size_t)e;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const size_t t = idx / (size_t)e;
+        const size_t col = idx % (size_t)e;
+        const size_t base = t * 3ull * (size_t)e;
+        qkv[base + col] = q[idx];
+        qkv[base + (size_t)e + col] = k[idx];
+        qkv[base + 2ull * (size_t)e + col] = v[idx];
+    });
+}
+
+// Adjacent-pair RoPE (2i, 2i + 1) for q and k heads of qkv rows [q | k | v].
+int rsycl_vit_rope_norm(rsycl_ctx* c, float* qkv, const float* rope, int n, int heads, int hd) {
+    const int half_ = hd / 2;
+    const size_t total = (size_t)n * 2 * heads * half_;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const int i = (int)(idx % half_);
+        const size_t r = idx / half_;
+        const int hh = (int)(r % heads);
+        const int part = (int)((r / heads) % 2);
+        const size_t t = r / heads / 2;
+        float* v = qkv + t * 3 * heads * hd + (size_t)part * heads * hd + (size_t)hh * hd;
+        const float cs = rope[(t * half_ + i) * 2], sn = rope[(t * half_ + i) * 2 + 1];
+        const float a = v[2 * i], d = v[2 * i + 1];
+        v[2 * i] = a * cs - d * sn;
+        v[2 * i + 1] = a * sn + d * cs;
+    });
+}
+
+// Merge m x m spatial patches from row-major (ny, nx, e) (after dropping CLS) into
+// (ny/m, nx/m, m*m*e) with inner order (dy, dx, c).
+int rsycl_vit_merge_patches(rsycl_ctx* c, const float* src, float* dst, int nx, int ny, int merge, int e) {
+    const int gx = nx / merge;
+    const int gy = ny / merge;
+    const size_t m2 = (size_t)merge * (size_t)merge;
+    const size_t total = (size_t)gx * (size_t)gy * m2 * (size_t)e;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const size_t col = idx % (size_t)e;
+        const size_t rem0 = idx / (size_t)e;
+        const size_t sub = rem0 % m2;
+        const size_t tok = rem0 / m2;
+        const int tx = (int)(tok % (size_t)gx);
+        const int ty = (int)(tok / (size_t)gx);
+        const int dx = (int)(sub % (size_t)merge);
+        const int dy = (int)(sub / (size_t)merge);
+        const size_t src_tok = (size_t)(ty * merge + dy) * (size_t)nx + (size_t)(tx * merge + dx);
+        dst[idx] = src[src_tok * (size_t)e + col];
     });
 }
 

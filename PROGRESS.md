@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 3) — Supporto Vision `inkling2v` per Inkling 2 (CPU + GPU SYCL su Intel Arc Pro B60)
+- **Modifiche**:
+  - `rustico-vision/src/{config,preprocess,encoder,lib}.rs`: aggiunto proiettore `Projector::Inkling2V` (metadati `clip.vision.projector_type = "inkling2v"`, pre-processore padding `-1.0` senza resize sotto `max_pixels`, interpolazione posizionale bilineare half-pixel, token CLS `v.class_embd + v.class_position_embd.weight`, `v.pre_ln`, 2D RoPE a coppie adiacenti `(2i, 2i+1)`, LayerScale `ls1`/`ls2`, `gelu_erf`, patch merge 2×2 e proiettore `mm.1`/`mm.2`). Aggiunti test unitari in `preprocess.rs` e `encoder.rs`.
+  - `rustico-sycl/{cpp/vision.cpp,cpp/rsycl.h,src/vision.rs,src/lib.rs}`: aggiunti 5 kernel SYCL (`rsycl_vit_gelu_erf`, `rsycl_vit_mul_row`, `rsycl_vit_pack_qkv`, `rsycl_vit_rope_norm`, `rsycl_vit_merge_patches`) e `VitSycl::encode_inkling2v` per l'encoding 100% su GPU B60.
+  - `rustico-sycl/src/inkling2.rs`: aggiunto `SyclInkling2::forward_embeddings(..., apply_tok_norm: bool, ...)` che salta `token_embd_norm` sugli embedding immagine (come in `llama.cpp`).
+  - `rustico-cli/src/{vision,universal,describe,serve}.rs` e `rustico-server/src/lib.rs`: cablato `SyclInklingRunner::{media_supported, attach_media}` + supporto `<|unused_200054|>` in `describe --sycl` e `serve --mmproj`.
+- **Verifica dal vivo su B60** (`Inkling-2-Mini-B60-Q4_0.gguf` + `mmproj-Inkling-2-Mini-BF16.gguf`, `--sycl 0`, immagine sintetica 320×240 casa rossa/sole giallo/prato verde/cielo azzurro):
+  - Vision encoder SYCL GPU: **2,54 s** (8×6 = 48 token);
+  - Prefill (83 token): **0,52 s (160,8 tok/s)**;
+  - Decode (`ctx 8192`): **33,5 tok/s**; descrizione completamente accurata di tutti gli oggetti, colori e posizioni.
+- **Verifica qualità**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, `cargo test --workspace` verde.
+
 ### 2026-12-30 (parte 2) — Backend SYCL 100% GPU-residente per Inkling 2 (`SyclInkling2`, **42,1–46,1 tok/s**, **5,5×**, `pp512` **154,9 tok/s**)
 - **Modifiche**:
   - `rustico-sycl/cpp/inkling2.cpp`, `rsycl.h`, `build.rs`: 10 nuovi kernel SYCL dedicati (`rsycl_ink_depth_mix`, `rsycl_ink_concat_norm`, `rsycl_ink_control_apply`, `rsycl_ink_shortconv`, `rsycl_ink_clip_tau`, `rsycl_ink_kv_store`, `rsycl_ink_rel_attn` con online softmax + sink + output gate, `rsycl_ink_sigmoid_topk`, `rsycl_ink_add`, `rsycl_ink_softcap`) + stub host per build senza oneAPI. Zero modifiche ai kernel di `qwen4exp`/`nemochonk`.

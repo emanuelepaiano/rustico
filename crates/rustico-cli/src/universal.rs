@@ -331,8 +331,14 @@ impl<'m> SyclInklingRunner<'m> {
 }
 
 #[cfg(feature = "sycl")]
+pub struct SyclInklingRunnerState {
+    inner: rustico_sycl::inkling2::SyclInkling2State,
+    media: Vec<rustico_engine::scheduler::Media>,
+}
+
+#[cfg(feature = "sycl")]
 impl Forward for SyclInklingRunner<'_> {
-    type State = rustico_sycl::inkling2::SyclInkling2State;
+    type State = SyclInklingRunnerState;
     type Checkpoint = rustico_sycl::inkling2::SyclInkling2Checkpoint;
     type Error = rustico_sycl::SyclError;
 
@@ -345,15 +351,31 @@ impl Forward for SyclInklingRunner<'_> {
     }
 
     fn new_state(&mut self) -> Result<Self::State, Self::Error> {
-        self.net.new_state()
+        Ok(SyclInklingRunnerState {
+            inner: self.net.new_state()?,
+            media: Vec::new(),
+        })
     }
 
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error> {
-        self.net.checkpoint(st)
+        self.net.checkpoint(&st.inner)
     }
 
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error> {
-        self.net.rewind(st, cp)
+        self.net.rewind(&mut st.inner, cp)
+    }
+
+    fn media_supported(&self) -> bool {
+        true
+    }
+
+    fn attach_media(
+        &mut self,
+        st: &mut Self::State,
+        media: &[rustico_engine::scheduler::Media],
+    ) -> Result<(), Self::Error> {
+        st.media = media.to_vec();
+        Ok(())
     }
 
     fn forward(
@@ -362,8 +384,65 @@ impl Forward for SyclInklingRunner<'_> {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error> {
-        let out = self.net.forward(st, tokens, logits.is_some())?;
-        if let (Some(dst), Some(src)) = (logits, out) {
+        let t = tokens.len();
+        if t == 0 {
+            return Ok(());
+        }
+        let pos0 = st.inner.pos();
+        let pos1 = pos0 + t;
+        let has_overlap = st.media.iter().any(|m| {
+            let m_end = m.start + m.gh * m.gw;
+            m.start < pos1 && pos0 < m_end
+        });
+        if !has_overlap {
+            let out = self.net.forward(&mut st.inner, tokens, logits.is_some())?;
+            if let (Some(dst), Some(src)) = (logits, out) {
+                dst[..src.len()].copy_from_slice(&src);
+            }
+            return Ok(());
+        }
+
+        // Split [pos0, pos1) into contiguous text and image-embedding runs.
+        let e = self.net.cfg().n_embd;
+        let mut cur = 0usize;
+        let mut final_out = None;
+        while cur < t {
+            let abs = pos0 + cur;
+            if let Some(m) = st
+                .media
+                .iter()
+                .find(|m| abs >= m.start && abs < m.start + m.gh * m.gw)
+            {
+                let m_end = m.start + m.gh * m.gw;
+                let take = (m_end - abs).min(t - cur);
+                let emb_off = (abs - m.start) * e;
+                let is_last = cur + take == t;
+                final_out = self.net.forward_embeddings(
+                    &mut st.inner,
+                    &m.embeds[emb_off..emb_off + take * e],
+                    false,
+                    is_last && logits.is_some(),
+                )?;
+                cur += take;
+            } else {
+                let next_m = st
+                    .media
+                    .iter()
+                    .filter(|m| m.start > abs)
+                    .map(|m| m.start)
+                    .min()
+                    .unwrap_or(pos1);
+                let take = (next_m - abs).min(t - cur);
+                let is_last = cur + take == t;
+                final_out = self.net.forward(
+                    &mut st.inner,
+                    &tokens[cur..cur + take],
+                    is_last && logits.is_some(),
+                )?;
+                cur += take;
+            }
+        }
+        if let (Some(dst), Some(src)) = (logits, final_out) {
             dst[..src.len()].copy_from_slice(&src);
         }
         Ok(())

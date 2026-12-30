@@ -10,10 +10,10 @@ mod encoder;
 mod preprocess;
 mod synthetic;
 
-pub use config::{ConfigError, VisionConfig};
+pub use config::{ConfigError, Projector, VisionConfig};
 pub use encoder::{
-    EncoderError, InputPrep, TowerInput, VisionEncoder, interpolated_positions, rope_table,
-    token_coords,
+    EncoderError, InputPrep, TowerInput, VisionEncoder, interpolated_positions,
+    interpolated_positions_half_pixel, rope_table, rope_table_inkling2v, token_coords,
 };
 pub use preprocess::{
     PreprocessError, PreprocessedImage, Preprocessor, Rgb8, decode, resize_bicubic,
