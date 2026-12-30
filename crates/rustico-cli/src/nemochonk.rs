@@ -442,15 +442,20 @@ pub fn load<'m, D: NemoDevice>(
             }
             None => None,
         };
-        net.load_mtp(mtp_m, vocab.as_deref())?;
+        let mtp_on_device = plan.host_experts == 0 && vram >= (52u64 << 30);
+        net.load_mtp(mtp_m, vocab.as_deref(), mtp_on_device)?;
+        let where_exps = if mtp_on_device { "100% GPU" } else { "RAM" };
         if let Some(ids) = &vocab {
             eprintln!(
-                "nemochonk: MTP layer 40 loaded ({}) with reduced draft head ({} tokens)",
+                "nemochonk: MTP layer 40 loaded ({}, experts in {where_exps}) with reduced draft head ({} tokens)",
                 mtp_path.display(),
                 ids.len()
             );
         } else {
-            eprintln!("nemochonk: MTP layer 40 loaded ({})", mtp_path.display());
+            eprintln!(
+                "nemochonk: MTP layer 40 loaded ({}, experts in {where_exps})",
+                mtp_path.display()
+            );
         }
     }
     Ok(Runner {

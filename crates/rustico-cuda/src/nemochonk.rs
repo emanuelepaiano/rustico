@@ -35,6 +35,7 @@ pub struct CudaNemo {
     stream: Stream,
     pool: MemPool,
     blas: RefCell<Blas>,
+    group_buf: RefCell<Option<NemoBuf>>,
 }
 
 fn check(ok: bool, what: &str) -> Result<()> {
@@ -63,6 +64,7 @@ impl CudaNemo {
             stream,
             pool,
             blas,
+            group_buf: RefCell::new(None),
         })
     }
 
@@ -640,12 +642,6 @@ impl NemoDevice for CudaNemo {
                 && scratch.len >= self.mxfp4_scratch_bytes(latent, hidden, n, tokens),
             "expert buffers",
         )?;
-        let raw: Vec<u8> = pairs
-            .iter()
-            .flat_map(|&(e, t)| [e, t])
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        self.buf_write_at(pair_buf, 0, &raw)?;
         let (bl, bh) = (latent / 32, hidden / 32);
         let (xb, hb) = (tokens * bl, n * bh);
         // scratch: h, the scales of x and h (f32), then their int8 values (offsets in f32)
@@ -662,6 +658,81 @@ impl NemoDevice for CudaNemo {
                 256,
             )
         };
+        // When `tokens > 1` (prefill / speculative verify), group pairs sharing an expert (up to 8
+        // tokens per group) so each 17-byte MXFP4 weight block is decoded ONCE in registers.
+        if tokens > 1 && n > 1 {
+            let mut by_exp: Vec<(u32, u32, u32)> = pairs
+                .iter()
+                .enumerate()
+                .map(|(p, &(e, tok))| (e, tok, p as u32))
+                .collect();
+            by_exp.sort_unstable_by_key(|&(e, tok, _)| (e, tok));
+            let mut groups: Vec<u32> = Vec::new();
+            let mut i = 0;
+            while i < by_exp.len() {
+                let exp = by_exp[i].0;
+                let mut cnt = 0usize;
+                let mut toks = [0u32; 8];
+                let mut pids = [0u32; 8];
+                while i + cnt < by_exp.len() && by_exp[i + cnt].0 == exp && cnt < 8 {
+                    toks[cnt] = by_exp[i + cnt].1;
+                    pids[cnt] = by_exp[i + cnt].2;
+                    cnt += 1;
+                }
+                groups.push(exp);
+                groups.push(cnt as u32);
+                groups.extend_from_slice(&toks);
+                groups.extend_from_slice(&pids);
+                i += cnt;
+            }
+            let n_groups = groups.len() / 18;
+            if n_groups < n {
+                let need = groups.len() * 4;
+                let mut gb_ref = self.group_buf.borrow_mut();
+                if gb_ref.as_ref().is_none_or(|b| b.len < need) {
+                    *gb_ref = Some(self.alloc(need)?);
+                }
+                let gbuf = gb_ref.as_ref().expect("allocated above");
+                let raw: Vec<u8> = groups.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.buf_write_at(gbuf, 0, &raw)?;
+                quantize(x, xb, xq, xd)?;
+                self.run(
+                    "nc_mxfp4_mv_grouped",
+                    &[up, gbuf, scratch, scratch],
+                    &[
+                        hidden as u32,
+                        bl as u32,
+                        xq as u32,
+                        xd as u32,
+                        0,
+                        limit.to_bits(),
+                    ],
+                    [hidden.div_ceil(8), n_groups],
+                    256,
+                )?;
+                quantize(scratch, hb, hq, hd)?;
+                return self.run(
+                    "nc_mxfp4_mv_grouped",
+                    &[down, gbuf, scratch, out],
+                    &[
+                        latent as u32,
+                        bh as u32,
+                        hq as u32,
+                        hd as u32,
+                        1,
+                        limit.to_bits(),
+                    ],
+                    [latent.div_ceil(8), n_groups],
+                    256,
+                );
+            }
+        }
+        let raw: Vec<u8> = pairs
+            .iter()
+            .flat_map(|&(e, t)| [e, t])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        self.buf_write_at(pair_buf, 0, &raw)?;
         quantize(x, xb, xq, xd)?;
         self.run(
             "nc_mxfp4_mv",
@@ -690,6 +761,73 @@ impl NemoDevice for CudaNemo {
                 limit.to_bits(),
             ],
             [latent.div_ceil(8), n],
+            256,
+        )
+    }
+
+    fn argmax_row(&self, x: &NemoBuf, cols: usize, scratch: &NemoBuf) -> Result<Option<u32>> {
+        if cols == 0 || x.len < 4 * cols || scratch.len < 4 {
+            return Ok(None);
+        }
+        self.run("nc_argmax_rows", &[x, scratch], &[cols as u32], [1, 1], 256)?;
+        let mut raw = [0u8; 4];
+        self.buf_read_at(scratch, 0, &mut raw)?;
+        Ok(Some(u32::from_le_bytes(raw)))
+    }
+
+    fn argmax_rows(
+        &self,
+        x: &NemoBuf,
+        cols: usize,
+        rows: usize,
+        scratch: &NemoBuf,
+        out: &mut [u32],
+    ) -> Result<bool> {
+        if rows == 0
+            || cols == 0
+            || out.len() < rows
+            || x.len < 4 * rows * cols
+            || scratch.len < 4 * rows
+        {
+            return Ok(false);
+        }
+        self.run(
+            "nc_argmax_rows",
+            &[x, scratch],
+            &[cols as u32],
+            [rows, 1],
+            256,
+        )?;
+        let mut raw = vec![0u8; 4 * rows];
+        self.buf_read_at(scratch, 0, &mut raw)?;
+        for (dst, c) in out.iter_mut().take(rows).zip(raw.chunks_exact(4)) {
+            *dst = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        Ok(true)
+    }
+
+    fn steer_streams(
+        &self,
+        streams: &NemoBuf,
+        dir: &NemoBuf,
+        scale: f32,
+        mode: u32,
+        t: usize,
+        n_embd: usize,
+        ns: usize,
+    ) -> Result<()> {
+        if scale == 0.0 || t == 0 || n_embd == 0 || ns == 0 {
+            return Ok(());
+        }
+        check(
+            streams.len >= 4 * t * n_embd * ns && dir.len >= 4 * n_embd,
+            "steer_streams buffers",
+        )?;
+        self.run(
+            "nc_steer_streams",
+            &[streams, dir],
+            &[scale.to_bits(), mode, n_embd as u32, ns as u32],
+            [t * ns, 1],
             256,
         )
     }

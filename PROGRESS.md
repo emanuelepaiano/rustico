@@ -34,6 +34,20 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 14) — Ottimizzazioni CUDA / DGX Spark (`sm_121`) per NemoChonk e Control Vectors
+- **Modifiche**:
+  - `crates/rustico-cuda/kernels/nemochonk.cu`:
+    - `__dp4a` hardware (`__CUDA_ARCH__ >= 610`) in `dot4` per tutti i kernel MXFP4.
+    - `ReLU²` zero-block skip (`if (db == 0.0f) continue`) in `nc_mxfp4_mv` e `nc_mxfp4_mv_grouped`.
+    - `nc_mxfp4_mv_grouped`: kernel multi-token (fino a 8 token per gruppo per expert, decodifica ogni blocco MXFP4 una sola volta in registri, ideale per prefill e `verify` MTP su DGX Spark).
+    - `nc_argmax_rows`: selezione argmax 100% su GPU (zero D2H di 1 MB di logits per token).
+    - `nc_steer_streams` e `nc_steer_rows`: kernel CUDA 100% GPU per `--control-vector` (`add` & `project`) su NemoChonk e Qwen4/universal.
+  - `crates/rustico-cuda/src/{nemochonk,backend}.rs`: cablati `mxfp4_experts` grouped (quando `tokens > 1`), `argmax_row`, `argmax_rows`, `steer_streams` su `CudaNemo` e `steer_rows` su `CudaBackend`.
+  - `crates/rustico-nemochonk/src/mtp.rs` + `crates/rustico-cli/src/nemochonk.rs`: caricamento automatico **100% VRAM** dei 512 expert MXFP4 del layer 40 MTP (~1.7 GB) quando tutti gli expert del modello base stanno già in VRAM (`plan.host_experts == 0 && vram >= 52 GiB`, es. DGX Spark 128 GB), eseguendo anche `mtp_draft` interamente su GPU.
+- **Verifica**:
+  - `cargo build --release --features cuda,sycl` (con `/usr/local/cuda/bin/nvcc` reale), `cargo clippy --workspace --all-targets --features cuda,sycl -- -D warnings` (0 warning), `cargo test -p rustico-nemochonk` 5/5 verdi.
+  - Nota hardware (`AGENTS.md §6`): non eseguito benchmark runtime su DGX Spark (`sm_121a`) perché non presente localmente (compilabile su Spark con `CUDA_ARCHS=121 cargo build --release`).
+
 ### 2026-12-30 (parte 13) — NemoChonk MTP (`layer 40`) + Reduced Draft Head 32K + `--mtp-only` extractor
 - **Modifiche**:
   - `crates/rustico-cli/src/convert_nemochonk.rs`: aggiunto `--mtp-only` per estrarre i 27 tensori di `mtp_layers.0.*` in un GGUF standalone da 1.78 GB in ~10 s senza riconvertire il modello base da 50 GB.
