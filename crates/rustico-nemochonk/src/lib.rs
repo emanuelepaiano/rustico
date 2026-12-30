@@ -161,6 +161,7 @@ struct Work<B> {
     // MoE
     logits: B,
     latent: B,
+    route_buf: B,
     experts_out: B,
     experts_pairs: B,
     experts_scratch: B,
@@ -876,6 +877,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             attn_out: z(t * heads * dim)?,
             logits: z(t * n_expert)?,
             latent: z(t * latent)?,
+            route_buf: z(t * (n_expert + latent))?,
             experts_out: z(t * n_used * latent)?,
             experts_pairs: z(2 * t * n_used)?,
             experts_scratch: z(dev
@@ -2126,8 +2128,15 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         })();
         self.dev.release_input();
         r?;
-        let logits = read_floats(&self.dev, &w.logits, t * n_expert)?;
-        let latent = read_floats(&self.dev, &w.latent, t * c.latent_dim as usize)?;
+        let lat = c.latent_dim as usize;
+        let l_bytes = 4 * t * n_expert;
+        let z_bytes = 4 * t * lat;
+        self.dev.copy(&w.logits, 0, &w.route_buf, 0, l_bytes)?;
+        self.dev
+            .copy(&w.latent, 0, &w.route_buf, l_bytes, z_bytes)?;
+        let both = read_floats(&self.dev, &w.route_buf, t * (n_expert + lat))?;
+        let (logits, latent) = both.split_at(t * n_expert);
+        let latent = latent.to_vec();
 
         // router, as in the reference: per use (token, expert, weight)
         let mut uses: Vec<(usize, usize, f32)> = Vec::with_capacity(t * c.n_expert_used as usize);

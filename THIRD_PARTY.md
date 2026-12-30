@@ -97,3 +97,20 @@ The crates from crates.io (`minijinja`, `minijinja-contrib`, `serde_json`, `memm
 
 - `crates/rustico-cli/assets/nemochonk.jinja` e le regole di `crates/rustico-cli/src/convert_nemochonk.rs` vengono da llama.cpp
   (`models/templates/mistralai-NemoChonk.jinja`, `conversion/nemochonk.py`, `gguf-py/gguf/vocab.py`), licenza MIT, commit 71cc0a444.
+
+## NemoChonkXe2 — Apache License 2.0
+
+Reference: https://github.com/wiesion/NemoChonkXe2 (Apache License 2.0).
+
+| Where in rustico | What derives from NemoChonkXe2 |
+|------------------|--------------------------------|
+| `crates/rustico-sycl/cpp/mxfp4_esimd.cpp` | MXFP4 E2M1 → FP16 register bit-trick `((c & 7) << 9) \| ((c & 8) << 12)` (`src/kernels/mxfp4_expert_esimd.hpp`), adapted to rustico's native GGUF 17-byte MXFP4 block layout |
+
+## Mistral5-Nano-Lean-NVFP4-DGX-Spark — Apache License 2.0
+
+Reference: https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark (Apache License 2.0).
+
+| Where in rustico | What derives from Mistral5-Nano-Lean-NVFP4-DGX-Spark |
+|------------------|------------------------------------------------------|
+| `crates/rustico-nemochonk/src/lib.rs` (`AdaptiveTopK`) | Cumulative router-mass adaptive top-k pruning algorithm (`patches/gdp-adaptive-experts.diff`, originally by `0x666c6f`) |
+| `crates/rustico-nemochonk/src/mtp.rs` | MTP shortcut pre-norm ordering (`patches/drafter-shortcut.diff`) and 32K reduced draft head idea (`patches/mtp-fast-hybrid.diff`) |

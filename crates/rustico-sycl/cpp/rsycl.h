@@ -308,6 +308,8 @@ int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float*
 // out[p] = down[e_p] * relu^2(up[e_p] * x[t_p]) for the n pairs (e_p, t_p) in device memory.
 int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* pairs,
                         int n, int tokens, const float* x, float* out, void* scratch, float limit);
+int rsycl_mxfp4_experts_esimd(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden,
+                              const uint32_t* pairs, int n, const float* x, float* out, void* scratch, float limit);
 int rsycl_mxfp4_experts_grouped(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden,
                                 const uint32_t* groups, int n_groups, int n, int tokens, const float* x, float* out,
                                 void* scratch, float limit);
