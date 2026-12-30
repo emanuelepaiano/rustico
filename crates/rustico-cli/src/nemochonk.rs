@@ -619,6 +619,24 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
         true
     }
 
+    fn media_supported(&self) -> bool {
+        true
+    }
+
+    fn attach_media(
+        &mut self,
+        st: &mut Self::State,
+        media: &[rustico_engine::scheduler::Media],
+    ) -> Result<(), D::Error> {
+        st.attach_media(
+            media
+                .iter()
+                .map(|m| (m.start, m.n(), m.embeds.clone()))
+                .collect(),
+        );
+        Ok(())
+    }
+
     fn export_kv(&mut self, st: &Self::State, from: usize, to: usize) -> Result<Vec<u8>, D::Error> {
         self.net.export_rows(st, from, to)
     }

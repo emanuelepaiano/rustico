@@ -36,6 +36,10 @@ pub struct Args {
     /// GGUF without re-converting the 50 GB base model.
     #[arg(long)]
     mtp_only: bool,
+    /// Extract only the Pixtral vision encoder (`vision_encoder.*`, `patch_merger.*`,
+    /// `vision_language_adapter.*`) into a standalone `mmproj` GGUF for `--mmproj`.
+    #[arg(long, conflicts_with = "mtp_only")]
+    vision_only: bool,
 }
 
 // ---- params.json ------------------------------------------------------------------------------
@@ -583,6 +587,9 @@ pub fn run(a: &Args) -> Result<()> {
     if a.mtp_only {
         return run_mtp_only(a, balanced, threads);
     }
+    if a.vision_only {
+        return run_vision_only(a, threads);
+    }
     let p = json(&a.src.join("params.json"))?;
     let blocks = blocks(text(&p, "hybrid_layer_pattern")?)?;
     let mut kv = hparams(&p, &blocks)?;
@@ -631,6 +638,210 @@ pub fn run(a: &Args) -> Result<()> {
         if *ty == GgmlType::MXFP4 || i % 50 == 0 || i + 1 == plan.len() {
             eprintln!(
                 "{}/{} {name} → {ty}  ({:.1} GB, {:.0}s)",
+                i + 1,
+                plan.len(),
+                written as f64 / 1e9,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    w.finish()?;
+    println!(
+        "wrote {} ({:.2} GB, {} tensors)",
+        a.out.display(),
+        written as f64 / 1e9,
+        plan.len()
+    );
+    Ok(())
+}
+
+fn run_vision_only(a: &Args, threads: usize) -> Result<()> {
+    let p = json(&a.src.join("params.json"))?;
+    let proj_dim = int(&p, "dim")? as u64;
+    let ve = int(&p, "vision_encoder.hidden_size")? as u64;
+    let vff = int(&p, "vision_encoder.intermediate_size")? as u64;
+    let nl = int(&p, "vision_encoder.num_hidden_layers")? as u64;
+    let nh = int(&p, "vision_encoder.num_attention_heads")? as u64;
+    let ps = int(&p, "vision_encoder.patch_size")? as u64;
+    let merge = int(&p, "vision_encoder.spatial_merge_size")? as u64;
+    let m = merge * merge * ve;
+
+    let mut specs: Vec<(String, Source, Vec<u64>, GgmlType)> = Vec::with_capacity(280);
+    specs.push((
+        "v.patch_embd.weight".into(),
+        Source::Copy("vision_encoder.patch_conv.weight".into()),
+        vec![ps, ps, 3, ve],
+        GgmlType::BF16,
+    ));
+    specs.push((
+        "v.pre_ln.weight".into(),
+        Source::Copy("vision_encoder.ln_pre.weight".into()),
+        vec![ve],
+        GgmlType::F32,
+    ));
+    for i in 0..nl {
+        let pre = format!("vision_encoder.transformer.layers.{i}");
+        specs.push((
+            format!("v.blk.{i}.ln1.weight"),
+            Source::Copy(format!("{pre}.attention_norm.weight")),
+            vec![ve],
+            GgmlType::F32,
+        ));
+        for (gguf, hf) in [
+            ("attn_q", "wq"),
+            ("attn_k", "wk"),
+            ("attn_v", "wv"),
+            ("attn_out", "wo"),
+        ] {
+            specs.push((
+                format!("v.blk.{i}.{gguf}.weight"),
+                Source::Copy(format!("{pre}.attention.{hf}.weight")),
+                vec![ve, ve],
+                GgmlType::BF16,
+            ));
+        }
+        specs.push((
+            format!("v.blk.{i}.ln2.weight"),
+            Source::Copy(format!("{pre}.ffn_norm.weight")),
+            vec![ve],
+            GgmlType::F32,
+        ));
+        specs.push((
+            format!("v.blk.{i}.ffn_gate.weight"),
+            Source::Copy(format!("{pre}.feed_forward.w1.weight")),
+            vec![ve, vff],
+            GgmlType::BF16,
+        ));
+        specs.push((
+            format!("v.blk.{i}.ffn_down.weight"),
+            Source::Copy(format!("{pre}.feed_forward.w2.weight")),
+            vec![vff, ve],
+            GgmlType::BF16,
+        ));
+        specs.push((
+            format!("v.blk.{i}.ffn_up.weight"),
+            Source::Copy(format!("{pre}.feed_forward.w3.weight")),
+            vec![ve, vff],
+            GgmlType::BF16,
+        ));
+    }
+    specs.push((
+        "mm.input_norm.weight".into(),
+        Source::Copy("pre_mm_projector_norm.weight".into()),
+        vec![ve],
+        GgmlType::F32,
+    ));
+    specs.push((
+        "mm.patch_merger.weight".into(),
+        Source::Copy("patch_merger.merging_layer.weight".into()),
+        vec![m, ve],
+        GgmlType::BF16,
+    ));
+    specs.push((
+        "mm.1.weight".into(),
+        Source::Copy("vision_language_adapter.w_in.weight".into()),
+        vec![ve, proj_dim],
+        GgmlType::BF16,
+    ));
+    specs.push((
+        "mm.2.weight".into(),
+        Source::Copy("vision_language_adapter.w_out.weight".into()),
+        vec![proj_dim, proj_dim],
+        GgmlType::BF16,
+    ));
+
+    let kv: Vec<(String, Value)> = vec![
+        ("general.architecture".into(), Value::String("clip".into())),
+        ("general.type".into(), Value::String("mmproj".into())),
+        (
+            "clip.projector_type".into(),
+            Value::String("pixtral".into()),
+        ),
+        ("clip.vision.embedding_length".into(), Value::U32(ve as u32)),
+        (
+            "clip.vision.feed_forward_length".into(),
+            Value::U32(vff as u32),
+        ),
+        ("clip.vision.block_count".into(), Value::U32(nl as u32)),
+        (
+            "clip.vision.attention.head_count".into(),
+            Value::U32(nh as u32),
+        ),
+        ("clip.vision.patch_size".into(), Value::U32(ps as u32)),
+        (
+            "clip.vision.spatial_merge_size".into(),
+            Value::U32(merge as u32),
+        ),
+        (
+            "clip.vision.projection_dim".into(),
+            Value::U32(proj_dim as u32),
+        ),
+        (
+            "clip.vision.attention.layer_norm_epsilon".into(),
+            Value::F32(1e-5),
+        ),
+        (
+            "clip.vision.image_mean".into(),
+            Value::Array(
+                rustico_gguf::ValueType::F32,
+                vec![
+                    Value::F32(0.481_454_66),
+                    Value::F32(0.457_827_5),
+                    Value::F32(0.408_210_73),
+                ],
+            ),
+        ),
+        (
+            "clip.vision.image_std".into(),
+            Value::Array(
+                rustico_gguf::ValueType::F32,
+                vec![
+                    Value::F32(0.268_629_54),
+                    Value::F32(0.261_302_6),
+                    Value::F32(0.275_777_1),
+                ],
+            ),
+        ),
+    ];
+
+    let plan: Vec<(String, Vec<u64>, GgmlType)> = specs
+        .iter()
+        .map(|(name, _, dims, ty)| (name.clone(), dims.clone(), *ty))
+        .collect();
+
+    let st = StDir::open(&a.src, false)?;
+    let file = std::io::BufWriter::with_capacity(
+        8 << 20,
+        std::fs::File::create_new(&a.out).with_context(|| a.out.display().to_string())?,
+    );
+    let mut w = StreamWriter::new(file, &kv, &plan)?;
+    let t0 = std::time::Instant::now();
+    let mut written = 0u64;
+    for (i, (name, src, dims, ty)) in specs.iter().enumerate() {
+        let mut vals = values(&st, src, dims, &p).with_context(|| name.clone())?;
+        if name == "mm.patch_merger.weight" {
+            // PyTorch Pixtral `nn.Unfold(kernel=merge, stride=merge)` produces channel-major
+            // `[c * m2 + s]` columns; `rustico-vision` (and llama.cpp mmproj) feeds patch-major
+            // `[s * ve + c]` columns. Permute each output row of length `m2 * ve`.
+            let m2 = (merge * merge) as usize;
+            let ve_u = ve as usize;
+            let cols = m2 * ve_u;
+            let mut perm = vec![0.0f32; vals.len()];
+            for (src_row, dst_row) in vals.chunks_exact(cols).zip(perm.chunks_exact_mut(cols)) {
+                for s in 0..m2 {
+                    for c in 0..ve_u {
+                        dst_row[s * ve_u + c] = src_row[c * m2 + s];
+                    }
+                }
+            }
+            vals = perm;
+        }
+        let data = encode_tensor(*ty, &vals, threads)?;
+        written += data.len() as u64;
+        w.write_tensor(&data)?;
+        if (i + 1) % 30 == 0 || i + 1 == plan.len() {
+            eprintln!(
+                "{}/{} {name} → {ty}  ({:.2} GB, {:.1}s)",
                 i + 1,
                 plan.len(),
                 written as f64 / 1e9,
