@@ -11,11 +11,11 @@
   <strong>Changelog:</strong> <a href="CHANGELOG.md">CHANGELOG.md</a>
 </p>
 
-**rustico** is a standalone Rust inference engine for **Qwen4-35B-A3B** and **Mistral NemoChonk Nano 95B-A7B** (MoE), built to run at full speed on consumer GPUs:
+**rustico** is a standalone Rust inference engine for **Qwen4-35B-A3B**, **Mistral 5 Nano (`NemoChonk-95B-A7B`)**, **Inkling 2**, **MiniCPM**, **LFM2.5**, and **Qwen3 / Qwen3-MoE**, built to run at full speed on consumer GPUs and workstations:
 
-- **NVIDIA CUDA (6 GB VRAM+):** hot MoE experts live in a VRAM cache while cold experts run in parallel on the CPU (AVX2 / AVX-512) directly on quantized GGUF blocks.
-- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** all of Qwen4 runs on-device with ESIMD XMX/DPAS kernels and GPU vision encoding.
-- **Production-ready server:** OpenAI-compatible API (streaming, tool calls, JSON schema & GBNF grammars, vision/multimodal, embeddings, rerank), built-in web dashboard & playground, Prometheus metrics, and an HTTP router.
+- **NVIDIA CUDA (6 GB VRAM+ & DGX Spark `sm_121`):** hot MoE experts live in a VRAM cache while cold experts run in parallel on the CPU (AVX2 / AVX-512) directly on quantized GGUF blocks; 100% VRAM + MTP on 128 GB DGX Spark.
+- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** full Qwen4 on-device with ESIMD XMX/DPAS kernels, and **Mistral 5 Nano 95B-A7B at 40–41.5 tok/s** up to 200K context with **VRAM-aware `--adaptive-topk`** and **Pixtral Vision**.
+- **Production-ready server:** OpenAI-compatible API (streaming, tool calls, JSON schema & GBNF grammars, vision/multimodal, **Control Vectors / activation steering**, embeddings, rerank), built-in web dashboard & playground, Prometheus metrics, and an HTTP router.
 
 ---
 
@@ -28,7 +28,7 @@ All numbers are measured and backed by dated reports in [`docs/bench/`](docs/ben
 | **NVIDIA RTX 3060 Laptop 6 GB** (`sm_86`) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` | **50.0–55.1 tok/s** | **56.5 median / 63.2 peak** (`1.94×` llama.cpp at 64k) | **881–978 tok/s** (`pp7.4k`) |
 | **NVIDIA RTX 3060 12 GB** (`sm_86`) | `Qwen4-35B-A3B` IQ3_S | **60.8 tok/s** | **72–78 tok/s**, **up to 202** rewriting code (`--draft-max 48`) | **1,105–1,116 tok/s** (`pp6.6k`) |
 | **Intel Arc Pro B60 24 GB** (`Xe2 / SYCL`) | `Qwen4-35B-A3B-AutoRound-Q4_0` | **96.2–98.0 tok/s** | **122.5–133.0 tok/s** (**166.1 peak** on code) | **2,233 tok/s** (`pp1024`), **1,088–1,202** on real text |
-| **Intel Arc Pro B60 24 GB** + 38 GB RAM | `NemoChonk-Nano-95B-A7B` | **29.6 tok/s** (five texts) | **37–45 tok/s** on code (n-gram) | **54–80 tok/s** |
+| **Intel Arc Pro B60 24 GB** + 38 GB RAM | `NemoChonk-Nano-95B-A7B` (MXFP4) | **40.1–41.5 tok/s** (`--adaptive-topk`, 2K–200K + Vision) | **39.0 tok/s** @ 250K · **26.2 tok/s** @ 400K (0 OOM) | **63–89 tok/s** |
 
 > Speculative decoding (`--spec mtp --spec-force`) is **3/3 bit-identical** in greedy mode and **distribution-exact** (Leviathan sampling) at `temp > 0`.
 
@@ -41,7 +41,9 @@ All numbers are measured and backed by dated reports in [`docs/bench/`](docs/ben
 | 🌐 **[Website & Tutorials](https://emanuelepaiano.github.io/rustico/en/)** | Setup guides for NVIDIA 6 GB and Intel Arc Pro B60, examples, and benchmarks |
 | 📘 **[User Guide](docs/GUIDA.md)** | Installation, server configuration, hardware tuning, and troubleshooting |
 | 🛠️ **[Technical Documentation](https://emanuelepaiano.github.io/rustico/en/tecnica.html)** | Architecture, memory planner, decode/prefill pipelines, `Backend` trait, and APIs |
-| 📖 **[Architecture Book (PDF)](https://emanuelepaiano.github.io/rustico/assets/rustico-architecture.pdf)** | Deep-dive 13-page PDF book covering all 16 crates, diagrams, CUDA/SYCL kernels, and benchmarks |
+| 📖 **[Architecture Book (PDF)](https://emanuelepaiano.github.io/rustico/assets/rustico-architecture.pdf)** | Deep-dive PDF book covering all crates, diagrams, CUDA/SYCL kernels, and benchmarks |
+| 🚀 **[Mistral 5 Nano / NemoChonk Guide](docs/nemochonk-dgx-spark.md)** | Intel B60 (2K–400K, Pixtral Vision, 40+ tok/s) & NVIDIA DGX Spark (`sm_121`, MTP) |
+| 🧭 **[Control Vectors Guide](docs/control-vectors.md)** | Activation steering (`--control-vector`, `add` & `project` modes) on GPU/CPU |
 | 📋 **Project Docs** (Italian) | [APP.md](APP.md) (specs) · [MILESTONES.md](MILESTONES.md) (plan) · [PROGRESS.md](PROGRESS.md) (status) |
 
 ---
@@ -93,13 +95,30 @@ export RUSTICO_MODELS=~/models
 ```
 *(For 64k context on 6 GB VRAM, add `--ctx 64000 --cache-type-k q4_0`.)*
 
-**Intel Arc Pro B60 24 GB (SYCL):**
+**Intel Arc Pro B60 24 GB (SYCL) — Qwen4-35B-A3B:**
 ```bash
 ./target/release/rustico hw   # check the SYCL device index
 ./target/release/rustico serve --sycl 0 \
   --model "$RUSTICO_MODELS/Qwen4-35B-A3B-AutoRound-Q4_0.gguf" \
   --ctx 32768 --prefix-cache-ram 4G --spec mtp --spec-force
 ```
+
+**Intel Arc Pro B60 24 GB (SYCL) — Mistral 5 Nano (`NemoChonk-95B-A7B`) + Pixtral Vision (200K, ~40.5 tok/s):**
+```bash
+# One-time: extract the Pixtral vision encoder (~3.34 GB in ~10 s) from safetensors
+./target/release/rustico convert-nemochonk \
+  --src "$RUSTICO_MODELS/NemoChonk-Nano-95B-A7B-Preview-safetensors" \
+  --out "$RUSTICO_MODELS/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf" \
+  --vision-only
+
+# Serve at 200K context with Pixtral Vision & VRAM-aware Adaptive Top-K
+source /opt/intel/oneapi/setvars.sh
+./target/release/rustico serve --sycl 0 \
+  --model "$RUSTICO_MODELS/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-balanced.gguf" \
+  --mmproj "$RUSTICO_MODELS/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf" \
+  --ctx 204800 --adaptive-topk --host 0.0.0.0 --port 8080
+```
+*(Text-only max speed: `--ctx 256000 --adaptive-topk` → ~39.0 tok/s; extreme context: `--ctx 409600` → ~26.2 tok/s, 0 OOM.)*
 
 ### Use Dashboard & API
 
@@ -155,12 +174,13 @@ MODEL_FILE=Qwen4-35B-A3B-…-00001-of-00002.gguf \
 | **Model & Device** | `--model`, `--alias`, `--sycl N`, `--cpu`, `--vram-budget` | GGUF entry point (splits auto-detected), backend selection, VRAM budget (default `5.8G`) |
 | **Context & KV** | `--ctx`, `--parallel`, `--cache-type-k/-v`, `--kv-offload` | Total context, concurrent slots, KV quant (`q8_0` default, `q4_0`, `f16`, `f32`), VRAM/RAM placement |
 | **Caching & Startup** | `--expert-cache`, `--prefix-cache-ram`, `--kv-disk-cache`, `--pre-fault`, `--idle-unload` | Expert cache, L1/L2 prefix cache, fast mmap warm-up (`--pre-fault`), idle memory release |
-| **Speculative** | `--spec ngram\|mtp\|dflash2`, `--spec-force`, `--spec-min-p`, `--drafter` | MTP, n-gram, or DFlash 2 speculative decoding (greedy & exact Leviathan sampling) |
-| **Vision & Media** | `--mmproj`, `--vision-device auto\|gpu\|cpu`, `--vision-cache-ram`, `--allow-remote-media` | Multimodal image/video support with GPU encoder (CUDA & SYCL) and content-addressed cache |
+| **Speculative & MoE** | `--spec ngram\|mtp\|dflash2`, `--spec-force`, `--drafter`, `--adaptive-topk` | MTP/n-gram/DFlash 2 speculative decoding; VRAM-aware Adaptive Top-K pruning on NemoChonk |
+| **Vision & Media** | `--mmproj`, `--vision-device auto\|gpu\|cpu`, `--vision-cache-ram`, `--allow-remote-media` | Multimodal image/video support (Qwen-VL, Pixtral, Inkling2V, MiniCPM-V, LFM2-V) with content cache |
+| **Steering** | `--control-vector`, `--steering-mode add\|project`, `--control-vector-scale`, `--control-vector-layers` | `llama.cpp`-compatible activation steering on GPU (SYCL/CUDA) and CPU |
 | **Reasoning & Templates** | `--chat-template[-file]`, `--reasoning`, `--reasoning-effort`, `--reasoning-budget` | Custom Jinja templates and thinking-token control (also configurable per request) |
 | **Network & Routing** | `--host`, `--port`, `--api-key`, `--router router.toml`, `--profile` | Auth (`RUSTICO_API_KEY`), multi-upstream HTTP router, hardware presets (`chat\|coding\|agent\|batch`) |
 
-Run `rustico serve --help` for the complete list. Other subcommands: `bench`, `run`, `inspect`, `hw`, `profiles`, `tune`, `tokenize`, `perplexity`, `ngram-build`, `router`, `describe`, `quantize`, `convert-dflash`.
+Run `rustico serve --help` for the complete list. Other subcommands: `bench`, `run`, `inspect`, `hw`, `profiles`, `tune`, `tokenize`, `perplexity`, `ngram-build`, `router`, `describe`, `quantize`, `convert-nemochonk`, `convert-dflash`, `control-vector`.
 
 ---
 
