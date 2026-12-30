@@ -173,6 +173,37 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
         Ok(Some(logits))
     }
 
+    pub fn verify(
+        &mut self,
+        st: &mut DenseState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, UniversalError<B::Error>> {
+        let t = tokens.len();
+        if t == 0 {
+            return Ok(Vec::new());
+        }
+        let hidden = self.run_layers(st, tokens)?;
+        let e = self.cfg.n_embd;
+        let mut normed = vec![0f32; t * e];
+        rms_norm_rows(
+            &hidden,
+            Some(&self.output_norm),
+            self.cfg.rms_eps,
+            &mut normed,
+            e,
+        );
+        let mut logits = vec![0f32; t * self.cfg.n_vocab];
+        self.scratch
+            .matmul(&self.backend, &self.output, &normed, &mut logits, t)?;
+        if self.cfg.logit_scale != 1.0 {
+            let s = self.cfg.logit_scale;
+            for v in &mut logits {
+                *v *= s;
+            }
+        }
+        Ok(logits)
+    }
+
     pub fn forward_hidden(
         &mut self,
         st: &mut DenseState,

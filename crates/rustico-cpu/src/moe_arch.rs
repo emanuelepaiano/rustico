@@ -361,6 +361,26 @@ impl<'m> GeneralMoeCpu<'m> {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, WeightError> {
+        self.forward_inner(st, tokens, want_logits, false)
+    }
+
+    pub fn verify(
+        &mut self,
+        st: &mut GeneralMoeState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, WeightError> {
+        Ok(self
+            .forward_inner(st, tokens, true, true)?
+            .unwrap_or_default())
+    }
+
+    fn forward_inner(
+        &mut self,
+        st: &mut GeneralMoeState,
+        tokens: &[u32],
+        want_logits: bool,
+        all_logits: bool,
+    ) -> Result<Option<Vec<f32>>, WeightError> {
         let t = tokens.len();
         if t == 0 {
             return Ok(None);
@@ -728,6 +748,21 @@ impl<'m> GeneralMoeCpu<'m> {
         st.pos += t;
         if !want_logits {
             return Ok(None);
+        }
+        if all_logits {
+            let mut normed = vec![0f32; t * e];
+            for i in 0..t {
+                float::rms_norm(
+                    &x[i * e..(i + 1) * e],
+                    Some(&self.output_norm),
+                    self.cfg.rms_eps,
+                    &mut normed[i * e..(i + 1) * e],
+                );
+            }
+            let mut logits = vec![0f32; t * self.cfg.n_vocab];
+            self.output
+                .mul(&self.pool, &mut self.acts, &normed, &mut logits, t)?;
+            return Ok(Some(logits));
         }
         let mut last = vec![0f32; e];
         float::rms_norm(

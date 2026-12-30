@@ -26,6 +26,7 @@ pub fn is_general_moe(path: &Path) -> bool {
 
 pub struct Runner<'m> {
     pub net: GeneralMoeCpu<'m>,
+    spec_pos: usize,
 }
 
 impl<'m> Runner<'m> {
@@ -45,7 +46,7 @@ impl<'m> Runner<'m> {
             ctx,
             net.threads(),
         );
-        Ok(Self { net })
+        Ok(Self { net, spec_pos: 0 })
     }
 }
 
@@ -85,6 +86,41 @@ impl Forward for Runner<'_> {
         if let (Some(dst), Some(src)) = (logits, out) {
             dst[..src.len()].copy_from_slice(&src);
         }
+        Ok(())
+    }
+
+    fn spec_supported(&self) -> bool {
+        true
+    }
+
+    fn spec_begin(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
+        self.spec_pos = st.pos();
+        Ok(())
+    }
+
+    fn spec_rollback(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
+        st.truncate(self.spec_pos);
+        Ok(())
+    }
+
+    fn spec_restore(
+        &mut self,
+        st: &mut Self::State,
+        _tokens: &[u32],
+        m: usize,
+    ) -> Result<bool, Self::Error> {
+        st.truncate(self.spec_pos + m + 1);
+        Ok(true)
+    }
+
+    fn verify(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+        logits: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        let out = self.net.verify(st, tokens)?;
+        logits[..out.len()].copy_from_slice(&out);
         Ok(())
     }
 }

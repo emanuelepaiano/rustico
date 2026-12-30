@@ -452,6 +452,41 @@ impl<'m> MiniCpmCpu<'m> {
         Ok(Some(w.logits.clone()))
     }
 
+    /// Runs `tokens` and returns logits for **every** position (`tokens.len() * n_vocab`),
+    /// for speculative verification.
+    pub fn verify(
+        &mut self,
+        st: &mut MiniCpmState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, WeightError> {
+        let t = tokens.len();
+        if t == 0 {
+            return Ok(Vec::new());
+        }
+        self.forward(st, tokens, false)?;
+        let e = self.cfg.n_embd;
+        let w = &mut self.work;
+        w.h.resize(t * e, 0.0);
+        for i in 0..t {
+            float::rms_norm(
+                &w.x[i * e..(i + 1) * e],
+                Some(&self.output_norm),
+                self.cfg.rms_eps,
+                &mut w.h[i * e..(i + 1) * e],
+            );
+        }
+        let mut logits = vec![0f32; t * self.cfg.n_vocab];
+        self.output
+            .mul(&self.pool, &mut w.acts, &w.h[..t * e], &mut logits, t)?;
+        if self.cfg.logit_scale != 1.0 {
+            let inv = 1.0 / self.cfg.logit_scale;
+            for v in &mut logits {
+                *v *= inv;
+            }
+        }
+        Ok(logits)
+    }
+
     /// Runs `tokens` and returns the post-`output_norm` hidden state of the last token
     /// (for `/v1/embeddings` on compact dense models, M20 P4.4).
     pub fn forward_hidden(

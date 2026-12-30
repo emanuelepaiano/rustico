@@ -473,7 +473,7 @@ Estensione di **Speculative Decoding** (M22) e **Vision multimodale (`--mmproj`)
 Ordine: **M22 S1 → M23 V1 → M23 V2 → M22 S2 → M23 V3–V5 / M22 S3**.
 
 ### M22 — Speculative Decoding universale e MTP multi-modello
-- [ ] S1 N-gram / Prompt-Lookup su `SyclInklingRunner`, `UniversalRunner` e `MiniCpmCpu`: `forward_all_logits` per verifica batch multi-token, rollback leggero di `SyclInkling2State`, cablaggio `--spec ngram` in `serve`/`run`/`bench`, verifica **bit-identità greedy** su tutte le 12 architetture universali + `Inkling-2-Mini`
+- [x] S1 N-gram / Prompt-Lookup su `SyclInklingRunner`, `UniversalRunner` e `MiniCpmCpu`: `verify` batch multi-token, rollback puro GPU D2D su `SyclInkling2State`, `spec_restore` a costo zero sui modelli pure-KV (`Dense`/`Moe`/`MiniCpmCpu`/`GeneralMoeCpu`), cablaggio `--spec ngram` in `serve`/`run`; verificato bit-identico in greedy (`docs/bench/2026-12-30-m22-s1-ngram-speculative.md`: `Inkling-2-Mini` B60 **28,15 → 48,33 tok/s, 1,72×**; `MiniCPM4.1-8B` B60 **13,73 → 18,78 tok/s, 1,37×**)
 - [ ] S2 Draft-Model Speculative universale (`--draft-model <gguf>`, `--draft-device auto|gpu|cpu`): `DraftModelDrafter` in `rustico-spec`, verifica esatta greedy (`temp = 0`) e speculative sampling esatto (`temp > 0`), rollback sincronizzato `target` + `draft`, budget VRAM nel planner, benchmark `MiniCPM4-0.5B → MiniCPM4.1-8B`
 - [ ] S3 MTP nativo su `deepseek2` (DeepSeek-V3/R1, GLM-4.5-Air) e `qwen35moe` (Qwen3.5/3.6 MoE): caricamento testa MTP opzionale dai GGUF e integrazione col drafter MTP di `rustico-engine`
 
