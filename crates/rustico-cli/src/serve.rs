@@ -463,7 +463,7 @@ fn session(
         serve(
             a,
             &m,
-            &model,
+            &mut model,
             t_load,
             a.gpu.ram_bytes()?,
             Placement::default(),
@@ -479,7 +479,7 @@ fn session(
         serve(
             a,
             &m,
-            &model,
+            &mut model,
             t_load,
             a.gpu.ram_bytes()?,
             Placement::default(),
@@ -502,7 +502,15 @@ fn session(
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, Placement::default(), sup)?;
+            serve(
+                a,
+                &m,
+                &mut model,
+                t_load,
+                ram_left,
+                Placement::default(),
+                sup,
+            )?;
             return Ok(files);
         }
         #[cfg(not(feature = "vulkan"))]
@@ -523,7 +531,15 @@ fn session(
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, Placement::default(), sup)?;
+            serve(
+                a,
+                &m,
+                &mut model,
+                t_load,
+                ram_left,
+                Placement::default(),
+                sup,
+            )?;
             return Ok(files);
         }
         #[cfg(not(feature = "sycl"))]
@@ -540,7 +556,7 @@ fn session(
                 .chain([a.batch])
                 .collect(),
         };
-        let (model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp, &rows)?;
+        let (mut model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp, &rows)?;
         // With every expert in VRAM no cached one gives way to a big batch: the plan's size.
         let idle = if plan.options.experts_vram {
             plan.options.max_batch
@@ -556,7 +572,7 @@ fn session(
         let r = serve(
             a,
             &m,
-            &model,
+            &mut model,
             t_load,
             ram_left,
             Placement { hybrid, idle },
@@ -1215,7 +1231,7 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
     let chat_defaults = a.chat_opts.defaults()?;
     let batch = a.batch.min(crate::nemochonk::MAX_CHUNK);
     let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max.min(batch - 1))?;
-    let runner = crate::nemochonk::load(
+    let mut runner = crate::nemochonk::load(
         &m,
         &crate::nemochonk::LoadOptions {
             memory: device_memory(a),
@@ -1233,6 +1249,10 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
         },
         dev,
     )?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
     let mut sched = Scheduler::new(
         runner,
         SchedulerConfig {
@@ -1430,7 +1450,7 @@ struct Placement {
 fn serve<B: Backend>(
     a: &Args,
     m: &rustico_gguf::GgufModel,
-    model: &Model<'_, B>,
+    model: &mut Model<'_, B>,
     t_load: Instant,
     ram_left: Option<u64>,
     placed: Placement,
@@ -1439,6 +1459,12 @@ fn serve<B: Backend>(
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    if let Some(cv) = a
+        .steering
+        .load(model.dims.layers.len(), model.dims.n_embd)?
+    {
+        model.set_control_vector(&cv)?;
+    }
     let addr: SocketAddr = format!("{}:{}", a.host, a.port)
         .parse()
         .with_context(|| format!("bad address {}:{}", a.host, a.port))?;

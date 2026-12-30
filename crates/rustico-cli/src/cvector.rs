@@ -276,12 +276,169 @@ fn capture_universal<B: Backend>(
     Ok((pos, neg))
 }
 
+fn capture_qwen4<B: Backend>(
+    m: &GgufModel,
+    cfg: &rustico_model::ModelConfig,
+    backend: B,
+    pos_ids: &[Vec<u32>],
+    neg_ids: &[Vec<u32>],
+) -> Result<ContrastiveMeans>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let model = rustico_model::qwen4exp::Model::load(backend, m, cfg)?;
+    let max_len = pos_ids
+        .iter()
+        .chain(neg_ids)
+        .map(Vec::len)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut ws = model.workspace(max_len)?;
+    let mut run_one = |ids: &[u32]| -> Result<Vec<Vec<f32>>> {
+        let mut st = model.new_state()?;
+        model.begin_capture();
+        model.forward(
+            &mut st,
+            &mut ws,
+            ids,
+            rustico_model::qwen4exp::Logits::None,
+            &mut [],
+        )?;
+        Ok(model.take_capture())
+    };
+    let pos = mean_hiddens(pos_ids, &mut run_one)?;
+    let neg = mean_hiddens(neg_ids, &mut run_one)?;
+    Ok((pos, neg))
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn capture_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
+    a: &Args,
+    m: &GgufModel,
+    dev: D,
+    memory: Option<(u64, u64)>,
+    pos_ids: &[Vec<u32>],
+    neg_ids: &[Vec<u32>],
+) -> Result<ContrastiveMeans> {
+    let threads = a
+        .threads
+        .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
+    let mut runner = crate::nemochonk::load(
+        m,
+        &crate::nemochonk::LoadOptions {
+            memory,
+            vram_budget: rustico_moe::parse_budget("auto")?,
+            ram_budget: None,
+            ctx: a.ctx,
+            n_seq: 1,
+            chunk: crate::nemochonk::MAX_CHUNK,
+            threads,
+            max_draft: 0,
+            usage: Some(crate::nemochonk::usage_path(&a.model)),
+            adapt: false,
+            cache_k: rustico_gguf::GgmlType::Q8_0,
+            cache_v: rustico_gguf::GgmlType::Q8_0,
+        },
+        dev,
+    )?;
+    let mut run_one = |ids: &[u32]| -> Result<Vec<Vec<f32>>> { runner.capture_last_hiddens(ids) };
+    let pos = mean_hiddens(pos_ids, &mut run_one)?;
+    let neg = mean_hiddens(neg_ids, &mut run_one)?;
+    Ok((pos, neg))
+}
+
 fn capture_all(
     a: &Args,
     m: &GgufModel,
     pos_ids: &[Vec<u32>],
     neg_ids: &[Vec<u32>],
 ) -> Result<ContrastiveMeans> {
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+    if crate::nemochonk::is_nemochonk(&a.model) {
+        if let Some(idx) = a.vulkan {
+            #[cfg(feature = "vulkan")]
+            return capture_nemochonk_on(
+                a,
+                m,
+                rustico_vulkan::nemochonk::VulkanNemo::new(idx)?,
+                crate::gpu::device_memory(false, Some(idx), None),
+                pos_ids,
+                neg_ids,
+            );
+            #[cfg(not(feature = "vulkan"))]
+            bail!("built without the `vulkan` feature (device {idx})");
+        }
+        if let Some(idx) = a.sycl {
+            #[cfg(feature = "sycl")]
+            return capture_nemochonk_on(
+                a,
+                m,
+                rustico_sycl::SyclDevice::new(idx)?,
+                crate::gpu::device_memory(false, None, Some(idx)),
+                pos_ids,
+                neg_ids,
+            );
+            #[cfg(not(feature = "sycl"))]
+            bail!("built without the `sycl` feature (device {idx})");
+        }
+        #[cfg(feature = "cuda")]
+        return capture_nemochonk_on(
+            a,
+            m,
+            rustico_cuda::nemochonk::CudaNemo::new(0)?,
+            crate::gpu::device_memory(false, None, None),
+            pos_ids,
+            neg_ids,
+        );
+        #[cfg(not(feature = "cuda"))]
+        bail!("nemochonk control-vector requires --sycl N or --vulkan N");
+    }
+
+    if crate::universal::detect_arch(&a.model).is_none()
+        && !crate::minicpm::is_minicpm(&a.model)
+        && !crate::moe_arch::is_general_moe(&a.model)
+    {
+        let cfg = rustico_model::ModelConfig::from_header(m.header())?;
+        if a.cpu {
+            return capture_qwen4(m, &cfg, CpuBackend::new(), pos_ids, neg_ids);
+        }
+        if let Some(idx) = a.vulkan {
+            #[cfg(feature = "vulkan")]
+            return capture_qwen4(
+                m,
+                &cfg,
+                rustico_vulkan::VulkanBackend::new(idx)?,
+                pos_ids,
+                neg_ids,
+            );
+            #[cfg(not(feature = "vulkan"))]
+            bail!("built without the `vulkan` feature (device {idx})");
+        }
+        if let Some(idx) = a.sycl {
+            #[cfg(feature = "sycl")]
+            return capture_qwen4(
+                m,
+                &cfg,
+                rustico_sycl::SyclBackend::new(idx)?,
+                pos_ids,
+                neg_ids,
+            );
+            #[cfg(not(feature = "sycl"))]
+            bail!("built without the `sycl` feature (device {idx})");
+        }
+        #[cfg(feature = "cuda")]
+        return capture_qwen4(
+            m,
+            &cfg,
+            rustico_cuda::CudaBackend::new(0, 0)?,
+            pos_ids,
+            neg_ids,
+        );
+        #[cfg(not(feature = "cuda"))]
+        return capture_qwen4(m, &cfg, CpuBackend::new(), pos_ids, neg_ids);
+    }
+
     if !crate::universal::wants_gpu(a.cpu, a.vulkan, a.sycl) {
         if crate::minicpm::is_minicpm(&a.model) {
             let mut runner = crate::minicpm::Runner::load(m, a.ctx, a.threads)?;

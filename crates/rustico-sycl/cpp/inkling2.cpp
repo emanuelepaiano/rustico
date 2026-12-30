@@ -18,6 +18,7 @@ int rsycl_ink_sigmoid_topk(rsycl_ctx*, const float*, const float*, uint32_t*, fl
 int rsycl_ink_add(rsycl_ctx*, const float*, float*, int) STUB()
 int rsycl_ink_softcap(rsycl_ctx*, float*, float, int) STUB()
 int rsycl_ink_steer(rsycl_ctx*, float*, const float*, float, int, int, int) STUB()
+int rsycl_nemo_steer_streams(rsycl_ctx*, float*, const float*, float, int, int, int, int) STUB()
 
 #else  // ---- SYCL ----------------------------------------------------------------------------------
 
@@ -400,6 +401,38 @@ int rsycl_ink_steer(rsycl_ctx* c, float* x, const float* dir, float scale, int m
             const float dot = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
             const float k = scale * dot;
             for (int i = lid; i < e; i += (int)WG) row[i] -= k * dir[i];
+        });
+    });
+}
+
+// Interleaved multi-stream residual steering for NemoChonk (`streams[tok, e, s]`, ns contiguous).
+int rsycl_nemo_steer_streams(
+    rsycl_ctx* c, float* streams, const float* dir, float scale, int mode, int t, int e, int ns
+) {
+    if (t <= 0 || e <= 0 || ns <= 0 || scale == 0.f) return 0;
+    if (mode == 0) {
+        const size_t total = (size_t)t * (size_t)e * (size_t)ns;
+        return items(c, total, [=](nd_item<1> it) {
+            const size_t i = it.get_global_id(0);
+            if (i < total) {
+                const size_t dim = (i / (size_t)ns) % (size_t)e;
+                streams[i] += scale * dir[dim];
+            }
+        });
+    }
+    const size_t groups = (size_t)t * (size_t)ns;
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>(groups * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const int g = (int)it.get_group(0);
+            const int tok = g / ns;
+            const int s = g % ns;
+            const int lid = (int)it.get_local_id(0);
+            float* base = streams + (size_t)tok * (size_t)e * (size_t)ns + (size_t)s;
+            float acc = 0.f;
+            for (int i = lid; i < e; i += (int)WG) acc += base[(size_t)i * (size_t)ns] * dir[i];
+            const float dot = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
+            const float k = scale * dot;
+            for (int i = lid; i < e; i += (int)WG) base[(size_t)i * (size_t)ns] -= k * dir[i];
         });
     });
 }

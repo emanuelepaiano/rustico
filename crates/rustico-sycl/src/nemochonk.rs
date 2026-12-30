@@ -639,4 +639,44 @@ impl NemoDevice for SyclDevice {
         }
         Ok(true)
     }
+
+    fn steer_streams(
+        &self,
+        streams: &DeviceBuf,
+        dir: &DeviceBuf,
+        scale: f32,
+        mode: u32,
+        t: usize,
+        n_embd: usize,
+        ns: usize,
+    ) -> Result<()> {
+        if scale == 0.0 || t == 0 || n_embd == 0 || ns == 0 {
+            return Ok(());
+        }
+        unsafe extern "C" {
+            fn rsycl_nemo_steer_streams(
+                c: *mut crate::RawCtx,
+                streams: *mut f32,
+                dir: *const f32,
+                scale: f32,
+                mode: c_int,
+                t: c_int,
+                e: c_int,
+                ns: c_int,
+            ) -> c_int;
+        }
+        // SAFETY: `streams` holds `t * n_embd * ns` f32s and `dir` holds `n_embd` f32s on device.
+        chk("nemo_steer_streams", unsafe {
+            rsycl_nemo_steer_streams(
+                self.ctx.0,
+                streams.ptr.cast::<f32>(),
+                dir.ptr.cast::<f32>(),
+                scale,
+                mode as c_int,
+                t as c_int,
+                n_embd as c_int,
+                ns as c_int,
+            )
+        })
+    }
 }

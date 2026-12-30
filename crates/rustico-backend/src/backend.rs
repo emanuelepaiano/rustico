@@ -466,6 +466,47 @@ pub trait Backend {
         res: &mut Self::Buffer,
     ) -> Result<(), Self::Error>;
 
+    /// Applies inference-time activation steering in-place to `n_rows` contiguous rows of `n_embd`
+    /// floats in `buf`:
+    /// - `mode == 0` (Add): `row[i] += scale * dir[i]`
+    /// - `mode == 1` (Project): `row[i] -= scale * (row · dir) * dir[i]`
+    ///
+    /// Default implementation downloads, updates on host, and re-uploads; GPU backends may
+    /// override with a zero-transfer device kernel.
+    fn steer_rows(
+        &self,
+        buf: &mut Self::Buffer,
+        dir: &Self::Buffer,
+        scale: f32,
+        mode: u32,
+        n_rows: usize,
+        n_embd: usize,
+    ) -> Result<(), Self::Error> {
+        if scale == 0.0 || n_rows == 0 || n_embd == 0 {
+            return Ok(());
+        }
+        let mut d = vec![0f32; n_embd];
+        self.download(dir, &mut d)?;
+        let mut x = vec![0f32; n_rows * n_embd];
+        self.download(buf, &mut x)?;
+        if mode == 0 {
+            for row in x.chunks_exact_mut(n_embd) {
+                for (v, &dv) in row.iter_mut().zip(&d) {
+                    *v += scale * dv;
+                }
+            }
+        } else {
+            for row in x.chunks_exact_mut(n_embd) {
+                let dot: f32 = row.iter().zip(&d).map(|(&a, &b)| a * b).sum();
+                let k = scale * dot;
+                for (v, &dv) in row.iter_mut().zip(&d) {
+                    *v -= k * dv;
+                }
+            }
+        }
+        self.upload(&x, buf)
+    }
+
     // ---- checkpoints of a sequence --------------------------------------------------------------
     //
     // K/V rows and pooled indexer keys are only ever appended, so a sparse-attention layer goes

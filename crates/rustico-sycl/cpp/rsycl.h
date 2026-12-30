@@ -358,6 +358,8 @@ int rsycl_nc_add_stream_write(rsycl_ctx* c, float* streams, const float* mix, co
                               const float* b, int n, int ns);
 int rsycl_nc_combine_experts(rsycl_ctx* c, const float* experts_out, const uint32_t* starts, const float* weights,
                              float* latent, int tokens, int dim);
+int rsycl_nemo_steer_streams(rsycl_ctx* c, float* streams, const float* dir, float scale, int mode, int t, int e,
+                             int ns);
 
 #ifdef __cplusplus
 }

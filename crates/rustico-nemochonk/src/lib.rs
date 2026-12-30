@@ -426,6 +426,10 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     /// The swaps the last call was worth.
     pending: Vec<Swap>,
     prof: PhaseProfile,
+    steer_dirs: Vec<Option<D::Buf>>,
+    steer_scale: f32,
+    steer_mode: u32,
+    capture_last: Option<Vec<Vec<f32>>>,
 }
 
 impl<D: NemoDevice> Drop for NemoChonk<'_, D> {
@@ -858,7 +862,43 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             pager: None,
             pending: Vec::new(),
             prof: PhaseProfile::from_env(),
+            steer_dirs: Vec::new(),
+            steer_scale: 0.0,
+            steer_mode: 0,
+            capture_last: None,
         })
+    }
+
+    /// Uploads a [`rustico_model::ControlVector`] to device memory for inference-time steering.
+    pub fn set_control_vector(
+        &mut self,
+        cv: &rustico_model::ControlVector,
+    ) -> Result<(), D::Error> {
+        let mut dirs = Vec::with_capacity(cv.layers.len());
+        for layer in &cv.layers {
+            if let Some(v) = layer {
+                let buf = self.dev.alloc(4 * v.len())?;
+                self.dev.buf_write_at(&buf, 0, &bytes_of(v))?;
+                dirs.push(Some(buf));
+            } else {
+                dirs.push(None);
+            }
+        }
+        self.steer_dirs = dirs;
+        self.steer_scale = cv.scale;
+        self.steer_mode = match cv.mode {
+            rustico_model::SteeringMode::Add => 0,
+            rustico_model::SteeringMode::Project => 1,
+        };
+        Ok(())
+    }
+
+    pub fn begin_capture(&mut self) {
+        self.capture_last = Some(Vec::with_capacity(self.layers.len()));
+    }
+
+    pub fn take_capture(&mut self) -> Vec<Vec<f32>> {
+        self.capture_last.take().unwrap_or_default()
     }
 
     /// From now on the resident experts follow the text, starting from what [`Self::usage`] says:
@@ -1531,6 +1571,40 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                     .iter()
                     .map(|&(_, e, _)| (il, e, r.moe.slot[e].is_none()));
                 uses.extend(used);
+            }
+            if let Some(Some(dir)) = self.steer_dirs.get(il) {
+                self.dev.steer_streams(
+                    &self.w.streams,
+                    dir,
+                    self.steer_scale,
+                    self.steer_mode,
+                    t,
+                    self.cfg.n_embd as usize,
+                    ns,
+                )?;
+            }
+            if let Some(cap) = &mut self.capture_last {
+                let e = self.cfg.n_embd as usize;
+                let row_floats = e * ns;
+                let mut raw = vec![0u8; 4 * row_floats];
+                self.dev
+                    .buf_read_at(&self.w.streams, 4 * (t - 1) * row_floats, &mut raw)?;
+                let inv = 1.0 / ns as f32;
+                let mut mean = vec![0f32; e];
+                for (dim, m) in mean.iter_mut().enumerate() {
+                    let mut sum = 0.0f32;
+                    for s in 0..ns {
+                        let off = 4 * (dim * ns + s);
+                        sum += f32::from_le_bytes([
+                            raw[off],
+                            raw[off + 1],
+                            raw[off + 2],
+                            raw[off + 3],
+                        ]);
+                    }
+                    *m = sum * inv;
+                }
+                cap.push(mean);
             }
             if let Some(f) = &mut trace {
                 f(

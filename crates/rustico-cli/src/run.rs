@@ -155,12 +155,12 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
     if a.cpu && crate::cpu::reference() {
-        let model = Model::load(CpuBackend::new(), &m, &cfg)?;
-        return generate(a, &m, &model, t_load);
+        let mut model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        return generate(a, &m, &mut model, t_load);
     }
     if a.cpu {
-        let model = Model::load(crate::cpu::backend(&a.gpu, a.threads)?, &m, &cfg)?;
-        return generate(a, &m, &model, t_load);
+        let mut model = Model::load(crate::cpu::backend(&a.gpu, a.threads)?, &m, &cfg)?;
+        return generate(a, &m, &mut model, t_load);
     }
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
@@ -171,13 +171,13 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
                 &need,
                 crate::gpu::device_memory(false, Some(idx), None),
             )?;
-            let model = Model::load(
+            let mut model = Model::load(
                 rustico_vulkan::VulkanBackend::new(idx)?
                     .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
                 &m,
                 &cfg,
             )?;
-            return generate(a, &m, &model, t_load);
+            return generate(a, &m, &mut model, t_load);
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
@@ -191,21 +191,21 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
                 &need,
                 crate::gpu::device_memory(false, None, Some(idx)),
             )?;
-            let model = Model::load(
+            let mut model = Model::load(
                 rustico_sycl::SyclBackend::new(idx)?
                     .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
                 &m,
                 &cfg,
             )?;
-            return generate(a, &m, &model, t_load);
+            return generate(a, &m, &mut model, t_load);
         }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
-        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg, PROMPT_BATCH)?;
-        let r = generate(a, &m, &model, t_load);
+        let (mut model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg, PROMPT_BATCH)?;
+        let r = generate(a, &m, &mut model, t_load);
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r
     }
@@ -280,12 +280,18 @@ fn prepare(a: &Args, m: &rustico_gguf::GgufModel) -> Result<Prompts> {
 fn generate<B: Backend>(
     a: &Args,
     m: &rustico_gguf::GgufModel,
-    model: &Model<'_, B>,
+    model: &mut Model<'_, B>,
     t_load: Instant,
 ) -> Result<()>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    if let Some(cv) = a
+        .steering
+        .load(model.dims.layers.len(), model.dims.n_embd)?
+    {
+        model.set_control_vector(&cv)?;
+    }
     let Prompts {
         tok,
         texts,
@@ -821,7 +827,7 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
         max_queue: 0,
     };
     let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
-    let runner = crate::nemochonk::load(
+    let mut runner = crate::nemochonk::load(
         &m,
         &crate::nemochonk::LoadOptions {
             memory,
@@ -839,6 +845,10 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
         },
         dev,
     )?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
     let mut sched = Scheduler::new(runner, cfg)?;
     if max_draft > 0 {
         sched.enable_speculative(rustico_engine::SpecConfig {

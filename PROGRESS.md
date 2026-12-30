@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 11) — Control Vectors (`add` & `project`) anche su Qwen4 (`qwen4exp`) e Mistral NemoChonk (`nemochonk`)
+- **Modifiche**:
+  - `crates/rustico-backend/src/backend.rs` + `crates/rustico-sycl/src/backend.rs`: `Backend::steer_rows` (fallback host + override 100% GPU SYCL via `rsycl_ink_steer`).
+  - `crates/rustico-model/src/qwen4exp/graph.rs`: `Model::{set_control_vector, begin_capture, take_capture}` e hook per-layer su tutti gli stream Hyper-Connections (`n * hc.count` righe) in `forward`, `forward_group`, `forward_layer_major` (zero overhead quando disattivo, `Sync`-safe con `AtomicBool + Mutex`).
+  - `crates/rustico-nemochonk/src/{device,lib}.rs` + `crates/rustico-sycl/cpp/{rsycl.h,inkling2.cpp}` + `crates/rustico-sycl/src/nemochonk.rs`: `NemoDevice::steer_streams` (fallback host + kernel SYCL 100% GPU `rsycl_nemo_steer_streams` su `[t, n_embd, ns]` interleaved) e `NemoChonk::{set_control_vector, begin_capture, take_capture}`.
+  - `crates/rustico-cli/src/{nemochonk,run,serve,cvector}.rs`: cablati `--control-vector` / `--steering-mode` / `--control-vector-scale` / `--control-vector-layers` in `run`/`serve` e generazione in `rustico control-vector` sia per `qwen4exp` che per `nemochonk`.
+- **Verifica**:
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+  - Test live su Intel Arc Pro B60 (`--sycl 0`, `--temp 0`):
+    - **Qwen4-35B-A3B (`qwen4exp`)**: generazione `style.gguf` (40 × 2048) in 28.1 s; baseline **87.26 tok/s**, `project scale=0.0` (40/40 layer) bit-identico **92.02 tok/s**, `project scale=1.0` (`10..35`) **86.68 tok/s**.
+    - **Mistral NemoChonk-95B-A7B (`nemochonk`)**: generazione `style.gguf` (40 × 3072) in 55.2 s; `project scale=0.0` (40/40 layer) **22.07 tok/s**, `project scale=1.0` (`10..40`) **25.99 tok/s**.
+
 ### 2026-12-30 (parte 10) — Activation Steering & Control Vectors (`--control-vector`, `--steering-mode add|project`, `rustico control-vector`)
 - **Modifiche**:
   - `crates/rustico-model/src/control_vector.rs`: `ControlVector` e `SteeringMode::{Add, Project}` compatibili con il formato GGUF `llama.cpp` (`direction.1`..`direction.N`, F32/F16/BF16), `ControlVector::from_contrastive` e `ControlVector::save_gguf`.

@@ -158,6 +158,67 @@ pub trait NemoDevice {
         self.stream_read(streams, w, sum, tokens * n, ns)?;
         self.rms_norm(sum, norm, y, tokens, n, eps)
     }
+
+    /// Applies activation steering in-place to interleaved `streams` (`[t, n_embd, ns]`):
+    /// - `mode == 0` (Add): `streams[tok, e, s] += scale * dir[e]`
+    /// - `mode == 1` (Project): for each `(tok, s)`, `streams[tok, :, s] -= scale * (streams[tok, :, s] · dir) * dir`
+    #[allow(clippy::too_many_arguments)]
+    fn steer_streams(
+        &self,
+        streams: &Self::Buf,
+        dir: &Self::Buf,
+        scale: f32,
+        mode: u32,
+        t: usize,
+        n_embd: usize,
+        ns: usize,
+    ) -> Result<(), Self::Error> {
+        if scale == 0.0 || t == 0 || n_embd == 0 || ns == 0 {
+            return Ok(());
+        }
+        let mut d_bytes = vec![0u8; 4 * n_embd];
+        self.buf_read_at(dir, 0, &mut d_bytes)?;
+        let d: Vec<f32> = d_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let total = t * n_embd * ns;
+        let mut s_bytes = vec![0u8; 4 * total];
+        self.buf_read_at(streams, 0, &mut s_bytes)?;
+        let mut s: Vec<f32> = s_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        if mode == 0 {
+            for tok in 0..t {
+                let base = tok * n_embd * ns;
+                for (e, &dv) in d.iter().enumerate() {
+                    let delta = scale * dv;
+                    for st in 0..ns {
+                        s[base + e * ns + st] += delta;
+                    }
+                }
+            }
+        } else {
+            for tok in 0..t {
+                let base = tok * n_embd * ns;
+                for st in 0..ns {
+                    let mut dot = 0.0f32;
+                    for (e, &dv) in d.iter().enumerate() {
+                        dot += s[base + e * ns + st] * dv;
+                    }
+                    let k = scale * dot;
+                    for (e, &dv) in d.iter().enumerate() {
+                        s[base + e * ns + st] -= k * dv;
+                    }
+                }
+            }
+        }
+        for (dst, &v) in s_bytes.chunks_exact_mut(4).zip(&s) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        self.buf_write_at(streams, 0, &s_bytes)
+    }
     /// The streams of every value mixed by `mix`, plus `write[s] · update[i]`.
     fn stream_write(
         &self,

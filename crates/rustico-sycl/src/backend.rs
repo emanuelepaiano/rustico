@@ -3356,4 +3356,45 @@ impl Backend for SyclBackend {
         s.prev.clone_from(&m.prev);
         self.write_f32(&m.conv, &s.conv)
     }
+
+    fn steer_rows(
+        &self,
+        buf: &mut SyclBuf,
+        dir: &SyclBuf,
+        scale: f32,
+        mode: u32,
+        n_rows: usize,
+        n_embd: usize,
+    ) -> Result<()> {
+        if scale == 0.0 || n_rows == 0 || n_embd == 0 {
+            return Ok(());
+        }
+        unsafe extern "C" {
+            fn rsycl_ink_steer(
+                c: *mut crate::RawCtx,
+                x: *mut f32,
+                dir: *const f32,
+                scale: f32,
+                mode: std::ffi::c_int,
+                t: std::ffi::c_int,
+                e: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        // SAFETY: `buf` holds at least `n_rows * n_embd` f32s and `dir` holds `n_embd` f32s on device.
+        let rc = unsafe {
+            rsycl_ink_steer(
+                self.dev.c(),
+                buf.buf.ptr.cast::<f32>(),
+                dir.buf.ptr.cast::<f32>(),
+                scale,
+                mode as std::ffi::c_int,
+                n_rows as std::ffi::c_int,
+                n_embd as std::ffi::c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(other(format!("rsycl_ink_steer failed ({rc})")));
+        }
+        Ok(())
+    }
 }
