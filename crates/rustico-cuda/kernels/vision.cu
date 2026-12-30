@@ -117,3 +117,81 @@ extern "C" __global__ void vit_attention(const float *qkv, float *out, int n, in
         out[(unsigned long long)t * e + h * hd + threadIdx.x] = o / sum;
     }
 }
+
+// Exact erf-based GELU (`FFN_GELU_ERF`): 0.5 * x * (1 + erf(x / sqrt(2))).
+extern "C" __global__ void vit_gelu_erf(float *x, unsigned long long n) {
+    RUSTICO_FOR_EACH(i, n) {
+        float v = x[i];
+        x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+    }
+}
+
+// LayerScale: x[r][c] *= s[c].
+extern "C" __global__ void vit_mul_row(float *x, const float *s, unsigned long long rows,
+                                       unsigned int cols) {
+    RUSTICO_FOR_EACH(i, rows * cols) { x[i] *= s[i % cols]; }
+}
+
+// Pack separate q, k, v [n, e] into interleaved [q | k | v] [n, 3*e].
+extern "C" __global__ void vit_pack_qkv(const float *q, const float *k, const float *v,
+                                        float *qkv, int n, int e) {
+    const unsigned long long total = (unsigned long long)n * (unsigned long long)e;
+    RUSTICO_FOR_EACH(idx, total) {
+        const unsigned long long t = idx / e;
+        const unsigned long long col = idx % e;
+        const unsigned long long base = t * 3ull * e;
+        qkv[base + col] = q[idx];
+        qkv[base + e + col] = k[idx];
+        qkv[base + 2ull * e + col] = v[idx];
+    }
+}
+
+// Adjacent-pair 2D RoPE (2i, 2i + 1) on q and k heads of qkv [n, 3*e].
+extern "C" __global__ void vit_rope_norm(float *qkv, const float *rope, int n, int heads, int hd) {
+    const int half = hd / 2;
+    const unsigned long long total = (unsigned long long)n * 2 * heads * half;
+    RUSTICO_FOR_EACH(idx, total) {
+        const int i = idx % half;
+        const unsigned long long r = idx / half;
+        const int h = r % heads;
+        const int part = (r / heads) % 2;
+        const unsigned long long t = r / heads / 2;
+        float *v = qkv + t * 3 * heads * hd + part * heads * hd + h * hd;
+        const float cs = rope[(t * half + i) * 2], sn = rope[(t * half + i) * 2 + 1];
+        const float a = v[2 * i], c = v[2 * i + 1];
+        v[2 * i] = a * cs - c * sn;
+        v[2 * i + 1] = a * sn + c * cs;
+    }
+}
+
+// Prepend CLS row [e] before patch rows [n_patches, e] into dst [(n_patches + 1), e].
+extern "C" __global__ void vit_prepend_cls(const float *cls, const float *patches, float *dst,
+                                           int n_patches, int e) {
+    const unsigned long long total = (unsigned long long)(n_patches + 1) * (unsigned long long)e;
+    RUSTICO_FOR_EACH(idx, total) {
+        dst[idx] = (idx < (unsigned long long)e) ? cls[idx] : patches[idx - e];
+    }
+}
+
+// Drop CLS (first `e` floats of `src`) and spatially merge `merge x merge` patches.
+extern "C" __global__ void vit_merge_patches(const float *src, float *dst, int nx, int ny,
+                                             int merge, int e) {
+    const int gx = nx / merge;
+    const int gy = ny / merge;
+    const unsigned long long m2 = (unsigned long long)merge * (unsigned long long)merge;
+    const unsigned long long total = (unsigned long long)gx * gy * m2 * e;
+    const float *patches = src + e;
+    RUSTICO_FOR_EACH(idx, total) {
+        const unsigned long long col = idx % e;
+        const unsigned long long rem0 = idx / e;
+        const unsigned long long sub = rem0 % m2;
+        const unsigned long long tok = rem0 / m2;
+        const int tx = (int)(tok % gx);
+        const int ty = (int)(tok / gx);
+        const int dx = (int)(sub % merge);
+        const int dy = (int)(sub / merge);
+        const unsigned long long src_tok =
+            (unsigned long long)(ty * merge + dy) * nx + (unsigned long long)(tx * merge + dx);
+        dst[idx] = patches[src_tok * e + col];
+    }
+}

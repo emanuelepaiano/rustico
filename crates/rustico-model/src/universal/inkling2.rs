@@ -439,6 +439,38 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
             .unwrap_or_default())
     }
 
+    pub fn forward_embeddings(
+        &mut self,
+        st: &mut Inkling2State,
+        embeds: &[f32],
+        apply_tok_norm: bool,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        let e = self.cfg.n_embd;
+        if embeds.is_empty() {
+            return Ok(None);
+        }
+        if embeds.len() % e != 0 {
+            return Err(UniversalError::Invalid(format!(
+                "embeddings length {} is not a multiple of n_embd {e}",
+                embeds.len()
+            )));
+        }
+        let t = embeds.len() / e;
+        if st.pos + t > st.max_ctx {
+            return Err(UniversalError::ContextFull {
+                pos: st.pos,
+                add: t,
+                max_ctx: st.max_ctx,
+            });
+        }
+        let mut cur = embeds.to_vec();
+        if apply_tok_norm {
+            rms_norm_inplace(&mut cur, Some(&self.tok_norm), self.cfg.rms_eps, e);
+        }
+        self.forward_loaded(st, cur, t, want_logits, false)
+    }
+
     fn forward_inner(
         &mut self,
         st: &mut Inkling2State,
@@ -462,6 +494,18 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         self.scratch
             .embed(&self.backend, &self.embd, tokens, &mut cur)?;
         rms_norm_inplace(&mut cur, Some(&self.tok_norm), self.cfg.rms_eps, e);
+        self.forward_loaded(st, cur, t, want_logits, all_logits)
+    }
+
+    fn forward_loaded(
+        &mut self,
+        st: &mut Inkling2State,
+        mut cur: Vec<f32>,
+        t: usize,
+        want_logits: bool,
+        all_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        let e = self.cfg.n_embd;
 
         let tau: Vec<f32> = (0..t)
             .map(|tok| {

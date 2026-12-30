@@ -58,7 +58,10 @@ pub enum UniversalState {
     Moe(GeneralMoeGpuState),
     Qwen35Moe(Qwen35MoeState),
     Lfm2(Lfm2State),
-    Inkling2(Inkling2State),
+    Inkling2 {
+        inner: Inkling2State,
+        media: Vec<rustico_engine::scheduler::Media>,
+    },
 }
 
 impl UniversalState {
@@ -68,7 +71,10 @@ impl UniversalState {
             Self::Moe(s) => s.reset(),
             Self::Qwen35Moe(s) => s.reset(),
             Self::Lfm2(s) => s.reset(),
-            Self::Inkling2(s) => s.reset(),
+            Self::Inkling2 { inner, media } => {
+                inner.reset();
+                media.clear();
+            }
         }
     }
 }
@@ -220,7 +226,10 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
             UniversalNet::Moe(n) => UniversalState::Moe(n.new_state()),
             UniversalNet::Qwen35Moe(n) => UniversalState::Qwen35Moe(n.new_state()),
             UniversalNet::Lfm2(n) => UniversalState::Lfm2(n.new_state()),
-            UniversalNet::Inkling2(n) => UniversalState::Inkling2(n.new_state()),
+            UniversalNet::Inkling2(n) => UniversalState::Inkling2 {
+                inner: n.new_state(),
+                media: Vec::new(),
+            },
         }
     }
 
@@ -237,8 +246,52 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                 n.forward(s, tokens, want_logits)
             }
             (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.forward(s, tokens, want_logits),
-            (UniversalNet::Inkling2(n), UniversalState::Inkling2(s)) => {
-                n.forward(s, tokens, want_logits)
+            (UniversalNet::Inkling2(n), UniversalState::Inkling2 { inner, media }) => {
+                let t = tokens.len();
+                let pos0 = inner.pos;
+                let pos1 = pos0 + t;
+                let has_overlap = media.iter().any(|m| {
+                    let m_end = m.start + m.gh * m.gw;
+                    m.start < pos1 && pos0 < m_end
+                });
+                if !has_overlap {
+                    return n.forward(inner, tokens, want_logits);
+                }
+                let e = n.cfg().n_embd;
+                let mut cur = 0usize;
+                let mut final_out = None;
+                while cur < t {
+                    let abs = pos0 + cur;
+                    if let Some(m) = media
+                        .iter()
+                        .find(|m| abs >= m.start && abs < m.start + m.gh * m.gw)
+                    {
+                        let m_end = m.start + m.gh * m.gw;
+                        let take = (m_end - abs).min(t - cur);
+                        let emb_off = (abs - m.start) * e;
+                        let is_last = cur + take == t;
+                        final_out = n.forward_embeddings(
+                            inner,
+                            &m.embeds[emb_off..emb_off + take * e],
+                            false,
+                            is_last && want_logits,
+                        )?;
+                        cur += take;
+                    } else {
+                        let next_m = media
+                            .iter()
+                            .filter(|m| m.start > abs)
+                            .map(|m| m.start)
+                            .min()
+                            .unwrap_or(pos1);
+                        let take = (next_m - abs).min(t - cur);
+                        let is_last = cur + take == t;
+                        final_out =
+                            n.forward(inner, &tokens[cur..cur + take], is_last && want_logits)?;
+                        cur += take;
+                    }
+                }
+                Ok(final_out)
             }
             _ => unreachable!("state variant matches net variant"),
         }
@@ -254,7 +307,9 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
             (UniversalNet::Moe(n), UniversalState::Moe(s)) => n.verify(s, tokens),
             (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe(s)) => n.verify(s, tokens),
             (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.verify(s, tokens),
-            (UniversalNet::Inkling2(n), UniversalState::Inkling2(s)) => n.verify(s, tokens),
+            (UniversalNet::Inkling2(n), UniversalState::Inkling2 { inner, .. }) => {
+                n.verify(inner, tokens)
+            }
             _ => unreachable!("state variant matches net variant"),
         }
     }
@@ -290,7 +345,9 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
             UniversalState::Moe(s) => Ok(UniversalCheckpoint::Pos(s.pos())),
             UniversalState::Qwen35Moe(_)
             | UniversalState::Lfm2(_)
-            | UniversalState::Inkling2(_) => Ok(UniversalCheckpoint::Full(Box::new(st.clone()))),
+            | UniversalState::Inkling2 { .. } => {
+                Ok(UniversalCheckpoint::Full(Box::new(st.clone())))
+            }
         }
     }
 
@@ -356,6 +413,21 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
             }
             _ => Ok(false),
         }
+    }
+
+    fn media_supported(&self) -> bool {
+        matches!(self.net, UniversalNet::Inkling2(_))
+    }
+
+    fn attach_media(
+        &mut self,
+        st: &mut Self::State,
+        media: &[rustico_engine::scheduler::Media],
+    ) -> Result<(), Self::Error> {
+        if let UniversalState::Inkling2 { media: dst, .. } = st {
+            *dst = media.to_vec();
+        }
+        Ok(())
     }
 
     fn verify(
