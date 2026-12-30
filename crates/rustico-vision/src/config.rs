@@ -6,6 +6,9 @@ pub enum Projector {
     Qwen2Vl,
     Qwen25Vl,
     Inkling2V,
+    Lfm2V,
+    MiniCpmV,
+    Pixtral,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -13,7 +16,7 @@ pub enum ConfigError {
     #[error("not an mmproj file (general.type = {0:?})")]
     NotMmproj(Option<String>),
     #[error(
-        "unsupported projector {0:?} (supported: qwen3vl_merger, qwen2.5vl_merger, qwen2vl_merger, inkling2v)"
+        "unsupported projector {0:?} (supported: qwen3vl_merger, qwen2.5vl_merger, qwen2vl_merger, inkling2v, lfm2, resampler, pixtral)"
     )]
     Projector(String),
     #[error("missing or invalid metadata key {0}")]
@@ -62,6 +65,9 @@ impl VisionConfig {
             "qwen2vl_merger" => Projector::Qwen2Vl,
             "qwen2.5vl_merger" => Projector::Qwen25Vl,
             "inkling2v" => Projector::Inkling2V,
+            "lfm2" | "lfm3vl" => Projector::Lfm2V,
+            "resampler" | "minicpmv4_6" | "minicpmv4_7" => Projector::MiniCpmV,
+            "pixtral" => Projector::Pixtral,
             _ => return Err(ConfigError::Projector(proj.to_string())),
         };
         let u = |k: &'static str| h.get_u64(k).map(|v| v as usize).ok_or(ConfigError::Key(k));
@@ -86,9 +92,22 @@ impl VisionConfig {
             return Err(ConfigError::Deepstack);
         }
         let patch_size = u("clip.vision.patch_size")?;
-        let merge = u("clip.vision.spatial_merge_size").unwrap_or(2);
+        let merge = match projector {
+            Projector::Pixtral => h.get_u64("clip.vision.spatial_merge_size").map_or(
+                if h.tensor("mm.patch_merger.weight").is_some() {
+                    2
+                } else {
+                    1
+                },
+                |v| v as usize,
+            ),
+            Projector::MiniCpmV => h
+                .get_u64("clip.vision.spatial_merge_size")
+                .map_or(1, |v| v as usize),
+            _ => u("clip.vision.spatial_merge_size").unwrap_or(2),
+        };
         let n_pos_side = match projector {
-            Projector::Qwen2Vl | Projector::Qwen25Vl => {
+            Projector::Qwen2Vl | Projector::Qwen25Vl | Projector::Pixtral => {
                 h.tensor("v.position_embd.weight").map_or(0, |pos| {
                     (pos.dims.get(1).copied().unwrap_or(0) as f64).sqrt() as usize
                 })
@@ -104,7 +123,9 @@ impl VisionConfig {
         let area = (patch_size * merge).pow(2);
         let (default_min_tok, default_max_tok) = match projector {
             Projector::Qwen3Vl | Projector::Qwen2Vl | Projector::Qwen25Vl => (8usize, 46 * 46),
-            Projector::Inkling2V => (1usize, 32 * 32),
+            Projector::Inkling2V | Projector::Lfm2V | Projector::MiniCpmV | Projector::Pixtral => {
+                (1usize, 32 * 32)
+            }
         };
         let min_pixels = h
             .get_u64("clip.vision.image_min_pixels")

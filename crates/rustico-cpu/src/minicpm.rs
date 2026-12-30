@@ -234,6 +234,16 @@ impl<'m> MiniCpmCpu<'m> {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, WeightError> {
+        self.forward_with_media(st, tokens, &[], want_logits)
+    }
+
+    pub fn forward_with_media(
+        &mut self,
+        st: &mut MiniCpmState,
+        tokens: &[u32],
+        media: &[rustico_model::qwen4exp::Media],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, WeightError> {
         let t = tokens.len();
         if t == 0 {
             return Ok(None);
@@ -275,8 +285,18 @@ impl<'m> MiniCpmCpu<'m> {
                 }
             }
         }
-
         let pos0 = st.pos;
+        for m in media {
+            let lo = m.start.max(pos0);
+            let hi = m.end().min(pos0 + t);
+            if lo < hi {
+                let dst_row = lo - pos0;
+                let src_row = lo - m.start;
+                let rows = hi - lo;
+                w.x[dst_row * e..(dst_row + rows) * e]
+                    .copy_from_slice(&m.embeds[src_row * e..(src_row + rows) * e]);
+            }
+        }
         let half_rope = cfg.rope_dims / 2;
         let scale_attn = 1.0 / (hd as f32).sqrt();
         let group = nh / nkv.max(1);

@@ -66,7 +66,10 @@ pub enum UniversalState {
         inner: Qwen35MoeState,
         media: Vec<rustico_engine::scheduler::Media>,
     },
-    Lfm2(Lfm2State),
+    Lfm2 {
+        inner: Lfm2State,
+        media: Vec<rustico_engine::scheduler::Media>,
+    },
     Inkling2 {
         inner: Inkling2State,
         media: Vec<rustico_engine::scheduler::Media>,
@@ -88,7 +91,10 @@ impl UniversalState {
                 inner.reset();
                 media.clear();
             }
-            Self::Lfm2(s) => s.reset(),
+            Self::Lfm2 { inner, media } => {
+                inner.reset();
+                media.clear();
+            }
             Self::Inkling2 { inner, media } => {
                 inner.reset();
                 media.clear();
@@ -252,7 +258,10 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                 inner: n.new_state(),
                 media: Vec::new(),
             },
-            UniversalNet::Lfm2(n) => UniversalState::Lfm2(n.new_state()),
+            UniversalNet::Lfm2(n) => UniversalState::Lfm2 {
+                inner: n.new_state(),
+                media: Vec::new(),
+            },
             UniversalNet::Inkling2(n) => UniversalState::Inkling2 {
                 inner: n.new_state(),
                 media: Vec::new(),
@@ -276,7 +285,9 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
             (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe { inner, media }) => {
                 n.forward_with_media(inner, tokens, media, want_logits)
             }
-            (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.forward(s, tokens, want_logits),
+            (UniversalNet::Lfm2(n), UniversalState::Lfm2 { inner, media }) => {
+                n.forward_with_media(inner, tokens, media, want_logits)
+            }
             (UniversalNet::Inkling2(n), UniversalState::Inkling2 { inner, media }) => {
                 let t = tokens.len();
                 let pos0 = inner.pos;
@@ -341,7 +352,7 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
             (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe { inner, .. }) => {
                 n.verify(inner, tokens)
             }
-            (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.verify(s, tokens),
+            (UniversalNet::Lfm2(n), UniversalState::Lfm2 { inner, .. }) => n.verify(inner, tokens),
             (UniversalNet::Inkling2(n), UniversalState::Inkling2 { inner, .. }) => {
                 n.verify(inner, tokens)
             }
@@ -379,7 +390,7 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
             UniversalState::Dense { inner, .. } => Ok(UniversalCheckpoint::Pos(inner.pos())),
             UniversalState::Moe { inner, .. } => Ok(UniversalCheckpoint::Pos(inner.pos())),
             UniversalState::Qwen35Moe { .. }
-            | UniversalState::Lfm2(_)
+            | UniversalState::Lfm2 { .. }
             | UniversalState::Inkling2 { .. } => {
                 Ok(UniversalCheckpoint::Full(Box::new(st.clone())))
             }
@@ -451,13 +462,7 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
     }
 
     fn media_supported(&self) -> bool {
-        matches!(
-            self.net,
-            UniversalNet::Dense(_)
-                | UniversalNet::Moe(_)
-                | UniversalNet::Qwen35Moe(_)
-                | UniversalNet::Inkling2(_)
-        )
+        true
     }
 
     fn attach_media(
@@ -469,8 +474,8 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
             UniversalState::Dense { media: dst, .. }
             | UniversalState::Moe { media: dst, .. }
             | UniversalState::Qwen35Moe { media: dst, .. }
+            | UniversalState::Lfm2 { media: dst, .. }
             | UniversalState::Inkling2 { media: dst, .. } => *dst = media.to_vec(),
-            UniversalState::Lfm2(_) => {}
         }
         Ok(())
     }
@@ -484,6 +489,36 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
         let out = self.verify_inner(st, tokens)?;
         logits[..out.len()].copy_from_slice(&out);
         Ok(())
+    }
+
+    fn mtp_supported(&self) -> bool {
+        match &self.net {
+            UniversalNet::Moe(n) => n.mtp_supported(),
+            UniversalNet::Qwen35Moe(n) => n.mtp_supported(),
+            _ => false,
+        }
+    }
+
+    fn mtp_draft(
+        &mut self,
+        st: &mut Self::State,
+        last: u32,
+        k: usize,
+        _min_p: f32,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Self::Error> {
+        match (&mut self.net, st) {
+            (UniversalNet::Moe(n), UniversalState::Moe { inner, .. }) => {
+                n.mtp_draft(inner, last, k, out)
+            }
+            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe { inner, .. }) => {
+                n.mtp_draft(inner, last, k, out)
+            }
+            _ => {
+                out.clear();
+                Ok(())
+            }
+        }
     }
 }
 
