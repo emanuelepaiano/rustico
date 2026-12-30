@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 16) — NemoChonk VRAM-aware `--adaptive-topk`: **40.11 tok/s** su 1× Intel Arc Pro B60 24 GB
+- **Modifiche**:
+  - `crates/rustico-nemochonk/src/lib.rs` (`prune_adaptive_topk`) + `mtp.rs`: reso `--adaptive-topk` **VRAM-aware** sui layer ibridi VRAM/RAM: tutti gli expert del top-K già residenti in VRAM vengono tenuti gratis (eseguiti in parallelo dalla GPU dietro alla CPU), contribuendo subito alla massa cumulativa, mentre gli expert in RAM vengono aggiunti in ordine di peso decrescente solo fino al raggiungimento di `min_k` e `cum_mass`. Su setup 100% VRAM (DGX Spark, 2× B60) mantiene il pruning standard per peso. Aggiornato test unitario `adaptive_topk_pruning_respects_floor_and_mass` con caso ibrido VRAM/RAM.
+  - `docs/bench/2026-12-30-nemochonk-b60-vram-aware-topk.md`: salvato benchmark B60.
+- **Risultati misurati su Intel Arc Pro B60** (`NemoChonk-Nano-95B-A7B-balanced.gguf`, `--sycl 0 --ctx 2048 --chat --temp 0 -n 64 --adaptive-topk`):
+  - **Decode**: **40.11 tok/s** (**1.86×** rispetto ai 21.56 tok/s baseline, superati i 40 tok/s su un 95B su singola GPU 24 GB!), prefill **72.96 tok/s**.
+  - Expert su GPU: **66.1% → 78.1%** (+12 punti), swap PCIe **52 → 35**, `host+enq` sceso a **16.46 ms/call**.
+  - Output greedy (64 token): **bit-identico** al run precedente.
+- **Verifica**: `cargo fmt --all`, `cargo test -p rustico-nemochonk` (5/5 ok), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+
 ### 2026-12-30 (parte 15) — Analisi `wiesion/NemoChonkXe2` (Opzione A): `route_buf` fuso + kernel Xe2 ESIMD MXFP4 (opt-in)
 - **Modifiche**:
   - `crates/rustico-nemochonk/src/lib.rs`: aggiunto `Work::route_buf` per copiare `logits` + `latent` in un unico buffer contiguo e fare **1 sola `buf_read_at` D2H invece di 2** per layer MoE (dimezza le sync PCIe di routing da 56 → 28 per token).
