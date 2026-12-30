@@ -34,6 +34,19 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 2) — Backend SYCL 100% GPU-residente per Inkling 2 (`SyclInkling2`, **42,1–46,1 tok/s**, **5,5×**, `pp512` **154,9 tok/s**)
+- **Modifiche**:
+  - `rustico-sycl/cpp/inkling2.cpp`, `rsycl.h`, `build.rs`: 10 nuovi kernel SYCL dedicati (`rsycl_ink_depth_mix`, `rsycl_ink_concat_norm`, `rsycl_ink_control_apply`, `rsycl_ink_shortconv`, `rsycl_ink_clip_tau`, `rsycl_ink_kv_store`, `rsycl_ink_rel_attn` con online softmax + sink + output gate, `rsycl_ink_sigmoid_topk`, `rsycl_ink_add`, `rsycl_ink_softcap`) + stub host per build senza oneAPI. Zero modifiche ai kernel di `qwen4exp`/`nemochonk`.
+  - `rustico-sycl/src/{inkling2,lib}.rs`: `SyclInkling2` 100% residente in VRAM (tutti i 48 slot KV + 4× conv history + block residual ring + 3 passate loop + MoE SiTU + `q8_keep` su `in0`, zero round-trip host↔GPU tra i layer), con `checkpoint`/`rewind` per lo scheduler.
+  - `rustico-cli/src/{universal,run,bench,serve}.rs`: `SyclInklingRunner` cablato automaticamente in `run`, `bench` e `serve` quando `--sycl` è attivo su `inkling2`/`inkling2_loop`.
+- **Benchmark salvato** (`docs/bench/2026-12-30-inkling2-sycl-b60.md`, `Inkling-2-Mini-B60-Q4_0`, B60 `--sycl 0`, `ctx 4096`):
+  - Caricamento: **11,6 s → 6,6 s**;
+  - `pp512`: **11,15 → 154,92 tok/s (+13,9×)**;
+  - `tg128` (`bench`): **8,38 → 42,13 tok/s (+5,03×)**;
+  - `run --temp 0` (32 tok): **46,10 tok/s (+5,50×, picco 48,18)**, output greedy **bit-identico**;
+  - OpenCL (`--sycl 2`): `pp512 60,78 tok/s`, `tg128 37,61 tok/s`.
+- **Verifica**: `clippy -p rustico-sycl -p rustico-cli --features sycl -- -D warnings` 0 warning, build `--release --features sycl` OK.
+
 ### 2026-12-30 — Download impacchettato singolo via `copy_rows` + `apply_control_qkv` per Inkling 2 (**18,41 tok/s**, **2,20×**)
 - **Modifiche**:
   - `rustico-model/src/universal/mod.rs`: `DeviceScratch::matmul_shared_in` e `matmul_batch` impacchettano tutti gli output in `out_buf` su GPU via `Backend::copy_rows` asincrono ed eseguono un **singolo** `download` D2H (1 sync invece di 6–8).

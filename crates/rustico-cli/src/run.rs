@@ -539,7 +539,15 @@ fn run_universal(a: &Args, t_load: Instant) -> Result<()> {
     }
     if let Some(idx) = a.sycl {
         #[cfg(feature = "sycl")]
-        return run_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?, t_load);
+        {
+            if !rustico_sycl::is_stub()
+                && rustico_model::Arch::from_header(m.header())
+                    .is_some_and(rustico_model::Arch::is_inkling2)
+            {
+                return run_sycl_inkling2(a, &m, idx, t_load);
+            }
+            return run_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?, t_load);
+        }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
     }
@@ -570,6 +578,46 @@ fn run_universal_on<B: Backend>(
     } = prepare(a, m)?;
     let n_slots = a.gpu.parallel.max(1);
     let runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let n_ctx = runner.n_ctx;
+    let dev = runner.device_name.clone();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::universal::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let sched = Scheduler::new(runner, cfg)?;
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on {dev}; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        sparams.seed
+    );
+    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+#[cfg(feature = "sycl")]
+fn run_sycl_inkling2(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    device_idx: usize,
+    t_load: Instant,
+) -> Result<()> {
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
     let n_ctx = runner.n_ctx;
     let dev = runner.device_name.clone();
     let cfg = SchedulerConfig {

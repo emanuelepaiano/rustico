@@ -88,6 +88,26 @@ int rsycl_rms_norm(rsycl_ctx*, const float* x, const float* w, float* y, int row
 int rsycl_swiglu(rsycl_ctx*, const float* g, const float* u, float* o, int n);
 // Inkling2 fused gate|up SiTU: gu is [slots, 2*ff], o is [slots, ff].
 int rsycl_situ_split(rsycl_ctx*, const float* gu, float* o, int slots, int ff, float beta, float lb);
+// Dedicated Inkling2 / Inkling2-Loop GPU kernels (cpp/inkling2.cpp).
+int rsycl_ink_depth_mix(rsycl_ctx*, const float* blocks_ring, int n_blocks, const float* cur,
+                        const float* query, float* out, int n_queries, int t, int e, int block_stride);
+int rsycl_ink_concat_norm(rsycl_ctx*, const float* cur, const float* msg, float* out, int t, int e);
+int rsycl_ink_control_apply(rsycl_ctx*, const float* cur, const float* msg, const float* gain,
+                            const float* forget, float* out, int n);
+int rsycl_ink_shortconv(rsycl_ctx*, const float* cur, const float* weight, const float* dyn_taps,
+                        float* state, float* out, int n_ch, int n_heads, int n_conv, int t);
+int rsycl_ink_clip_tau(rsycl_ctx*, float* x, const float* scale, float threshold, int pos0,
+                       int log_floor, float log_alpha, int apply_tau, int head_dim, int n_head, int t);
+int rsycl_ink_kv_store(rsycl_ctx*, const float* k, const float* v, float* k_cache, float* v_cache,
+                       int pos0, int kv_dim, int t);
+int rsycl_ink_rel_attn(rsycl_ctx*, const float* q, const float* k_cache, const float* v_cache,
+                       const float* rel, const float* rel_bias, const float* sinks, const float* gate,
+                       float* out, int pos0, int nh, int nkv, int hd, int n_rel, int extent,
+                       int swa_win, int t);
+int rsycl_ink_sigmoid_topk(rsycl_ctx*, const float* logits, const float* bias, uint32_t* ids,
+                           float* wts, int n_exp, int n_used, float scale, int t);
+int rsycl_ink_add(rsycl_ctx*, const float* x, float* y, int n);
+int rsycl_ink_softcap(rsycl_ctx*, float* x, float cap, int n);
 // NeoX / M-RoPE in place on x (tokens x heads x head_dim); pos = 4 int32 per token.
 int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, int head_dim, int n_dims,
                float theta_scale, int s0, int s1, int s2, int s3, int interleaved);

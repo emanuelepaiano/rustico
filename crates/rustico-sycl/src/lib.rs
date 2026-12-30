@@ -15,6 +15,7 @@ mod vision;
 pub use backend::{SyclBackend, SyclBackendError, SyclMatrix};
 pub use kernels::gemm_ok;
 mod gdp;
+pub mod inkling2;
 mod mqa;
 mod mxfp4;
 pub mod nemochonk;

@@ -532,7 +532,15 @@ fn bench_universal(a: &Args) -> Result<()> {
     }
     if let Some(idx) = a.sycl {
         #[cfg(feature = "sycl")]
-        return bench_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?);
+        {
+            if !rustico_sycl::is_stub()
+                && rustico_model::Arch::from_header(m.header())
+                    .is_some_and(rustico_model::Arch::is_inkling2)
+            {
+                return bench_sycl_inkling2(a, &m, idx);
+            }
+            return bench_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?);
+        }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
     }
@@ -594,6 +602,69 @@ fn bench_universal_on<B: rustico_backend::Backend>(
             for (i, part) in prompt.chunks(chunk).enumerate() {
                 let last = (i + 1) * chunk >= prompt.len();
                 runner.forward_inner(&mut st, part, last)?;
+            }
+            a.pp as f64 / t0.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        if a.json {
+            println!(
+                r#"{{"depth":{depth},"pp":{},"pp_tok_s":{pp:.2},"tg":{},"tg_tok_s":{tg:.2},"depth_fill_s":{fill:.3}}}"#,
+                a.pp, a.tg
+            );
+        } else {
+            println!(
+                "| {depth} | {} | {pp:.1} | {} | {tg:.2} | {fill:.1} |",
+                a.pp, a.tg
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sycl")]
+fn bench_sycl_inkling2(a: &Args, m: &rustico_gguf::GgufModel, device_idx: usize) -> Result<()> {
+    let mut runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
+    let n_vocab = runner.n_vocab as u32;
+    let chunk = a.batch.clamp(1, crate::universal::MAX_CHUNK);
+    let mut st = runner.net.new_state()?;
+    if !a.json {
+        println!("| depth | pp | pp tok/s | tg | tg tok/s | depth fill s |");
+        println!("|--:|--:|--:|--:|--:|--:|");
+    }
+    for &depth in &a.depth {
+        let mut toks = Tokens(a.seed.wrapping_add(depth as u64) | 1, n_vocab);
+        runner.net.reset_state(&mut st)?;
+        let t_fill = Instant::now();
+        if depth > 0 {
+            let fill = toks.take(depth);
+            for part in fill.chunks(chunk) {
+                runner.net.forward(&mut st, part, false)?;
+            }
+        }
+        let fill = if depth > 0 {
+            t_fill.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        let cp = runner.net.checkpoint(&st)?;
+        let tg = if a.tg > 0 {
+            let t0 = Instant::now();
+            for _ in 0..a.tg {
+                let tok = [toks.next()];
+                runner.net.forward(&mut st, &tok, true)?;
+            }
+            a.tg as f64 / t0.elapsed().as_secs_f64()
+        } else {
+            f64::NAN
+        };
+        let pp = if a.pp > 0 {
+            runner.net.rewind(&mut st, &cp)?;
+            let prompt = toks.take(a.pp);
+            let t0 = Instant::now();
+            for (i, part) in prompt.chunks(chunk).enumerate() {
+                let last = (i + 1) * chunk >= prompt.len();
+                runner.net.forward(&mut st, part, last)?;
             }
             a.pp as f64 / t0.elapsed().as_secs_f64()
         } else {

@@ -296,3 +296,76 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
         Ok(())
     }
 }
+
+/// 100% GPU-resident SYCL fast path for `inkling2` / `inkling2_loop` (zero host↔GPU round-trips
+/// between layers).
+#[cfg(feature = "sycl")]
+pub struct SyclInklingRunner<'m> {
+    pub net: rustico_sycl::inkling2::SyclInkling2<'m>,
+    pub n_ctx: usize,
+    pub n_vocab: usize,
+    pub device_name: String,
+}
+
+#[cfg(feature = "sycl")]
+impl<'m> SyclInklingRunner<'m> {
+    pub fn load(device_idx: usize, m: &'m GgufModel, req_ctx: usize) -> Result<Self> {
+        let cfg = Inkling2Config::from_header(m.header())?;
+        cfg.validate_tensors(m)?;
+        let ctx = req_ctx.min(cfg.n_ctx_train);
+        let n_vocab = cfg.n_vocab_unpadded;
+        let net = rustico_sycl::inkling2::SyclInkling2::load(device_idx, cfg, m, ctx)?;
+        let device_name = net.device_name();
+        let c = net.cfg();
+        eprintln!(
+            "sycl/{} (native GPU): {} phys layers ({} slots, passes={}), {} embd, {} experts, ctx {}, on {}",
+            c.arch, c.n_phys, c.n_slots, c.n_passes, c.n_embd, c.n_expert, ctx, device_name
+        );
+        Ok(Self {
+            net,
+            n_ctx: ctx,
+            n_vocab,
+            device_name,
+        })
+    }
+}
+
+#[cfg(feature = "sycl")]
+impl Forward for SyclInklingRunner<'_> {
+    type State = rustico_sycl::inkling2::SyclInkling2State;
+    type Checkpoint = rustico_sycl::inkling2::SyclInkling2Checkpoint;
+    type Error = rustico_sycl::SyclError;
+
+    fn n_vocab(&self) -> usize {
+        self.n_vocab
+    }
+
+    fn max_batch(&self) -> usize {
+        MAX_CHUNK
+    }
+
+    fn new_state(&mut self) -> Result<Self::State, Self::Error> {
+        self.net.new_state()
+    }
+
+    fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error> {
+        self.net.checkpoint(st)
+    }
+
+    fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error> {
+        self.net.rewind(st, cp)
+    }
+
+    fn forward(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), Self::Error> {
+        let out = self.net.forward(st, tokens, logits.is_some())?;
+        if let (Some(dst), Some(src)) = (logits, out) {
+            dst[..src.len()].copy_from_slice(&src);
+        }
+        Ok(())
+    }
+}
