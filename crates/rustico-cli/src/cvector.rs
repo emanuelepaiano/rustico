@@ -340,6 +340,8 @@ fn capture_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             cache_k: rustico_gguf::GgmlType::Q8_0,
             cache_v: rustico_gguf::GgmlType::Q8_0,
             adaptive_topk: None,
+            mtp_file: None,
+            draft_vocab: None,
         },
         dev,
     )?;

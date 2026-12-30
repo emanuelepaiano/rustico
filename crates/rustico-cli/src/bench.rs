@@ -764,6 +764,8 @@ fn bench_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
             cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
             adaptive_topk: None,
+            mtp_file: None,
+            draft_vocab: None,
         },
         dev,
     )?;

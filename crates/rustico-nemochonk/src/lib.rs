@@ -6,6 +6,7 @@
 
 mod adapt;
 mod device;
+mod mtp;
 
 pub use device::{GdpBuffers, NemoDevice, gdp_scratch_len};
 pub use rustico_cpu::reference::nemochonk::GdpDims;
@@ -194,6 +195,7 @@ enum LayerState<B> {
 pub struct State<B> {
     layers: Vec<LayerState<B>>,
     pos: usize,
+    mtp: Option<mtp::MtpState<B>>,
 }
 
 impl<B> State<B> {
@@ -431,6 +433,7 @@ pub struct NemoChonk<'m, D: NemoDevice> {
     steer_mode: u32,
     capture_last: Option<Vec<Vec<f32>>>,
     adaptive_topk: Option<AdaptiveTopK>,
+    mtp: Option<mtp::NemoMtp<D::Buf>>,
 }
 
 impl<D: NemoDevice> Drop for NemoChonk<'_, D> {
@@ -915,6 +918,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             steer_mode: 0,
             capture_last: None,
             adaptive_topk: None,
+            mtp: None,
         })
     }
 
@@ -1070,7 +1074,11 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
                 })
             })
             .collect::<Result<Vec<_>, D::Error>>()?;
-        Ok(State { layers, pos: 0 })
+        Ok(State {
+            layers,
+            pos: 0,
+            mtp: None,
+        })
     }
 
     /// Forgets the sequence.
@@ -1082,6 +1090,9 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             }
         }
         st.pos = 0;
+        if let Some(m) = &mut st.mtp {
+            m.truncate(0, self.cfg.n_embd as usize);
+        }
         Ok(())
     }
 
@@ -1123,6 +1134,9 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             return Err(D::shape_error("checkpoint of another model".into()));
         }
         st.pos = cp.pos;
+        if let Some(m) = &mut st.mtp {
+            m.truncate(st.pos, self.cfg.n_embd as usize);
+        }
         Ok(())
     }
 
@@ -1415,6 +1429,9 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             self.dev.gdp(&self.dims, &b, kept)?;
         }
         st.pos = undo.pos + kept;
+        if let Some(m) = &mut st.mtp {
+            m.truncate(st.pos, self.cfg.n_embd as usize);
+        }
         self.dev.kick()
     }
 
@@ -1676,11 +1693,21 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             self.stats.swaps += swaps.len() as u64;
         }
         st.pos += t;
-        if logits == Logits::None && trace.is_none() {
+        if logits == Logits::None && trace.is_none() && self.mtp.is_none() {
             return Ok(None);
         }
         let th = self.prof.enabled.then(std::time::Instant::now);
         self.read(&self.head_read, &self.output_norm, &self.w.x, t)?;
+        if self.mtp.is_some() {
+            if st.mtp.is_none() {
+                st.mtp = Some(self.alloc_mtp_state()?);
+            }
+            if let Some(m) = &mut st.mtp {
+                let h = read_floats(&self.dev, &self.w.x, n)?;
+                m.hist_tok.extend_from_slice(tokens);
+                m.hist_h.extend_from_slice(&h);
+            }
+        }
         if let Some(f) = &mut trace {
             f("result_norm", 0, &read_floats(&self.dev, &self.w.x, n)?);
         }

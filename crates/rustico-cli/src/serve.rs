@@ -181,9 +181,13 @@ pub struct Args {
     /// drafts with the DFlash 2 block drafter of `--drafter` instead (CPU reference). Empty: off.
     #[arg(long, value_delimiter = ',')]
     spec: Vec<String>,
-    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
+    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`) or NemoChonk MTP drafter
+    /// (GGUF from `rustico convert-nemochonk --mtp-only`).
     #[arg(long)]
     drafter: Option<PathBuf>,
+    /// Optional JSON array of token IDs (e.g. 32K reduced draft vocab) for NemoChonk MTP head.
+    #[arg(long, value_name = "FILE")]
+    draft_vocab: Option<PathBuf>,
     /// Universal draft model GGUF for speculative decoding (M22 S2: any smaller model sharing
     /// the target's vocabulary).
     #[arg(long, value_name = "FILE")]
@@ -637,8 +641,10 @@ fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<Pa
     )?;
     let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
     if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
         sched.enable_speculative(rustico_engine::SpecConfig {
             max_draft,
+            mtp: use_mtp,
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             ..Default::default()
@@ -738,8 +744,10 @@ fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Ve
     )?;
     let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
     if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
         sched.enable_speculative(rustico_engine::SpecConfig {
             max_draft,
+            mtp: use_mtp,
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             ..Default::default()
@@ -1084,8 +1092,10 @@ fn session_sycl_inkling2(
     )?;
     let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
     if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
         sched.enable_speculative(rustico_engine::SpecConfig {
             max_draft,
+            mtp: use_mtp,
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             ..Default::default()
@@ -1172,7 +1182,6 @@ fn session_sycl_inkling2(
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
     crate::nemochonk::refuse(&[
-        (a.drafter.is_some(), "--drafter"),
         (a.mmproj.is_some(), "--mmproj"),
         (a.ngram_cache.is_some(), "--ngram-cache"),
         (a.ngram_static.is_some(), "--ngram-static"),
@@ -1262,6 +1271,8 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
                 cum_mass: a.adaptive_topk_mass,
                 ..Default::default()
             }),
+            mtp_file: a.drafter.clone(),
+            draft_vocab: a.draft_vocab.clone(),
         },
         dev,
     )?;
@@ -1281,8 +1292,10 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
         },
     )?;
     if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
         sched.enable_speculative(rustico_engine::SpecConfig {
             max_draft,
+            mtp: use_mtp,
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             ..Default::default()

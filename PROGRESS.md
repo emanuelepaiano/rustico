@@ -34,6 +34,15 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 13) — NemoChonk MTP (`layer 40`) + Reduced Draft Head 32K + `--mtp-only` extractor
+- **Modifiche**:
+  - `crates/rustico-cli/src/convert_nemochonk.rs`: aggiunto `--mtp-only` per estrarre i 27 tensori di `mtp_layers.0.*` in un GGUF standalone da 1.78 GB in ~10 s senza riconvertire il modello base da 50 GB.
+  - `crates/rustico-nemochonk/src/mtp.rs` + `lib.rs`: implementato `NemoMtp` (layer 40 DSA Attention + Latent MoE con fix `drafter-shortcut` pre-add + Shared FFN + Reduced Draft Head 32K opzionale con copia diretta delle righe quantizzate da `output.weight`), sincronizzazione KV incrementale e rollback `truncate`.
+  - `crates/rustico-cli/src/{nemochonk,run,serve,bench,cvector}.rs`: supporto `--spec mtp --drafter <mtp.gguf> --draft-vocab <vocab.json>` + riserva VRAM 512 MiB nel planner `split()`.
+- **Verifica** (`docs/bench/2026-12-30-nemochonk-b60-mtp.md`):
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `rustico-nemochonk` 5/5 verdi.
+  - Test live su Intel Arc Pro B60 (`NemoChonk-Nano-95B-A7B-balanced.gguf` + `mtp-balanced.gguf` + `draft-vocab-32k.json`, `k=2`, `--spec-force`): **67.3% acceptance rate** (**2.30 tok/pass**, 70% pos 1 / 59% pos 2, identico al 67.1% DGX Spark); tuttavia su 1× B60 24 GB con 25.9 GiB di expert in DDR4 RAM la verifica di 3 token costa 94.8 ms/pass (`~3.3×` plain), quindi **15.97 tok/s** vs **33.9–34.8 tok/s** di `--adaptive-topk` plain. Su 1× B60 24 GB conviene usare `--adaptive-topk` senza `--spec-force`.
+
 ### 2026-12-30 (parte 12) — Ottimizzazioni NemoChonk per B60: `ReLU²` zero-block skip (CPU+SYCL) + Adaptive Top-K (`--adaptive-topk`)
 - **Modifiche**:
   - `crates/rustico-cpu/src/kernels/mxfp4.rs` + `crates/rustico-sycl/cpp/mxfp4.cpp`: salto dei blocchi Q8 con scala `0.0` (100% bit-identico, sfrutta gli zeri esatti di `ReLU²` nella proiezione `down` degli expert sia in RAM che in VRAM).

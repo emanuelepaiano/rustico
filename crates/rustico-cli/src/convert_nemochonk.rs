@@ -32,6 +32,10 @@ pub struct Args {
     /// Worker threads (default: all).
     #[arg(long)]
     threads: Option<usize>,
+    /// Extract only the MTP draft block (`mtp_layers.0.*`, ~1.7 GB) into a standalone drafter
+    /// GGUF without re-converting the 50 GB base model.
+    #[arg(long)]
+    mtp_only: bool,
 }
 
 // ---- params.json ------------------------------------------------------------------------------
@@ -576,6 +580,9 @@ pub fn run(a: &Args) -> Result<()> {
         .threads
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     ensure!(!a.out.exists(), "{} already exists", a.out.display());
+    if a.mtp_only {
+        return run_mtp_only(a, balanced, threads);
+    }
     let p = json(&a.src.join("params.json"))?;
     let blocks = blocks(text(&p, "hybrid_layer_pattern")?)?;
     let mut kv = hparams(&p, &blocks)?;
@@ -630,6 +637,216 @@ pub fn run(a: &Args) -> Result<()> {
                 t0.elapsed().as_secs_f64()
             );
         }
+    }
+    w.finish()?;
+    println!(
+        "wrote {} ({:.2} GB, {} tensors)",
+        a.out.display(),
+        written as f64 / 1e9,
+        plan.len()
+    );
+    Ok(())
+}
+
+fn run_mtp_only(a: &Args, balanced: bool, threads: usize) -> Result<()> {
+    let p = json(&a.src.join("params.json"))?;
+    let e = int(&p, "dim")? as u64;
+    let hd = int(&p, "head_dim")? as u64;
+    let nh = int(&p, "n_heads")? as u64;
+    let nkv = int(&p, "n_kv_heads")? as u64;
+    let ih = int(&p, "dsa.n_heads")? as u64;
+    let id = int(&p, "dsa.head_dim")? as u64;
+    let ne = int(&p, "moe.num_experts")? as u64;
+    let lat = int(&p, "moe.expert_latent_dim")? as u64;
+    let mff = int(&p, "moe.expert_hidden_dim")? as u64;
+
+    let specs: Vec<(&str, Source, Vec<u64>)> = vec![
+        (
+            "mtp.norm_e.weight",
+            Source::Copy("mtp_norm_e.weight".into()),
+            vec![e],
+        ),
+        (
+            "mtp.norm_h.weight",
+            Source::Copy("mtp_norm_h.weight".into()),
+            vec![e],
+        ),
+        (
+            "mtp.linear.weight",
+            Source::Copy("mtp_linear.weight".into()),
+            vec![2 * e, e],
+        ),
+        (
+            "mtp.norm.weight",
+            Source::Copy("mtp_norm.weight".into()),
+            vec![e],
+        ),
+        (
+            "mtp.attn_norm.weight",
+            Source::Copy("mtp_layers.0.attention_norm.weight".into()),
+            vec![e],
+        ),
+        (
+            "mtp.attn_q.weight",
+            Source::Copy("mtp_layers.0.attention.wq.weight".into()),
+            vec![e, nh * hd],
+        ),
+        (
+            "mtp.attn_k.weight",
+            Source::Copy("mtp_layers.0.attention.wk.weight".into()),
+            vec![e, nkv * hd],
+        ),
+        (
+            "mtp.attn_v.weight",
+            Source::Copy("mtp_layers.0.attention.wv.weight".into()),
+            vec![e, nkv * hd],
+        ),
+        (
+            "mtp.attn_output.weight",
+            Source::Copy("mtp_layers.0.attention.wo.weight".into()),
+            vec![nh * hd, e],
+        ),
+        (
+            "mtp.indexer.attn_k.weight",
+            Source::Copy("mtp_layers.0.attention.indexer.wk.weight".into()),
+            vec![e, id],
+        ),
+        (
+            "mtp.indexer.k_norm.weight",
+            Source::Copy("mtp_layers.0.attention.indexer.k_norm.weight".into()),
+            vec![id],
+        ),
+        (
+            "mtp.indexer.k_norm.bias",
+            Source::Copy("mtp_layers.0.attention.indexer.k_norm.bias".into()),
+            vec![id],
+        ),
+        (
+            "mtp.indexer.attn_q_b.weight",
+            Source::Copy("mtp_layers.0.attention.indexer.wq_b.weight".into()),
+            vec![e, ih * id],
+        ),
+        (
+            "mtp.indexer.q_norm.weight",
+            Source::Copy("mtp_layers.0.attention.indexer.q_input_norm.weight".into()),
+            vec![e],
+        ),
+        (
+            "mtp.indexer.q_norm.bias",
+            Source::Copy("mtp_layers.0.attention.indexer.q_input_norm.bias".into()),
+            vec![e],
+        ),
+        (
+            "mtp.indexer.proj.weight",
+            Source::Copy("mtp_layers.0.attention.indexer.weights_proj.weight".into()),
+            vec![e, ih],
+        ),
+        (
+            "mtp.ffn_norm.weight",
+            Source::Copy("mtp_layers.0.ffn_norm.weight".into()),
+            vec![e],
+        ),
+        (
+            "mtp.ffn_pre_exp_norm.weight",
+            Source::Copy("mtp_layers.0.shortcut_moe_pre_norm.weight".into()),
+            vec![e],
+        ),
+        (
+            "mtp.ffn_routed_norm.weight",
+            Source::Copy("mtp_layers.0.routed_expert_norm.weight".into()),
+            vec![lat],
+        ),
+        (
+            "mtp.ffn_gate_inp.weight",
+            Source::Copy("mtp_layers.0.gate.weight".into()),
+            vec![e, ne],
+        ),
+        (
+            "mtp.exp_probs_b.bias",
+            Source::Copy("mtp_layers.0.router_biases".into()),
+            vec![ne],
+        ),
+        (
+            "mtp.ffn_latent_down.weight",
+            Source::Copy("mtp_layers.0.routed_expert_down_proj.weight".into()),
+            vec![e, lat],
+        ),
+        (
+            "mtp.ffn_latent_up.weight",
+            Source::Copy("mtp_layers.0.routed_expert_up_proj.weight".into()),
+            vec![lat, e],
+        ),
+        (
+            "mtp.ffn_up_shexp.weight",
+            Source::Copy("mtp_layers.0.shared_experts.w1.weight".into()),
+            vec![e, mff],
+        ),
+        (
+            "mtp.ffn_down_shexp.weight",
+            Source::Copy("mtp_layers.0.shared_experts.w2.weight".into()),
+            vec![mff, e],
+        ),
+        (
+            "mtp.ffn_up_exps.weight",
+            Source::Experts("mtp_layers.0.experts".into(), "w1"),
+            vec![lat, mff, ne],
+        ),
+        (
+            "mtp.ffn_down_exps.weight",
+            Source::Experts("mtp_layers.0.experts".into(), "w2"),
+            vec![mff, lat, ne],
+        ),
+    ];
+
+    let kv: Vec<(String, Value)> = vec![
+        (
+            "general.architecture".into(),
+            Value::String("nemochonk_mtp".into()),
+        ),
+        (
+            "general.file_type".into(),
+            Value::U32(if balanced { 17 } else { 32 }),
+        ),
+        ("nemochonk.embedding_length".into(), Value::U32(e as u32)),
+        ("nemochonk.expert_count".into(), Value::U32(ne as u32)),
+    ];
+    let plan: Vec<(String, Vec<u64>, GgmlType)> = specs
+        .iter()
+        .map(|(name, _, dims)| {
+            (
+                (*name).to_owned(),
+                dims.clone(),
+                dense_type(name, dims, balanced),
+            )
+        })
+        .collect();
+
+    let st = StDir::open(&a.src, false)?;
+    let file = std::io::BufWriter::with_capacity(
+        8 << 20,
+        std::fs::File::create_new(&a.out).with_context(|| a.out.display().to_string())?,
+    );
+    let mut w = StreamWriter::new(file, &kv, &plan)?;
+    let t0 = std::time::Instant::now();
+    let mut written = 0u64;
+    for (i, ((name, src, dims), (_, _, ty))) in specs.iter().zip(&plan).enumerate() {
+        let data = match src {
+            Source::Experts(prefix, proj) => experts(&st, prefix, proj, dims)?,
+            src => encode_tensor(
+                *ty,
+                &values(&st, src, dims, &p).with_context(|| (*name).to_owned())?,
+                threads,
+            )?,
+        };
+        written += data.len() as u64;
+        w.write_tensor(&data)?;
+        eprintln!(
+            "{}/{} {name} → {ty}  ({:.2} GB, {:.1}s)",
+            i + 1,
+            plan.len(),
+            written as f64 / 1e9,
+            t0.elapsed().as_secs_f64()
+        );
     }
     w.finish()?;
     println!(
