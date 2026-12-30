@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 15) — Analisi `wiesion/NemoChonkXe2` (Opzione A): `route_buf` fuso + kernel Xe2 ESIMD MXFP4 (opt-in)
+- **Modifiche**:
+  - `crates/rustico-nemochonk/src/lib.rs`: aggiunto `Work::route_buf` per copiare `logits` + `latent` in un unico buffer contiguo e fare **1 sola `buf_read_at` D2H invece di 2** per layer MoE (dimezza le sync PCIe di routing da 56 → 28 per token).
+  - `crates/rustico-sycl/cpp/mxfp4_esimd.cpp`, `build.rs`, `cpp/rsycl.h`, `src/mxfp4.rs`: implementato kernel Intel Xe2 ESIMD FP16 MXFP4 (`rsycl_mxfp4_experts_esimd`) con bit-trick E2M1→FP16 da `wiesion/NemoChonkXe2` adattato al layout GGUF 17-byte + skip zero-block `ReLU²` e test unitario `mxfp4_esimd_matches_dp4a` su B60. Scoperti e fissati due quirk critici di oneAPI 2026.3 ESIMD (`esimd::block_load/store` default `OWORD` 16B → `esimd::element_aligned`; `esimd::reduce(..., std::plus<float>{})` restituisce spazzatura/NaN → `std::plus<>()`).
+  - `THIRD_PARTY.md`: aggiunte attribuzioni Apache-2.0 per `wiesion/NemoChonkXe2` e `sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark`.
+  - `docs/bench/2026-12-30-nemochonk-b60-esimd.md`: benchmark A/B e micro-benchmark isolato su Intel Arc Pro B60.
+- **Risultati misurati su Intel Arc Pro B60**:
+  - Correttezza `mxfp4_esimd_matches_dp4a`: **ok** (`max_abs=1.55` su `25468.45`, errore relativo 0.006%).
+  - Micro-benchmark isolato (2 expert, dense `h`, layout GGUF 17 byte): **`dp4a` = 85.8 µs** vs **`esimd` = 183.4 µs (0.47×)**. Su layout GGUF 17-byte interleaved (non repacked split), `dp4a` subgroup-16 resta ~2× più veloce di ESIMD; `rsycl_mxfp4_experts_esimd` è quindi lasciato **opt-in** (`RUSTICO_SYCL_ESIMD_MXFP4=1`) e il default resta `dp4a`.
+  - `Work::route_buf` (attivo di default): riduce la fase `route` da **7.14 → 6.00 ms/call** (**−1.14 ms/call**, −16%). End-to-end su 1× B60 24 GiB il collo resta `host+enq` (~31–36 ms/call per gli expert in DDR4 RAM).
+- **Verifica**: `cargo fmt --all`, `cargo test --release -p rustico-sycl --lib mxfp4_esimd_matches_dp4a` (ok), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+
 ### 2026-12-30 (parte 14) — Ottimizzazioni CUDA / DGX Spark (`sm_121`) per NemoChonk e Control Vectors
 - **Modifiche**:
   - `crates/rustico-cuda/kernels/nemochonk.cu`:
