@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-30 — Download impacchettato singolo via `copy_rows` + `apply_control_qkv` per Inkling 2 (**18,41 tok/s**, **2,20×**)
+- **Modifiche**:
+  - `rustico-model/src/universal/mod.rs`: `DeviceScratch::matmul_shared_in` e `matmul_batch` impacchettano tutti gli output in `out_buf` su GPU via `Backend::copy_rows` asincrono ed eseguono un **singolo** `download` D2H (1 sync invece di 6–8).
+  - `rustico-model/src/universal/inkling2.rs`: aggiunto `apply_control_qkv` (2 sync per Q/K/V invece di 9) e batching unico delle 6–8 proiezioni di attenzione anche nei layer full-attention e con `messages`.
+- **Misure su `Inkling-2-Mini-B60-Q4_0` (Intel Arc Pro B60, `--sycl 0`, `ctx 4096`)**:
+  - Caricamento: **7,2 s**;
+  - `rustico run --temp 0`: decode **18,41 tok/s** (**2,20×** vs 8,38 iniziale), prompt **24,37 tok/s**, output greedy **bit-identico**;
+  - `rustico bench --pp 128 --tg 64`: **tg 17,38 tok/s**, **pp 27,02 tok/s**.
+  - Test `universal_arch` 4/4 verdi, `clippy -D warnings` (SYCL/CUDA) pulito.
+
 ### 2026-12-29 (parte 2) — Kernel SYCL fuso `FusedMoe` (`rsycl_situ_split` + `matvec_ids` + `moe_combine`) per Inkling 2 su B60 (**16,41 tok/s**, **1,96×**)
 - **Modifiche**:
   - `rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `rustico-sycl/src/kernels.rs`: aggiunto kernel SYCL `rsycl_situ_split` (`beta * tanh(g/beta) * sigmoid(g) * lb * tanh(u/lb)` su `gate|up` fuso).

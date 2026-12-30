@@ -579,10 +579,7 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         };
 
         if let (Some(msgs), Some(li)) = (messages, loop_idx) {
-            for (j, inp) in inputs.iter_mut().enumerate() {
-                let msg = extract_query(msgs, j, 4, t, e);
-                *inp = self.apply_control(inp, &msg, li, j, t)?;
-            }
+            self.apply_control_qkv(&mut inputs, msgs, li, t)?;
         }
 
         if is_swa {
@@ -642,45 +639,42 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
                 ],
                 t,
             )?;
-        } else {
-            self.scratch.matmul_shared_in(
+        } else if let (Some(kp), Some(vp)) =
+            (&self.layers[ip].k_conv_proj, &self.layers[ip].v_conv_proj)
+        {
+            // Full-attention layer: pack all 8 projections into 1 GPU batch + 1 D2H download.
+            let mut kb = vec![0f32; t * n_conv * nkv];
+            let mut vb = vec![0f32; t * n_conv * nkv];
+            self.scratch.matmul_batch(
                 &self.backend,
-                &inputs[0],
                 &mut [
-                    (&self.layers[ip].wq, &mut q),
-                    (&self.layers[ip].attn_rel, &mut rel),
-                    (&self.layers[ip].sink_proj, &mut sinks),
-                    (&self.layers[ip].wgate, &mut gate),
+                    (&self.layers[ip].wq, &inputs[0], &mut q),
+                    (&self.layers[ip].attn_rel, &inputs[0], &mut rel),
+                    (&self.layers[ip].sink_proj, &inputs[0], &mut sinks),
+                    (&self.layers[ip].wgate, &inputs[0], &mut gate),
+                    (&self.layers[ip].wk, &inputs[1], &mut k),
+                    (kp, &inputs[1], &mut kb),
+                    (&self.layers[ip].wv, &inputs[2], &mut v),
+                    (vp, &inputs[2], &mut vb),
                 ],
                 t,
             )?;
-            if let (Some(kp), Some(vp)) =
-                (&self.layers[ip].k_conv_proj, &self.layers[ip].v_conv_proj)
-            {
-                let mut kb = vec![0f32; t * n_conv * nkv];
-                let mut vb = vec![0f32; t * n_conv * nkv];
-                self.scratch.matmul_batch(
-                    &self.backend,
-                    &mut [
-                        (&self.layers[ip].wk, &inputs[1], &mut k),
-                        (kp, &inputs[1], &mut kb),
-                        (&self.layers[ip].wv, &inputs[2], &mut v),
-                        (vp, &inputs[2], &mut vb),
-                    ],
-                    t,
-                )?;
-                k_dyn = Some(kb);
-                v_dyn = Some(vb);
-            } else {
-                self.scratch.matmul_batch(
-                    &self.backend,
-                    &mut [
-                        (&self.layers[ip].wk, &inputs[1], &mut k),
-                        (&self.layers[ip].wv, &inputs[2], &mut v),
-                    ],
-                    t,
-                )?;
-            }
+            k_dyn = Some(kb);
+            v_dyn = Some(vb);
+        } else {
+            // SWA layer with distinct Q/K/V inputs (loop passes 1..): all 6 in 1 GPU batch.
+            self.scratch.matmul_batch(
+                &self.backend,
+                &mut [
+                    (&self.layers[ip].wq, &inputs[0], &mut q),
+                    (&self.layers[ip].attn_rel, &inputs[0], &mut rel),
+                    (&self.layers[ip].sink_proj, &inputs[0], &mut sinks),
+                    (&self.layers[ip].wgate, &inputs[0], &mut gate),
+                    (&self.layers[ip].wk, &inputs[1], &mut k),
+                    (&self.layers[ip].wv, &inputs[2], &mut v),
+                ],
+                t,
+            )?;
         }
 
         k = shortconv_residual(
@@ -953,6 +947,79 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         let mut out = ffn_inp;
         axpy(1.0, &ffn_out, &mut out);
         Ok(out)
+    }
+
+    /// Batched cross-pass control for Q, K, V (2 GPU syncs total instead of 9).
+    fn apply_control_qkv(
+        &mut self,
+        inputs: &mut [Vec<f32>; 3],
+        msgs: &[f32],
+        loop_idx: usize,
+        t: usize,
+    ) -> Result<(), UniversalError<B::Error>> {
+        let e = self.cfg.n_embd;
+        let rank = self.cfg.gate_rank;
+        let msg_v = [
+            extract_query(msgs, 0, 4, t, e),
+            extract_query(msgs, 1, 4, t, e),
+            extract_query(msgs, 2, 4, t, e),
+        ];
+        let mut cats = [
+            vec![0f32; t * 2 * e],
+            vec![0f32; t * 2 * e],
+            vec![0f32; t * 2 * e],
+        ];
+        for j in 0..3 {
+            let mut cn = inputs[j].clone();
+            let mut mn = msg_v[j].clone();
+            rms_norm_inplace(&mut cn, None, 1e-6, e);
+            rms_norm_inplace(&mut mn, None, 1e-6, e);
+            for tok in 0..t {
+                cats[j][tok * 2 * e..tok * 2 * e + e].copy_from_slice(&cn[tok * e..(tok + 1) * e]);
+                cats[j][tok * 2 * e + e..(tok + 1) * 2 * e]
+                    .copy_from_slice(&mn[tok * e..(tok + 1) * e]);
+            }
+        }
+        let mut g0 = vec![0f32; t * rank];
+        let mut g1 = vec![0f32; t * rank];
+        let mut g2 = vec![0f32; t * rank];
+        let ll = &self.loop_layers[loop_idx];
+        self.scratch.matmul_batch(
+            &self.backend,
+            &mut [
+                (&ll.ctrl_down[0], &cats[0], &mut g0),
+                (&ll.ctrl_down[1], &cats[1], &mut g1),
+                (&ll.ctrl_down[2], &cats[2], &mut g2),
+            ],
+            t,
+        )?;
+        let mut ga0 = vec![0f32; t * e];
+        let mut fo0 = vec![0f32; t * e];
+        let mut ga1 = vec![0f32; t * e];
+        let mut fo1 = vec![0f32; t * e];
+        let mut ga2 = vec![0f32; t * e];
+        let mut fo2 = vec![0f32; t * e];
+        self.scratch.matmul_batch(
+            &self.backend,
+            &mut [
+                (&ll.ctrl_gain[0], &g0, &mut ga0),
+                (&ll.ctrl_forget[0], &g0, &mut fo0),
+                (&ll.ctrl_gain[1], &g1, &mut ga1),
+                (&ll.ctrl_forget[1], &g1, &mut fo1),
+                (&ll.ctrl_gain[2], &g2, &mut ga2),
+                (&ll.ctrl_forget[2], &g2, &mut fo2),
+            ],
+            t,
+        )?;
+        let pairs = [(&ga0, &fo0), (&ga1, &fo1), (&ga2, &fo2)];
+        for (j, (ga, fo)) in pairs.into_iter().enumerate() {
+            for i in 0..t * e {
+                let g = ga[i].tanh();
+                let f = fo[i].tanh();
+                inputs[j][i] = (1.0 - f) * inputs[j][i] + g * msg_v[j][i];
+            }
+        }
+        Ok(())
     }
 
     fn apply_control(
