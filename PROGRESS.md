@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 18) — Fix Mistral 5 / Tekken `[THINK]` e `[TOOL_CALLS]name[ARGS]{...}` in `rustico-server`
+- **Problema** (rilevato su DSH con NemoChonk-95B-A7B): `read_events` preservava solo `<think>`/`</think>` (scartando i token speciali Tekken `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]` prima dei parser), e `ToolDialect::Mistral` gestiva solo il vecchio formato JSON v3 `[TOOL_CALLS][{...}]`, lasciando sia il ragionamento sia `glob{"pattern":"*"}` dentro `content`.
+- **Modifiche**:
+  - `crates/rustico-server/src/lib.rs`: `read_events` preserva anche `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]`, inizializza `ThinkWatch` con i tag del template (`MISTRAL_THINK` o `THINK`) e chiude il budget con `tags.close`.
+  - `crates/rustico-server/src/toolcalls.rs`: aggiunto `Close::Mistral` + `mistral_end` / `mistral_calls` per parsare sia Mistral 5 / Tekken (`[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}`) sia legacy Mistral v3 (`[TOOL_CALLS][{...}]`), più rilevamento architettura `nemochonk` e test unitario `mistral5_tekken_tool_calls_single_multi_and_streaming`.
+- **Verifica**: `cargo test -p rustico-server` (137/137 verdi), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), build release SYCL ok + test live `/v1/chat/completions` con `tools` sulla B60.
+
 ### 2026-12-30 (parte 17) — NemoChonk Vision (Pixtral `--vision-only` + `--mmproj`) e scaling contesti 90K–400K su B60
 - **Modifiche**:
   - `crates/rustico-cli/src/convert_nemochonk.rs`: aggiunto `--vision-only` per estrarre i 276 tensori Pixtral (`vision_encoder.*`, `pre_mm_projector_norm.*`, `patch_merger.*`, `vision_language_adapter.*`) in un `mmproj` GGUF standard (`clip.projector_type = "pixtral"`, 3.34 GB in 9.7 s) con permutazione automatica delle colonne di `mm.patch_merger.weight` da PyTorch `nn.Unfold` `[c * m² + s]` a patch-major `[s * ve + c]` compatibile con `rustico-vision` / llama.cpp.

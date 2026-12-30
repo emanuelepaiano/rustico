@@ -896,16 +896,31 @@ fn read_events(
     let started = std::time::Instant::now();
     let mut first: Option<std::time::Instant> = None;
     let mut staged = false;
+    let tags = if st.chat.as_ref().is_some_and(|c| c.mistral()) {
+        reasoning::MISTRAL_THINK
+    } else {
+        reasoning::THINK
+    };
     // The thinking budget: tokens so far, whether the block is still open, the ids to continue from.
-    let mut watch = reasoning::ThinkWatch::new(budget.is_some());
+    let mut watch = reasoning::ThinkWatch::new(budget.is_some()).with_tags(tags);
     let mut think_tokens = 0usize;
     let mut ids: Vec<u32> = Vec::new();
     let mut h = h;
-    // `<think>` and `</think>` are tokens the detokenizer would hide: the split needs their text.
-    let think_ids: Vec<u32> = ["<think>", "</think>"]
-        .iter()
-        .filter_map(|t| tok.token_id(t))
-        .collect();
+    // Control tokens that the detokenizer would hide, but the reasoning splitter and tool-call
+    // parser need their literal text (Qwen `<think>`, Mistral 5 / Tekken `[THINK]`, `[TOOL_CALLS]`,
+    // `[ARGS]`, `[CALL_ID]`).
+    let keep_ids: Vec<u32> = [
+        "<think>",
+        "</think>",
+        "[THINK]",
+        "[/THINK]",
+        "[TOOL_CALLS]",
+        "[ARGS]",
+        "[CALL_ID]",
+    ]
+    .iter()
+    .filter_map(|t| tok.token_id(t))
+    .collect();
     'stage: loop {
         let mut force: Option<String> = None;
         for ev in h.events.iter() {
@@ -938,7 +953,7 @@ fn read_events(
                     if watch.open {
                         think_tokens += 1;
                     }
-                    pending.extend(tok.token_bytes(t, think_ids.contains(&t)));
+                    pending.extend(tok.token_bytes(t, keep_ids.contains(&t)));
                     let valid = utf8_prefix(&pending);
                     if valid > 0 {
                         let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
@@ -975,7 +990,7 @@ fn read_events(
                         && pending.is_empty()
                         && think_tokens >= *b
                     {
-                        force = Some(format!("\n{msg}\n</think>\n\n"));
+                        force = Some(format!("\n{msg}\n{}\n\n", tags.close));
                         break;
                     }
                 }
