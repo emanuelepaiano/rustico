@@ -66,6 +66,11 @@ pub struct Model<'m, B: Backend + 'm> {
     head_mix: B::HcMix<'m>,
     output: B::Matrix<'m>,
     mtp: Option<Mtp<'m, B>>,
+    steer_dirs: Vec<Option<B::Buffer>>,
+    steer_scale: f32,
+    steer_mode: u32,
+    capturing: std::sync::atomic::AtomicBool,
+    capture_last: std::sync::Mutex<Option<Vec<Vec<f32>>>>,
 }
 
 /// The MTP block (`blk.{n_layer}`): a draft head taking a token and the main model's residual.
@@ -408,9 +413,107 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             head_mix: b.prepare_hc_mix(&d.hc, &v.head_mix).map_err(be)?,
             output: b.prepare_matrix(&v.output).map_err(be)?,
             mtp: None,
+            steer_dirs: Vec::new(),
+            steer_scale: 0.0,
+            steer_mode: 0,
+            capturing: std::sync::atomic::AtomicBool::new(false),
+            capture_last: std::sync::Mutex::new(None),
             dims: d.clone(),
             backend,
         })
+    }
+
+    /// Uploads a [`crate::ControlVector`] to device buffers for zero-overhead inference steering.
+    pub fn set_control_vector(
+        &mut self,
+        cv: &crate::ControlVector,
+    ) -> Result<(), GraphError<B::Error>> {
+        let be = GraphError::Backend;
+        let mut dirs = Vec::with_capacity(cv.layers.len());
+        for layer in &cv.layers {
+            if let Some(v) = layer {
+                let mut buf = self.backend.alloc(v.len()).map_err(be)?;
+                self.backend.upload(v, &mut buf).map_err(be)?;
+                dirs.push(Some(buf));
+            } else {
+                dirs.push(None);
+            }
+        }
+        self.steer_dirs = dirs;
+        self.steer_scale = cv.scale;
+        self.steer_mode = match cv.mode {
+            crate::SteeringMode::Add => 0,
+            crate::SteeringMode::Project => 1,
+        };
+        Ok(())
+    }
+
+    pub fn begin_capture(&self) {
+        if let Ok(mut g) = self.capture_last.lock() {
+            *g = Some(Vec::with_capacity(self.layers.len()));
+        }
+        self.capturing
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn take_capture(&self) -> Vec<Vec<f32>> {
+        self.capturing
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.capture_last
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    fn has_layer_hook(&self, il: usize) -> bool {
+        self.steer_dirs.get(il).is_some_and(Option::is_some)
+            || self.capturing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn apply_layer_hook(
+        &self,
+        il: usize,
+        res: &mut B::Buffer,
+        last_buf: &mut B::Buffer,
+        n: usize,
+    ) -> Result<(), GraphError<B::Error>> {
+        let be = GraphError::Backend;
+        let hc = &self.dims.hc;
+        if let Some(Some(dir)) = self.steer_dirs.get(il) {
+            self.backend
+                .steer_rows(
+                    res,
+                    dir,
+                    self.steer_scale,
+                    self.steer_mode,
+                    n * hc.count,
+                    self.dims.n_embd,
+                )
+                .map_err(be)?;
+        }
+        if self.capturing.load(std::sync::atomic::Ordering::Acquire) {
+            self.backend
+                .copy_rows(res, n - 1, last_buf, 0, 1, hc.width())
+                .map_err(be)?;
+            let mut host = vec![0f32; hc.width()];
+            self.backend.download(last_buf, &mut host).map_err(be)?;
+            let e = self.dims.n_embd;
+            let inv = 1.0 / hc.count as f32;
+            let mut mean = vec![0f32; e];
+            for s in 0..hc.count {
+                for (m, &v) in mean.iter_mut().zip(&host[s * e..(s + 1) * e]) {
+                    *m += v * inv;
+                }
+            }
+            if let Ok(mut g) = self.capture_last.lock()
+                && let Some(cap) = g.as_mut()
+            {
+                cap.push(mean);
+            }
+        }
+        Ok(())
     }
 
     /// The `n` most read Engram table rows (see [`Backend::engram_hot_rows`]); empty without
@@ -1652,13 +1755,21 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 b.moe_prefetch(&d.moe, &next.ffn, x, n).map_err(be)?;
             }
             b.moe_ffn(&d.moe, &l.ffn, x, y, n).map_err(be)?;
+            let hook = self.has_layer_hook(il);
             match self.layers.get(il + 1) {
-                Some(next) if self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) => {
+                Some(next)
+                    if !hook && self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) =>
+                {
                     b.hc_combine_mix(hc, &next.attn_mix, res, y, inject, x, n)
                         .map_err(be)?;
                     mixed = true;
                 }
-                _ => b.hc_combine(hc, res, y, inject, n).map_err(be)?,
+                _ => {
+                    b.hc_combine(hc, res, y, inject, n).map_err(be)?;
+                    if hook {
+                        self.apply_layer_hook(il, res, sres, n)?;
+                    }
+                }
             }
         }
         for (st, toks) in seqs.iter_mut() {
@@ -1787,8 +1898,11 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                 b.moe_prefetch(&d.moe, &next.ffn, &ws.x, n).map_err(be)?;
             }
             b.moe_ffn(&d.moe, &l.ffn, &ws.x, &mut ws.y, n).map_err(be)?;
+            let hook = self.has_layer_hook(il);
             match self.layers.get(il + 1) {
-                Some(next) if self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) => {
+                Some(next)
+                    if !hook && self.engram.as_ref().is_none_or(|(el, _, _)| *el != il + 1) =>
+                {
                     b.hc_combine_mix(
                         hc,
                         &next.attn_mix,
@@ -1801,9 +1915,13 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
                     .map_err(be)?;
                     mixed = true;
                 }
-                _ => b
-                    .hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
-                    .map_err(be)?,
+                _ => {
+                    b.hc_combine(hc, &mut ws.res, &ws.y, &ws.inject, n)
+                        .map_err(be)?;
+                    if hook {
+                        self.apply_layer_hook(il, &mut ws.res, &mut ws.last, n)?;
+                    }
+                }
             }
         }
         st.pos += n;
@@ -2011,6 +2129,9 @@ impl<'m, B: Backend + 'm> Model<'m, B> {
             // Phase C: elementwise residual combine over all `n` tokens (0 scratch).
             b.hc_combine(hc, &mut res_all, &y_all, &inj_all, n)
                 .map_err(be)?;
+            if self.has_layer_hook(il) {
+                self.apply_layer_hook(il, &mut res_all, &mut ws.last, n)?;
+            }
         }
 
         drop(tmp_sub);

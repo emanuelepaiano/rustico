@@ -418,6 +418,24 @@ pub fn load<'m, D: NemoDevice>(
     })
 }
 
+impl<D: NemoDevice> Runner<'_, D> {
+    pub fn layer_dims(&self) -> (usize, usize) {
+        (self.net.cfg.layers.len(), self.net.cfg.n_embd as usize)
+    }
+
+    pub fn set_control_vector(&mut self, cv: &rustico_model::ControlVector) -> Result<()> {
+        self.net.set_control_vector(cv)?;
+        Ok(())
+    }
+
+    pub fn capture_last_hiddens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let mut st = self.net.new_state()?;
+        self.net.begin_capture();
+        self.net.forward(&mut st, tokens, false, None, None)?;
+        Ok(self.net.take_capture())
+    }
+}
+
 impl<D: NemoDevice> Forward for Runner<'_, D> {
     type State = State<D::Buf>;
     type Checkpoint = Checkpoint;
