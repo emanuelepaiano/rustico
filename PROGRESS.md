@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 10) — Activation Steering & Control Vectors (`--control-vector`, `--steering-mode add|project`, `rustico control-vector`)
+- **Modifiche**:
+  - `crates/rustico-model/src/control_vector.rs`: `ControlVector` e `SteeringMode::{Add, Project}` compatibili con il formato GGUF `llama.cpp` (`direction.1`..`direction.N`, F32/F16/BF16), `ControlVector::from_contrastive` e `ControlVector::save_gguf`.
+  - `crates/rustico-sycl/cpp/{rsycl.h,inkling2.cpp}` e `crates/rustico-sycl/src/inkling2.rs`: kernel 100% GPU `rsycl_ink_steer` (modalità `add` e `project` con `sycl::reduce_over_group`, zero trasferimenti host↔GPU) + `set_control_vector` + `begin_capture`/`take_capture`.
+  - `crates/rustico-model/src/universal/{dense,moe,qwen35moe,lfm2,inkling2}.rs` e `crates/rustico-cpu/src/{minicpm,moe_arch}.rs`: hook per-layer di steering (`apply_host`) e cattura degli hidden states dell'ultimo token.
+  - `crates/rustico-cli/src/{cvector,universal,run,serve,main}.rs`: flag `--control-vector`, `--control-vector-scale`, `--control-vector-layers`, `--steering-mode add|project` in `run` e `serve`, più sottocomando `rustico control-vector --model ... --pos <FILE> --neg <FILE> --out <FILE.gguf>` per generare vettori contrastivi su GPU/CPU.
+- **Verifica**:
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), 3/3 unit test `rustico_model::control_vector` verdi (incluso roundtrip GGUF).
+  - Test live su Intel Arc Pro B60 (`Inkling-2-Mini-B60-Q4_0`, `--sycl 0`): generazione `style.gguf` (48 layer × 2304 embd, 4+4 prompt) in 9.8 s; `project` con `scale=0.0` bit-identico al baseline (**43.07 vs 42.12 tok/s**, zero regressione); `add` (`scale=-2.0`, `10..40`) **42.63 tok/s** e `project` (`scale=1.0`, `10..40`) **42.74 tok/s**.
+
 ### 2026-12-30 (parte 9) — Chiusura M22 (S3: MTP `deepseek2`/`qwen35moe`) e M23 (V3 `lfm2`, V4 `minicpmv`, V5 `pixtral`)
 - **Modifiche**:
   - `rustico-vision/src/{config,encoder}.rs`: aggiunti `Projector::Lfm2V` (`lfm2`/`lfm3vl`: SigLIP + pixel-unshuffle + `mm.input_norm` + MLP), `Projector::MiniCpmV` (`resampler` Perceiver cross-attention con 2D sinusoidal pos emb + `minicpmv4_6`/`4_7`), `Projector::Pixtral` (`pixtral`: RMSNorm + 2D RoPE interleaved + SwiGLU + `mm.patch_merger` + `v.token_embd.img_break`).

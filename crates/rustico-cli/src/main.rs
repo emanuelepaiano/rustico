@@ -10,6 +10,7 @@ mod config_yaml;
 mod convert_dflash;
 mod convert_nemochonk;
 mod cpu;
+mod cvector;
 mod describe;
 mod drafter;
 mod gpu;
@@ -142,6 +143,8 @@ enum Cmd {
     Quantize(quantize::Args),
     /// Re-quantize any GGUF into a B60-friendly Q4_0 / Q4_K / Q8_0 GGUF (streaming, multi-threaded).
     Requant(requant::Args),
+    /// Build a `llama.cpp`-compatible control vector GGUF from contrastive `--pos` / `--neg` prompt files.
+    ControlVector(cvector::Args),
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
     NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
@@ -276,6 +279,7 @@ fn main() -> Result<()> {
         Cmd::ConvertNemochonk(a) => convert_nemochonk::run(&a),
         Cmd::Quantize(a) => quantize::run(&a),
         Cmd::Requant(a) => requant::run(&a),
+        Cmd::ControlVector(a) => cvector::run(&a),
         Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {

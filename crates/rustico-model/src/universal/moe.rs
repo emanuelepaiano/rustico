@@ -105,6 +105,8 @@ pub struct GeneralMoeGpu<'m, B: Backend + 'm> {
     output_norm: Vec<f32>,
     output: B::Matrix<'m>,
     mtp: Option<super::MtpHead<'m, B>>,
+    control_vector: Option<crate::ControlVector>,
+    capture_last: Option<Vec<Vec<f32>>>,
     scratch: DeviceScratch<B>,
 }
 
@@ -288,8 +290,22 @@ impl<'m, B: Backend + 'm> GeneralMoeGpu<'m, B> {
             output_norm,
             output,
             mtp,
+            control_vector: None,
+            capture_last: None,
             scratch,
         })
+    }
+
+    pub fn set_control_vector(&mut self, cv: crate::ControlVector) {
+        self.control_vector = Some(cv);
+    }
+
+    pub fn begin_capture(&mut self) {
+        self.capture_last = Some(Vec::with_capacity(self.cfg.n_layer));
+    }
+
+    pub fn take_capture(&mut self) -> Vec<Vec<f32>> {
+        self.capture_last.take().unwrap_or_default()
     }
 
     pub fn mtp_supported(&self) -> bool {
@@ -752,6 +768,12 @@ impl<'m, B: Backend + 'm> GeneralMoeGpu<'m, B> {
                     }
                     axpy(1.0, &o, &mut x);
                 }
+            }
+            if let Some(cv) = &self.control_vector {
+                cv.apply_host(il, &mut x);
+            }
+            if let Some(cap) = &mut self.capture_last {
+                cap.push(x[(t - 1) * e..t * e].to_vec());
             }
         }
 

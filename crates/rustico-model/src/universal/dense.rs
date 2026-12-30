@@ -60,6 +60,8 @@ pub struct DenseGpu<'m, B: Backend + 'm> {
     output: B::Matrix<'m>,
     rope_factors_short: Option<Vec<f32>>,
     rope_factors_long: Option<Vec<f32>>,
+    control_vector: Option<crate::ControlVector>,
+    capture_last: Option<Vec<Vec<f32>>>,
     scratch: DeviceScratch<B>,
 }
 
@@ -119,8 +121,22 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
             output,
             rope_factors_short,
             rope_factors_long,
+            control_vector: None,
+            capture_last: None,
             scratch,
         })
+    }
+
+    pub fn set_control_vector(&mut self, cv: crate::ControlVector) {
+        self.control_vector = Some(cv);
+    }
+
+    pub fn begin_capture(&mut self) {
+        self.capture_last = Some(Vec::with_capacity(self.cfg.n_layer));
+    }
+
+    pub fn take_capture(&mut self) -> Vec<Vec<f32>> {
+        self.capture_last.take().unwrap_or_default()
     }
 
     pub fn cfg(&self) -> &MiniCpmConfig {
@@ -402,6 +418,12 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
             self.scratch
                 .matmul(&self.backend, &l.wdown, &g, &mut o, t)?;
             axpy(res_scale, &o, &mut x);
+            if let Some(cv) = &self.control_vector {
+                cv.apply_host(il, &mut x);
+            }
+            if let Some(cap) = &mut self.capture_last {
+                cap.push(x[(t - 1) * e..t * e].to_vec());
+            }
         }
 
         st.pos += t;

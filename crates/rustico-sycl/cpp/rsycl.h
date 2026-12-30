@@ -108,6 +108,7 @@ int rsycl_ink_sigmoid_topk(rsycl_ctx*, const float* logits, const float* bias, u
                            float* wts, int n_exp, int n_used, float scale, int t);
 int rsycl_ink_add(rsycl_ctx*, const float* x, float* y, int n);
 int rsycl_ink_softcap(rsycl_ctx*, float* x, float cap, int n);
+int rsycl_ink_steer(rsycl_ctx*, float* x, const float* dir, float scale, int mode, int t, int e);
 // NeoX / M-RoPE in place on x (tokens x heads x head_dim); pos = 4 int32 per token.
 int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, int head_dim, int n_dims,
                float theta_scale, int s0, int s1, int s2, int s3, int interleaved);
