@@ -34,11 +34,25 @@ struct Block {
     down: (Vec<f32>, Vec<f32>),
 }
 
+struct Resampler {
+    num_query: usize,
+    query: Vec<f32>,
+    kv_proj: Vec<f32>,
+    ln_q: (Vec<f32>, Vec<f32>),
+    ln_kv: (Vec<f32>, Vec<f32>),
+    attn_q: (Vec<f32>, Vec<f32>),
+    attn_k: (Vec<f32>, Vec<f32>),
+    attn_v: (Vec<f32>, Vec<f32>),
+    attn_o: (Vec<f32>, Vec<f32>),
+    ln_post: (Vec<f32>, Vec<f32>),
+    proj: Vec<f32>,
+}
+
 /// All weights as f32 (the file has BF16 matrices): about 1.8 GB for the Qwen4 tower,
 /// ~1.3 GB for Inkling 2.
 pub struct VisionEncoder {
     cfg: VisionConfig,
-    /// `patch_embd.weight` (+ `patch_embd.weight.1` for Qwen3-VL).
+    /// `patch_embd.weight` (+ `patch_embd.weight.1` for Qwen3-VL / Qwen2-VL).
     patch_w: Vec<f32>,
     patch_b: Vec<f32>,
     pos: Vec<f32>,
@@ -47,6 +61,10 @@ pub struct VisionEncoder {
     pre_ln: Option<(Vec<f32>, Vec<f32>)>,
     blocks: Vec<Block>,
     post_ln: Option<(Vec<f32>, Vec<f32>)>,
+    mm_input_norm: Option<(Vec<f32>, Vec<f32>)>,
+    mm_patch_merger: Option<Vec<f32>>,
+    img_break: Option<Vec<f32>>,
+    resampler: Option<Resampler>,
     mm0: (Vec<f32>, Vec<f32>),
     mm2: (Vec<f32>, Vec<f32>),
 }
@@ -170,6 +188,59 @@ impl VisionEncoder {
             None
         };
         let m = cfg.merge * cfg.merge * e;
+        let mm_input_norm = if f.header.tensor("mm.input_norm.weight").is_some() {
+            let dim = if cfg.projector == Projector::Pixtral {
+                e
+            } else {
+                m
+            };
+            let w = load(f, "mm.input_norm.weight", dim)?;
+            let b = load_opt(f, "mm.input_norm.bias", dim)?.unwrap_or_else(|| vec![0.0; dim]);
+            Some((w, b))
+        } else {
+            None
+        };
+        let mm_patch_merger = load_opt(f, "mm.patch_merger.weight", m * e)?;
+        let img_break = load_opt(f, "v.token_embd.img_break", cfg.proj_dim)?;
+        let resampler = if cfg.projector == Projector::MiniCpmV
+            && f.header.tensor("resampler.query").is_some()
+        {
+            let qt = f
+                .header
+                .tensor("resampler.query")
+                .ok_or_else(|| EncoderError::Missing("resampler.query".into()))?;
+            let pd = cfg.proj_dim;
+            let num_query = (qt.n_elements() as usize) / pd;
+            let r_norm = |s: &str| -> Result<_, EncoderError> {
+                let w = load(f, &format!("resampler.ln_{s}.weight"), pd)?;
+                let b = load_opt(f, &format!("resampler.ln_{s}.bias"), pd)?
+                    .unwrap_or_else(|| vec![0.0; pd]);
+                Ok((w, b))
+            };
+            let r_attn = |s: &str| -> Result<_, EncoderError> {
+                pair(
+                    &format!("resampler.attn.{s}.weight"),
+                    &format!("resampler.attn.{s}.bias"),
+                    pd,
+                    pd,
+                )
+            };
+            Some(Resampler {
+                num_query,
+                query: load(f, "resampler.query", num_query * pd)?,
+                kv_proj: load(f, "resampler.kv.weight", e * pd)?,
+                ln_q: r_norm("q")?,
+                ln_kv: r_norm("kv")?,
+                attn_q: r_attn("q")?,
+                attn_k: r_attn("k")?,
+                attn_v: r_attn("v")?,
+                attn_o: r_attn("out")?,
+                ln_post: r_norm("post")?,
+                proj: load(f, "resampler.proj.weight", pd * pd)?,
+            })
+        } else {
+            None
+        };
         let (mm0, mm2) = match cfg.projector {
             Projector::Qwen3Vl => (
                 pair("mm.0.weight", "mm.0.bias", m, m)?,
@@ -179,10 +250,44 @@ impl VisionEncoder {
                 pair("mm.0.weight", "mm.0.bias", m, m)?,
                 pair("mm.1.weight", "mm.1.bias", m, cfg.proj_dim)?,
             ),
-            Projector::Inkling2V => (
-                pair("mm.1.weight", "mm.1.bias", m, m)?,
-                pair("mm.2.weight", "mm.2.bias", m, cfg.proj_dim)?,
-            ),
+            Projector::Inkling2V | Projector::Lfm2V => {
+                let mid = f
+                    .header
+                    .tensor("mm.1.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map_or(m, |v| v as usize);
+                (
+                    pair("mm.1.weight", "mm.1.bias", m, mid)?,
+                    pair("mm.2.weight", "mm.2.bias", mid, cfg.proj_dim)?,
+                )
+            }
+            Projector::Pixtral => {
+                let in_dim = if mm_patch_merger.is_some() { e } else { m };
+                let mid = f
+                    .header
+                    .tensor("mm.1.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map_or(cfg.proj_dim, |v| v as usize);
+                (
+                    pair("mm.1.weight", "mm.1.bias", in_dim, mid)?,
+                    pair("mm.2.weight", "mm.2.bias", mid, cfg.proj_dim)?,
+                )
+            }
+            Projector::MiniCpmV => {
+                if resampler.is_some() {
+                    ((Vec::new(), Vec::new()), (Vec::new(), Vec::new()))
+                } else {
+                    let mid = f
+                        .header
+                        .tensor("mm.0.weight")
+                        .and_then(|t| t.dims.get(1).copied())
+                        .map_or(m, |v| v as usize);
+                    (
+                        pair("mm.0.weight", "mm.0.bias", m, mid)?,
+                        pair("mm.2.weight", "mm.2.bias", mid, cfg.proj_dim)?,
+                    )
+                }
+            }
         };
         let pos = if cfg.n_pos_side > 0 {
             load(
@@ -202,6 +307,10 @@ impl VisionEncoder {
             pre_ln,
             blocks,
             post_ln,
+            mm_input_norm,
+            mm_patch_merger,
+            img_break,
+            resampler,
             mm0,
             mm2,
         })
@@ -235,8 +344,12 @@ impl VisionEncoder {
         let (nx, ny) = (img.w / p, img.h / p);
         let n_patches = nx * ny;
         let is_ink = c.projector == Projector::Inkling2V;
+        let is_row_major = matches!(
+            c.projector,
+            Projector::Inkling2V | Projector::Lfm2V | Projector::MiniCpmV | Projector::Pixtral
+        );
 
-        let coords: Vec<(usize, usize)> = if is_ink {
+        let coords: Vec<(usize, usize)> = if is_row_major {
             (0..ny)
                 .flat_map(|py| (0..nx).map(move |px| (py, px)))
                 .collect()
@@ -247,7 +360,7 @@ impl VisionEncoder {
         // Patch embedding + bias + optional interpolated position embedding.
         let pos = if self.pos.is_empty() {
             Vec::new()
-        } else if is_ink {
+        } else if is_row_major {
             interpolated_positions_half_pixel(&self.pos, c.n_pos_side, e, nx, ny)
         } else {
             interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny)
@@ -281,12 +394,18 @@ impl VisionEncoder {
 
         let hd = c.head_dim();
         let half = hd / 2;
-        let rope = if is_ink {
+        let use_rope = !matches!(c.projector, Projector::Lfm2V | Projector::MiniCpmV);
+        let rope_adjacent = matches!(c.projector, Projector::Inkling2V | Projector::Pixtral);
+        let rope = if !use_rope {
+            Vec::new()
+        } else if is_ink {
             rope_table_inkling2v(nx, ny, hd)
+        } else if c.projector == Projector::Pixtral {
+            rope_table_pixtral(nx, ny, hd)
         } else {
             rope_table(&coords, hd)
         };
-        let is_rms = c.projector == Projector::Qwen25Vl;
+        let is_rms = matches!(c.projector, Projector::Qwen25Vl | Projector::Pixtral);
         let norm_fn = |inp: &[f32], wb: &(Vec<f32>, Vec<f32>), out: &mut [f32]| {
             if is_rms {
                 rms_norm_rows(inp, &wb.0, e, c.eps, out);
@@ -319,20 +438,23 @@ impl VisionEncoder {
             norm_fn(&x, &b.ln1, &mut cur);
             let mut qkv = vec![0f32; n * 3 * e];
             linear(&cur, &b.qkv.0, &b.qkv.1, e, 3 * e, &mut qkv);
-            for t in 0..n {
-                for part in 0..2 {
-                    for h in 0..c.n_head {
-                        let v = &mut qkv[t * 3 * e + part * e + h * hd..][..hd];
-                        for i in 0..half {
-                            let (cs, sn) = (rope[(t * half + i) * 2], rope[(t * half + i) * 2 + 1]);
-                            if is_ink {
-                                let (a, bb) = (v[2 * i], v[2 * i + 1]);
-                                v[2 * i] = a * cs - bb * sn;
-                                v[2 * i + 1] = a * sn + bb * cs;
-                            } else {
-                                let (a, bb) = (v[i], v[i + half]);
-                                v[i] = a * cs - bb * sn;
-                                v[i + half] = a * sn + bb * cs;
+            if use_rope {
+                for t in 0..n {
+                    for part in 0..2 {
+                        for h in 0..c.n_head {
+                            let v = &mut qkv[t * 3 * e + part * e + h * hd..][..hd];
+                            for i in 0..half {
+                                let (cs, sn) =
+                                    (rope[(t * half + i) * 2], rope[(t * half + i) * 2 + 1]);
+                                if rope_adjacent {
+                                    let (a, bb) = (v[2 * i], v[2 * i + 1]);
+                                    v[2 * i] = a * cs - bb * sn;
+                                    v[2 * i + 1] = a * sn + bb * cs;
+                                } else {
+                                    let (a, bb) = (v[i], v[i + half]);
+                                    v[i] = a * cs - bb * sn;
+                                    v[i + half] = a * sn + bb * cs;
+                                }
                             }
                         }
                     }
@@ -386,11 +508,23 @@ impl VisionEncoder {
         } else {
             cur.copy_from_slice(&x);
         }
+        if let Some(res) = &self.resampler {
+            let out = run_resampler(res, &cur[n_cls * e..], nx, ny, e, c.proj_dim, c.eps);
+            trace("out", &out);
+            return Ok(out);
+        }
         // Merge m×m neighbours.
         let me = m * m * e;
         let nt = n_patches / (m * m);
-        let merged = if is_ink {
-            let patches = &cur[n_cls * e..];
+        let mut proj_in = if is_row_major && m > 1 {
+            let mut patches = cur[n_cls * e..].to_vec();
+            if c.projector == Projector::Pixtral
+                && let Some(norm) = &self.mm_input_norm
+            {
+                let mut normed = vec![0f32; patches.len()];
+                rms_norm_rows(&patches, &norm.0, e, c.eps, &mut normed);
+                patches = normed;
+            }
             let mut buf = vec![0f32; nt * me];
             let (gx, gy) = (nx / m, ny / m);
             for ty in 0..gy {
@@ -406,15 +540,44 @@ impl VisionEncoder {
                     }
                 }
             }
-            buf
+            if let Some(pm) = &self.mm_patch_merger {
+                let mut out_pm = vec![0f32; nt * e];
+                linear(&buf, pm, &vec![0.0; e], me, e, &mut out_pm);
+                out_pm
+            } else {
+                buf
+            }
+        } else if is_row_major {
+            cur[n_cls * e..].to_vec()
         } else {
             cur
         };
-        let mut h = vec![0f32; nt * me];
-        linear(&merged, &self.mm0.0, &self.mm0.1, me, me, &mut h);
+        if c.projector == Projector::Lfm2V
+            && let Some(norm) = &self.mm_input_norm
+        {
+            let mut normed = vec![0f32; proj_in.len()];
+            layer_norm(&proj_in, norm, me, 1e-5, &mut normed);
+            proj_in = normed;
+        }
+        let in_dim = proj_in.len() / nt;
+        let mid_dim = self.mm0.1.len();
+        let mut h = vec![0f32; nt * mid_dim];
+        linear(&proj_in, &self.mm0.0, &self.mm0.1, in_dim, mid_dim, &mut h);
         h.iter_mut().for_each(|v| *v = act(*v));
         let mut out = vec![0f32; nt * c.proj_dim];
-        linear(&h, &self.mm2.0, &self.mm2.1, me, c.proj_dim, &mut out);
+        linear(&h, &self.mm2.0, &self.mm2.1, mid_dim, c.proj_dim, &mut out);
+        if let Some(brk) = &self.img_break {
+            let (gx, gy) = (nx / m, ny / m);
+            let mut with_brk = Vec::with_capacity((nt + gy.saturating_sub(1)) * c.proj_dim);
+            for ty in 0..gy {
+                let row_start = ty * gx * c.proj_dim;
+                with_brk.extend_from_slice(&out[row_start..row_start + gx * c.proj_dim]);
+                if ty + 1 < gy {
+                    with_brk.extend_from_slice(brk);
+                }
+            }
+            out = with_brk;
+        }
         trace("out", &out);
         Ok(out)
     }
@@ -451,6 +614,113 @@ pub fn rope_table(coords: &[(usize, usize)], hd: usize) -> Vec<f32> {
             })
         })
         .collect()
+}
+
+/// `(cos, sin)` for Pixtral 2D RoPE (`build_rope_2d` with `pos_h`, `pos_w`, `interleave_freq = true`).
+fn rope_table_pixtral(nx: usize, ny: usize, hd: usize) -> Vec<f32> {
+    let half = hd / 2;
+    let sect = half / 2;
+    let theta = 10000f32;
+    let theta_scale = theta.powf(-2.0 / half as f32);
+    let odd_scale = theta.powf(-2.0 / hd as f32);
+    let mut out = Vec::with_capacity(nx * ny * half * 2);
+    for y in 0..ny {
+        for x in 0..nx {
+            for i in 0..half {
+                let th = if i < sect {
+                    y as f32 * theta_scale.powi(i as i32)
+                } else {
+                    x as f32 * odd_scale * theta_scale.powi((i - sect) as i32)
+                };
+                out.push(th.cos());
+                out.push(th.sin());
+            }
+        }
+    }
+    out
+}
+
+/// Perceiver Resampler projector for MiniCPM-V (`mtmd_graph_minicpmv`).
+fn run_resampler(
+    r: &Resampler,
+    embd: &[f32],
+    nx: usize,
+    ny: usize,
+    e: usize,
+    pd: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let n_pos = nx * ny;
+    let nq = r.num_query;
+    let mut v_raw = vec![0f32; n_pos * pd];
+    linear(embd, &r.kv_proj, &vec![0.0; pd], e, pd, &mut v_raw);
+    let mut q_norm = vec![0f32; nq * pd];
+    let mut v_norm = vec![0f32; n_pos * pd];
+    layer_norm(&r.query, &r.ln_q, pd, eps, &mut q_norm);
+    layer_norm(&v_raw, &r.ln_kv, pd, eps, &mut v_norm);
+
+    // 2D sinusoidal position embedding added to K: [sin(x*w), cos(x*w), sin(y*w), cos(y*w)]
+    let qdim = pd / 4;
+    let omega: Vec<f32> = (0..qdim)
+        .map(|i| 1.0 / 10000f32.powf(i as f32 / qdim as f32))
+        .collect();
+    let mut k_in = v_norm.clone();
+    for y in 0..ny {
+        for x in 0..nx {
+            let row = &mut k_in[(y * nx + x) * pd..][..pd];
+            for i in 0..qdim {
+                let tx = x as f32 * omega[i];
+                let ty = y as f32 * omega[i];
+                row[i] += tx.sin();
+                row[qdim + i] += tx.cos();
+                row[2 * qdim + i] += ty.sin();
+                row[3 * qdim + i] += ty.cos();
+            }
+        }
+    }
+
+    let mut q_proj = vec![0f32; nq * pd];
+    let mut k_proj = vec![0f32; n_pos * pd];
+    let mut v_proj = vec![0f32; n_pos * pd];
+    linear(&q_norm, &r.attn_q.0, &r.attn_q.1, pd, pd, &mut q_proj);
+    linear(&k_in, &r.attn_k.0, &r.attn_k.1, pd, pd, &mut k_proj);
+    linear(&v_norm, &r.attn_v.0, &r.attn_v.1, pd, pd, &mut v_proj);
+
+    let hd = 128.min(pd);
+    let heads = (pd / hd).max(1);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut ctx = vec![0f32; nq * pd];
+    for t in 0..nq {
+        for h in 0..heads {
+            let qh = &q_proj[t * pd + h * hd..][..hd];
+            let mut sc = vec![0f32; n_pos];
+            let mut mx = f32::NEG_INFINITY;
+            for (j, s) in sc.iter_mut().enumerate() {
+                *s = dot(qh, &k_proj[j * pd + h * hd..][..hd]) * scale;
+                mx = mx.max(*s);
+            }
+            let mut sum = 0.0;
+            for s in &mut sc {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            let o = &mut ctx[t * pd + h * hd..][..hd];
+            for (j, &s) in sc.iter().enumerate() {
+                let w = s / sum;
+                let vh = &v_proj[j * pd + h * hd..][..hd];
+                for i in 0..hd {
+                    o[i] += w * vh[i];
+                }
+            }
+        }
+    }
+    let mut attn_out = vec![0f32; nq * pd];
+    linear(&ctx, &r.attn_o.0, &r.attn_o.1, pd, pd, &mut attn_out);
+    let mut normed = vec![0f32; nq * pd];
+    layer_norm(&attn_out, &r.ln_post, pd, eps, &mut normed);
+    let mut out = vec![0f32; nq * pd];
+    linear(&normed, &r.proj, &vec![0.0; pd], pd, pd, &mut out);
+    out
 }
 
 /// `(cos, sin)` for `Inkling2V` 2D RoPE (`build_rope_2d` with `pos_w` first half, `pos_h` second

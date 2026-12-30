@@ -245,7 +245,17 @@ impl<'m, B: Backend + 'm> Lfm2Gpu<'m, B> {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
-        self.forward_inner(st, tokens, want_logits, false)
+        self.forward_inner(st, tokens, &[], want_logits, false)
+    }
+
+    pub fn forward_with_media(
+        &mut self,
+        st: &mut Lfm2State,
+        tokens: &[u32],
+        media: &[crate::qwen4exp::Media],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        self.forward_inner(st, tokens, media, want_logits, false)
     }
 
     pub fn verify(
@@ -254,7 +264,7 @@ impl<'m, B: Backend + 'm> Lfm2Gpu<'m, B> {
         tokens: &[u32],
     ) -> Result<Vec<f32>, UniversalError<B::Error>> {
         Ok(self
-            .forward_inner(st, tokens, true, true)?
+            .forward_inner(st, tokens, &[], true, true)?
             .unwrap_or_default())
     }
 
@@ -262,6 +272,7 @@ impl<'m, B: Backend + 'm> Lfm2Gpu<'m, B> {
         &mut self,
         st: &mut Lfm2State,
         tokens: &[u32],
+        media: &[crate::qwen4exp::Media],
         want_logits: bool,
         all_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
@@ -288,6 +299,10 @@ impl<'m, B: Backend + 'm> Lfm2Gpu<'m, B> {
         let mut x = vec![0f32; t * e];
         self.scratch
             .embed(&self.backend, &self.embd, tokens, &mut x)?;
+        for (m, dst_row, src_row, rows) in crate::qwen4exp::media::overlaps(media, st.pos, t) {
+            x[dst_row * e..(dst_row + rows) * e]
+                .copy_from_slice(&m.embeds[src_row * e..(src_row + rows) * e]);
+        }
         let mut h = vec![0f32; t * e];
         let mut o = vec![0f32; t * e];
 

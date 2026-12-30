@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 9) — Chiusura M22 (S3: MTP `deepseek2`/`qwen35moe`) e M23 (V3 `lfm2`, V4 `minicpmv`, V5 `pixtral`)
+- **Modifiche**:
+  - `rustico-vision/src/{config,encoder}.rs`: aggiunti `Projector::Lfm2V` (`lfm2`/`lfm3vl`: SigLIP + pixel-unshuffle + `mm.input_norm` + MLP), `Projector::MiniCpmV` (`resampler` Perceiver cross-attention con 2D sinusoidal pos emb + `minicpmv4_6`/`4_7`), `Projector::Pixtral` (`pixtral`: RMSNorm + 2D RoPE interleaved + SwiGLU + `mm.patch_merger` + `v.token_embd.img_break`).
+  - `rustico-model/src/universal/{mod,lfm2,moe,qwen35moe}.rs`: `Lfm2Gpu::forward_with_media`, `MtpHead<'m, B>` opzionale (`blk.{n_layer}.{enorm,hnorm,eh_proj}` / `mtp.*`) integrato in `GeneralMoeGpu` (`deepseek2`) e `Qwen35MoeGpu` (`qwen35moe`).
+  - `rustico-cpu/src/minicpm.rs`, `rustico-cli/src/{minicpm,universal,vision}.rs`, `rustico-server/src/lib.rs`: `MiniCpmCpu::forward_with_media` + `media_supported`/`attach_media` su tutti i runner universali e CPU MiniCPM, `UniversalRunner::{mtp_supported, mtp_draft}`, placeholder `<|image_pad|>`, `<|unused_200054|>`, `<image>`, `[IMG]`.
+- **Verifica**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, `cargo build --release --features sycl`, `rustico-model`, `rustico-vision`, `rustico-engine`, `universal_arch` tutti verdi.
+
 ### 2026-12-30 (parte 8) — M23 V2: Vision `qwen3vl_merger` + `qwen2.5vl_merger`/`qwen2vl_merger` e mRoPE 3D per `qwen35moe`, `qwen3`, `qwen3moe`, `qwen2`
 - **Modifiche**:
   - `rustico-vision/src/{config,encoder}.rs`: aggiunti `Projector::Qwen2Vl` (`qwen2vl_merger`) e `Projector::Qwen25Vl` (`qwen2.5vl_merger`) con RMSNorm, SwiGLU FFN opzionale (`ffn_gate`), attenzione a finestre (`clip.vision.n_wa_pattern`), proiettore `mm.0`/`mm.1` e `position_embd` opzionale. `qwen3vl_merger` (Qwen3-VL / Qwen3.5-VL / Qwen3.6-VL) continua a girare su GPU CUDA e SYCL.

@@ -52,8 +52,13 @@ impl<'m> Runner<'m> {
     }
 }
 
+pub struct MiniCpmRunnerState {
+    inner: MiniCpmState,
+    media: Vec<rustico_engine::scheduler::Media>,
+}
+
 impl Forward for Runner<'_> {
-    type State = MiniCpmState;
+    type State = MiniCpmRunnerState;
     type Checkpoint = usize;
     type Error = rustico_cpu::reference::WeightError;
 
@@ -66,15 +71,18 @@ impl Forward for Runner<'_> {
     }
 
     fn new_state(&mut self) -> Result<Self::State, Self::Error> {
-        Ok(self.net.new_state())
+        Ok(MiniCpmRunnerState {
+            inner: self.net.new_state(),
+            media: Vec::new(),
+        })
     }
 
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error> {
-        Ok(st.pos())
+        Ok(st.inner.pos())
     }
 
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error> {
-        st.truncate(*cp);
+        st.inner.truncate(*cp);
         Ok(())
     }
 
@@ -84,10 +92,25 @@ impl Forward for Runner<'_> {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Self::Error> {
-        let out = self.net.forward(st, tokens, logits.is_some())?;
+        let out =
+            self.net
+                .forward_with_media(&mut st.inner, tokens, &st.media, logits.is_some())?;
         if let (Some(dst), Some(src)) = (logits, out) {
             dst[..src.len()].copy_from_slice(&src);
         }
+        Ok(())
+    }
+
+    fn media_supported(&self) -> bool {
+        true
+    }
+
+    fn attach_media(
+        &mut self,
+        st: &mut Self::State,
+        media: &[rustico_engine::scheduler::Media],
+    ) -> Result<(), Self::Error> {
+        st.media = media.to_vec();
         Ok(())
     }
 
@@ -96,12 +119,12 @@ impl Forward for Runner<'_> {
     }
 
     fn spec_begin(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
-        self.spec_pos = st.pos();
+        self.spec_pos = st.inner.pos();
         Ok(())
     }
 
     fn spec_rollback(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
-        st.truncate(self.spec_pos);
+        st.inner.truncate(self.spec_pos);
         Ok(())
     }
 
@@ -111,7 +134,7 @@ impl Forward for Runner<'_> {
         _tokens: &[u32],
         m: usize,
     ) -> Result<bool, Self::Error> {
-        st.truncate(self.spec_pos + m + 1);
+        st.inner.truncate(self.spec_pos + m + 1);
         Ok(true)
     }
 
@@ -121,7 +144,7 @@ impl Forward for Runner<'_> {
         tokens: &[u32],
         logits: &mut [f32],
     ) -> Result<(), Self::Error> {
-        let out = self.net.verify(st, tokens)?;
+        let out = self.net.verify(&mut st.inner, tokens)?;
         logits[..out.len()].copy_from_slice(&out);
         Ok(())
     }

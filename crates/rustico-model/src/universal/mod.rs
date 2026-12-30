@@ -735,6 +735,132 @@ pub(crate) fn route_experts(
     }
 }
 
+pub(crate) type MtpStepOut = (Vec<f32>, Vec<f32>);
+
+/// Optional Multi-Token Prediction (MTP) draft head for `deepseek2` (DeepSeek-V3/R1, GLM-4.5-Air)
+/// and `qwen35moe` (Qwen3.5 / Qwen3.6 MoE) (M22 S3).
+pub(crate) struct MtpHead<'m, B: Backend + 'm> {
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub eh_proj: B::Matrix<'m>,
+    pub out_norm: Vec<f32>,
+    pub ffn_norm: Option<Vec<f32>>,
+    pub ffn_gate: Option<B::Matrix<'m>>,
+    pub ffn_up: Option<B::Matrix<'m>>,
+    pub ffn_down: Option<B::Matrix<'m>>,
+    pub n_ff: usize,
+}
+
+impl<'m, B: Backend + 'm> MtpHead<'m, B> {
+    /// Loads optional MTP tensors (`blk.{n_layer}.*` or `mtp.*`) when present in `m`.
+    pub fn try_load(
+        backend: &B,
+        m: &'m GgufModel,
+        n_layer: usize,
+        n_embd: usize,
+        default_out_norm: &[f32],
+    ) -> Result<Option<Self>, UniversalError<B::Error>> {
+        let blk = |s: &str| format!("blk.{n_layer}.{s}");
+        let (en_name, hn_name, eh_name, on_name) = if m.tensor(&blk("eh_proj.weight")).is_some() {
+            (
+                blk("enorm.weight"),
+                blk("hnorm.weight"),
+                blk("eh_proj.weight"),
+                blk("shared_head_norm.weight"),
+            )
+        } else if m.tensor("mtp.fc.weight").is_some() {
+            (
+                "mtp.pre_fc_norm_embedding.weight".to_owned(),
+                "mtp.pre_fc_norm_hidden.weight".to_owned(),
+                "mtp.fc.weight".to_owned(),
+                "mtp.norm.weight".to_owned(),
+            )
+        } else {
+            return Ok(None);
+        };
+        let enorm = load_f32_tensor(m, &en_name)?;
+        let hnorm = load_f32_tensor(m, &hn_name)?;
+        let (eh_proj, cols, rows) = load_matrix(backend, m, &eh_name)?;
+        if enorm.len() != n_embd || hnorm.len() != n_embd || cols != 2 * n_embd || rows != n_embd {
+            return Ok(None);
+        }
+        let out_norm = if m.tensor(&on_name).is_some() {
+            load_f32_tensor(m, &on_name)?
+        } else {
+            default_out_norm.to_vec()
+        };
+        let (ffn_norm, ffn_gate, ffn_up, ffn_down, n_ff) =
+            if m.tensor(&blk("ffn_gate.weight")).is_some()
+                && m.tensor(&blk("ffn_up.weight")).is_some()
+                && m.tensor(&blk("ffn_down.weight")).is_some()
+            {
+                let fn_w = if m.tensor(&blk("ffn_norm.weight")).is_some() {
+                    Some(load_f32_tensor(m, &blk("ffn_norm.weight"))?)
+                } else {
+                    None
+                };
+                let (fg, _, ff) = load_matrix(backend, m, &blk("ffn_gate.weight"))?;
+                let (fu, _, _) = load_matrix(backend, m, &blk("ffn_up.weight"))?;
+                let (fd, _, _) = load_matrix(backend, m, &blk("ffn_down.weight"))?;
+                (fn_w, Some(fg), Some(fu), Some(fd), ff)
+            } else {
+                (None, None, None, None, 0)
+            };
+        Ok(Some(Self {
+            enorm,
+            hnorm,
+            eh_proj,
+            out_norm,
+            ffn_norm,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+            n_ff,
+        }))
+    }
+
+    /// Runs one autoregressive MTP step from `(last_hidden, tok)` and returns
+    /// `(next_hidden, logits)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &self,
+        backend: &B,
+        scratch: &mut DeviceScratch<B>,
+        embd: &B::Embedding<'m>,
+        output: &B::Matrix<'m>,
+        last_hidden: &[f32],
+        tok: u32,
+        n_vocab: usize,
+        rms_eps: f32,
+    ) -> Result<MtpStepOut, UniversalError<B::Error>> {
+        let e = self.enorm.len();
+        let mut emb = vec![0f32; e];
+        scratch.embed(backend, embd, &[tok], &mut emb)?;
+        let mut cat = vec![0f32; 2 * e];
+        rms_norm_rows(&emb, Some(&self.enorm), rms_eps, &mut cat[..e], e);
+        rms_norm_rows(last_hidden, Some(&self.hnorm), rms_eps, &mut cat[e..], e);
+        let mut h = vec![0f32; e];
+        scratch.matmul(backend, &self.eh_proj, &cat, &mut h, 1)?;
+        if let (Some(fg), Some(fu), Some(fd)) = (&self.ffn_gate, &self.ffn_up, &self.ffn_down) {
+            let mut hn = vec![0f32; e];
+            rms_norm_rows(&h, self.ffn_norm.as_deref(), rms_eps, &mut hn, e);
+            let mut g = vec![0f32; self.n_ff];
+            let mut u = vec![0f32; self.n_ff];
+            let mut o = vec![0f32; e];
+            scratch.matmul(backend, fg, &hn, &mut g, 1)?;
+            scratch.matmul(backend, fu, &hn, &mut u, 1)?;
+            swiglu_inplace(&mut g, &u);
+            scratch.matmul(backend, fd, &g, &mut o, 1)?;
+            axpy(1.0, &o, &mut h);
+        }
+        let mut normed = vec![0f32; e];
+        rms_norm_rows(&h, Some(&self.out_norm), rms_eps, &mut normed, e);
+        let mut logits = vec![0f32; n_vocab];
+        scratch.matmul(backend, output, &normed, &mut logits, 1)?;
+        Ok((h, logits))
+    }
+}
+
 #[cfg(test)]
 mod mrope_tests {
     use super::*;

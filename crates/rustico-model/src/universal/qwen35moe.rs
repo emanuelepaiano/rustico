@@ -84,6 +84,7 @@ pub struct Qwen35MoeState {
     pub pos: usize,
     pub max_ctx: usize,
     layers: Vec<LayerState>,
+    last_hidden: Vec<f32>,
 }
 
 impl Qwen35MoeState {
@@ -110,6 +111,7 @@ pub struct Qwen35MoeGpu<'m, B: Backend + 'm> {
     layers: Vec<Layer<'m, B>>,
     output_norm: Vec<f32>,
     output: B::Matrix<'m>,
+    mtp: Option<super::MtpHead<'m, B>>,
     scratch: DeviceScratch<B>,
 }
 
@@ -242,6 +244,7 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
             .max(cfg.n_vocab);
         let scratch = DeviceScratch::new(&backend, max_w, max_w)?;
 
+        let mtp = super::MtpHead::try_load(&backend, m, cfg.n_layer, cfg.n_embd, &output_norm)?;
         Ok(Self {
             backend,
             cfg,
@@ -250,8 +253,52 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
             layers,
             output_norm,
             output,
+            mtp,
             scratch,
         })
+    }
+
+    pub fn mtp_supported(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub fn mtp_draft(
+        &mut self,
+        st: &Qwen35MoeState,
+        last: u32,
+        k: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), UniversalError<B::Error>> {
+        out.clear();
+        let Some(mtp) = &self.mtp else {
+            return Ok(());
+        };
+        if st.last_hidden.len() != self.cfg.n_embd {
+            return Ok(());
+        }
+        let mut h = st.last_hidden.clone();
+        let mut cur = last;
+        for _ in 0..k {
+            let (next_h, logits) = mtp.step(
+                &self.backend,
+                &mut self.scratch,
+                &self.embd,
+                &self.output,
+                &h,
+                cur,
+                self.cfg.n_vocab,
+                self.cfg.rms_eps,
+            )?;
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(i, _)| i as u32);
+            out.push(next);
+            h = next_h;
+            cur = next;
+        }
+        Ok(())
     }
 
     pub fn cfg(&self) -> &Qwen35MoeConfig {
@@ -290,6 +337,7 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
             pos: 0,
             max_ctx: self.ctx,
             layers,
+            last_hidden: Vec::new(),
         }
     }
 
@@ -677,6 +725,10 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
         }
 
         st.pos += t;
+        if self.mtp.is_some() {
+            st.last_hidden.clear();
+            st.last_hidden.extend_from_slice(&x[(t - 1) * e..t * e]);
+        }
         if !want_logits {
             return Ok(None);
         }
