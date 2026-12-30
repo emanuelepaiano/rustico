@@ -103,7 +103,33 @@ source /opt/intel/oneapi/setvars.sh
   -d '{"messages":[{"role":"user","content":"Ciao! Scrivimi una funzione Rust per il crivello di Eratostene."}],"max_tokens":256,"stream":true}'</pre>
     <div class="note"><strong>Contesti lunghi (32k+):</strong> aggiungi <code class="i">--ctx 32768 --cache-type-k q8_0 --cache-type-v q4_0 --prefix-cache-ram 2G</code> per comprimere la KV cache e riusare i prefissi di sistema dalla RAM.</div>
 
-    <h2 id="affinare">5. Opzioni utili &amp; tuning MTP</h2>
+    <h2 id="nemochonk">5. Mistral 5 Nano (<code class="i">NemoChonk-95B-A7B</code>): 40–41,5&nbsp;tok/s, 200K–400K e Vision</h2>
+    <p><code class="i">rustico</code> esegue anche <strong>NemoChonk-Nano-95B-A7B</strong> (48,4&nbsp;GiB MXFP4) su una singola Intel Arc Pro B60 24&nbsp;GB: ~18–19&nbsp;GiB di esperti più usati restano in VRAM e i restanti ~26&nbsp;GiB in RAM DDR4, con <code class="i">ReLU²</code> zero-block skip, routing PCIe fuso (<code class="i">route_buf</code>), <strong>Adaptive Top-K VRAM-aware</strong> (<code class="i">--adaptive-topk</code>, <strong>+86%</strong>, 64/64 token greedy bit-identici) e <strong>Vision Pixtral</strong> (<code class="i">--mmproj</code>).</p>
+    <pre class="code"><span class="c"># 1) Estrazione una tantum del vision encoder Pixtral (3,34 GB in ~10 s)</span>
+./target/release/rustico convert-nemochonk \
+    --src ~/models/NemoChonk-Nano-95B-A7B-Preview-safetensors \
+    --out ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf \
+    --vision-only
+
+<span class="c"># 2) Avvio consigliato: 200K + Vision Pixtral (~40,5 tok/s, 18,0 GiB VRAM, ~8 GiB RAM liberi)</span>
+source /opt/intel/oneapi/setvars.sh
+./target/release/rustico serve \
+    --model ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-balanced.gguf \
+    --mmproj ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf \
+    --sycl 0 --ctx 204800 --adaptive-topk --host 0.0.0.0 --port 8080
+
+<span class="c"># Varianti: solo testo fino a 250K (~39,0 tok/s) o contesti estremi 400K (~26,2 tok/s, 0 OOM)</span>
+<span class="c">#   --ctx 256000 --adaptive-topk   |   --ctx 409600 --adaptive-topk</span></pre>
+    <table>
+      <tr><th>Contesto (<code class="i">--ctx</code>)</th><th>Esperti VRAM / RAM</th><th>Decode (<code class="i">tg64</code>)</th><th>Esperti GPU</th></tr>
+      <tr><td>2K / 90K / 128K / 150K</td><td>19,2–18,3 / 25,4–26,3&nbsp;GiB</td><td><strong>40,1–41,5&nbsp;tok/s</strong></td><td>77,2–78,1%</td></tr>
+      <tr><td><strong>200K (sweet spot + Vision)</strong></td><td>18,0 / 26,6&nbsp;GiB</td><td><strong>40,47&nbsp;tok/s</strong></td><td>77,9%</td></tr>
+      <tr><td><strong>250K (solo testo max speed)</strong></td><td>17,7 / 26,9&nbsp;GiB</td><td><strong>39,03&nbsp;tok/s</strong></td><td>78,0%</td></tr>
+      <tr><td>300K / 400K (contesti estremi)</td><td>17,4–16,8 / 27,2–27,8&nbsp;GiB</td><td>28,5–26,2&nbsp;tok/s</td><td>76,9–77,6%</td></tr>
+    </table>
+    <p>Supporta anche <strong>Control Vectors</strong> (<code class="i">--control-vector</code>, modalità <code class="i">add</code> e <code class="i">project</code> 100% su GPU) e guida dedicata per B60 e DGX Spark in <a href="https://github.com/emanuelepaiano/rustico/blob/develop/docs/nemochonk-dgx-spark.md"><code>docs/nemochonk-dgx-spark.md</code></a>.</p>
+
+    <h2 id="affinare">6. Opzioni utili &amp; tuning MTP</h2>
     <table>
       <tr><th>Cosa</th><th>Flag / variabile</th></tr>
       <tr><td>Speculative decoding MTP nativo</td><td><code class="i">--spec mtp --spec-force</code>: usa il layer <code class="i">blk.40</code> integrato nel modello + prompt-lookup + draft in batch. In greedy (<code class="i">temp=0</code>) è <strong>bit-identico</strong> al decode plain; con <code class="i">temp &gt; 0</code> usa Leviathan rejection sampling <strong>esatto</strong>. Speedup misurato: 122–133&nbsp;tok/s in chat/prosa, fino a 166&nbsp;tok/s su codice.</td></tr>
@@ -115,7 +141,7 @@ source /opt/intel/oneapi/setvars.sh
       <tr><td>Accesso in rete locale</td><td><code class="i">--host 0.0.0.0 --api-key &lt;chiave&gt;</code>. Non esporre mai il server senza API key.</td></tr>
     </table>
 
-    <h2 id="problemi">6. Se qualcosa va storto</h2>
+    <h2 id="problemi">7. Se qualcosa va storto</h2>
     <table>
       <tr><th>Sintomo</th><th>Cosa fare</th></tr>
       <tr><td><code class="i">sycl-ls</code> si blocca, o <em>Resizable BAR not detected</em></td><td>attiva Resizable BAR e Above 4G Decoding nel BIOS (sezione 1).</td></tr>

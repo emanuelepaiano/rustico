@@ -255,23 +255,24 @@ over batches of <code>n</code> tokens, plus state save/restore/truncate and <cod
 <li>Server and router tested with mock models and local HTTP servers.</li>
 </ul>
 
-<h2 id="performance">17. Reference Performance (v0.3.7)</h2>
+<h2 id="performance">17. Reference Performance (v0.4.0)</h2>
 <table>
 <tr><th>Hardware / Model</th><th>Metric</th><th>Measured</th><th>Source</th></tr>
-<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Plain decode (<code>stream_bench</code>)</td><td>50.0–55.1 tok/s</td><td><code>docs/bench/2026-12-20-cuda-strata-final.md</code></td></tr>
-<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Greedy MTP decode (<code>--spec mtp --spec-force</code>)</td><td>56.5 median / 61.0 peak</td><td>same</td></tr>
-<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Playground 1,500 tok (<code>temp=0.7</code>, ctx 8k / 64k)</td><td>54.5 (63.2 peak) / 50.9 tok/s (1.94× llama.cpp)</td><td><code>docs/bench/2026-12-20-cuda-playground-thermal.md</code></td></tr>
-<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>IQ3_XXS</code></td><td>Long prefill (7.4k tok) / <code>pp512@4k</code></td><td>881–978 tok/s / 731 tok/s</td><td><code>docs/bench/2026-12-20-cuda-strata-final.md</code></td></tr>
-<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>AutoRound-Q4_0</code></td><td>Warm plain decode / ESIMD prefill (<code>pp1024</code>)</td><td>96.2–98.0 tok/s / 2,233 tok/s</td><td><code>docs/bench/2026-12-20-sycl-spec-v3.md</code></td></tr>
-<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>AutoRound-Q4_0</code></td><td>Greedy MTP decode / Playground <code>temp=0.7</code></td><td>122.5 (166.1 code peak) / 122.4–133.0 tok/s</td><td>same</td></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>Qwen4-35B-A3B IQ3_XXS</code></td><td>Plain decode (<code>stream_bench</code>)</td><td>50.0–55.1 tok/s</td><td><code>docs/bench/2026-12-20-cuda-strata-final.md</code></td></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>Qwen4-35B-A3B IQ3_XXS</code></td><td>Greedy MTP decode (<code>--spec mtp --spec-force</code>)</td><td>56.5 median / 61.0 peak</td><td>same</td></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>Qwen4-35B-A3B IQ3_XXS</code></td><td>Playground 1,500 tok (<code>temp=0.7</code>, ctx 8k / 64k)</td><td>54.5 (63.2 peak) / 50.9 tok/s (1.94× llama.cpp)</td><td><code>docs/bench/2026-12-20-cuda-playground-thermal.md</code></td></tr>
+<tr><td>RTX 3060 Laptop 6&nbsp;GB · <code>Qwen4-35B-A3B IQ3_XXS</code></td><td>Long prefill (7.4k tok) / <code>pp512@4k</code></td><td>881–978 tok/s / 731 tok/s</td><td><code>docs/bench/2026-12-20-cuda-strata-final.md</code></td></tr>
+<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>Qwen4 AutoRound-Q4_0</code></td><td>Warm plain decode / ESIMD prefill (<code>pp1024</code>)</td><td>96.2–98.0 tok/s / 2,233 tok/s</td><td><code>docs/bench/2026-12-20-sycl-spec-v3.md</code></td></tr>
+<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>Qwen4 AutoRound-Q4_0</code></td><td>Greedy MTP decode / Playground <code>temp=0.7</code></td><td>122.5 (166.1 code peak) / 122.4–133.0 tok/s</td><td>same</td></tr>
+<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>NemoChonk-95B-A7B MXFP4</code></td><td>VRAM-aware <code>--adaptive-topk</code> decode (2K–200K + Pixtral Vision)</td><td><strong>40.1–41.5 tok/s</strong> (77.9% GPU, 64/64 bit-identical)</td><td><code>docs/bench/2026-12-30-nemochonk-b60-vram-aware-topk.md</code></td></tr>
+<tr><td>Intel Arc Pro B60 24&nbsp;GB · <code>NemoChonk-95B-A7B MXFP4</code></td><td>Long context 250K / 300K / 400K (KV <code>Q8_0/Q8_0</code>)</td><td><strong>39.03</strong> / 28.52 / 26.19 tok/s (0 OOM)</td><td>same</td></tr>
 </table>
 
-<h2 id="limits">18. Known Limits</h2>
+<h2 id="limits">18. Architectures, Vision, Steering &amp; Known Limits</h2>
 <ul>
-<li>Single model architecture (<code>qwen4exp</code>); multi-MoE and <code>llama-swap</code>-style multi-model orchestration are planned on the future roadmap.</li>
-<li>Vulkan backend still in development (M12); CPU-only mode is a slow reference path.</li>
-<li>Logprobs supported in streaming mode only. Router supports <code>http://</code> upstreams only.</li>
-<li>Single GPU (multi-GPU / tensor parallelism not yet implemented).</li>
+<li><b>Supported architectures</b>: <code>qwen4exp</code>, <code>nemochonk</code> (Mistral 5 Nano 95B-A7B with MTP layer 40 + Pixtral Vision + VRAM-aware <code>--adaptive-topk</code> + CUDA <code>sm_121</code> DGX Spark), <code>inkling2</code>, <code>minicpm</code>, <code>lfm2</code>, <code>qwen3</code>/<code>qwen3moe</code>, <code>llama</code>, <code>mistral</code>.</li>
+<li><b>Control Vectors / Activation Steering</b>: <code>llama.cpp</code>-compatible <code>--control-vector</code> (<code>direction.1..N</code>), 100% GPU SYCL/CUDA &amp; CPU <code>add</code> and <code>project</code> modes, built-in <code>rustico control-vector</code> generator.</li>
+<li><b>Known limits</b>: logprobs in streaming mode only; router supports <code>http://</code> upstreams only; single GPU (multi-GPU / tensor parallelism not yet implemented).</li>
 </ul>
 
 <h2 id="extending">19. Extending</h2>
