@@ -463,7 +463,15 @@ fn run_minicpm(a: &Args, t_load: Instant) -> Result<()> {
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let sched = Scheduler::new(runner, cfg)?;
+    let mut sched = Scheduler::new(runner, cfg)?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -504,7 +512,15 @@ fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let sched = Scheduler::new(runner, cfg)?;
+    let mut sched = Scheduler::new(runner, cfg)?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -588,7 +604,15 @@ fn run_universal_on<B: Backend>(
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let sched = Scheduler::new(runner, cfg)?;
+    let mut sched = Scheduler::new(runner, cfg)?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -628,7 +652,15 @@ fn run_sycl_inkling2(
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let sched = Scheduler::new(runner, cfg)?;
+    let mut sched = Scheduler::new(runner, cfg)?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();

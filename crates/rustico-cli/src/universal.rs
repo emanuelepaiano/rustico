@@ -78,6 +78,7 @@ pub struct UniversalRunner<'m, B: Backend + 'm> {
     pub n_ctx: usize,
     pub n_vocab: usize,
     pub device_name: String,
+    spec_cp: Option<UniversalCheckpoint>,
 }
 
 impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
@@ -105,6 +106,7 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                     n_ctx: ctx,
                     n_vocab,
                     device_name,
+                    spec_cp: None,
                 })
             }
             a if a.is_general_moe() => {
@@ -129,6 +131,7 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                     n_ctx: ctx,
                     n_vocab,
                     device_name,
+                    spec_cp: None,
                 })
             }
             a if a.is_qwen35moe() => {
@@ -154,6 +157,7 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                     n_ctx: ctx,
                     n_vocab,
                     device_name,
+                    spec_cp: None,
                 })
             }
             a if a.is_lfm2() => {
@@ -178,6 +182,7 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                     n_ctx: ctx,
                     n_vocab,
                     device_name,
+                    spec_cp: None,
                 })
             }
             a if a.is_inkling2() => {
@@ -202,6 +207,7 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
                     n_ctx: ctx,
                     n_vocab,
                     device_name,
+                    spec_cp: None,
                 })
             }
             other => bail!("architecture {} is not universal", other.as_str()),
@@ -234,6 +240,21 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
             (UniversalNet::Inkling2(n), UniversalState::Inkling2(s)) => {
                 n.forward(s, tokens, want_logits)
             }
+            _ => unreachable!("state variant matches net variant"),
+        }
+    }
+
+    pub fn verify_inner(
+        &mut self,
+        st: &mut UniversalState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, UniversalError<B::Error>> {
+        match (&mut self.net, st) {
+            (UniversalNet::Dense(n), UniversalState::Dense(s)) => n.verify(s, tokens),
+            (UniversalNet::Moe(n), UniversalState::Moe(s)) => n.verify(s, tokens),
+            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe(s)) => n.verify(s, tokens),
+            (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.verify(s, tokens),
+            (UniversalNet::Inkling2(n), UniversalState::Inkling2(s)) => n.verify(s, tokens),
             _ => unreachable!("state variant matches net variant"),
         }
     }
@@ -293,6 +314,58 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
         if let (Some(dst), Some(src)) = (logits, out) {
             dst[..src.len()].copy_from_slice(&src);
         }
+        Ok(())
+    }
+
+    fn spec_supported(&self) -> bool {
+        true
+    }
+
+    fn spec_begin(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
+        self.spec_cp = Some(self.checkpoint(st)?);
+        Ok(())
+    }
+
+    fn spec_rollback(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
+        if let Some(cp) = self.spec_cp.take() {
+            self.rewind(st, &cp)?;
+        }
+        Ok(())
+    }
+
+    fn spec_commit(&mut self, _st: &mut Self::State) {
+        self.spec_cp = None;
+    }
+
+    fn spec_restore(
+        &mut self,
+        st: &mut Self::State,
+        _tokens: &[u32],
+        m: usize,
+    ) -> Result<bool, Self::Error> {
+        match (st, &self.spec_cp) {
+            (UniversalState::Dense(s), Some(UniversalCheckpoint::Pos(p0))) => {
+                s.rewind(p0 + m + 1);
+                self.spec_cp = None;
+                Ok(true)
+            }
+            (UniversalState::Moe(s), Some(UniversalCheckpoint::Pos(p0))) => {
+                s.rewind(p0 + m + 1);
+                self.spec_cp = None;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn verify(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+        logits: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        let out = self.verify_inner(st, tokens)?;
+        logits[..out.len()].copy_from_slice(&out);
         Ok(())
     }
 }
@@ -363,6 +436,29 @@ impl Forward for SyclInklingRunner<'_> {
 
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error> {
         self.net.rewind(&mut st.inner, cp)
+    }
+
+    fn spec_supported(&self) -> bool {
+        true
+    }
+
+    fn spec_begin(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
+        self.net.spec_begin(&mut st.inner)
+    }
+
+    fn spec_rollback(&mut self, st: &mut Self::State) -> Result<(), Self::Error> {
+        self.net.spec_rollback(&mut st.inner)
+    }
+
+    fn verify(
+        &mut self,
+        st: &mut Self::State,
+        tokens: &[u32],
+        logits: &mut [f32],
+    ) -> Result<(), Self::Error> {
+        let out = self.net.verify(&mut st.inner, tokens)?;
+        logits[..out.len()].copy_from_slice(&out);
+        Ok(())
     }
 
     fn media_supported(&self) -> bool {

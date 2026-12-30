@@ -34,6 +34,17 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 5) — M22 S1: Speculative Decoding N-gram su `SyclInkling2`, `UniversalRunner` (tutti i 12 modelli) e `MiniCpmCpu` (**+71,7%** su `Inkling-2-Mini` B60)
+- **Modifiche**:
+  - `rustico-sycl/src/inkling2.rs`: aggiunti `SyclInkling2::verify` (logits per tutte le `t` posizioni del batch in un solo pass) e `spec_begin`/`spec_rollback` 100% GPU D2D (`SpecBackup` dei 48×4 buffer `conv_*`, zero trasferimenti host↔GPU).
+  - `rustico-model/src/universal/{dense,moe,qwen35moe,lfm2,inkling2}.rs` e `rustico-cpu/src/{minicpm,moe_arch}.rs`: aggiunto `verify` multi-token su tutte le architetture universali e CPU veloci.
+  - `rustico-cli/src/{universal,minicpm,moe_arch,run,serve}.rs`: implementati `Forward::{spec_supported, spec_begin, spec_rollback, spec_restore, verify}` (con `spec_restore` a costo zero su tutti i modelli pure-KV) e cablato `--spec ngram` in `run` e `serve`.
+- **Benchmark salvato** (`docs/bench/2026-12-30-m22-s1-ngram-speculative.md`, `temp = 0`, 100% **bit-identico** su tutti e 3):
+  - `Inkling-2-Mini-B60-Q4_0` (B60 `--sycl 0`): **28,15 → 48,33 tok/s (+71,7%, 1,72×)**, 78,1% accettazione, 4,45 tok/pass;
+  - `MiniCPM4.1-8B-Q4_K_M` (B60 `--sycl 0`): **13,73 → 18,78 tok/s (+36,8%, 1,37×)**, 88,8% accettazione, 0,00 s rollback;
+  - `MiniCPM4-0.5B-Q4_K_M` (CPU): **45,93 → 45,49 tok/s** (bit-identico, 0,00 s rollback).
+- **Verifica**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, build `--release --features sycl` OK.
+
 ### 2026-12-30 (parte 4) — Pianificazione M22 (Speculative universale/MTP) e M23 (Vision multi-architettura)
 - Creato `docs/piano-vision-speculative-multimodello.md` e aggiunte le milestone **M22** (`S1`–`S3`: n-gram su `SyclInklingRunner`/`UniversalRunner`/`MiniCpmCpu`, `--draft-model` universale, MTP per `deepseek2`/`qwen35moe`) e **M23** (`V1`–`V5`: `inkling2v` su CUDA/universale, `qwen3vl`/`qwen2.5vl` su `qwen35moe`/`qwen3`/`qwen3moe`/`qwen2`, `lfm2`/`lfm3vl`, `minicpmv`, `pixtral`) in `MILESTONES.md`.
 

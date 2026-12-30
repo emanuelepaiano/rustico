@@ -335,6 +335,26 @@ impl<'m, B: Backend + 'm> GeneralMoeGpu<'m, B> {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        self.forward_inner(st, tokens, want_logits, false)
+    }
+
+    pub fn verify(
+        &mut self,
+        st: &mut GeneralMoeGpuState,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, UniversalError<B::Error>> {
+        Ok(self
+            .forward_inner(st, tokens, true, true)?
+            .unwrap_or_default())
+    }
+
+    fn forward_inner(
+        &mut self,
+        st: &mut GeneralMoeGpuState,
+        tokens: &[u32],
+        want_logits: bool,
+        all_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
         let t = tokens.len();
         if t == 0 {
             return Ok(None);
@@ -643,6 +663,20 @@ impl<'m, B: Backend + 'm> GeneralMoeGpu<'m, B> {
         st.pos += t;
         if !want_logits {
             return Ok(None);
+        }
+        if all_logits {
+            let mut normed = vec![0f32; t * e];
+            rms_norm_rows(
+                &x,
+                Some(&self.output_norm),
+                self.cfg.rms_eps,
+                &mut normed,
+                e,
+            );
+            let mut logits = vec![0f32; t * self.cfg.n_vocab];
+            self.scratch
+                .matmul(&self.backend, &self.output, &normed, &mut logits, t)?;
+            return Ok(Some(logits));
         }
         let mut last = vec![0f32; e];
         rms_norm_rows(

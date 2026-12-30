@@ -426,6 +426,26 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        self.forward_inner(st, tokens, want_logits, false)
+    }
+
+    pub fn verify(
+        &mut self,
+        st: &mut Inkling2State,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, UniversalError<B::Error>> {
+        Ok(self
+            .forward_inner(st, tokens, true, true)?
+            .unwrap_or_default())
+    }
+
+    fn forward_inner(
+        &mut self,
+        st: &mut Inkling2State,
+        tokens: &[u32],
+        want_logits: bool,
+        all_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
         let t = tokens.len();
         if t == 0 {
             return Ok(None);
@@ -516,6 +536,32 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         }
 
         let mixed = depth_mix(&blocks, &cur, &self.output_res_query, 1, t, e);
+        if all_logits {
+            let mut normed = vec![0f32; t * e];
+            rms_norm_rows(
+                &mixed,
+                Some(&self.output_norm),
+                self.cfg.rms_eps,
+                &mut normed,
+                e,
+            );
+            let n_pad = self.cfg.n_vocab_padded;
+            let n_out = self.cfg.n_vocab_unpadded;
+            let mut raw = vec![0f32; t * n_pad];
+            self.scratch
+                .matmul(&self.backend, &self.output, &normed, &mut raw, t)?;
+            let mut out = Vec::with_capacity(t * n_out);
+            for r in 0..t {
+                let row = &raw[r * n_pad..r * n_pad + n_out];
+                if self.cfg.final_logit_softcapping != 0.0 {
+                    let cap = self.cfg.final_logit_softcapping;
+                    out.extend(row.iter().map(|&v| cap * (v / cap).tanh()));
+                } else {
+                    out.extend_from_slice(row);
+                }
+            }
+            return Ok(Some(out));
+        }
         let mut last = vec![0f32; e];
         rms_norm_rows(
             &mixed[(t - 1) * e..t * e],

@@ -332,10 +332,16 @@ struct SlotState {
 }
 
 /// Per-sequence VRAM state for [`SyclInkling2`].
+struct SpecBackup {
+    pos: usize,
+    convs: Vec<(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)>,
+}
+
 pub struct SyclInkling2State {
     pub pos: usize,
     pub max_ctx: usize,
     slots: Vec<SlotState>,
+    spec_backup: Option<SpecBackup>,
 }
 
 type SlotConvs = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
@@ -733,6 +739,7 @@ impl<'m> SyclInkling2<'m> {
             pos: 0,
             max_ctx: self.ctx,
             slots,
+            spec_backup: None,
         })
     }
 
@@ -763,6 +770,76 @@ impl<'m> SyclInkling2<'m> {
             s.conv_v.write_async(cv)?;
             s.conv_attn.write_async(ca)?;
             s.conv_ffn.write_async(cf)?;
+        }
+        Ok(())
+    }
+
+    /// Cheap GPU-resident snapshot for speculative rollback (zero host↔GPU transfer).
+    pub fn spec_begin(&self, st: &mut SyclInkling2State) -> Result<()> {
+        if st.spec_backup.is_none() {
+            let mut convs = Vec::with_capacity(st.slots.len());
+            for s in &st.slots {
+                convs.push((
+                    self.dev.alloc(s.conv_k.len())?,
+                    self.dev.alloc(s.conv_v.len())?,
+                    self.dev.alloc(s.conv_attn.len())?,
+                    self.dev.alloc(s.conv_ffn.len())?,
+                ));
+            }
+            st.spec_backup = Some(SpecBackup { pos: st.pos, convs });
+        }
+        let b = st.spec_backup.as_mut().expect("just initialized");
+        b.pos = st.pos;
+        for (s, (bk, bv, ba, bf)) in st.slots.iter().zip(&b.convs) {
+            // SAFETY: backup buffers were allocated with exact same byte lengths as slot conv buffers.
+            unsafe {
+                chk(
+                    "spec_save_k",
+                    rsycl_copy(self.dev.c(), bk.ptr, s.conv_k.ptr, s.conv_k.len()),
+                )?;
+                chk(
+                    "spec_save_v",
+                    rsycl_copy(self.dev.c(), bv.ptr, s.conv_v.ptr, s.conv_v.len()),
+                )?;
+                chk(
+                    "spec_save_a",
+                    rsycl_copy(self.dev.c(), ba.ptr, s.conv_attn.ptr, s.conv_attn.len()),
+                )?;
+                chk(
+                    "spec_save_f",
+                    rsycl_copy(self.dev.c(), bf.ptr, s.conv_ffn.ptr, s.conv_ffn.len()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the state saved by [`Self::spec_begin`] in pure device-to-device copies.
+    pub fn spec_rollback(&self, st: &mut SyclInkling2State) -> Result<()> {
+        let Some(b) = &st.spec_backup else {
+            return Ok(());
+        };
+        st.pos = b.pos;
+        for (s, (bk, bv, ba, bf)) in st.slots.iter().zip(&b.convs) {
+            // SAFETY: backup buffers match slot conv buffer byte lengths.
+            unsafe {
+                chk(
+                    "spec_rest_k",
+                    rsycl_copy(self.dev.c(), s.conv_k.ptr, bk.ptr, s.conv_k.len()),
+                )?;
+                chk(
+                    "spec_rest_v",
+                    rsycl_copy(self.dev.c(), s.conv_v.ptr, bv.ptr, s.conv_v.len()),
+                )?;
+                chk(
+                    "spec_rest_a",
+                    rsycl_copy(self.dev.c(), s.conv_attn.ptr, ba.ptr, s.conv_attn.len()),
+                )?;
+                chk(
+                    "spec_rest_f",
+                    rsycl_copy(self.dev.c(), s.conv_ffn.ptr, bf.ptr, s.conv_ffn.len()),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1367,7 +1444,71 @@ impl<'m> SyclInkling2<'m> {
         let emb_bytes =
             unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr().cast::<u8>(), te * 4) };
         self.scratch.cur.write_async(emb_bytes)?;
-        self.forward_loaded(st, t, true, want_logits)
+        self.forward_loaded(
+            st,
+            t,
+            true,
+            if want_logits {
+                LogitsMode::Last
+            } else {
+                LogitsMode::None
+            },
+        )
+    }
+
+    /// Runs `tokens` in one batched pass and returns logits for **every** position
+    /// (`tokens.len() * n_vocab_unpadded`), for speculative verification.
+    pub fn verify(&mut self, st: &mut SyclInkling2State, tokens: &[u32]) -> Result<Vec<f32>> {
+        let t = tokens.len();
+        if t == 0 {
+            return Ok(Vec::new());
+        }
+        if st.pos + t > st.max_ctx {
+            return Err(SyclError::Shape(format!(
+                "context full: {} + {t} > {}",
+                st.pos, st.max_ctx
+            )));
+        }
+        if t > self.scratch.cap_t {
+            self.scratch = Scratch::new(&self.dev, &self.cfg, t)?;
+        }
+        let e = self.cfg.n_embd;
+        let te = t * e;
+        self.host_emb.resize(te, 0.0);
+        let row_bytes = self.embd_qt.row_bytes();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let off = tok as usize * row_bytes;
+            let row = &self.embd_qt.data()[off..off + row_bytes];
+            let dst = &mut self.host_emb[i * e..(i + 1) * e];
+            match self.embd_qt.ty {
+                GgmlType::F32 => {
+                    for (d, c) in dst.iter_mut().zip(row.chunks_exact(4)) {
+                        *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                }
+                GgmlType::F16 => {
+                    for (d, c) in dst.iter_mut().zip(row.chunks_exact(2)) {
+                        *d = rustico_quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                    }
+                }
+                GgmlType::BF16 => {
+                    for (d, c) in dst.iter_mut().zip(row.chunks_exact(2)) {
+                        *d = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+                    }
+                }
+                other => {
+                    rustico_quant::dequantize(other, row, dst)
+                        .map_err(|err| SyclError::Shape(err.to_string()))?;
+                }
+            }
+        }
+        // SAFETY: `host_emb` is contiguous f32 POD.
+        let emb_bytes =
+            unsafe { std::slice::from_raw_parts(self.host_emb.as_ptr().cast::<u8>(), te * 4) };
+        self.scratch.cur.write_async(emb_bytes)?;
+        Ok(self
+            .forward_loaded(st, t, true, LogitsMode::All)?
+            .unwrap_or_default())
     }
 
     /// Forward raw precomputed embeddings (`t * n_embd` floats), e.g. from `inkling2v` vision
@@ -1404,7 +1545,16 @@ impl<'m> SyclInkling2<'m> {
         let emb_bytes =
             unsafe { std::slice::from_raw_parts(embeds.as_ptr().cast::<u8>(), embeds.len() * 4) };
         self.scratch.cur.write_async(emb_bytes)?;
-        self.forward_loaded(st, t, apply_tok_norm, want_logits)
+        self.forward_loaded(
+            st,
+            t,
+            apply_tok_norm,
+            if want_logits {
+                LogitsMode::Last
+            } else {
+                LogitsMode::None
+            },
+        )
     }
 
     fn forward_loaded(
@@ -1412,7 +1562,7 @@ impl<'m> SyclInkling2<'m> {
         st: &mut SyclInkling2State,
         t: usize,
         apply_tok_norm: bool,
-        want_logits: bool,
+        logits_mode: LogitsMode,
     ) -> Result<Option<Vec<f32>>> {
         let e = self.cfg.n_embd;
         let te = t * e;
@@ -1498,7 +1648,7 @@ impl<'m> SyclInkling2<'m> {
         }
 
         st.pos += t;
-        if !want_logits {
+        if logits_mode == LogitsMode::None {
             return Ok(None);
         }
 
@@ -1518,38 +1668,72 @@ impl<'m> SyclInkling2<'m> {
                 te as c_int,
             )
         })?;
-        // Norm only the last token (`mixed + (t - 1) * e`)
-        // SAFETY: `mixed` has `t * e` f32s.
-        let last_in = unsafe { mixed.add((t - 1) * e) };
-        let last_out = self.scratch.o1.ptr.cast::<f32>();
+        let n_rows = if logits_mode == LogitsMode::All { t } else { 1 };
+        let norm_in = if logits_mode == LogitsMode::All {
+            mixed
+        } else {
+            // SAFETY: `mixed` has `t * e` f32s.
+            unsafe { mixed.add((t - 1) * e) }
+        };
+        let norm_out = self.scratch.o1.ptr.cast::<f32>();
         self.rms_norm_ptr(
-            last_in,
+            norm_in,
             self.output_norm.ptr.cast::<f32>(),
-            last_out,
-            1,
+            norm_out,
+            n_rows,
             e,
             1,
             self.cfg.rms_eps,
         )?;
-        let logits_ptr = self.scratch.logits.ptr.cast::<f32>();
-        self.matmul_ptr(&self.output, last_out, logits_ptr, 1)?;
-        if self.cfg.final_logit_softcapping != 0.0 {
-            // SAFETY: `logits` has `n_vocab_padded` f32s.
-            chk("ink_softcap", unsafe {
-                rsycl_ink_softcap(
-                    self.dev.c(),
-                    logits_ptr,
-                    self.cfg.final_logit_softcapping,
-                    self.cfg.n_vocab_unpadded as c_int,
-                )
-            })?;
+        let n_pad = self.cfg.n_vocab_padded;
+        let need_bytes = n_rows * n_pad * 4;
+        if self.scratch.logits.len() < need_bytes {
+            self.scratch.logits = self.dev.alloc(need_bytes)?;
         }
+        let logits_ptr = self.scratch.logits.ptr.cast::<f32>();
+        self.matmul_ptr(&self.output, norm_out, logits_ptr, n_rows)?;
         let n_out = self.cfg.n_vocab_unpadded;
-        let mut out = vec![0f32; n_out];
-        // SAFETY: `out` is contiguous f32 POD of length `n_out`.
-        let out_bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n_out * 4) };
-        self.scratch.logits.read(out_bytes)?;
-        Ok(Some(out))
+        if self.cfg.final_logit_softcapping != 0.0 {
+            for r in 0..n_rows {
+                // SAFETY: `logits_ptr` has `n_rows * n_pad` f32s.
+                let row_ptr = unsafe { logits_ptr.add(r * n_pad) };
+                chk("ink_softcap", unsafe {
+                    rsycl_ink_softcap(
+                        self.dev.c(),
+                        row_ptr,
+                        self.cfg.final_logit_softcapping,
+                        n_out as c_int,
+                    )
+                })?;
+            }
+        }
+        if n_out == n_pad {
+            let mut out = vec![0f32; n_rows * n_out];
+            // SAFETY: `out` is contiguous f32 POD of length `n_rows * n_out`.
+            let out_bytes = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4)
+            };
+            self.scratch.logits.read(out_bytes)?;
+            Ok(Some(out))
+        } else {
+            let mut raw = vec![0f32; n_rows * n_pad];
+            // SAFETY: `raw` is contiguous f32 POD of length `n_rows * n_pad`.
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), raw.len() * 4)
+            };
+            self.scratch.logits.read(raw_bytes)?;
+            let mut out = Vec::with_capacity(n_rows * n_out);
+            for r in 0..n_rows {
+                out.extend_from_slice(&raw[r * n_pad..r * n_pad + n_out]);
+            }
+            Ok(Some(out))
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogitsMode {
+    None,
+    Last,
+    All,
 }

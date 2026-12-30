@@ -595,6 +595,15 @@ fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<Pa
             max_queue: a.max_queue,
         },
     )?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     sched.attach(&sup.client);
     let first = sup
         .server
@@ -683,6 +692,15 @@ fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Ve
             max_queue: a.max_queue,
         },
     )?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     sched.attach(&sup.client);
     let first = sup
         .server
@@ -817,6 +835,15 @@ fn session_universal_on<B: Backend>(
             max_queue: a.max_queue,
         },
     )?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     sched.attach(&sup.client);
     let first = sup
         .server
@@ -905,6 +932,15 @@ fn session_sycl_inkling2(
             max_queue: a.max_queue,
         },
     )?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
     sched.attach(&sup.client);
     let first = sup
         .server
