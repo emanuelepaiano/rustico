@@ -366,10 +366,14 @@ __device__ __forceinline__ u32 e2m1(u32 codes) {
 }
 
 __device__ __forceinline__ int dot4(u32 a, u32 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a((int)a, (int)b, 0);
+#else
     int sum = 0;
 #pragma unroll
     for (int i = 0; i < 32; i += 8) sum += (int)(signed char)(a >> i) * (int)(signed char)(b >> i);
     return sum;
+#endif
 }
 
 __device__ __forceinline__ float half_scale(u32 e) {
@@ -390,6 +394,8 @@ extern "C" __global__ void nc_mxfp4_mv(const u32 *w, const u32 *pairs, const flo
     const u32 *q = (const u32 *)scratch + q_off;
     float acc = 0.0f;
     for (u32 b = lane; b < blocks; b += 32) {
+        const float db = scratch[d_off + x0 + b];
+        if (db == 0.0f) continue;
         const size_t o = row + (size_t)b * 17, qb = (x0 + b) * 8;
         int sum = 0;
 #pragma unroll
@@ -398,7 +404,7 @@ extern "C" __global__ void nc_mxfp4_mv(const u32 *w, const u32 *pairs, const flo
             sum += dot4(e2m1(c & 0x0F0F0F0Fu), q[qb + i]);
             sum += dot4(e2m1((c >> 4) & 0x0F0F0F0Fu), q[qb + 4 + i]);
         }
-        acc += (float)sum * (half_scale((w[o >> 2] >> ((o & 3) * 8)) & 255u) * scratch[d_off + x0 + b]);
+        acc += (float)sum * (half_scale((w[o >> 2] >> ((o & 3) * 8)) & 255u) * db);
     }
     float s = warp_sum(acc);
     if (!down) {
@@ -406,4 +412,158 @@ extern "C" __global__ void nc_mxfp4_mv(const u32 *w, const u32 *pairs, const flo
         s = s * s;
     }
     if (lane == 0) y[(size_t)pr * rows + r] = s;
+}
+
+// Grouped multi-token MXFP4 matvec (up to 8 tokens sharing an expert per group).
+// Each group entry in `groups` packs 18 u32s: [expert, count (1..=8), tok0..tok7, p0..p7].
+// Decodes each 17-byte MXFP4 weight block ONCE and multiplies all `count` tokens in registers
+// via hardware `__dp4a`, skipping blocks where every token in the group has `d == 0.0f` (ReLU^2).
+extern "C" __global__ void nc_mxfp4_mv_grouped(const u32 *w, const u32 *groups, const float *scratch,
+                                               float *y, u32 rows, u32 blocks, u32 q_off, u32 d_off,
+                                               u32 down, u32 limit_bits) {
+    const u32 r = blockIdx.x * 8 + threadIdx.x / 32, gi = blockIdx.y, lane = threadIdx.x % 32;
+    if (r >= rows) return;
+    const u32 *grp = groups + (size_t)gi * 18;
+    const u32 expert = grp[0];
+    const u32 cnt = grp[1];
+    u32 x_ids[8], p_ids[8];
+    for (u32 k = 0; k < cnt; k++) {
+        x_ids[k] = down ? grp[10 + k] : grp[2 + k];
+        p_ids[k] = grp[10 + k];
+    }
+    const float limit = __uint_as_float(limit_bits);
+    const size_t row = ((size_t)expert * rows + r) * blocks * 17;
+    const u32 *q = (const u32 *)scratch + q_off;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (u32 b = lane; b < blocks; b += 32) {
+        bool any_nz = false;
+        for (u32 k = 0; k < cnt; k++) any_nz |= (scratch[d_off + (size_t)x_ids[k] * blocks + b] != 0.0f);
+        if (!any_nz) continue;
+        const size_t o = row + (size_t)b * 17;
+        const float hs = half_scale((w[o >> 2] >> ((o & 3) * 8)) & 255u);
+        u32 wlo[4], whi[4];
+#pragma unroll
+        for (u32 i = 0; i < 4; i++) {
+            const u32 c = ldw(w, o + 1 + 4 * i);
+            wlo[i] = e2m1(c & 0x0F0F0F0Fu);
+            whi[i] = e2m1((c >> 4) & 0x0F0F0F0Fu);
+        }
+        for (u32 k = 0; k < cnt; k++) {
+            const size_t xb = (size_t)x_ids[k] * blocks + b;
+            const float db = scratch[d_off + xb];
+            if (db == 0.0f) continue;
+            const u32 *qk = q + xb * 8;
+            int sum = 0;
+#pragma unroll
+            for (u32 i = 0; i < 4; i++) {
+                sum += dot4(wlo[i], qk[i]);
+                sum += dot4(whi[i], qk[4 + i]);
+            }
+            acc[k] += (float)sum * (hs * db);
+        }
+    }
+    for (u32 k = 0; k < cnt; k++) {
+        float s = warp_sum(acc[k]);
+        if (!down) {
+            s = s <= 0.0f ? 0.0f : (limit > 0.0f ? limit * tanhf(s / limit) : s);
+            s = s * s;
+        }
+        if (lane == 0) y[(size_t)p_ids[k] * rows + r] = s;
+    }
+}
+
+// Device-side argmax for `rows` rows of `cols` f32 logits (1 block of 256 threads per row).
+// Ties broken by lower column index, matching host `total_cmp`.
+extern "C" __global__ void nc_argmax_rows(const float *x, u32 *out_ids, u32 cols) {
+    __shared__ float sval[8];
+    __shared__ u32 sidx[8];
+    const u32 row = blockIdx.x;
+    const u32 tid = threadIdx.x;
+    const u32 lane = tid & 31u;
+    const u32 warp = tid >> 5;
+    const float *r = x + (size_t)row * cols;
+    float best_v = -3.402823466e38f;
+    u32 best_i = 0u;
+    for (u32 c = tid; c < cols; c += blockDim.x) {
+        const float v = r[c];
+        if (v > best_v || (v == best_v && c < best_i)) {
+            best_v = v;
+            best_i = c;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        const u32 oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        sval[warp] = best_v;
+        sidx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const u32 nwarps = blockDim.x >> 5;
+        best_v = lane < nwarps ? sval[lane] : -3.402823466e38f;
+        best_i = lane < nwarps ? sidx[lane] : 0xFFFFFFFFu;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+            const u32 oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) out_ids[row] = best_i;
+    }
+}
+
+// Residual steering for interleaved NemoChonk streams (`streams[tok, e, s]`, ns contiguous).
+// mode == 0: Add (`streams[tok, i, s] += scale * dir[i]`).
+// mode == 1: Project (`streams[tok, :, s] -= scale * dot(streams[tok, :, s], dir) * dir`).
+// Grid: `t * ns` blocks of 256 threads.
+extern "C" __global__ void nc_steer_streams(float *streams, const float *dir, u32 scale_bits,
+                                            u32 mode, u32 e, u32 ns) {
+    __shared__ float red[32];
+    const float scale = __uint_as_float(scale_bits);
+    if (scale == 0.0f) return;
+    const u32 g = blockIdx.x;
+    const u32 tok = g / ns;
+    const u32 s = g % ns;
+    float *base = streams + ((size_t)tok * e * ns) + s;
+    if (mode == 0u) {
+        for (u32 i = threadIdx.x; i < e; i += blockDim.x) {
+            base[(size_t)i * ns] += scale * dir[i];
+        }
+        return;
+    }
+    float acc = 0.0f;
+    for (u32 i = threadIdx.x; i < e; i += blockDim.x) {
+        acc += base[(size_t)i * ns] * dir[i];
+    }
+    const float k = scale * block_sum(acc, red);
+    for (u32 i = threadIdx.x; i < e; i += blockDim.x) {
+        base[(size_t)i * ns] -= k * dir[i];
+    }
+}
+
+// Residual steering for contiguous rows (`x[row, i]`, used by qwen4exp / universal models on CUDA).
+// Grid: `n_rows` blocks of 256 threads.
+extern "C" __global__ void nc_steer_rows(float *x, const float *dir, u32 scale_bits, u32 mode, u32 e) {
+    __shared__ float red[32];
+    const float scale = __uint_as_float(scale_bits);
+    if (scale == 0.0f) return;
+    float *row = x + (size_t)blockIdx.x * e;
+    if (mode == 0u) {
+        for (u32 i = threadIdx.x; i < e; i += blockDim.x) row[i] += scale * dir[i];
+        return;
+    }
+    float acc = 0.0f;
+    for (u32 i = threadIdx.x; i < e; i += blockDim.x) acc += row[i] * dir[i];
+    const float k = scale * block_sum(acc, red);
+    for (u32 i = threadIdx.x; i < e; i += blockDim.x) row[i] -= k * dir[i];
 }

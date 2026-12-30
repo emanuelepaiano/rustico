@@ -38,6 +38,9 @@ pub(crate) struct NemoMtp<B> {
     shared_up: Weight<B>,
     shared_down: Weight<B>,
     expert_hidden: usize,
+    /// When the base model fits 100% in VRAM (e.g. DGX Spark 128 GB), all 512 MTP layer 40
+    /// MXFP4 experts are resident on device too (`(up, down)`), running 100% GPU with zero CPU hop.
+    device_experts: Option<(B, B)>,
     draft_head: Option<ReducedDraftHead<B>>,
     // Scratch buffers sized for up to `chunk` tokens.
     h_in: B,
@@ -119,10 +122,13 @@ fn build_reduced_head<D: NemoDevice>(
 impl<D: NemoDevice> NemoChonk<'_, D> {
     /// Loads a standalone `nemochonk_mtp` GGUF (created by `rustico convert-nemochonk --mtp-only`)
     /// and optionally builds a reduced draft LM head over `draft_vocab` token IDs.
+    /// When `experts_on_device` is true (e.g. DGX Spark / ≥48 GB VRAM where all base experts fit
+    /// in VRAM), the 512 MTP MXFP4 experts (~1.7 GB) are uploaded to VRAM too for 100% GPU drafting.
     pub fn load_mtp(
         &mut self,
         mtp_model: GgufModel,
         draft_vocab: Option<&[u32]>,
+        experts_on_device: bool,
     ) -> Result<(), D::Error> {
         let l = Loader {
             dev: &self.dev,
@@ -167,7 +173,7 @@ impl<D: NemoDevice> NemoChonk<'_, D> {
         let shared_up = l.weight("mtp.ffn_up_shexp.weight")?;
         let shared_down = l.weight("mtp.ffn_down_shexp.weight")?;
 
-        let (up_dims, up_ty, _) = l.tensor("mtp.ffn_up_exps.weight")?;
+        let (up_dims, up_ty, up_data) = l.tensor("mtp.ffn_up_exps.weight")?;
         if up_ty != GgmlType::MXFP4 || up_dims.len() < 3 {
             return Err(weight_error::<D>(
                 "mtp.ffn_up_exps.weight",
@@ -175,7 +181,12 @@ impl<D: NemoDevice> NemoChonk<'_, D> {
             ));
         }
         let expert_hidden = up_dims[1] as usize;
-        let _ = l.tensor("mtp.ffn_down_exps.weight")?;
+        let (_, _, down_data) = l.tensor("mtp.ffn_down_exps.weight")?;
+        let device_experts = if experts_on_device {
+            Some((l.upload(up_data)?, l.upload(down_data)?))
+        } else {
+            None
+        };
 
         let draft_head = match draft_vocab {
             Some(ids) => Some(build_reduced_head(&self.dev, self.model, ids)?),
@@ -208,6 +219,7 @@ impl<D: NemoDevice> NemoChonk<'_, D> {
             shared_up,
             shared_down,
             expert_hidden,
+            device_experts,
             draft_head,
             h_in,
             cat,
@@ -359,59 +371,116 @@ impl<D: NemoDevice> NemoChonk<'_, D> {
             uses.extend(top.iter().zip(weights).map(|(&ei, w)| (token, ei, w)));
         }
 
-        let pairs: Vec<Pair> = uses
-            .iter()
-            .enumerate()
-            .map(|(slot, &(token, ei, _))| Pair {
-                expert: ei as u32,
-                token: token as u32,
-                slot: slot as u32,
-            })
-            .collect();
-
-        let ml = Loader {
-            dev: &self.dev,
-            model: &mtp.model,
-        };
-        let (_, _, up_data) = ml.tensor("mtp.ffn_up_exps.weight")?;
-        let (_, _, down_data) = ml.tensor("mtp.ffn_down_exps.weight")?;
-        let up = ExpertTensor {
-            ty: GgmlType::MXFP4,
-            data: up_data,
-            rows: mtp.expert_hidden,
-            cols: lat,
-        };
-        let down = ExpertTensor {
-            ty: GgmlType::MXFP4,
-            data: down_data,
-            rows: lat,
-            cols: mtp.expert_hidden,
-        };
-
-        let mut host_out = vec![0.0f32; pairs.len() * lat];
-        let mut enqueued = Ok(());
-        self.experts.run_beside(
-            &up,
-            &down,
-            self.cfg.relu_clamp,
-            &latent,
-            &pairs,
-            &mut host_out,
-            &mut || enqueued = enqueue_shared(),
-        );
-        enqueued?;
-
-        // Weighted combine in latent space → upload → routed_norm → latent_up.
-        let mut sum_lat = vec![0.0f32; t * lat];
-        for (slot, &(token, _, wt)) in uses.iter().enumerate() {
-            let src = &host_out[slot * lat..(slot + 1) * lat];
-            let dst = &mut sum_lat[token * lat..(token + 1) * lat];
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d += wt * s;
+        if let Some((up_buf, down_buf)) = &mtp.device_experts {
+            // 100% GPU path (DGX Spark / ≥48 GB VRAM): run shared FFN + all MTP routed experts on GPU.
+            enqueue_shared()?;
+            let dev_pairs: Vec<(u32, u32)> = uses
+                .iter()
+                .map(|&(token, ei, _)| (ei as u32, token as u32))
+                .collect();
+            if !dev_pairs.is_empty() {
+                self.dev.mxfp4_experts(
+                    up_buf,
+                    down_buf,
+                    lat,
+                    mtp.expert_hidden,
+                    &dev_pairs,
+                    t,
+                    &self.w.latent,
+                    &self.w.experts_out,
+                    &self.w.experts_pairs,
+                    &self.w.experts_scratch,
+                    self.cfg.relu_clamp,
+                )?;
+                let mut starts = vec![0u32; t + 1];
+                let mut wts = Vec::with_capacity(uses.len());
+                for &(token, _, wt) in &uses {
+                    starts[token + 1] += 1;
+                    wts.push(wt);
+                }
+                for tok in 0..t {
+                    starts[tok + 1] += starts[tok];
+                }
+                self.dev.zero(&self.w.routed_sum)?;
+                if !self.dev.combine_experts(
+                    &self.w.experts_out,
+                    &starts,
+                    &wts,
+                    &self.w.combine_meta,
+                    &self.w.routed_sum,
+                    t,
+                    lat,
+                )? {
+                    let dev_out = read_floats(&self.dev, &self.w.experts_out, uses.len() * lat)?;
+                    let mut sum_lat = vec![0.0f32; t * lat];
+                    for (slot, &(token, _, wt)) in uses.iter().enumerate() {
+                        let src = &dev_out[slot * lat..(slot + 1) * lat];
+                        let dst = &mut sum_lat[token * lat..(token + 1) * lat];
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d += wt * s;
+                        }
+                    }
+                    self.dev
+                        .buf_write_async(&self.w.routed_sum, &bytes_of(&sum_lat))?;
+                }
+            } else {
+                self.dev.zero(&self.w.routed_sum)?;
             }
+        } else {
+            let pairs: Vec<Pair> = uses
+                .iter()
+                .enumerate()
+                .map(|(slot, &(token, ei, _))| Pair {
+                    expert: ei as u32,
+                    token: token as u32,
+                    slot: slot as u32,
+                })
+                .collect();
+
+            let ml = Loader {
+                dev: &self.dev,
+                model: &mtp.model,
+            };
+            let (_, _, up_data) = ml.tensor("mtp.ffn_up_exps.weight")?;
+            let (_, _, down_data) = ml.tensor("mtp.ffn_down_exps.weight")?;
+            let up = ExpertTensor {
+                ty: GgmlType::MXFP4,
+                data: up_data,
+                rows: mtp.expert_hidden,
+                cols: lat,
+            };
+            let down = ExpertTensor {
+                ty: GgmlType::MXFP4,
+                data: down_data,
+                rows: lat,
+                cols: mtp.expert_hidden,
+            };
+
+            let mut host_out = vec![0.0f32; pairs.len() * lat];
+            let mut enqueued = Ok(());
+            self.experts.run_beside(
+                &up,
+                &down,
+                self.cfg.relu_clamp,
+                &latent,
+                &pairs,
+                &mut host_out,
+                &mut || enqueued = enqueue_shared(),
+            );
+            enqueued?;
+
+            // Weighted combine in latent space → upload → routed_norm → latent_up.
+            let mut sum_lat = vec![0.0f32; t * lat];
+            for (slot, &(token, _, wt)) in uses.iter().enumerate() {
+                let src = &host_out[slot * lat..(slot + 1) * lat];
+                let dst = &mut sum_lat[token * lat..(token + 1) * lat];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d += wt * s;
+                }
+            }
+            self.dev
+                .buf_write_async(&self.w.routed_sum, &bytes_of(&sum_lat))?;
         }
-        self.dev
-            .buf_write_async(&self.w.routed_sum, &bytes_of(&sum_lat))?;
         self.dev.rms_norm(
             &self.w.routed_sum,
             mtp.routed_norm.raw(),

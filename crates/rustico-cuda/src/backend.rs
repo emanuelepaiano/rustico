@@ -2950,6 +2950,41 @@ impl Backend for CudaBackend {
         s.conv.upload(&m.conv, &self.stream)
     }
 
+    fn steer_rows(
+        &self,
+        buf: &mut DeviceBuf,
+        dir: &DeviceBuf,
+        scale: f32,
+        mode: u32,
+        n_rows: usize,
+        n_embd: usize,
+    ) -> Result<()> {
+        if scale == 0.0 || n_rows == 0 || n_embd == 0 {
+            return Ok(());
+        }
+        let f = self.k.function("nemochonk", "nc_steer_rows")?;
+        let buf_ptr = buf.dptr(&self.stream);
+        let dir_ptr = dir.dptr(&self.stream);
+        let scale_bits = scale.to_bits();
+        let e = n_embd as u32;
+        let mut launch = self.stream.inner.launch_builder(&f);
+        launch
+            .arg(&buf_ptr)
+            .arg(&dir_ptr)
+            .arg(&scale_bits)
+            .arg(&mode)
+            .arg(&e);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (n_rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `buf` holds at least `n_rows * n_embd` f32s and `dir` holds `n_embd` f32s.
+        unsafe { launch.launch(cfg) }
+            .map_err(|err| CudaError::Kernel(format!("steer_rows: {err:?}")))?;
+        Ok(())
+    }
+
     // ---- ops ----------------------------------------------------------------------------------
 
     fn embed(&self, w: &QTensor<'_>, tokens: &[u32], out: &mut DeviceBuf) -> Result<()> {
