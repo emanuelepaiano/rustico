@@ -10,12 +10,15 @@
 //! cancelled in the scheduler.
 
 mod advice;
+pub mod anthropic;
 pub mod api;
 mod embed;
 mod hw;
 mod inflight;
 pub mod lifecycle;
 pub mod logs;
+pub mod manager;
+mod messages;
 mod monitor;
 pub mod reasoning;
 pub mod router;
@@ -99,6 +102,8 @@ pub struct AppState {
     /// Name of the compute device the engine runs on (e.g. `cuda`, `sycl:Intel(R) Arc(TM) …`),
     /// so the dashboard can mark that GPU.
     pub device: String,
+    /// Origins allowed to call the API from a browser (`--cors-origin`); empty: no CORS headers.
+    cors: Vec<String>,
 }
 
 impl AppState {
@@ -155,7 +160,14 @@ impl AppState {
             requests: Arc::new(inflight::Registry::new(0)),
             ui_dir: None,
             device: String::new(),
+            cors: Vec::new(),
         }
+    }
+
+    /// Allows browsers to call the API from these origins (`*` for any); empty turns CORS off.
+    pub fn with_cors_origins(mut self, origins: Vec<String>) -> Self {
+        self.cors = origins;
+        self
     }
 
     /// Keeps the prompt, parameters and answer of the last `n` finished requests, for the
@@ -208,7 +220,7 @@ impl AppState {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -292,6 +304,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     } else {
         api.route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/messages", post(anthropic::messages))
+            .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
             .route("/v1/embeddings", post(embed::embeddings))
             .route("/v1/rerank", post(embed::rerank))
             .route("/rerank", post(embed::rerank))
@@ -304,7 +318,75 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ui/", get(ui::index))
         .route("/ui/{*file}", get(ui::file))
         .merge(api)
+        .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
+}
+
+/// CORS for browser clients (`--cors-origin`): answers preflight requests before the key check
+/// and adds the allow headers to every other answer, errors included. The origin is echoed when
+/// it is in the list (`*` allows any); without the option nothing is added.
+async fn cors(State(st): State<Arc<AppState>>, req: HttpRequest, next: Next) -> Response {
+    cors_with(&st.cors, req, next).await
+}
+
+pub(crate) async fn cors_with(origins: &[String], req: HttpRequest, next: Next) -> Response {
+    if origins.is_empty() {
+        return next.run(req).await;
+    }
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let any = origins.iter().any(|o| o == "*");
+    let allowed = match &origin {
+        Some(o) if origins.iter().any(|c| c == o) => Some(o.clone()),
+        Some(_) if any => Some("*".to_owned()),
+        None if any => Some("*".to_owned()),
+        _ => None,
+    };
+    let preflight = req.method() == axum::http::Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let asked = req
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .cloned();
+    let mut res = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let Some(allow) = allowed else {
+        return res;
+    };
+    let h = res.headers_mut();
+    if let Ok(v) = allow.parse() {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    if allow != "*" {
+        h.append(header::VARY, header::HeaderValue::from_static("Origin"));
+    }
+    if preflight {
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            asked.unwrap_or_else(|| {
+                header::HeaderValue::from_static(
+                    "authorization, content-type, x-api-key, anthropic-version",
+                )
+            }),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            header::HeaderValue::from_static("600"),
+        );
+    }
+    res
 }
 
 /// Serves on `addr` until Ctrl-C, then asks the scheduler to stop. Blocks.
@@ -395,10 +477,12 @@ async fn auth(
     next: Next,
 ) -> Result<Response, ApiError> {
     if let Some(key) = &st.cfg.api_key {
+        // `Authorization: Bearer <key>`, or `x-api-key: <key>` (Anthropic clients).
         let given = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
         if given != Some(key.as_str()) {
             return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into()));
         }
@@ -464,6 +548,32 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
+/// What the model offers, for the clients that read it from `/v1/models` (OpenWebUI shows the
+/// context and the abilities; llama-swap style UIs the state).
+pub(crate) fn model_card(st: &AppState) -> Value {
+    let src = st.chat.as_ref().map_or("", |c| c.source());
+    let reasoning = ["enable_thinking", "reasoning_effort", "<think>"]
+        .iter()
+        .any(|k| src.contains(k));
+    json!({
+        "id": st.cfg.model_name,
+        "name": st.cfg.model_name,
+        "object": "model",
+        "created": st.created,
+        "owned_by": "rustico",
+        "status": st.model.state().name(),
+        "context_length": st.cfg.n_ctx,
+        "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
+        "capabilities": {
+            "chat": st.chat.is_some(),
+            "tools": st.chat.is_some(),
+            "reasoning": reasoning,
+            "vision": st.vision.is_some(),
+            "embeddings": true,
+        },
+    })
+}
+
 async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
     if let Some(r) = &st.router {
         let mut data = r.models(st.created);
@@ -471,20 +581,16 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
             .iter_mut()
             .find(|m| m["id"] == st.cfg.model_name.as_str())
         {
-            m["meta"] = json!({"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()});
+            let card = model_card(&st);
+            for (k, v) in card.as_object().into_iter().flatten() {
+                if k != "owned_by" {
+                    m[k] = v.clone();
+                }
+            }
         }
         return Json(json!({"object": "list", "data": data}));
     }
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": st.cfg.model_name,
-            "object": "model",
-            "created": st.created,
-            "owned_by": "rustico",
-            "meta": {"n_ctx": st.cfg.n_ctx, "n_vocab": st.tokenizer.n_vocab()},
-        }],
-    }))
+    Json(json!({"object": "list", "data": [model_card(&st)]}))
 }
 
 #[derive(serde::Deserialize)]
@@ -1226,7 +1332,7 @@ async fn chat_completions(
     State(st): State<Arc<AppState>>,
     JsonBody(r): JsonBody<ChatRequest>,
 ) -> Result<Response, ApiError> {
-    let p = r
+    let mut p = r
         .fields
         .params(st.tokenizer.n_vocab())
         .map_err(ApiError::bad)?;
@@ -1269,6 +1375,7 @@ async fn chat_completions(
     let Some(ct) = &st.chat else {
         return Err(ApiError::bad("the model has no chat template"));
     };
+    messages::normalize(&mut messages, ct.source());
     let d = &st.chat_defaults;
     let format = match r.reasoning_format.as_deref() {
         Some(f) => f.parse().map_err(ApiError::bad)?,
@@ -1279,8 +1386,28 @@ async fn chat_completions(
         None => d.budget,
     };
     let mut vars = json!({"messages": messages, "add_generation_prompt": true});
-    let has_tools = r.tools.is_some();
-    if let Some(t) = r.tools {
+    let choice =
+        toolcalls::ToolChoice::from_value(r.tool_choice.as_ref()).map_err(ApiError::bad)?;
+    // `tool_choice: "none"`: the model is not told about the tools and nothing is parsed as a call.
+    let tools = r.tools.filter(|_| choice != toolcalls::ToolChoice::None);
+    let has_tools = tools.is_some();
+    let dialect = d.tool_dialect.resolve(ct.source(), "");
+    if let Some(g) = toolcalls::tool_grammar(
+        dialect,
+        tools.as_ref(),
+        &choice,
+        r.parallel_tool_calls.unwrap_or(true),
+    )
+    .map_err(ApiError::bad)?
+    {
+        if p.grammar.is_some() {
+            return Err(ApiError::bad(
+                "tool_choice \"required\" or a named function cannot be combined with response_format, json_schema or grammar",
+            ));
+        }
+        p.grammar = Some(g);
+    }
+    if let Some(t) = tools {
         vars["tools"] = t;
     }
     for (k, v) in &d.kwargs {
@@ -1312,7 +1439,12 @@ async fn chat_completions(
     let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-    let open = reasoning::prompt_opens_thinking(&text);
+    let tags = if ct.mistral() {
+        reasoning::MISTRAL_THINK
+    } else {
+        reasoning::THINK
+    };
+    let open = reasoning::prompt_opens_thinking(&text, tags);
     let think = Think {
         open,
         split: format == reasoning::ReasoningFormat::Deepseek,
@@ -1326,7 +1458,10 @@ async fn chat_completions(
         let pad = st
             .tokenizer
             .token_id("<|image_pad|>")
-            .ok_or_else(|| ApiError::bad("the model has no <|image_pad|> token"))?;
+            .or_else(|| st.tokenizer.token_id("<|unused_200054|>"))
+            .or_else(|| st.tokenizer.token_id("<image>"))
+            .or_else(|| st.tokenizer.token_id("[IMG]"))
+            .ok_or_else(|| ApiError::bad("the model has no image placeholder token"))?;
         let counts: Vec<usize> = encoded.iter().map(|e| e.gh * e.gw).collect();
         let (tokens, starts) = vision::expand_pads(&prompt, pad, &counts).map_err(ApiError::bad)?;
         prompt = tokens;
@@ -1356,9 +1491,20 @@ async fn respond(
     p: GenParams,
 ) -> Result<Response, ApiError> {
     let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
-    let mut splitter =
-        (think.split && kind == Kind::Chat).then(|| reasoning::Splitter::new(think.open));
-    let mut tool_parser = (tools && kind == Kind::Chat).then(toolcalls::Parser::new);
+    let tags = if st.chat.as_ref().is_some_and(|c| c.mistral()) {
+        reasoning::MISTRAL_THINK
+    } else {
+        reasoning::THINK
+    };
+    let mut splitter = (think.split && kind == Kind::Chat)
+        .then(|| reasoning::Splitter::new(think.open).with_tags(tags));
+    let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
+        let d = st
+            .chat_defaults
+            .tool_dialect
+            .resolve(st.chat.as_ref().map_or("", |c| c.source()), "");
+        toolcalls::Parser::with_dialect(d)
+    });
     let mut calls: Vec<(String, String)> = Vec::new();
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
@@ -1594,5 +1740,7 @@ fn emit_one(
     }
 }
 
+#[cfg(test)]
+mod client_compat;
 #[cfg(test)]
 mod tests;

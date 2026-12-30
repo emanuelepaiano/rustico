@@ -9,12 +9,21 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use rustico_backend::Backend;
 use rustico_cpu::CpuBackend;
-use rustico_engine::scheduler::{Event, Finish, Request, Scheduler, SchedulerConfig};
+use rustico_engine::scheduler::{Event, Finish, Forward, Request, Scheduler, SchedulerConfig};
 use rustico_engine::{ModelRunner, Sampler, SamplerParams, sampler::SEED_RANDOM};
 use rustico_model::qwen4exp::Model;
 use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
+
+/// Where the `--draft-model` runs.
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DraftDevice {
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -50,13 +59,13 @@ pub struct Args {
     /// Random seed (default: from the clock).
     #[arg(long, default_value_t = SEED_RANDOM)]
     seed: u32,
-    /// Threads for the matrix products (default: all).
+    /// Threads of `--cpu` (default: one per physical core).
     #[arg(short, long)]
     threads: Option<usize>,
     /// Print the generated token ids at the end.
     #[arg(long)]
     ids: bool,
-    /// Run on the CPU reference backend (slow) instead of the GPU.
+    /// Run on the CPU alone, without a GPU.
     #[arg(long)]
     cpu: bool,
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
@@ -75,15 +84,40 @@ pub struct Args {
     /// off.
     #[arg(long, value_delimiter = ',')]
     spec: Vec<String>,
-    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
+    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`) or NemoChonk MTP drafter
+    /// (GGUF from `rustico convert-nemochonk --mtp-only`).
     #[arg(long)]
     drafter: Option<PathBuf>,
-    /// Most tokens drafted per verification pass.
+    /// Optional JSON array of token IDs (e.g. 32K reduced draft vocab) for NemoChonk MTP head.
+    #[arg(long, value_name = "FILE")]
+    draft_vocab: Option<PathBuf>,
+    /// Universal draft model GGUF for speculative decoding (M22 S2: any smaller model sharing
+    /// the target's vocabulary, e.g. MiniCPM4-0.5B drafting for MiniCPM4.1-8B).
+    #[arg(long, value_name = "FILE")]
+    draft_model: Option<PathBuf>,
+    /// Where `--draft-model` runs: `auto` (same GPU as target, else CPU), `gpu` or `cpu`.
+    #[arg(long, value_enum, default_value = "auto", requires = "draft_model")]
+    draft_device: DraftDevice,
+    /// Most tokens drafted per verification pass. With `mtp`, long drafts are only used where the
+    /// answer copies the text of the request: 48 suits editing and rewriting.
     #[arg(long, default_value_t = 7)]
     draft_max: usize,
     /// Draft even when the measured costs say plain decoding is faster.
     #[arg(long)]
     spec_force: bool,
+    /// NemoChonk adaptive top-k expert pruning: stop activating experts once cumulative router
+    /// weight reaches `--adaptive-topk-mass`, keeping at least `--adaptive-topk-min` experts
+    /// (excludes layers 0, 1, 27). Cuts host-RAM & VRAM expert work by ~25–40%.
+    #[arg(long)]
+    adaptive_topk: bool,
+    /// Minimum experts kept per token with `--adaptive-topk`.
+    #[arg(long, default_value_t = 5, requires = "adaptive_topk")]
+    adaptive_topk_min: usize,
+    /// Cumulative normalized router mass threshold with `--adaptive-topk`.
+    #[arg(long, default_value_t = 0.87, requires = "adaptive_topk")]
+    adaptive_topk_mass: f32,
+    #[command(flatten)]
+    steering: crate::cvector::SteeringArgs,
     #[command(flatten)]
     gpu: GpuArgs,
 }
@@ -116,10 +150,32 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     rustico_cpu::reference::set_threads(threads);
 
     let t_load = Instant::now();
+    if !crate::universal::wants_gpu(a.cpu, a.vulkan, a.sycl) {
+        if crate::minicpm::is_minicpm(&a.model) {
+            return run_minicpm(a, t_load);
+        }
+        if crate::moe_arch::is_general_moe(&a.model) {
+            return run_general_moe(a, t_load);
+        }
+    }
+    if crate::universal::detect_arch(&a.model).is_some() {
+        return run_universal(a, t_load);
+    }
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+    if crate::nemochonk::is_nemochonk(&a.model) {
+        let nemo_threads = a
+            .threads
+            .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
+        return run_nemochonk(a, t_load, nemo_threads);
+    }
     let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+    if a.cpu && crate::cpu::reference() {
+        let mut model = Model::load(CpuBackend::new(), &m, &cfg)?;
+        return generate(a, &m, &mut model, t_load);
+    }
     if a.cpu {
-        let model = Model::load(CpuBackend::new(), &m, &cfg)?;
-        return generate(a, &m, &model, t_load);
+        let mut model = Model::load(crate::cpu::backend(&a.gpu, a.threads)?, &m, &cfg)?;
+        return generate(a, &m, &mut model, t_load);
     }
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
@@ -130,8 +186,13 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
                 &need,
                 crate::gpu::device_memory(false, Some(idx), None),
             )?;
-            let model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
-            return generate(a, &m, &model, t_load);
+            let mut model = Model::load(
+                rustico_vulkan::VulkanBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
+            return generate(a, &m, &mut model, t_load);
         }
         #[cfg(not(feature = "vulkan"))]
         bail!("built without the `vulkan` feature (device {idx})");
@@ -145,16 +206,21 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
                 &need,
                 crate::gpu::device_memory(false, None, Some(idx)),
             )?;
-            let model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
-            return generate(a, &m, &model, t_load);
+            let mut model = Model::load(
+                rustico_sycl::SyclBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
+            return generate(a, &m, &mut model, t_load);
         }
         #[cfg(not(feature = "sycl"))]
         bail!("built without the `sycl` feature (device {idx})");
     }
     #[cfg(feature = "cuda")]
     {
-        let (model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg)?;
-        let r = generate(a, &m, &model, t_load);
+        let (mut model, _plan) = crate::gpu::load(&a.gpu, &m, &cfg, PROMPT_BATCH)?;
+        let r = generate(a, &m, &mut model, t_load);
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r
     }
@@ -162,15 +228,15 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     bail!("built without CUDA: use --cpu")
 }
 
-fn generate<B: Backend>(
-    a: &Args,
-    m: &rustico_gguf::GgufModel,
-    model: &Model<'_, B>,
-    t_load: Instant,
-) -> Result<()>
-where
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
+/// What every backend needs of the prompts.
+struct Prompts {
+    tok: Tokenizer,
+    texts: Vec<String>,
+    inputs: Vec<Vec<u32>>,
+    sparams: SamplerParams,
+}
+
+fn prepare(a: &Args, m: &rustico_gguf::GgufModel) -> Result<Prompts> {
     let tok = Tokenizer::from_gguf(m.header())?;
     let ct = if a.chat {
         Some(
@@ -193,7 +259,13 @@ where
             }
             None => p.clone(),
         };
-        let input = tok.encode(&text, true, a.chat);
+        let mut input = tok.encode(&text, true, a.chat);
+        if let [x, y, ..] = input[..]
+            && x == y
+            && tok.bos == Some(x)
+        {
+            input.remove(0);
+        }
         if input.is_empty() {
             bail!("empty prompt");
         }
@@ -212,6 +284,35 @@ where
         },
         ..SamplerParams::default()
     };
+    Ok(Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    })
+}
+
+fn generate<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    model: &mut Model<'_, B>,
+    t_load: Instant,
+) -> Result<()>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    if let Some(cv) = a
+        .steering
+        .load(model.dims.layers.len(), model.dims.n_embd)?
+    {
+        model.set_control_vector(&cv)?;
+    }
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, m)?;
     let n_slots = a.gpu.parallel.max(1);
     let chunk = if a.vulkan.is_some() {
         PROMPT_BATCH_VULKAN
@@ -273,12 +374,33 @@ where
         sparams.seed
     );
 
+    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+/// Submits the prompts and prints what comes back.
+fn drive<F: Forward>(
+    a: &Args,
+    mut sched: Scheduler<F>,
+    tok: &Tokenizer,
+    stop_tokens: &[u32],
+    texts: &[String],
+    inputs: &[Vec<u32>],
+    sparams: SamplerParams,
+) -> Result<()>
+where
+    F::Error: std::error::Error + Send + Sync + 'static,
+{
+    // thinking and call markers are control tokens: hidden, the parts would run together
+    let markers: Vec<u32> = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+        .iter()
+        .filter_map(|t| tok.token_id(t))
+        .collect();
     let client = sched.client();
     let handles = inputs
         .iter()
         .map(|input| {
             client.submit(Request {
-                stop_tokens: stop_tokens.clone(),
+                stop_tokens: stop_tokens.to_vec(),
                 ..Request::new(input.clone(), a.n_predict, sparams)
             })
         })
@@ -303,7 +425,7 @@ where
                     Event::Token(t) => {
                         generated[k].push(t);
                         if !tok.is_eog(t) {
-                            let s = streams[k].push(&tok.token_bytes(t, false));
+                            let s = streams[k].push(&tok.token_bytes(t, markers.contains(&t)));
                             if single && !s.is_empty() {
                                 write!(out, "{s}")?;
                                 out.flush()?;
@@ -351,6 +473,427 @@ where
         );
     }
     Ok(())
+}
+
+/// `run` for NemoChonk, which has its own forward on a CUDA, SYCL or Vulkan device.
+fn run_minicpm(a: &Args, t_load: Instant) -> Result<()> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, &m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
+    let n_ctx = runner.net.ctx();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::minicpm::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on cpu; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        sparams.seed
+    );
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, &m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
+    let n_ctx = runner.net.ctx();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::moe_arch::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on cpu; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        sparams.seed
+    );
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+fn run_universal(a: &Args, t_load: Instant) -> Result<()> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    if a.cpu {
+        return run_universal_on(a, &m, CpuBackend::new(), t_load);
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        return run_universal_on(a, &m, rustico_vulkan::VulkanBackend::new(idx)?, t_load);
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            if !rustico_sycl::is_stub()
+                && rustico_model::Arch::from_header(m.header())
+                    .is_some_and(rustico_model::Arch::is_inkling2)
+            {
+                return run_sycl_inkling2(a, &m, idx, t_load);
+            }
+            return run_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?, t_load);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        run_universal_on(
+            a,
+            &m,
+            rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+            t_load,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    run_universal_on(a, &m, CpuBackend::new(), t_load)
+}
+
+fn run_universal_on<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    backend: B,
+    t_load: Instant,
+) -> Result<()> {
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(cv);
+    }
+    let n_ctx = runner.n_ctx;
+    let dev = runner.device_name.clone();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::universal::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on {dev}; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        sparams.seed
+    );
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_with_optional_draft<T: Forward>(
+    a: &Args,
+    runner: T,
+    cfg: SchedulerConfig,
+    tok: &Tokenizer,
+    stop_tokens: &[u32],
+    texts: &[String],
+    inputs: &[Vec<u32>],
+    sparams: SamplerParams,
+) -> Result<()> {
+    let Some(draft_path) = &a.draft_model else {
+        let mut sched = Scheduler::new(runner, cfg)?;
+        let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+        if max_draft > 0 {
+            sched.enable_speculative(rustico_engine::SpecConfig {
+                max_draft,
+                force: a.spec_force,
+                ..Default::default()
+            })?;
+        }
+        return drive(a, sched, tok, stop_tokens, texts, inputs, sparams);
+    };
+    let draft_m = rustico_gguf::GgufModel::open(draft_path)
+        .with_context(|| format!("opening draft model {}", draft_path.display()))?;
+    let n_ctx = cfg.n_ctx;
+    let use_cpu =
+        a.draft_device == DraftDevice::Cpu || (a.draft_device == DraftDevice::Auto && a.cpu);
+
+    macro_rules! launch_draft {
+        ($draft:expr) => {{
+            let pair =
+                rustico_engine::DraftSpecRunner::new(runner, $draft).map_err(anyhow::Error::msg)?;
+            let mut sched = Scheduler::new(pair, cfg)?;
+            sched.enable_speculative(rustico_engine::SpecConfig {
+                max_draft: a.draft_max.max(1),
+                mtp: true,
+                force: a.spec_force,
+                ..Default::default()
+            })?;
+            return drive(a, sched, tok, stop_tokens, texts, inputs, sparams);
+        }};
+    }
+
+    if !use_cpu {
+        #[cfg(feature = "sycl")]
+        if let Some(idx) = a.sycl {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_sycl::SyclBackend::new(idx)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            launch_draft!(d);
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(idx) = a.vulkan {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_vulkan::VulkanBackend::new(idx)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            launch_draft!(d);
+        }
+        #[cfg(feature = "cuda")]
+        if !a.cpu && a.sycl.is_none() && a.vulkan.is_none() {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            launch_draft!(d);
+        }
+    }
+    if crate::minicpm::is_minicpm(draft_path) {
+        let d = crate::minicpm::Runner::load(&draft_m, n_ctx, a.threads)?;
+        launch_draft!(d);
+    } else {
+        let d = crate::universal::UniversalRunner::load(CpuBackend::new(), &draft_m, n_ctx)?;
+        launch_draft!(d);
+    }
+}
+
+#[cfg(feature = "sycl")]
+fn run_sycl_inkling2(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    device_idx: usize,
+    t_load: Instant,
+) -> Result<()> {
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
+    let n_ctx = runner.n_ctx;
+    let dev = runner.device_name.clone();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::universal::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on {dev}; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {n_ctx} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        sparams.seed
+    );
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn run_nemochonk(a: &Args, t_load: Instant, threads: usize) -> Result<()> {
+    crate::nemochonk::refuse(&[(a.cpu, "--cpu")])?;
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let dev = rustico_vulkan::nemochonk::VulkanNemo::new(idx)?;
+            let memory = crate::gpu::device_memory(false, Some(idx), None);
+            return run_nemochonk_on(a, t_load, threads, dev, memory, "vulkan");
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let dev = rustico_sycl::SyclDevice::new(idx)?;
+            let memory = crate::gpu::device_memory(false, None, Some(idx));
+            return run_nemochonk_on(a, t_load, threads, dev, memory, "sycl");
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let dev = rustico_cuda::nemochonk::CudaNemo::new(0)?;
+        let memory = crate::gpu::device_memory(false, None, None);
+        run_nemochonk_on(a, t_load, threads, dev, memory, "cuda")
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: add --sycl N or --vulkan N")
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
+    a: &Args,
+    t_load: Instant,
+    threads: usize,
+    dev: D,
+    memory: Option<(u64, u64)>,
+    backend: &str,
+) -> Result<()> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, &m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx: a.gpu.slot_ctx(),
+        prefill_chunk: crate::nemochonk::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    let mut runner = crate::nemochonk::load(
+        &m,
+        &crate::nemochonk::LoadOptions {
+            memory,
+            vram_budget: rustico_moe::parse_budget(&a.gpu.vram_budget)?,
+            ram_budget: a.gpu.ram_bytes()?,
+            ctx: cfg.n_ctx,
+            n_seq: n_slots,
+            chunk: cfg.prefill_chunk,
+            threads,
+            max_draft,
+            usage: Some(crate::nemochonk::usage_path(&a.model)),
+            adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
+            cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
+            cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
+            adaptive_topk: a.adaptive_topk.then(|| rustico_nemochonk::AdaptiveTopK {
+                min_k: a.adaptive_topk_min.max(1),
+                cum_mass: a.adaptive_topk_mass,
+                ..Default::default()
+            }),
+            mtp_file: a.drafter.clone(),
+            draft_vocab: a.draft_vocab.clone(),
+        },
+        dev,
+    )?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
+    let mut sched = Scheduler::new(runner, cfg)?;
+    if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            mtp: use_mtp,
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on {backend}; {} prompt(s), {} prompt tokens; {n_slots} slot(s) of {} \
+         positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
+        cfg.n_ctx,
+        sparams.seed
+    );
+    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
 }
 
 /// Text from token bytes, released once they form complete UTF-8 characters and also

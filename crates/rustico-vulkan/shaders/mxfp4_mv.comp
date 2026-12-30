@@ -1,0 +1,54 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Row r of the expert of pair p against a q8 vector: a workgroup per (row, pair), a lane per
+// block. The up projection reads the token's vector, the down one the pair's own, and only the up
+// one applies the squared ReLU.
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer I { uint pairs[]; };
+layout(std430, binding = 2) readonly buffer Q { int q[]; };
+layout(std430, binding = 3) readonly buffer D { float d[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint q_off; uint d_off; uint down; float limit; } p;
+uint ldw(uint off) {
+    const uint a = w[off >> 2], s = (off & 3u) * 8u;
+    return s == 0u ? a : (a >> s) | (w[(off >> 2) + 1u] << (32u - s));
+}
+// Four E2M1 codes (one per byte, 0..15) to twice their values, as int8 in the same bytes.
+uint values(uint codes) {
+    const uint m = codes & 0x07070707u;
+    const uint ge5 = (((m + 0x03030303u) & 0x08080808u) >> 3) * 0xFFu;
+    const uint eq7 = ((m + 0x01010101u) & 0x08080808u) >> 2;
+    const uint mag = m + (m & 0x03030303u & ge5) + eq7;
+    const uint nz = ((mag + 0x7F7F7F7Fu) & 0x80808080u) >> 7;
+    const uint neg = (((codes >> 3) & 0x01010101u) & nz) * 0xFFu;
+    return (mag ^ neg) + (neg & 0x01010101u);
+}
+int dot4(uint a, int b) {
+    const int s = int(a);
+    return bitfieldExtract(s, 0, 8) * bitfieldExtract(b, 0, 8) + bitfieldExtract(s, 8, 8) * bitfieldExtract(b, 8, 8)
+         + bitfieldExtract(s, 16, 8) * bitfieldExtract(b, 16, 8) + bitfieldExtract(s, 24, 8) * bitfieldExtract(b, 24, 8);
+}
+float half_scale(uint e) { return uintBitsToFloat(e < 2u ? 0x00200000u << e : (e - 1u) << 23); }
+void main() {
+    const uint r = gl_WorkGroupID.x, pr = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    const uint row = (pairs[2u * pr] * p.rows + r) * p.blocks * 17u;
+    const uint x0 = (p.down != 0u ? pr : pairs[2u * pr + 1u]) * p.blocks;
+    float acc = 0.0;
+    for (uint b = lane; b < p.blocks; b += 32u) {
+        const uint o = row + b * 17u, qb = p.q_off + (x0 + b) * 8u;
+        int sum = 0;
+        for (uint i = 0u; i < 4u; i++) {
+            const uint c = ldw(o + 1u + 4u * i);
+            sum += dot4(values(c & 0x0F0F0F0Fu), q[qb + i]);
+            sum += dot4(values((c >> 4) & 0x0F0F0F0Fu), q[qb + 4u + i]);
+        }
+        acc += float(sum) * (half_scale(w[o >> 2] >> ((o & 3u) * 8u) & 255u) * d[p.d_off + x0 + b]);
+    }
+    float s = subgroupAdd(acc);
+    if (p.down == 0u) {
+        s = s <= 0.0 ? 0.0 : (p.limit > 0.0 ? p.limit * tanh(s / p.limit) : s);
+        s = s * s;
+    }
+    if (lane == 0u) y[pr * p.rows + r] = s;
+}

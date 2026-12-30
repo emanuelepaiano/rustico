@@ -20,9 +20,15 @@ pub fn softmax(x: &[f32]) -> Vec<f32> {
 
 /// The `n_used` experts with the highest probability (decreasing) and their normalized weights.
 pub fn route(d: &MoeDims, probs: &[f32]) -> (Vec<usize>, Vec<f32>) {
+    // A strict order (ties by index), so picking the first ones and sorting only them gives what
+    // a full sort would: this runs per token and layer while the GPU waits.
+    let by_prob = |&a: &usize, &b: &usize| probs[b].total_cmp(&probs[a]).then(a.cmp(&b));
     let mut order: Vec<usize> = (0..probs.len()).collect();
-    order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+    if 0 < d.n_used && d.n_used < order.len() {
+        order.select_nth_unstable_by(d.n_used - 1, by_prob);
+    }
     order.truncate(d.n_used);
+    order.sort_unstable_by(by_prob);
     let sel: Vec<f32> = order.iter().map(|&e| probs[e]).collect();
     let sum = (sel.iter().map(|&v| v as f64).sum::<f64>() as f32).max(WEIGHT_SUM_MIN);
     (order, sel.iter().map(|&v| v / sum).collect())
@@ -61,6 +67,21 @@ pub fn hash_rows(p: &EngramParams, tok: u32, prev: &[Option<u32>]) -> Vec<u32> {
         for g in 0..p.heads_per_ngram {
             let h = (n - 2) * p.heads_per_ngram + g;
             rows.push((mixed % p.vocab_sizes[h] as u64) as u32 + p.offsets[h]);
+        }
+    }
+    rows
+}
+
+/// Table rows that `tokens` will read after `prev` (as in [`hash_rows`]), in reading order: what
+/// `Backend::engram_prefetch` asks for ahead of time. `prev` itself does not advance.
+pub fn hash_rows_ahead(p: &EngramParams, tokens: &[u32], prev: &[Option<u32>]) -> Vec<u32> {
+    let mut prev = prev.to_vec();
+    let mut rows = Vec::with_capacity(tokens.len() * p.n_heads());
+    for &tok in tokens {
+        rows.extend(hash_rows(p, tok, &prev));
+        prev.rotate_right(1);
+        if let Some(first) = prev.first_mut() {
+            *first = Some(tok);
         }
     }
     rows
@@ -136,6 +157,71 @@ mod topk_tests {
                 top_k(&row, k),
                 "{cols} columns, {parts} parts, k {k}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    #[test]
+    fn rows_ahead_are_the_rows_of_each_token_in_order() {
+        let p = EngramParams {
+            n_embd: 4,
+            count: 1,
+            eps: 1e-6,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            head_dim: 2,
+            conv_kernel: 2,
+            eos: 0,
+            multipliers: vec![3, 5, 7],
+            offsets: vec![0, 101, 204, 311],
+            vocab_sizes: vec![101, 103, 107, 109],
+        };
+        // The end-of-text token in the middle cuts the window of the tokens after it.
+        let tokens = [11, 12, 0, 13, 14, 15];
+        let start = [Some(9), None];
+        let mut prev = start.to_vec();
+        let mut want = Vec::new();
+        for &t in &tokens {
+            want.extend(hash_rows(&p, t, &prev));
+            prev = vec![Some(t), prev[0]];
+        }
+        assert_eq!(hash_rows_ahead(&p, &tokens, &start), want);
+        assert_eq!(want.len(), tokens.len() * p.n_heads());
+        assert!(hash_rows_ahead(&p, &[], &start).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_picks_what_a_full_sort_would() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for (ne, nu) in [(256, 8), (64, 8), (8, 8), (5, 1), (16, 15)] {
+            for _ in 0..50 {
+                // few distinct values: many ties
+                let logits: Vec<f32> = (0..ne)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        (seed % 23) as f32 * 0.25
+                    })
+                    .collect();
+                let p = softmax(&logits);
+                let mut order: Vec<usize> = (0..ne).collect();
+                order.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+                let d = MoeDims {
+                    n_expert: ne,
+                    n_used: nu,
+                };
+                assert_eq!(route(&d, &p).0, order[..nu]);
+            }
         }
     }
 }

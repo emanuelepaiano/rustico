@@ -21,7 +21,7 @@ Technical documentation (architecture, flows, API): [tecnica.html](tecnica.html)
 | Toolchain | Stable Rust (edition 2024), `nvcc` (CUDA Toolkit) | without `nvcc` the kernels are compiled at runtime with NVRTC |
 | Model | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 files) | the engine reads the hyperparameters from the metadata. Supported quants: experts IQ1_M, IQ2_*, IQ3_*, IQ4_XS, Q4_K, Q5_K, Q6_K (CPU kernels); `UD-Q4_K_M` runs at ~27–29 tok/s on this machine |
 
-The CPU-only path (reference, slow) needs neither a GPU nor CUDA.
+The CPU-only path (`--cpu`) needs neither a GPU nor CUDA.
 
 ## 2. Installation
 
@@ -41,7 +41,7 @@ make help         # all commands: cpu, nvrtc, test, test-cpu, lint, fmt, docker,
 |-----------------|--------------|
 | NVIDIA GPU and `nvcc` | CUDA build, with the architecture read from `nvidia-smi` (e.g. `sm_86`) |
 | GPU but no `nvcc` | NVRTC build: kernels are compiled at startup (slower to start) |
-| no GPU | CPU-only build (slow reference, useful for tests) |
+| no GPU | CPU-only build, run with `--cpu` |
 
 Script options (without Make: `scripts/build.sh --help`): `--cpu`, `--nvrtc`, `--archs 86,89`, `--check`, `--install`.
 Prerequisites: stable Rust (<https://rustup.rs>), a C compiler (`sudo apt install build-essential`) and, for the optimized
@@ -243,7 +243,7 @@ What each option does here:
 | `--expert-stats FILE` | saves at the end of a run which experts are "hot" and preloads them at the next start |
 
 When `listening on http://127.0.0.1:8080` appears, open **<http://127.0.0.1:8080/>**: dashboard
-(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; if a generation is already running, started by another page or client, it shows it live with a Stop button).
+(charts, map of the cached experts, memory, requests; a button unloads and loads the model, §7.7) and playground (chat with token probabilities; it shows only the conversations started from that page, never the requests of other clients).
 
 The pages (side bar; from the keyboard `g` then `d`, `p`, `s`, `l`, `r`, `c`):
 
@@ -416,13 +416,13 @@ The answer comes back as:
 
 ```json
 {"role": "assistant", "content": "Sure!",
- "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+ "tool_calls": [{"index": 0, "id": "x3k9q0a7c", "type": "function",
                  "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
 ```
 
 Continue the conversation with a `role: "tool"` message carrying the result, as the OpenAI convention does.
 
-Limits (v1, ADR-007): `tool_choice` is ignored — parsing is on whenever `tools` is present; `arguments` are converted from the native <parameter=name>value</parameter> blocks to a JSON object string; malformed argument text passes through, so tolerate what the model wrote; an unclosed call at the end of the stream stays literal text in `content`. `/v1/completions` never parses tools.
+`tool_choice` takes `auto`, `none` (the tools stay out of the prompt), `required` or a named function: for the last two the server writes the start of the call itself and turns the thinking off (not together with a grammar). Values take the types the tool's schema declares; a slightly misspelt tool name is corrected when only one tool fits. An example of the syntax in a code block or between backticks stays text. An answer cut by `max_tokens` ends with `length` even if it holds calls; an unclosed call stays literal text in `content`. Control tokens quoted in a message (`<|im_end|>`, `<tool_call>`, …) are read as text. `/v1/completions` never parses tools. (ADR-007)
 
 ## 4b. Usage profiles (`--profile`)
 
@@ -514,6 +514,39 @@ there is enough: at least one minute of uptime and 10 completed requests.
 
 They are **hints, not measurements**: they do not know whether your requests really share a prefix. To decide with numbers use `rustico tune`.
 
+## 4c. Several models and agentic clients
+
+### 4c.1 `serve --config models.yaml`
+
+One process, several models, llama-swap style. Start from [config.example.yaml](config.example.yaml) and check it before starting:
+
+```bash
+./target/release/rustico config check --config models.yaml          # errors, warnings, memory estimate
+./target/release/rustico serve --config models.yaml
+```
+
+- A request names its model in `model` (id, alias or **route**). The model is loaded on demand; requests for a model that is loading wait for it.
+- Models of a group with `swap: true` share one device: asking for another model unloads the one on it (requests in flight get up to `drain_timeout_s`, then they are cancelled). `pinned: true` keeps a model on the device: asking for another model of its group answers 409.
+- A model not used for `ttl_s` seconds is unloaded (`default_ttl_s`, `0` = never).
+- Before a swap the server checks that the device got its memory back (warning under 98% of the empty-group value, refusal under 90%).
+- Routes (`routes:`) give a name to a model plus defaults (`temperature`, `top_p`, `enable_thinking`, `system_prompt`) that fill only what the request leaves out.
+- `GET /v1/models` lists every name with its state; `GET /api/models` adds groups and device memory. `POST /api/models/load` and `/api/models/unload` take `{"model": "name"}`. `POST /api/config/reload` re-reads the file and replaces the **routes**; models added, removed or with other options are listed in `restart_needed` and need a restart.
+- `http://host:8182/models` is a small page with the same controls. `upstreams:` and a per-route `tool_parser` are accepted but not applied yet.
+
+### 4c.2 Clients
+
+Every client below talks to the same server; with `--api-key KEY` give the same key to the client. The payloads of these clients are reproduced by the tests in `crates/rustico-server/src/client_compat.rs` (tool calls, streaming, tool results in the next turn, errors); **the clients themselves have not been run against a real session yet**, so treat the settings as a starting point.
+
+| Client | Protocol | Settings |
+|---|---|---|
+| Claude Code | Anthropic `/v1/messages` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8182`, `ANTHROPIC_AUTH_TOKEN=KEY` (any text without `--api-key`), `ANTHROPIC_MODEL=<name>` |
+| OpenCode | OpenAI chat | an OpenAI-compatible provider in `opencode.json` with `baseURL` `http://127.0.0.1:8182/v1`, the key and the model names from `/v1/models` |
+| Goose | OpenAI chat | provider `openai`, `OPENAI_HOST=http://127.0.0.1:8182`, `OPENAI_API_KEY=KEY`, the model name |
+| `dsh` | OpenAI chat with `reasoning_content` | base URL `http://127.0.0.1:8182/v1`, key, model name; the reasoning of earlier turns is accepted back |
+| OpenWebUI | OpenAI chat | `OPENAI_API_BASE_URL=http://host:8182/v1`, `OPENAI_API_KEY=KEY`; start the server with `--cors-origin '*'` (or the page's origin) for browser access |
+
+Tips: with tool-calling clients keep `--ctx` large enough for the client's system prompt (Claude Code sends tens of thousands of tokens), and give the agent model a route with `enable_thinking: false` if its turns are too slow.
+
 ## 5. Router to other engines
 
 To send other models to llama.cpp, vLLM, Ollama or an OpenAI-compatible API over HTTP:
@@ -573,7 +606,15 @@ RUSTICO_SPLIT=/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
 
 `RUSTICO_SPLIT` (path *inside the container*) is only needed if the second file has a non-standard name; `RUSTICO_API_KEY`
 sets the key. Other variables: `PORT`, `CTX`, `CUDA_ARCHS`, `FALLBACK_MODEL` (with `--profile router`).
-Status: the image builds (verified); starting with a GPU still has to be confirmed with `docker run --gpus all` (see PROGRESS.md, M10).
+
+**Qwen4 on a 12 GB card**, with the fastest options measured (MTP, `--draft-max 48`, 128k context):
+
+```bash
+cp docker/.env.qwen4.example docker/.env.qwen4        # then set your paths
+docker compose -f docker/compose.qwen4.yaml --env-file docker/.env.qwen4 up -d --build
+```
+
+Stop it with the same command and `stop`: the compose sends SIGINT, on which rustico saves the expert statistics.
 
 ## 7. Setup and tuning on different hardware
 
@@ -594,7 +635,7 @@ Status: the image builds (verified); starting with a GPU still has to be confirm
 | `--ctx` | only as much as needed: the KV grows with context and takes space from the expert cache | long context = less VRAM for experts |
 | `--cache-type-k/-v` | `q8_0` (default) is the compromise; `q4_0` halves the KV; `f16` only if you have VRAM to spare | quality vs VRAM |
 | `--kv-offload ram` | contexts beyond VRAM (decode reads the KV over PCIe) | slower decode, context limited by RAM |
-| `--expert-cache` | limits the expert cache (default: everything the plan leaves) | use it to reserve VRAM for something else |
+| `--expert-cache` | limits the expert cache (default: every expert in VRAM if they all fit, else everything the plan leaves) | use it to reserve VRAM for something else. NemoChonk takes only `0`: the experts chosen at load stay, instead of following the text |
 | `--cpu-threads` | default calibrated at startup; try 6–8 if RAM bandwidth saturates with few threads | too many threads = thermal throttling with no gain |
 | `--expert-stats FILE` | always, on a machine that restarts: starts with the cache already "warm" | a small file |
 | `--hugepages` | plenty of RAM and a kernel with THP: fewer TLB misses on experts | extra anonymous memory (copy from the GGUF) |
@@ -618,7 +659,7 @@ Status: the image builds (verified); starting with a GPU still has to be confirm
 | **Slow disk (HDD/SATA)** | `--engram-cache` as high as possible, warm up with a first request | the first tokens of every new context cost Engram reads |
 | **Slow PCIe (x4, eGPU)** | do not touch the prefill threshold (it recalibrates itself) | prefill with expert upload costs more |
 | **CPU without AVX-512** | nothing to do: the AVX2 path exists, chosen at runtime | a bit slower on CPU experts |
-| **CPU only** | `--no-default-features` build, `--cpu` | correct but very slow reference: for tests, not for use |
+| **CPU only** | `--no-default-features` build, `serve --cpu --spec mtp`; one thread per physical core, `--cpu-threads` to change it; the whole model but the Engram table should fit in RAM | bound by RAM bandwidth: 7–8 tok/s on a laptop with ~19 GB/s (`docs/bench/2026-12-25-cpu-only.md`). `RUSTICO_CPU_REFERENCE=1` runs the slow f32 reference instead, to tell a numerical difference from a bug |
 
 RAM bandwidth: decode reads the missing experts from RAM, so it depends on bandwidth. A
 single-channel machine already saturates with 1–2 threads (~20 GB/s on the reference): more threads do not help. A
@@ -692,6 +733,7 @@ The server can drop the model while it keeps running: the dashboard has a **Unlo
 |---------|--------------|------------|
 | `nvcc not found` when starting the build | CUDA Toolkit missing or not in `PATH` | `make check` shows it; `NVCC=…` or `make nvrtc` |
 | OOM in VRAM | `--vram-budget` too high or the desktop is using the GPU | lower the budget by 0.3–0.5G, reduce `--ctx` |
+| Slower while another program (ComfyUI…) uses the same GPU | the server gives up cached experts to make room; `auto` takes all the VRAM free at start-up | set `--vram-budget` so the other program keeps the memory it needs |
 | Very slow and disk always busy | not enough RAM: experts in swap | close other processes, avoid large `--prefix-cache-ram` |
 | Throughput fluctuating a lot | thermal throttling | see §7.4 |
 | `opening …-00001-of-00002.gguf` with `Caused by: … -00002-of-00002.gguf: No such file or directory` | the second file does not have the expected name or is in another folder | `--split` or `RUSTICO_SPLIT` (see §3) |

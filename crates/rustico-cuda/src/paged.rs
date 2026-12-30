@@ -144,10 +144,17 @@ impl PagedRows {
         let mut n = 0;
         while self.mapped() < bytes {
             self.pool.charge(self.page)?;
-            match self.map_page() {
+            let mut page = self.map_page();
+            if page.is_err() {
+                // The device may be full of the pool's cached blocks.
+                self.pool.trim();
+                page = self.map_page();
+            }
+            match page {
                 Ok(()) => n += 1,
                 Err(e) => {
                     self.pool.uncharge(self.page);
+                    self.pool.note_short();
                     return Err(e);
                 }
             }

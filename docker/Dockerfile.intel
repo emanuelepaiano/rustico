@@ -43,18 +43,23 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 # AOT per Battlemage al posto del JIT da SPIR-V (avvio più rapido): intel_gpu_bmg_g21 = B60.
 ARG SYCL_TARGETS=
-ENV RUSTICO_SYCL_TARGETS=${SYCL_TARGETS}
+ARG SYCL_AOT=
+ENV RUSTICO_SYCL_TARGETS=${SYCL_TARGETS} \
+    RUSTICO_SYCL_AOT=${SYCL_AOT}
 COPY --from=planner /src/recipe.json recipe.json
 RUN . /opt/intel/oneapi/setvars.sh && cargo chef cook --release --recipe-path recipe.json \
         -p rustico-cli --no-default-features --features "zstd sycl vulkan"
 COPY . .
 RUN . /opt/intel/oneapi/setvars.sh \
-    && cargo build --release -p rustico-cli --no-default-features --features "zstd sycl vulkan" \
+    && cargo build --release --locked -p rustico-cli --no-default-features --features "zstd sycl vulkan" \
     && strip target/release/rustico \
-    # librsycl.so (con i kernel) e le librerie oneAPI che carica: il RUNPATH del binario punta alla
-    # build tree, nel runtime vanno in /opt/rustico/lib (LD_LIBRARY_PATH).
+    # librsycl.so (128 GRF) + librsycl_xl.so (ESIMD/DPAS -doubleGRF) e le librerie oneAPI:
+    # il RUNPATH del binario punta alla build tree, nel runtime vanno in /opt/rustico/lib (LD_LIBRARY_PATH).
     && mkdir -p /out/lib \
-    && cp "$(find target/release/build -name librsycl.so | head -1)" /out/lib/ \
+    && for so in librsycl.so librsycl_xl.so; do \
+         found="$(find target/release/build -name "$so" | head -1)"; \
+         [ -n "$found" ] && cp "$found" /out/lib/; \
+       done \
     && for l in libsycl.so libur_loader.so libur_adapter_level_zero.so libur_adapter_level_zero_v2.so \
                 libur_adapter_opencl.so libumf.so libhwloc.so libsvml.so libimf.so libintlc.so libirng.so \
                 libsycl-preview.so; do \
@@ -78,7 +83,9 @@ RUN useradd --system --uid 10001 --home-dir /cache --shell /usr/sbin/nologin --g
 COPY --from=builder /out/lib/ /opt/rustico/lib/
 COPY --from=builder /out/rustico /usr/local/bin/rustico
 USER rustico
-ENV LD_LIBRARY_PATH=/opt/rustico/lib RUSTICO_MODELS=/models
+ENV LD_LIBRARY_PATH=/opt/rustico/lib \
+    RUSTICO_MODELS=/models \
+    RUSTICO_CPU_SPIN_US=0
 VOLUME ["/models", "/cache"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \

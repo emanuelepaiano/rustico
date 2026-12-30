@@ -6,21 +6,32 @@
 mod bench;
 mod bench_experts;
 mod chatopts;
+mod config_yaml;
 mod convert_dflash;
+mod convert_nemochonk;
+mod cpu;
+mod cvector;
 mod describe;
 mod drafter;
 mod gpu;
 mod hardware;
 mod inspect;
 mod load;
+mod log;
+mod minicpm;
+mod moe_arch;
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+mod nemochonk;
 mod ngram_build;
 mod perplexity;
 mod profile;
 mod quantize;
+mod requant;
 mod run;
 mod safetensors;
 mod serve;
 mod tune;
+mod universal;
 mod vision;
 
 use std::path::PathBuf;
@@ -37,6 +48,18 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Validate a `models.yaml`: references, names, files, and the memory each model needs.
+    Check {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        /// Do not look for the model files (check the structure only).
+        #[arg(long)]
+        no_files: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -86,7 +109,7 @@ enum Cmd {
         text: String,
     },
     /// Generate text from one or more prompts (GPU with the hybrid MoE; --cpu: reference).
-    Run(run::Args),
+    Run(Box<run::Args>),
     /// Describe an image with the vision tower and the model (M15, experimental).
     Describe(describe::Args),
     /// HTTP server: OpenAI-compatible API (/v1/chat/completions, /v1/completions, /v1/models)
@@ -96,6 +119,9 @@ enum Cmd {
     Tune(tune::Args),
     /// List the usage profiles of `serve --profile` and the values they set.
     Profiles,
+    /// `models.yaml`: several models for one server (see docs/config.example.yaml).
+    #[command(subcommand)]
+    Config(ConfigCmd),
     /// Router alone: forwards OpenAI-style requests to the upstream engines of a router.toml
     /// (no model is loaded).
     Router {
@@ -111,8 +137,14 @@ enum Cmd {
     },
     /// Convert a DFlash 2 block drafter (safetensors folder) to GGUF.
     ConvertDflash(convert_dflash::Args),
+    /// Convert Mistral's NemoChonk safetensors release into a GGUF.
+    ConvertNemochonk(convert_nemochonk::Args),
     /// Quantize a BF16 safetensors checkpoint to GGUF for a chosen backend.
     Quantize(quantize::Args),
+    /// Re-quantize any GGUF into a B60-friendly Q4_0 / Q4_K / Q8_0 GGUF (streaming, multi-threaded).
+    Requant(requant::Args),
+    /// Build a `llama.cpp`-compatible control vector GGUF from contrastive `--pos` / `--neg` prompt files.
+    ControlVector(cvector::Args),
     /// Build a static n-gram cache (for speculative drafts) from a text corpus.
     NgramBuild(ngram_build::Args),
     /// Perplexity of a text file, computed as llama-perplexity does (CPU reference graph).
@@ -171,14 +203,21 @@ enum Cmd {
         /// Load the MTP block (speculative decoding).
         #[arg(long)]
         mtp: bool,
+        /// Multimodal projector (`mmproj-*.gguf`): include transient encoder memory in the plan.
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
     },
 }
 
 fn main() -> Result<()> {
+    log::init();
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     match cli.cmd {
         Cmd::Tune(a) => tune::run(&a),
+        Cmd::Config(ConfigCmd::Check { config, no_files }) => {
+            config_yaml::check(&config, !no_files)
+        }
         Cmd::Profiles => {
             print!("{}\n{}", profile::table(), hardware::table());
             Ok(())
@@ -213,7 +252,7 @@ fn main() -> Result<()> {
             chat,
             &chat_opts,
         ),
-        Cmd::Run(a) => run::run(a, matches.subcommand_matches("run").expect("run matches")),
+        Cmd::Run(a) => run::run(*a, matches.subcommand_matches("run").expect("run matches")),
         Cmd::Describe(a) => describe::run(&a),
         Cmd::Serve(a) => serve::run(
             *a,
@@ -237,7 +276,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::ConvertDflash(a) => convert_dflash::run(&a),
+        Cmd::ConvertNemochonk(a) => convert_nemochonk::run(&a),
         Cmd::Quantize(a) => quantize::run(&a),
+        Cmd::Requant(a) => requant::run(&a),
+        Cmd::ControlVector(a) => cvector::run(&a),
         Cmd::NgramBuild(a) => ngram_build::run(&a),
         Cmd::Perplexity(a) => perplexity::run(&a),
         Cmd::Inspect {
@@ -271,6 +313,7 @@ fn main() -> Result<()> {
             batch,
             seqs,
             mtp,
+            mmproj,
             ..
         } => inspect::plan(
             &model,
@@ -285,6 +328,7 @@ fn main() -> Result<()> {
                 batch,
                 seqs,
                 mtp,
+                mmproj,
             },
         ),
         Cmd::Inspect {

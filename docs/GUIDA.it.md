@@ -21,7 +21,7 @@ Documentazione tecnica (architettura, flussi, API): [tecnica.html](tecnica.html)
 | Toolchain | Rust stabile (edition 2024), `nvcc` (CUDA Toolkit) | senza `nvcc` i kernel si compilano a runtime con NVRTC |
 | Modello | `Qwen4-35B-A3B` in GGUF, quant `GSQ-RCO-IQ3_XXS` (2 file) | il motore legge gli iperparametri dai metadata. Quant supportati: esperti IQ1_M, IQ2_*, IQ3_*, IQ4_XS, Q4_K, Q5_K, Q6_K (kernel CPU); `UD-Q4_K_M` gira a ~27–29 tok/s su questa macchina |
 
-Il solo percorso CPU (riferimento, lento) non richiede GPU né CUDA.
+Il percorso solo CPU (`--cpu`) non richiede GPU né CUDA.
 
 ## 2. Installazione
 
@@ -41,7 +41,7 @@ make help         # tutti i comandi: cpu, nvrtc, test, test-cpu, lint, fmt, dock
 |--------------------|---------|
 | GPU NVIDIA e `nvcc` | build CUDA, con l'architettura letta da `nvidia-smi` (es. `sm_86`) |
 | GPU ma niente `nvcc` | build con NVRTC: i kernel si compilano all'avvio (più lento a partire) |
-| nessuna GPU | build solo CPU (riferimento lento, utile per i test) |
+| nessuna GPU | build solo CPU, da usare con `--cpu` |
 
 Opzioni dello script (senza Make: `scripts/build.sh --help`): `--cpu`, `--nvrtc`, `--archs 86,89`, `--check`, `--install`.
 Prerequisiti: Rust stabile (<https://rustup.rs>), un compilatore C (`sudo apt install build-essential`) e, per i kernel
@@ -243,7 +243,7 @@ Cosa fa ogni opzione qui:
 | `--expert-stats FILE` | salva a fine run quali esperti sono "caldi" e li precarica al prossimo avvio |
 
 Quando compare `listening on http://127.0.0.1:8080` apri **<http://127.0.0.1:8080/>**: dashboard
-(grafici, mappa degli esperti in cache, memoria, richieste; un tasto scarica e carica il modello, §7.7) e playground (chat con probabilità dei token; se è già in corso una generazione, avviata da un'altra pagina o client, la mostra in diretta con un tasto Stop).
+(grafici, mappa degli esperti in cache, memoria, richieste; un tasto scarica e carica il modello, §7.7) e playground (chat con probabilità dei token; mostra solo le conversazioni avviate da quella pagina, mai le richieste di altri client).
 
 Le pagine (barra laterale; da tastiera `g` e poi `d`, `p`, `s`, `l`, `r`, `c`):
 
@@ -416,13 +416,13 @@ La risposta torna così:
 
 ```json
 {"role": "assistant", "content": "Sure!",
- "tool_calls": [{"index": 0, "id": "call_0", "type": "function",
+ "tool_calls": [{"index": 0, "id": "x3k9q0a7c", "type": "function",
                  "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}]}
 ```
 
 Continua la conversazione con un messaggio `role: "tool"` che porta il risultato, come vuole la convenzione OpenAI.
 
-Limiti (v1, ADR-007): `tool_choice` è ignorato — il parsing è attivo quando `tools` è presente; `arguments` sono convertiti dai blocchi nativi <parameter=nome>valore</parameter> a stringhe JSON; un testo malformed passa comunque — tollera quello che ha scritto il modello; una chiamata non chiusa a fine stream resta testo letterale in `content`. `/v1/completions` non fa mai parsing dei tool.
+`tool_choice` accetta `auto`, `none` (gli strumenti restano fuori dal prompt), `required` o una funzione precisa: negli ultimi due casi il server scrive da sé l'inizio della chiamata e spegne il ragionamento (non insieme a una grammatica). I valori prendono i tipi dichiarati nello schema; un nome di strumento scritto quasi giusto viene corretto se ne combacia uno solo. Un esempio della sintassi in un blocco di codice o tra backtick resta testo. Una risposta tagliata da `max_tokens` finisce con `length` anche se contiene chiamate; una chiamata non chiusa resta testo letterale in `content`. I token di controllo citati in un messaggio (`<|im_end|>`, `<tool_call>`, …) sono letti come testo. `/v1/completions` non interpreta mai gli strumenti. (ADR-007)
 
 ## 4b. Profili d'uso (`--profile`)
 
@@ -514,6 +514,39 @@ non ce ne sono abbastanza: almeno un minuto di uptime e 10 richieste concluse.
 
 Sono **indizi, non misure**: non sanno se le tue richieste condividono davvero un prefisso. Per decidere con i numeri usa `rustico tune`.
 
+## 4c. Più modelli e client agentici
+
+### 4c.1 `serve --config models.yaml`
+
+Un processo, più modelli, stile llama-swap. Parti da [config.example.yaml](config.example.yaml) e controllalo prima di avviare:
+
+```bash
+./target/release/rustico config check --config models.yaml          # errori, avvisi, stima della memoria
+./target/release/rustico serve --config models.yaml
+```
+
+- La richiesta indica il modello in `model` (id, alias o **route**). Il modello si carica su richiesta; le richieste per un modello in caricamento aspettano.
+- I modelli di un gruppo con `swap: true` condividono un device: chiedere un altro modello scarica quello presente (le richieste in corso hanno fino a `drain_timeout_s`, poi vengono annullate). `pinned: true` tiene il modello sul device: chiedere un altro modello del suo gruppo risponde 409.
+- Un modello non usato per `ttl_s` secondi viene scaricato (`default_ttl_s`, `0` = mai).
+- Prima di uno swap il server controlla che il device abbia restituito la memoria (avviso sotto il 98% del valore a gruppo vuoto, rifiuto sotto il 90%).
+- Le route (`routes:`) danno un nome a un modello più dei default (`temperature`, `top_p`, `enable_thinking`, `system_prompt`) che riempiono solo ciò che la richiesta non dice.
+- `GET /v1/models` elenca ogni nome con il suo stato; `GET /api/models` aggiunge gruppi e memoria del device. `POST /api/models/load` e `/api/models/unload` prendono `{"model": "nome"}`. `POST /api/config/reload` rilegge il file e sostituisce le **route**; modelli aggiunti, tolti o con altre opzioni compaiono in `restart_needed` e richiedono un riavvio.
+- `http://host:8182/models` è una piccola pagina con gli stessi comandi. `upstreams:` e `tool_parser` per route sono accettati ma non ancora applicati.
+
+### 4c.2 Client
+
+Tutti i client parlano con lo stesso server; con `--api-key CHIAVE` dai la stessa chiave al client. I payload di questi client sono riprodotti dai test in `crates/rustico-server/src/client_compat.rs` (tool call, streaming, risultati dei tool al turno dopo, errori); **i client veri non sono ancora stati provati in una sessione reale**: considera le impostazioni un punto di partenza.
+
+| Client | Protocollo | Impostazioni |
+|---|---|---|
+| Claude Code | Anthropic `/v1/messages` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8182`, `ANTHROPIC_AUTH_TOKEN=CHIAVE` (un testo qualsiasi senza `--api-key`), `ANTHROPIC_MODEL=<nome>` |
+| OpenCode | OpenAI chat | un provider compatibile OpenAI in `opencode.json` con `baseURL` `http://127.0.0.1:8182/v1`, la chiave e i nomi di `/v1/models` |
+| Goose | OpenAI chat | provider `openai`, `OPENAI_HOST=http://127.0.0.1:8182`, `OPENAI_API_KEY=CHIAVE`, il nome del modello |
+| `dsh` | OpenAI chat con `reasoning_content` | base URL `http://127.0.0.1:8182/v1`, chiave, nome del modello; il ragionamento dei turni precedenti viene riaccettato |
+| OpenWebUI | OpenAI chat | `OPENAI_API_BASE_URL=http://host:8182/v1`, `OPENAI_API_KEY=CHIAVE`; avvia il server con `--cors-origin '*'` (o l'origine della pagina) per l'accesso dal browser |
+
+Consigli: con i client che usano tool tieni `--ctx` abbastanza grande per il system prompt del client (Claude Code ne manda decine di migliaia di token) e dai al modello dell'agente una route con `enable_thinking: false` se i turni sono troppo lenti.
+
 ## 5. Router verso altri motori
 
 Per mandare altri modelli a llama.cpp, vLLM, Ollama o a un'API OpenAI-compatibile in HTTP:
@@ -573,7 +606,15 @@ RUSTICO_SPLIT=/models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
 
 `RUSTICO_SPLIT` (percorso *nel container*) serve solo se il secondo file ha un nome non standard; `RUSTICO_API_KEY`
 imposta la chiave. Altre variabili: `PORT`, `CTX`, `CUDA_ARCHS`, `FALLBACK_MODEL` (con `--profile router`).
-Lo stato: l'immagine si costruisce (verificato); l'avvio con GPU va ancora confermato da `docker run --gpus all` (vedi PROGRESS.md, M10).
+
+**Qwen4 su una scheda da 12 GB**, con le opzioni più veloci misurate (MTP, `--draft-max 48`, 128k di contesto):
+
+```bash
+cp docker/.env.qwen4.example docker/.env.qwen4        # poi metti i tuoi percorsi
+docker compose -f docker/compose.qwen4.yaml --env-file docker/.env.qwen4 up -d --build
+```
+
+Fermalo con lo stesso comando e `stop`: il compose manda SIGINT, con cui rustico salva le statistiche degli esperti.
 
 ## 7. Setup e tuning su hardware diverso
 
@@ -594,7 +635,7 @@ Lo stato: l'immagine si costruisce (verificato); l'avvio con GPU va ancora confe
 | `--ctx` | solo quanto serve: la KV cresce con il contesto e toglie spazio alla cache esperti | contesto lungo = meno VRAM per gli esperti |
 | `--cache-type-k/-v` | `q8_0` (default) è il compromesso; `q4_0` dimezza la KV; `f16` solo se hai VRAM da buttare | qualità vs VRAM |
 | `--kv-offload ram` | contesti oltre la VRAM (decode legge la KV via PCIe) | decode più lento, contesto limitato dalla RAM |
-| `--expert-cache` | limita la cache esperti (default: tutto ciò che il piano lascia) | usalo per riservare VRAM ad altro |
+| `--expert-cache` | limita la cache esperti (default: tutti gli esperti in VRAM se ci stanno, altrimenti tutto ciò che il piano lascia) | usalo per riservare VRAM ad altro. Con NemoChonk vale solo `0`: gli esperti scelti al caricamento restano fissi invece di seguire il testo |
 | `--cpu-threads` | default calibrato all'avvio; provane 6–8 se la banda RAM satura con pochi thread | troppi thread = throttling termico senza guadagno |
 | `--expert-stats FILE` | sempre, su una macchina che si riavvia: parte con la cache già "calda" | un file piccolo |
 | `--hugepages` | RAM abbondante e kernel con THP: meno TLB miss sugli esperti | memoria anonima in più (copia dal GGUF) |
@@ -618,7 +659,7 @@ Lo stato: l'immagine si costruisce (verificato); l'avvio con GPU va ancora confe
 | **Disco lento (HDD/SATA)** | `--engram-cache` il più alto possibile, pre-riscalda con una prima richiesta | i primi token di ogni contesto nuovo costano letture Engram |
 | **PCIe lento (x4, eGPU)** | non toccare la soglia di prefill (si ricalibra da sola) | il prefill con upload degli esperti costa di più |
 | **CPU senza AVX-512** | niente da fare: c'è il percorso AVX2, scelto a runtime | un po' più lento sugli esperti su CPU |
-| **Solo CPU** | build `--no-default-features`, `--cpu` | riferimento corretto ma molto lento: serve per test, non per uso |
+| **Solo CPU** | build `--no-default-features`, `serve --cpu --spec mtp`; un thread per core fisico, `--cpu-threads` per cambiarlo; il modello, tabella Engram esclusa, dovrebbe stare in RAM | il limite è la banda della RAM: 7–8 tok/s su un portatile da ~19 GB/s (`docs/bench/2026-12-25-cpu-only.it.md`). `RUSTICO_CPU_REFERENCE=1` usa invece il riferimento f32, lento, per distinguere una differenza numerica da un errore |
 
 Banda RAM: il decode legge gli esperti mancanti dalla RAM, quindi dipende dalla banda. Una macchina a
 canale singolo satura già con 1–2 thread (~20 GB/s sul riferimento): più thread non aiutano. Una
@@ -693,6 +734,7 @@ Il server può abbandonare il modello restando acceso: la dashboard ha il tasto 
 |---------|-----------------|-----------|
 | `nvcc not found` all'avvio della build | CUDA Toolkit assente o fuori dal `PATH` | `make check` lo mostra; `NVCC=…` oppure `make nvrtc` |
 | OOM in VRAM | `--vram-budget` troppo alto o desktop che usa la GPU | abbassa il budget di 0.3–0.5G, riduci `--ctx` |
+| Più lento mentre un altro programma (ComfyUI…) usa la stessa GPU | il server cede esperti in cache per far posto; `auto` prende tutta la VRAM libera all'avvio | fissa `--vram-budget` lasciando all'altro programma la memoria che gli serve |
 | Lentissimo e disco sempre acceso | RAM insufficiente: esperti in swap | chiudi altri processi, evita `--prefix-cache-ram` grandi |
 | Throughput che oscilla molto | throttling termico | vedi §7.4 |
 | `opening …-00001-of-00002.gguf` con `Caused by: … -00002-of-00002.gguf: No such file or directory` | il secondo file non ha il nome atteso o è in un'altra cartella | `--split` o `RUSTICO_SPLIT` (vedi §3) |

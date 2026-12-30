@@ -85,6 +85,8 @@ impl UploadRing {
 pub(crate) struct Readback {
     mem: MappedHost,
     seq: u32,
+    /// Bytes of the copies queued by the last [`Self::start`].
+    total: usize,
 }
 
 /// Bytes before the data (the flag, on its own cache line).
@@ -95,6 +97,7 @@ impl Readback {
         Ok(Self {
             mem: device.alloc_mapped(FLAG_BYTES + bytes)?,
             seq: 0,
+            total: 0,
         })
     }
 
@@ -102,15 +105,15 @@ impl Readback {
         self.mem.len() - FLAG_BYTES
     }
 
-    /// Copies the device ranges `srcs` (address, bytes) one after the other into the mapped
-    /// memory, then waits for them on the host (spinning on the flag `signal` sets after them)
-    /// and returns them. `signal` launches `signal_flag(flag, v)` on `s`.
-    pub(crate) fn fetch(
+    /// Queues copies of the device ranges `srcs` (address, bytes), one after the other, into the
+    /// mapped memory, then `signal`, which launches `signal_flag(flag, v)` on `s`. Work queued
+    /// after this runs while the host waits in [`Self::wait`].
+    pub(crate) fn start(
         &mut self,
         srcs: &[(u64, usize)],
         s: &Stream,
         signal: impl FnOnce(u64, u32) -> Result<()>,
-    ) -> Result<&[u8]> {
+    ) -> Result<()> {
         let total: usize = srcs.iter().map(|r| r.1.next_multiple_of(16)).sum();
         if total > self.capacity() {
             return Err(CudaError::Size {
@@ -124,7 +127,12 @@ impl Readback {
             off += n.next_multiple_of(16);
         }
         self.seq = self.seq.wrapping_add(1).max(1);
-        signal(self.mem.dptr(), self.seq)?;
+        self.total = total;
+        signal(self.mem.dptr(), self.seq)
+    }
+
+    /// Waits for the copies of the last [`Self::start`] (spinning on the flag) and returns them.
+    pub(crate) fn wait(&self, s: &Stream) -> Result<&[u8]> {
         // SAFETY: the flag is the first, 4-aligned word of the mapped allocation, written only
         // by `signal_flag` (and zero at allocation); read as an atomic.
         let flag = unsafe { &*(self.mem.host_ptr() as *const AtomicU32) };
@@ -150,7 +158,7 @@ impl Readback {
             }
         }
         // SAFETY: the copies are complete (ordered before the flag, which was observed with
-        // Acquire); the range is inside the allocation (checked above).
-        Ok(unsafe { std::slice::from_raw_parts(self.mem.host_ptr().add(FLAG_BYTES), total) })
+        // Acquire); the range is inside the allocation (checked by `start`).
+        Ok(unsafe { std::slice::from_raw_parts(self.mem.host_ptr().add(FLAG_BYTES), self.total) })
     }
 }

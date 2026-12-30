@@ -12,6 +12,7 @@ use crate::kernels::{ci, f, fm, need};
 use crate::{DeviceBuf, RawCtx, Result, SyclDevice, SyclError, chk};
 
 unsafe extern "C" {
+    fn rsycl_copy(c: *mut RawCtx, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn rsycl_vit_convert(
         c: *mut RawCtx,
         src: *const c_void,
@@ -58,8 +59,33 @@ unsafe extern "C" {
         m: c_int,
     ) -> c_int;
     fn rsycl_vit_gelu(c: *mut RawCtx, x: *mut f32, n: usize) -> c_int;
+    fn rsycl_vit_gelu_erf(c: *mut RawCtx, x: *mut f32, n: usize) -> c_int;
     fn rsycl_vit_add(c: *mut RawCtx, y: *mut f32, x: *const f32, n: usize) -> c_int;
+    fn rsycl_vit_mul_row(
+        c: *mut RawCtx,
+        x: *mut f32,
+        s: *const f32,
+        rows: c_int,
+        e: c_int,
+    ) -> c_int;
+    fn rsycl_vit_pack_qkv(
+        c: *mut RawCtx,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        qkv: *mut f32,
+        n: c_int,
+        e: c_int,
+    ) -> c_int;
     fn rsycl_vit_rope(
+        c: *mut RawCtx,
+        qkv: *mut f32,
+        rope: *const f32,
+        n: c_int,
+        heads: c_int,
+        hd: c_int,
+    ) -> c_int;
+    fn rsycl_vit_rope_norm(
         c: *mut RawCtx,
         qkv: *mut f32,
         rope: *const f32,
@@ -75,6 +101,15 @@ unsafe extern "C" {
         heads: c_int,
         hd: c_int,
         scale: f32,
+    ) -> c_int;
+    fn rsycl_vit_merge_patches(
+        c: *mut RawCtx,
+        src: *const f32,
+        dst: *mut f32,
+        nx: c_int,
+        ny: c_int,
+        merge: c_int,
+        e: c_int,
     ) -> c_int;
 }
 
@@ -115,6 +150,21 @@ pub struct VitInput<'a> {
     /// `(cos, sin)` of each rotated pair of each token, `n × head_dim/2 × 2`.
     pub rope: &'a [f32],
     pub n: usize,
+}
+
+/// What the host prepares for one `inkling2v` image.
+pub struct VitInklingInput<'a> {
+    /// Patches in row-major `(y, x)` order, `(nx * ny) × patch_len`.
+    pub patches: &'a [f32],
+    /// Interpolated position embeddings, `(nx * ny) × n_embd`.
+    pub pos: &'a [f32],
+    /// Pre-summed `v.class_embd + v.class_position_embd.weight`, `n_embd`.
+    pub cls: &'a [f32],
+    /// `(cos, sin)` of each adjacent pair, `(nx * ny + 1) × head_dim/2 × 2`.
+    pub rope: &'a [f32],
+    pub nx: usize,
+    pub ny: usize,
+    pub merge: usize,
 }
 
 /// Most tokens the attention kernel holds the scores of in local memory (64 KB on Xe2).
@@ -426,6 +476,49 @@ impl VitSycl {
         })
     }
 
+    fn gelu_erf(&self, x: &DeviceBuf, n: usize) -> Result<()> {
+        need(x, n, "vit gelu_erf")?;
+        // SAFETY: size checked above.
+        chk("vit_gelu_erf", unsafe {
+            rsycl_vit_gelu_erf(self.dev.c(), fm(x), n)
+        })
+    }
+
+    fn mul_row(&self, x: &DeviceBuf, s: &DeviceBuf, rows: usize, e: usize) -> Result<()> {
+        need(x, rows * e, "vit mul_row x")?;
+        need(s, e, "vit mul_row s")?;
+        // SAFETY: sizes checked above.
+        chk("vit_mul_row", unsafe {
+            rsycl_vit_mul_row(self.dev.c(), fm(x), f(s), ci(rows), ci(e))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_opt_bias(
+        &self,
+        y: &DeviceBuf,
+        x: &DeviceBuf,
+        w: &DeviceBuf,
+        b: Option<&DeviceBuf>,
+        n: usize,
+        k: usize,
+        m: usize,
+    ) -> Result<()> {
+        need(x, n * k, "vit linear x")?;
+        need(w, m * k, "vit linear w")?;
+        if let Some(bb) = b {
+            need(bb, m, "vit linear b")?;
+        }
+        need(y, n * m, "vit linear y")?;
+        let bp = b.map_or(std::ptr::null(), f);
+        self.timed(0, || {
+            // SAFETY: sizes checked above; `rsycl_vit_linear` accepts null bias.
+            chk("vit_linear", unsafe {
+                rsycl_vit_linear(self.dev.c(), f(x), f(w), bp, fm(y), ci(n), ci(k), ci(m))
+            })
+        })
+    }
+
     /// Runs the tower on one image; returns `n / merge_tokens` rows of `proj_dim` values.
     pub fn encode(&self, spec: &VitSpec, w: &dyn VitWeights, inp: &VitInput) -> Result<Vec<f32>> {
         let (n, e, hd) = (inp.n, spec.n_embd, spec.n_embd / spec.n_head);
@@ -559,6 +652,200 @@ impl VitSycl {
                 ph(1)
             );
         }
+        Ok(host)
+    }
+
+    /// Runs the `inkling2v` vision tower + patch merger + projector on SYCL.
+    pub fn encode_inkling2v(
+        &self,
+        spec: &VitSpec,
+        w: &dyn VitWeights,
+        inp: &VitInklingInput,
+    ) -> Result<Vec<f32>> {
+        let (nx, ny, merge) = (inp.nx, inp.ny, inp.merge);
+        let n_patches = nx * ny;
+        let n = n_patches + 1; // +1 for CLS
+        let (e, hd) = (spec.n_embd, spec.n_embd / spec.n_head);
+        let half = hd / 2;
+        let m = merge * merge;
+        if n_patches == 0
+            || nx % merge != 0
+            || ny % merge != 0
+            || n > VIT_MAX_TOKENS
+            || hd > 256
+            || hd % 2 != 0
+        {
+            return Err(SyclError::Shape(format!(
+                "inkling2v: {nx}×{ny} patches, head_dim {hd} outside SYCL limits"
+            )));
+        }
+        if inp.patches.len() != n_patches * spec.patch_len
+            || inp.pos.len() != n_patches * e
+            || inp.cls.len() != e
+            || inp.rope.len() != n * half * 2
+        {
+            return Err(SyclError::Shape("inkling2v vision input sizes".into()));
+        }
+        let up = |data: &[f32]| -> Result<DeviceBuf> {
+            let b = self.buf(data.len())?;
+            // SAFETY: reinterpreting `f32` as bytes of the same length.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+            };
+            b.write(bytes)?;
+            Ok(b)
+        };
+
+        // x: [n, e], where row 0 is CLS and rows 1..n are patch_embd + pos.
+        let x = self.buf(n * e)?;
+        {
+            // SAFETY: `inp.cls` has `e` f32s; `x` has `n * e` f32s.
+            let cls_bytes =
+                unsafe { std::slice::from_raw_parts(inp.cls.as_ptr() as *const u8, e * 4) };
+            x.write_at(0, cls_bytes)?;
+            let patch_out = self.buf(n_patches * e)?;
+            let pin = up(inp.patches)?;
+            let pw = self.tensor(w, "v.patch_embd.weight", e * spec.patch_len, None)?;
+            self.linear_opt_bias(&patch_out, &pin, &pw, None, n_patches, spec.patch_len, e)?;
+            let pos = up(inp.pos)?;
+            self.add(&patch_out, &pos, n_patches * e)?;
+            // Copy patch_out into x[e..].
+            // SAFETY: `x` has `(n_patches + 1) * e` f32s; `patch_out` has `n_patches * e` f32s.
+            chk("vit_copy_patches", unsafe {
+                rsycl_copy(
+                    self.dev.c(),
+                    (x.ptr as *mut u8).add(e * 4) as *mut c_void,
+                    patch_out.ptr as *const c_void,
+                    n_patches * e * 4,
+                )
+            })?;
+        }
+        let rope = up(inp.rope)?;
+
+        let cur = self.buf(n * e)?;
+        {
+            let (pre_w, pre_b) = (
+                self.tensor(w, "v.pre_ln.weight", e, None)?,
+                self.tensor(w, "v.pre_ln.bias", e, None)?,
+            );
+            self.layer_norm(&cur, &x, &pre_w, &pre_b, n, e, spec.eps)?;
+            // SAFETY: `x` and `cur` both hold `n * e` f32s.
+            chk("vit_copy_preln", unsafe {
+                rsycl_copy(self.dev.c(), x.ptr, cur.ptr as *const c_void, n * e * 4)
+            })?;
+        }
+
+        let q = self.buf(n * e)?;
+        let k = self.buf(n * e)?;
+        let v = self.buf(n * e)?;
+        let qkv = self.buf(n * 3 * e)?;
+        let ctx = self.buf(n * e)?;
+        let proj = self.buf(n * e)?;
+        let h = self.buf(n * spec.n_ff)?;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for li in 0..spec.n_layer {
+            let nm = |t: &str| format!("v.blk.{li}.{t}");
+            let t = |name: &str, len: usize| self.tensor(w, &nm(name), len, None);
+            let (ln_w, ln_b) = (t("ln1.weight", e)?, t("ln1.bias", e)?);
+            self.layer_norm(&cur, &x, &ln_w, &ln_b, n, e, spec.eps)?;
+            {
+                let (qw, qb) = (t("attn_q.weight", e * e)?, t("attn_q.bias", e)?);
+                self.linear(&q, &cur, &qw, &qb, n, e, e)?;
+            }
+            {
+                let (kw, kb) = (t("attn_k.weight", e * e)?, t("attn_k.bias", e)?);
+                self.linear(&k, &cur, &kw, &kb, n, e, e)?;
+            }
+            {
+                let (vw, vb) = (t("attn_v.weight", e * e)?, t("attn_v.bias", e)?);
+                self.linear(&v, &cur, &vw, &vb, n, e, e)?;
+            }
+            // SAFETY: `q`, `k`, `v` are `n × e`, `qkv` is `n × 3e`.
+            chk("vit_pack_qkv", unsafe {
+                rsycl_vit_pack_qkv(self.dev.c(), f(&q), f(&k), f(&v), fm(&qkv), ci(n), ci(e))
+            })?;
+            // SAFETY: `qkv` is `n × 3e` and `rope` is `n × half × 2`.
+            chk("vit_rope_norm", unsafe {
+                rsycl_vit_rope_norm(
+                    self.dev.c(),
+                    fm(&qkv),
+                    f(&rope),
+                    ci(n),
+                    ci(spec.n_head),
+                    ci(hd),
+                )
+            })?;
+            self.timed(1, || {
+                // SAFETY: `qkv` is `n × 3e`, `ctx` is `n × e`.
+                chk("vit_attention", unsafe {
+                    rsycl_vit_attention(
+                        self.dev.c(),
+                        f(&qkv),
+                        fm(&ctx),
+                        ci(n),
+                        ci(spec.n_head),
+                        ci(hd),
+                        scale,
+                    )
+                })
+            })?;
+            {
+                let (ow, ob) = (t("attn_out.weight", e * e)?, t("attn_out.bias", e)?);
+                self.linear(&proj, &ctx, &ow, &ob, n, e, e)?;
+            }
+            let ls1 = t("ls1.weight", e)?;
+            self.mul_row(&proj, &ls1, n, e)?;
+            self.add(&x, &proj, n * e)?;
+
+            let (ln_w, ln_b) = (t("ln2.weight", e)?, t("ln2.bias", e)?);
+            self.layer_norm(&cur, &x, &ln_w, &ln_b, n, e, spec.eps)?;
+            let ff = spec.n_ff;
+            {
+                let (uw, ub) = (t("ffn_up.weight", e * ff)?, t("ffn_up.bias", ff)?);
+                self.linear(&h, &cur, &uw, &ub, n, e, ff)?;
+            }
+            self.gelu_erf(&h, n * ff)?;
+            {
+                let (dw, db) = (t("ffn_down.weight", e * ff)?, t("ffn_down.bias", e)?);
+                self.linear(&proj, &h, &dw, &db, n, ff, e)?;
+            }
+            let ls2 = t("ls2.weight", e)?;
+            self.mul_row(&proj, &ls2, n, e)?;
+            self.add(&x, &proj, n * e)?;
+        }
+
+        // Drop CLS (skip first `e` floats of `x`) and spatially merge `merge × merge` patches.
+        let (me, nt) = (m * e, n_patches / m);
+        let merged = self.buf(nt * me)?;
+        // SAFETY: `x + e` holds `nx * ny * e` f32s; `merged` holds `nt * me` f32s.
+        chk("vit_merge_patches", unsafe {
+            rsycl_vit_merge_patches(
+                self.dev.c(),
+                f(&x).add(e),
+                fm(&merged),
+                ci(nx),
+                ci(ny),
+                ci(merge),
+                ci(e),
+            )
+        })?;
+        let hm = self.buf(nt * me)?;
+        {
+            let w1 = self.tensor(w, "mm.1.weight", me * me, None)?;
+            self.linear_opt_bias(&hm, &merged, &w1, None, nt, me, me)?;
+        }
+        self.gelu_erf(&hm, nt * me)?;
+        let out = self.buf(nt * spec.proj_dim)?;
+        {
+            let w2 = self.tensor(w, "mm.2.weight", me * spec.proj_dim, None)?;
+            self.linear_opt_bias(&out, &hm, &w2, None, nt, me, spec.proj_dim)?;
+        }
+        let mut host = vec![0f32; nt * spec.proj_dim];
+        // SAFETY: `host` is `nt × proj_dim` f32; viewing it as bytes of the same length.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
+        out.read(bytes)?;
         Ok(host)
     }
 }

@@ -229,6 +229,12 @@ impl ImageTower {
 
     #[cfg(feature = "cuda")]
     fn open_gpu(file: &Arc<GgufFile>, cfg: &VisionConfig) -> Result<Gpu> {
+        if !matches!(
+            cfg.projector,
+            rustico_vision::Projector::Qwen3Vl | rustico_vision::Projector::Inkling2V
+        ) {
+            anyhow::bail!("{:?} projector uses CPU reference encoder", cfg.projector);
+        }
         let spec = rustico_cuda::VitSpec {
             n_embd: cfg.n_embd,
             n_head: cfg.n_head,
@@ -249,6 +255,12 @@ impl ImageTower {
 
     #[cfg(feature = "sycl")]
     fn open_sycl(file: &Arc<GgufFile>, cfg: &VisionConfig, idx: usize) -> Result<SyclGpu> {
+        if !matches!(
+            cfg.projector,
+            rustico_vision::Projector::Qwen3Vl | rustico_vision::Projector::Inkling2V
+        ) {
+            anyhow::bail!("{:?} projector uses CPU reference encoder", cfg.projector);
+        }
         let spec = rustico_sycl::VitSpec {
             n_embd: cfg.n_embd,
             n_head: cfg.n_head,
@@ -316,16 +328,36 @@ impl ImageTower {
         if let Some(g) = &self.sycl {
             let g = g.lock().unwrap_or_else(|e| e.into_inner());
             let input = g.prep.prepare(&pre)?;
-            let r = g.dev.encode(
-                &g.spec,
-                &g.weights,
-                &rustico_sycl::VitInput {
-                    patches: &input.patches,
-                    pos: &input.pos,
-                    rope: &input.rope,
-                    n: input.n,
-                },
-            );
+            let r = if self.cfg.projector == rustico_vision::Projector::Inkling2V {
+                let cls = input
+                    .cls
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing CLS embedding for inkling2v"))?;
+                g.dev.encode_inkling2v(
+                    &g.spec,
+                    &g.weights,
+                    &rustico_sycl::VitInklingInput {
+                        patches: &input.patches,
+                        pos: &input.pos,
+                        cls,
+                        rope: &input.rope,
+                        nx: input.nx,
+                        ny: input.ny,
+                        merge: self.cfg.merge,
+                    },
+                )
+            } else {
+                g.dev.encode(
+                    &g.spec,
+                    &g.weights,
+                    &rustico_sycl::VitInput {
+                        patches: &input.patches,
+                        pos: &input.pos,
+                        rope: &input.rope,
+                        n: input.n,
+                    },
+                )
+            };
             match r {
                 Ok(embeds) => {
                     // The weights (0.9 GB) stay on the device between images only while there is
@@ -351,16 +383,36 @@ impl ImageTower {
         if let Some(g) = &self.gpu {
             let g = g.lock().unwrap_or_else(|e| e.into_inner());
             let input = g.prep.prepare(&pre)?;
-            let r = g.gpu.encode(
-                &g.spec,
-                &g.weights,
-                &rustico_cuda::VitInput {
-                    patches: &input.patches,
-                    pos: &input.pos,
-                    rope: &input.rope,
-                    n: input.n,
-                },
-            );
+            let r = if self.cfg.projector == rustico_vision::Projector::Inkling2V {
+                let cls = input
+                    .cls
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing CLS embedding for inkling2v"))?;
+                g.gpu.encode_inkling2v(
+                    &g.spec,
+                    &g.weights,
+                    &rustico_cuda::VitInklingInput {
+                        patches: &input.patches,
+                        pos: &input.pos,
+                        cls,
+                        rope: &input.rope,
+                        nx: input.nx,
+                        ny: input.ny,
+                        merge: self.cfg.merge,
+                    },
+                )
+            } else {
+                g.gpu.encode(
+                    &g.spec,
+                    &g.weights,
+                    &rustico_cuda::VitInput {
+                        patches: &input.patches,
+                        pos: &input.pos,
+                        rope: &input.rope,
+                        n: input.n,
+                    },
+                )
+            };
             match r {
                 Ok(embeds) => {
                     return Ok(EncodedImage {

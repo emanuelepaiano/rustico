@@ -61,6 +61,10 @@ pub struct Live {
 }
 
 impl Live {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Records whether the reply is inside its reasoning block, and how many tokens that took.
     pub fn set_thinking(&self, open: bool, tokens: usize) {
         self.thinking.store(open, Ordering::Relaxed);

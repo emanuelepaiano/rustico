@@ -135,33 +135,33 @@ pub struct ModelConfig {
 }
 
 /// Reads `<arch>.<name>` keys with uniform error messages.
-struct Meta<'a> {
-    h: &'a GgufHeader,
-    arch: &'a str,
+pub(crate) struct Meta<'a> {
+    pub(crate) h: &'a GgufHeader,
+    pub(crate) arch: &'a str,
 }
 
 impl Meta<'_> {
-    fn key(&self, name: &str) -> String {
+    pub(crate) fn key(&self, name: &str) -> String {
         format!("{}.{name}", self.arch)
     }
 
-    fn opt(&self, name: &str) -> Option<&Value> {
+    pub(crate) fn opt(&self, name: &str) -> Option<&Value> {
         self.h.get(&self.key(name))
     }
 
-    fn invalid(&self, name: &str, msg: impl Into<String>) -> ConfigError {
+    pub(crate) fn invalid(&self, name: &str, msg: impl Into<String>) -> ConfigError {
         ConfigError::Invalid {
             key: self.key(name),
             msg: msg.into(),
         }
     }
 
-    fn u32(&self, name: &str) -> Result<u32> {
+    pub(crate) fn u32(&self, name: &str) -> Result<u32> {
         self.opt_u32(name)?
             .ok_or_else(|| ConfigError::Missing(self.key(name)))
     }
 
-    fn opt_u32(&self, name: &str) -> Result<Option<u32>> {
+    pub(crate) fn opt_u32(&self, name: &str) -> Result<Option<u32>> {
         match self.opt(name) {
             None => Ok(None),
             Some(v) => v
@@ -172,7 +172,7 @@ impl Meta<'_> {
         }
     }
 
-    fn nonzero(&self, name: &str) -> Result<u32> {
+    pub(crate) fn nonzero(&self, name: &str) -> Result<u32> {
         let v = self.u32(name)?;
         if v == 0 {
             return Err(self.invalid(name, "must be greater than zero"));
@@ -180,7 +180,7 @@ impl Meta<'_> {
         Ok(v)
     }
 
-    fn f32(&self, name: &str) -> Result<f32> {
+    pub(crate) fn f32(&self, name: &str) -> Result<f32> {
         let v = self
             .opt(name)
             .ok_or_else(|| ConfigError::Missing(self.key(name)))?;
@@ -189,7 +189,7 @@ impl Meta<'_> {
             .ok_or_else(|| self.invalid(name, format!("expected float, got {v:?}")))
     }
 
-    fn array(&self, name: &str) -> Result<Option<&[Value]>> {
+    pub(crate) fn array(&self, name: &str) -> Result<Option<&[Value]>> {
         match self.opt(name) {
             None => Ok(None),
             Some(v) => v
@@ -199,7 +199,7 @@ impl Meta<'_> {
         }
     }
 
-    fn u64_array(&self, name: &str) -> Result<Option<Vec<u64>>> {
+    pub(crate) fn u64_array(&self, name: &str) -> Result<Option<Vec<u64>>> {
         let Some(a) = self.array(name)? else {
             return Ok(None);
         };
@@ -213,7 +213,7 @@ impl Meta<'_> {
     }
 
     /// A scalar applied to every layer, or an array with one entry per layer.
-    fn u32_per_layer(&self, name: &str, n: usize) -> Result<Option<Vec<u32>>> {
+    pub(crate) fn u32_per_layer(&self, name: &str, n: usize) -> Result<Option<Vec<u32>>> {
         let is_array = matches!(self.opt(name), Some(Value::Array(..)));
         if is_array && let Some(a) = self.u64_array(name)? {
             if a.len() != n {

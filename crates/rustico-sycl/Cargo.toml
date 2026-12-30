@@ -12,6 +12,8 @@ thiserror.workspace = true
 rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-gguf = { path = "../rustico-gguf" }
+rustico-model = { path = "../rustico-model" }
+rustico-nemochonk = { path = "../rustico-nemochonk" }
 rustico-quant = { path = "../rustico-quant" }
 
 [features]
@@ -19,7 +21,8 @@ default = []
 golden = []
 
 [dev-dependencies]
-rustico-model = { path = "../rustico-model" }
+# the memory planner that picks the resident experts in the NemoChonk test
+rustico-moe = { path = "../rustico-moe" }
 # only for the wikitext check of the integer-dot matvec (golden_sycl.rs)
 rustico-tokenizer = { path = "../rustico-tokenizer" }
 # only for `testutil::random_weights` (valid random blocks of every type)

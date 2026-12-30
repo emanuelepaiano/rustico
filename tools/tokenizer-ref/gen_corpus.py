@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic tokenizer test corpus: hand-picked cases, repository text and random strings.
-Usage: gen_corpus.py <out corpus.bin>   (records: u32 little-endian length + utf-8 bytes)"""
+Usage: gen_corpus.py <out corpus.bin> [tekken]   (records: u32 little-endian length + utf-8 bytes)"""
 import os
 import random
 import struct
@@ -53,6 +53,19 @@ rng = random.Random(20261209)
 for _ in range(1500):
     n = rng.randint(1, 40)
     cases.append("".join(rng.choice(rng.choice(pools)) for _ in range(n)))
+
+# `tekken` appends the cases its regex treats differently; the records above do not move.
+if sys.argv[2:] == ["tekken"]:
+    cases += [
+        "1", "12", "123", "1234", "12345", "123456", "1234567", "a1234b56789", "1,234,567.891",
+        "١٢٣٤٥", "½²³¾", "HELLO World hELLO McDonald iPhone XML2Json", "ÀÈÌ Éléphant ǅǈǋ ǄǇǊ",
+        "ALLCAPS 漢字ABC abcDEF", " ///path//\n/x/\r\n//", "a/\n\n/b", "[INST]ciao[/INST]</s>",
+        "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][INST]q[/INST]",
+        "[TOOL_CALLS]f[ARGS]{\"a\": 1}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]", "[AVAILABLE_TOOLS][]",
+    ]
+    mixed = ["ABC", "abc", "Ab", "ǅ", "ʰˇ", "中", "1", "23", "4567", " ", "  ", "\n", "/", ".", "\u0301"]
+    for _ in range(1500):
+        cases.append("".join(rng.choice(mixed) for _ in range(rng.randint(1, 30))))
 
 with open(sys.argv[1], "wb") as f:
     for c in cases:

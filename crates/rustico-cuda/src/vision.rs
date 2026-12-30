@@ -54,6 +54,17 @@ pub struct VitInput<'a> {
     pub n: usize,
 }
 
+/// What the host prepares for one `inkling2v` image.
+pub struct VitInklingInput<'a> {
+    pub patches: &'a [f32],
+    pub pos: &'a [f32],
+    pub cls: &'a [f32],
+    pub rope: &'a [f32],
+    pub nx: usize,
+    pub ny: usize,
+    pub merge: usize,
+}
+
 /// Most tokens the attention kernel holds the scores of in shared memory.
 pub const VIT_MAX_TOKENS: usize = 10_000;
 
@@ -145,12 +156,12 @@ impl VitGpu {
 
     /// `y[t] = W · x[t] + b` for `rows` rows: `W` is `n_out × n_in` (row per output).
     #[allow(clippy::too_many_arguments)]
-    fn linear(
+    fn linear_opt_bias(
         &self,
         y: &mut DeviceBuf,
         x: &DeviceBuf,
         w: &DeviceBuf,
-        b: &DeviceBuf,
+        b: Option<&DeviceBuf>,
         rows: usize,
         n_in: usize,
         n_out: usize,
@@ -170,8 +181,7 @@ impl VitGpu {
             beta: 0.0f32,
             ldc: n_out as i32,
         };
-        // SAFETY: the buffers are 256-byte aligned f32 data of the sizes checked above; row-major
-        // Y (rows × n_out) is column-major Yᵀ (n_out × rows) = Wᵀ-as-stored · Xᵀ.
+        // SAFETY: the buffers are 256-byte aligned f32 data of the sizes checked above.
         unsafe {
             let a = w
                 .raw()
@@ -186,13 +196,29 @@ impl VitGpu {
                 .gemm(cfg, &a, &bm, &mut c)
                 .map_err(|e| kerr("SGEMM", e))?;
         }
-        let f = self.k.function("vision", "vit_bias")?;
-        let (r64, cols) = (rows as u64, u32a(n_out)?);
-        let mut bl = self.stream.inner.launch_builder(&f);
-        bl.arg(y.raw_mut()).arg(b.raw()).arg(&r64).arg(&cols);
-        // SAFETY: `vit_bias(float*, const float*, ull, uint)`; `y` holds rows × n_out and `b` n_out.
-        unsafe { bl.launch(self.launch_1d(rows * n_out)) }.map_err(CudaError::from)?;
+        if let Some(bb) = b {
+            let f = self.k.function("vision", "vit_bias")?;
+            let (r64, cols) = (rows as u64, u32a(n_out)?);
+            let mut bl = self.stream.inner.launch_builder(&f);
+            bl.arg(y.raw_mut()).arg(bb.raw()).arg(&r64).arg(&cols);
+            // SAFETY: `vit_bias(float*, const float*, ull, uint)`; sizes checked.
+            unsafe { bl.launch(self.launch_1d(rows * n_out)) }.map_err(CudaError::from)?;
+        }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear(
+        &self,
+        y: &mut DeviceBuf,
+        x: &DeviceBuf,
+        w: &DeviceBuf,
+        b: &DeviceBuf,
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<()> {
+        self.linear_opt_bias(y, x, w, Some(b), rows, n_in, n_out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -249,6 +275,216 @@ impl VitGpu {
         // SAFETY: `vit_gelu(float*, ull)`; x holds ≥ n floats.
         unsafe { bl.launch(self.launch_1d(n)) }.map_err(CudaError::from)?;
         Ok(())
+    }
+
+    fn gelu_erf(&self, x: &mut DeviceBuf, n: usize) -> Result<()> {
+        x.check_len::<f32>(n)?;
+        let f = self.k.function("vision", "vit_gelu_erf")?;
+        let n64 = n as u64;
+        let mut bl = self.stream.inner.launch_builder(&f);
+        bl.arg(x.raw_mut()).arg(&n64);
+        // SAFETY: `vit_gelu_erf(float*, ull)`; x holds ≥ n floats.
+        unsafe { bl.launch(self.launch_1d(n)) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    fn mul_row(&self, x: &mut DeviceBuf, s: &DeviceBuf, rows: usize, cols: usize) -> Result<()> {
+        x.check_len::<f32>(rows * cols)?;
+        s.check_len::<f32>(cols)?;
+        let f = self.k.function("vision", "vit_mul_row")?;
+        let (r64, c32) = (rows as u64, u32a(cols)?);
+        let mut bl = self.stream.inner.launch_builder(&f);
+        bl.arg(x.raw_mut()).arg(s.raw()).arg(&r64).arg(&c32);
+        // SAFETY: `vit_mul_row(float*, const float*, ull, uint)`; sizes checked.
+        unsafe { bl.launch(self.launch_1d(rows * cols)) }.map_err(CudaError::from)?;
+        Ok(())
+    }
+
+    /// Runs the `inkling2v` vision tower + patch merger + projector on CUDA.
+    pub fn encode_inkling2v(
+        &self,
+        spec: &VitSpec,
+        w: &dyn VitWeights,
+        inp: &VitInklingInput,
+    ) -> Result<Vec<f32>> {
+        let (nx, ny, merge) = (inp.nx, inp.ny, inp.merge);
+        let n_patches = nx * ny;
+        let n = n_patches + 1;
+        let (e, hd) = (spec.n_embd, spec.n_embd / spec.n_head);
+        let half = hd / 2;
+        let m = merge * merge;
+        if n_patches == 0
+            || nx % merge != 0
+            || ny % merge != 0
+            || n > VIT_MAX_TOKENS
+            || hd > 256
+            || hd % 2 != 0
+        {
+            return Err(CudaError::Kernel(format!(
+                "inkling2v: {nx}×{ny} patches, head_dim {hd} outside CUDA limits"
+            )));
+        }
+        if inp.patches.len() != n_patches * spec.patch_len
+            || inp.pos.len() != n_patches * e
+            || inp.cls.len() != e
+            || inp.rope.len() != n * half * 2
+        {
+            return Err(CudaError::Kernel("inkling2v vision input sizes".into()));
+        }
+        let s = &self.stream;
+        let mut x = self.buf(n * e)?;
+        {
+            let mut pin = self.buf(inp.patches.len())?;
+            pin.upload(inp.patches, s)?;
+            let mut patch_out = self.buf(n_patches * e)?;
+            let pw = self.tensor(w, "v.patch_embd.weight", e * spec.patch_len, None)?;
+            self.linear_opt_bias(
+                &mut patch_out,
+                &pin,
+                &pw,
+                None,
+                n_patches,
+                spec.patch_len,
+                e,
+            )?;
+            let mut pos = self.buf(n_patches * e)?;
+            pos.upload(inp.pos, s)?;
+            self.add(&mut patch_out, &pos, n_patches * e)?;
+            let mut cls_buf = self.buf(e)?;
+            cls_buf.upload(inp.cls, s)?;
+            let f = self.k.function("vision", "vit_prepend_cls")?;
+            let (np32, e32) = (u32a(n_patches)? as i32, u32a(e)? as i32);
+            let mut bl = s.inner.launch_builder(&f);
+            bl.arg(cls_buf.raw())
+                .arg(patch_out.raw())
+                .arg(x.raw_mut())
+                .arg(&np32)
+                .arg(&e32);
+            // SAFETY: `vit_prepend_cls(const float*, const float*, float*, int, int)`.
+            unsafe { bl.launch(self.launch_1d(n * e)) }.map_err(CudaError::from)?;
+        }
+        let mut rope = self.buf(inp.rope.len())?;
+        rope.upload(inp.rope, s)?;
+
+        let mut cur = self.buf(n * e)?;
+        {
+            let (pre_w, pre_b) = (
+                self.tensor(w, "v.pre_ln.weight", e, None)?,
+                self.tensor(w, "v.pre_ln.bias", e, None)?,
+            );
+            self.layer_norm(&mut cur, &x, &pre_w, &pre_b, n, e, spec.eps)?;
+            std::mem::swap(&mut x, &mut cur);
+        }
+
+        let mut q = self.buf(n * e)?;
+        let mut k = self.buf(n * e)?;
+        let mut v = self.buf(n * e)?;
+        let mut qkv = self.buf(n * 3 * e)?;
+        let mut ctx = self.buf(n * e)?;
+        let mut proj = self.buf(n * e)?;
+        let mut h = self.buf(n * spec.n_ff)?;
+        let (n32, e32, nh32, hd32) = (
+            u32a(n)? as i32,
+            u32a(e)? as i32,
+            u32a(spec.n_head)? as i32,
+            u32a(hd)? as i32,
+        );
+        for li in 0..spec.n_layer {
+            let nm = |t: &str| format!("v.blk.{li}.{t}");
+            let t = |name: &str, len: usize| self.tensor(w, &nm(name), len, None);
+            let (ln_w, ln_b) = (t("ln1.weight", e)?, t("ln1.bias", e)?);
+            self.layer_norm(&mut cur, &x, &ln_w, &ln_b, n, e, spec.eps)?;
+            {
+                let (qw, qb) = (t("attn_q.weight", e * e)?, t("attn_q.bias", e)?);
+                self.linear(&mut q, &cur, &qw, &qb, n, e, e)?;
+            }
+            {
+                let (kw, kb) = (t("attn_k.weight", e * e)?, t("attn_k.bias", e)?);
+                self.linear(&mut k, &cur, &kw, &kb, n, e, e)?;
+            }
+            {
+                let (vw, vb) = (t("attn_v.weight", e * e)?, t("attn_v.bias", e)?);
+                self.linear(&mut v, &cur, &vw, &vb, n, e, e)?;
+            }
+            {
+                let f = self.k.function("vision", "vit_pack_qkv")?;
+                let mut bl = s.inner.launch_builder(&f);
+                bl.arg(q.raw())
+                    .arg(k.raw())
+                    .arg(v.raw())
+                    .arg(qkv.raw_mut())
+                    .arg(&n32)
+                    .arg(&e32);
+                // SAFETY: `vit_pack_qkv(q, k, v, qkv, n, e)`.
+                unsafe { bl.launch(self.launch_1d(n * e)) }.map_err(CudaError::from)?;
+            }
+            {
+                let f = self.k.function("vision", "vit_rope_norm")?;
+                let mut bl = s.inner.launch_builder(&f);
+                bl.arg(qkv.raw_mut())
+                    .arg(rope.raw())
+                    .arg(&n32)
+                    .arg(&nh32)
+                    .arg(&hd32);
+                // SAFETY: `vit_rope_norm(qkv, rope, n, heads, hd)`.
+                unsafe { bl.launch(self.launch_1d(n * 2 * spec.n_head * half)) }
+                    .map_err(CudaError::from)?;
+            }
+            self.attention(&mut ctx, &qkv, n, spec.n_head, hd)?;
+            {
+                let (ow, ob) = (t("attn_out.weight", e * e)?, t("attn_out.bias", e)?);
+                self.linear(&mut proj, &ctx, &ow, &ob, n, e, e)?;
+            }
+            let ls1 = t("ls1.weight", e)?;
+            self.mul_row(&mut proj, &ls1, n, e)?;
+            self.add(&mut x, &proj, n * e)?;
+
+            let (ln_w, ln_b) = (t("ln2.weight", e)?, t("ln2.bias", e)?);
+            self.layer_norm(&mut cur, &x, &ln_w, &ln_b, n, e, spec.eps)?;
+            let ff = spec.n_ff;
+            {
+                let (uw, ub) = (t("ffn_up.weight", e * ff)?, t("ffn_up.bias", ff)?);
+                self.linear(&mut h, &cur, &uw, &ub, n, e, ff)?;
+            }
+            self.gelu_erf(&mut h, n * ff)?;
+            {
+                let (dw, db) = (t("ffn_down.weight", e * ff)?, t("ffn_down.bias", e)?);
+                self.linear(&mut proj, &h, &dw, &db, n, ff, e)?;
+            }
+            let ls2 = t("ls2.weight", e)?;
+            self.mul_row(&mut proj, &ls2, n, e)?;
+            self.add(&mut x, &proj, n * e)?;
+        }
+
+        let (me, nt) = (m * e, n_patches / m);
+        let mut merged = self.buf(nt * me)?;
+        {
+            let f = self.k.function("vision", "vit_merge_patches")?;
+            let (nx32, ny32, m32) = (u32a(nx)? as i32, u32a(ny)? as i32, u32a(merge)? as i32);
+            let mut bl = s.inner.launch_builder(&f);
+            bl.arg(x.raw())
+                .arg(merged.raw_mut())
+                .arg(&nx32)
+                .arg(&ny32)
+                .arg(&m32)
+                .arg(&e32);
+            // SAFETY: `vit_merge_patches(src, dst, nx, ny, merge, e)`.
+            unsafe { bl.launch(self.launch_1d(nt * me)) }.map_err(CudaError::from)?;
+        }
+        let mut hm = self.buf(nt * me)?;
+        {
+            let w1 = self.tensor(w, "mm.1.weight", me * me, None)?;
+            self.linear_opt_bias(&mut hm, &merged, &w1, None, nt, me, me)?;
+        }
+        self.gelu_erf(&mut hm, nt * me)?;
+        let mut out = self.buf(nt * spec.proj_dim)?;
+        {
+            let w2 = self.tensor(w, "mm.2.weight", me * spec.proj_dim, None)?;
+            self.linear_opt_bias(&mut out, &hm, &w2, None, nt, me, spec.proj_dim)?;
+        }
+        let mut host = vec![0f32; nt * spec.proj_dim];
+        out.download(&mut host, s)?;
+        Ok(host)
     }
 
     /// Runs the tower: `n_tokens / merge_tokens × proj_dim` embeddings.

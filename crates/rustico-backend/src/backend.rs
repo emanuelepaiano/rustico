@@ -85,6 +85,10 @@ pub trait Backend {
     type Engram<'m>
     where
         Self: 'm;
+    /// Optional fused gate|up + down MoE expert bank on device (used by Inkling2 SiTU MoE).
+    type FusedMoe<'m>
+    where
+        Self: 'm;
 
     /// Recurrent state of one DeltaNet layer for one sequence.
     type DeltaNetState;
@@ -108,6 +112,12 @@ pub trait Backend {
     /// (default: nothing to do).
     fn prepare_rows(&self, _rows: usize) -> Result<(), Self::Error> {
         Ok(())
+    }
+
+    /// Called between passes after an allocation failed: frees memory the backend can spare until
+    /// `bytes` more fit. Whether trying again makes sense (default: no).
+    fn make_room(&self, _bytes: usize) -> Result<bool, Self::Error> {
+        Ok(false)
     }
 
     /// Memory and cache gauges (default: nothing).
@@ -161,6 +171,35 @@ pub trait Backend {
         p: &EngramParams,
         v: &EngramViews<'m>,
     ) -> Result<Self::Engram<'m>, Self::Error>;
+
+    /// Prepares a fused 3-D `[cols, 2*ff, n_expert]` gate|up and `[ff, cols, n_expert]` down
+    /// expert bank on device (optional; default returns `Ok(None)` so callers fall back to
+    /// per-expert `Matrix` slices).
+    fn prepare_fused_moe<'m>(
+        &self,
+        _gate_up: &QTensor<'m>,
+        _down: &QTensor<'m>,
+    ) -> Result<Option<Self::FusedMoe<'m>>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Executes `n` tokens × `n_used` routed experts with `SiTU` activation completely on device:
+    /// `ids` and `wts` have length `n * n_used`, `x` and `y` have length `n * n_embd`.
+    #[allow(clippy::too_many_arguments)]
+    fn fused_moe_situ(
+        &self,
+        _w: &Self::FusedMoe<'_>,
+        _x: &Self::Buffer,
+        _ids: &[u32],
+        _wts: &[f32],
+        _y: &mut Self::Buffer,
+        _n: usize,
+        _n_used: usize,
+        _beta: f32,
+        _lb: f32,
+    ) -> Result<(), Self::Error> {
+        unreachable!("fused_moe_situ called without prepare_fused_moe returning Some")
+    }
 
     // ---- per-sequence state -------------------------------------------------------------------
 
@@ -426,6 +465,47 @@ pub trait Backend {
         state: &mut Self::EngramState,
         res: &mut Self::Buffer,
     ) -> Result<(), Self::Error>;
+
+    /// Applies inference-time activation steering in-place to `n_rows` contiguous rows of `n_embd`
+    /// floats in `buf`:
+    /// - `mode == 0` (Add): `row[i] += scale * dir[i]`
+    /// - `mode == 1` (Project): `row[i] -= scale * (row · dir) * dir[i]`
+    ///
+    /// Default implementation downloads, updates on host, and re-uploads; GPU backends may
+    /// override with a zero-transfer device kernel.
+    fn steer_rows(
+        &self,
+        buf: &mut Self::Buffer,
+        dir: &Self::Buffer,
+        scale: f32,
+        mode: u32,
+        n_rows: usize,
+        n_embd: usize,
+    ) -> Result<(), Self::Error> {
+        if scale == 0.0 || n_rows == 0 || n_embd == 0 {
+            return Ok(());
+        }
+        let mut d = vec![0f32; n_embd];
+        self.download(dir, &mut d)?;
+        let mut x = vec![0f32; n_rows * n_embd];
+        self.download(buf, &mut x)?;
+        if mode == 0 {
+            for row in x.chunks_exact_mut(n_embd) {
+                for (v, &dv) in row.iter_mut().zip(&d) {
+                    *v += scale * dv;
+                }
+            }
+        } else {
+            for row in x.chunks_exact_mut(n_embd) {
+                let dot: f32 = row.iter().zip(&d).map(|(&a, &b)| a * b).sum();
+                let k = scale * dot;
+                for (v, &dv) in row.iter_mut().zip(&d) {
+                    *v -= k * dv;
+                }
+            }
+        }
+        self.upload(&x, buf)
+    }
 
     // ---- checkpoints of a sequence --------------------------------------------------------------
     //

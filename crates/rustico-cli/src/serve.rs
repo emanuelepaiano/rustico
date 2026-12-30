@@ -31,9 +31,15 @@ enum VisionDevice {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// First (or only) .gguf file of the model.
-    #[arg(long)]
-    model: PathBuf,
+    /// First (or only) .gguf file of the model (not with `--config`).
+    #[arg(long, required_unless_present = "config")]
+    model: Option<PathBuf>,
+    /// Serve the models of this `models.yaml` instead of one (see docs/config.example.yaml and
+    /// `rustico config check`): a request's `model` picks one, loading it on demand and swapping
+    /// out another of its group when the device holds one at a time. `--host`, `--port`,
+    /// `--api-key` and `--cors-origin` given here win over the file's `server:`.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
     /// Extra split files with non-standard names (also `RUSTICO_SPLIT`, comma separated).
     #[arg(
         long = "split",
@@ -44,6 +50,19 @@ pub struct Args {
     splits: Vec<PathBuf>,
     #[command(flatten)]
     chat_opts: crate::chatopts::ChatArgs,
+    /// NemoChonk adaptive top-k expert pruning: stop activating experts once cumulative router
+    /// weight reaches `--adaptive-topk-mass`, keeping at least `--adaptive-topk-min` experts
+    /// (excludes layers 0, 1, 27). Cuts host-RAM & VRAM expert work by ~25–40%.
+    #[arg(long)]
+    adaptive_topk: bool,
+    /// Minimum experts kept per token with `--adaptive-topk`.
+    #[arg(long, default_value_t = 5, requires = "adaptive_topk")]
+    adaptive_topk_min: usize,
+    /// Cumulative normalized router mass threshold with `--adaptive-topk`.
+    #[arg(long, default_value_t = 0.87, requires = "adaptive_topk")]
+    adaptive_topk_mass: f32,
+    #[command(flatten)]
+    steering: crate::cvector::SteeringArgs,
     /// Multimodal projector (`mmproj-*.gguf`): accept `image_url` parts in chat requests (also
     /// `RUSTICO_MMPROJ`). The vision tower runs on the GPU (streaming its weights; falls back to the CPU, ~12 s per image and 2 GB of RAM, with `--cpu` or when VRAM is short).
     #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
@@ -69,6 +88,10 @@ pub struct Args {
     /// Required as `Authorization: Bearer <key>` (default: none; also RUSTICO_API_KEY).
     #[arg(long, env = "RUSTICO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
+    /// Origins a browser may call the API from, comma separated (`*` for any); default: none, no
+    /// CORS headers. Needed for a web UI that talks to the server from the browser.
+    #[arg(long, value_name = "ORIGINS", env = "RUSTICO_CORS_ORIGIN")]
+    cors_origin: Option<String>,
     /// Model name reported by the API (default: the file name).
     #[arg(long)]
     alias: Option<String>,
@@ -158,10 +181,22 @@ pub struct Args {
     /// drafts with the DFlash 2 block drafter of `--drafter` instead (CPU reference). Empty: off.
     #[arg(long, value_delimiter = ',')]
     spec: Vec<String>,
-    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
+    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`) or NemoChonk MTP drafter
+    /// (GGUF from `rustico convert-nemochonk --mtp-only`).
     #[arg(long)]
     drafter: Option<PathBuf>,
-    /// Most tokens drafted per verification pass.
+    /// Optional JSON array of token IDs (e.g. 32K reduced draft vocab) for NemoChonk MTP head.
+    #[arg(long, value_name = "FILE")]
+    draft_vocab: Option<PathBuf>,
+    /// Universal draft model GGUF for speculative decoding (M22 S2: any smaller model sharing
+    /// the target's vocabulary).
+    #[arg(long, value_name = "FILE")]
+    draft_model: Option<PathBuf>,
+    /// Where `--draft-model` runs: `auto` (same GPU as target, else CPU), `gpu` or `cpu`.
+    #[arg(long, value_enum, default_value = "auto", requires = "draft_model")]
+    draft_device: crate::run::DraftDevice,
+    /// Most tokens drafted per verification pass. With `mtp`, long drafts are only used where the
+    /// answer copies the text of the request: 48 suits editing and rewriting.
     #[arg(long, default_value_t = 8)]
     draft_max: usize,
     /// Draft even when the measured cost of a verification pass says plain decoding is faster
@@ -189,10 +224,10 @@ pub struct Args {
     /// those `--profile` sets, always win.
     #[arg(long, value_enum, default_value_t = Hardware::Auto)]
     hardware: Hardware,
-    /// Threads for the reference CPU backend (default: all).
+    /// Threads of `--cpu` (default: one per physical core).
     #[arg(short, long)]
     threads: Option<usize>,
-    /// Run on the CPU reference backend (slow) instead of the GPU.
+    /// Run on the CPU alone, without a GPU.
     #[arg(long)]
     cpu: bool,
     /// Run on the Vulkan device with this index (see `rustico hw`); needs the `vulkan` feature.
@@ -251,7 +286,10 @@ fn apply_profile(a: &mut Args, m: &clap::ArgMatches) -> Result<Vec<&'static str>
 }
 
 /// `(total, free)` memory of the device the model runs on.
-#[cfg_attr(not(any(feature = "sycl", feature = "vulkan")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "sycl", feature = "vulkan")),
+    allow(dead_code)
+)]
 fn device_memory(a: &Args) -> Option<(u64, u64)> {
     crate::gpu::device_memory(a.cpu, a.vulkan, a.sycl)
 }
@@ -277,9 +315,52 @@ struct Supervisor {
     client: rustico_engine::scheduler::Client,
     ctl: std::sync::Arc<rustico_server::lifecycle::ModelControl>,
     server: std::sync::Mutex<Option<std::thread::JoinHandle<std::io::Result<()>>>>,
+    /// Set when the model is one of several (`--config`): its state is published there, and the
+    /// HTTP server is the registry's, not this model's.
+    entry: Option<std::sync::Arc<rustico_server::manager::Entry>>,
+}
+
+/// The `serve` options an argument list (without the subcommand) sets, as `rustico serve` would
+/// read them; used to check a `models.yaml` entry before anything is loaded.
+pub(crate) fn parse_args(argv: &[String]) -> Result<(Args, clap::ArgMatches)> {
+    use clap::{CommandFactory, FromArgMatches, Parser};
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        args: Args,
+    }
+    let it = std::iter::once("serve".to_string()).chain(argv.iter().cloned());
+    let m = Wrap::command().try_get_matches_from(it)?;
+    let w = Wrap::from_arg_matches(&m)?;
+    Ok((w.args, m))
+}
+
+impl Args {
+    /// The model file; `--model` is required unless `--config` is given, and that path never
+    /// gets here.
+    fn model_file(&self) -> &PathBuf {
+        self.model
+            .as_ref()
+            .expect("--model is required without --config")
+    }
+
+    pub(crate) fn model_path(&self) -> (&PathBuf, &[PathBuf]) {
+        (self.model_file(), &self.splits)
+    }
+
+    pub(crate) fn gpu_args(&self) -> &GpuArgs {
+        &self.gpu
+    }
+
+    pub(crate) fn mtp(&self) -> bool {
+        self.spec.iter().any(|s| s == "mtp")
+    }
 }
 
 pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
+    if let Some(c) = args.config.clone() {
+        return run_config(&c, &args, matches);
+    }
     let done = apply_profile(&mut args, matches)?;
     apply_hardware(&mut args, matches, &done)?;
     let a = &args;
@@ -287,10 +368,9 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         // Before anything is printed: the Logs page shows the loading messages too.
         rustico_server::logs::install(a.log_lines)?;
     }
-    let threads = match a.threads {
-        Some(n) => n,
-        None => std::thread::available_parallelism()?.get(),
-    };
+    let threads = a
+        .threads
+        .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
     rustico_cpu::reference::set_threads(threads);
     let idle = match a.idle_unload {
         Some(s) if s > 0.0 => Some(Duration::from_secs_f64(s)),
@@ -301,6 +381,7 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
         client: rustico_engine::scheduler::Client::detached(a.max_queue),
         ctl: std::sync::Arc::new(rustico_server::lifecycle::ModelControl::managed(idle)),
         server: std::sync::Mutex::new(None),
+        entry: None,
     };
     let mut first = true;
     loop {
@@ -372,14 +453,53 @@ fn session(
     sup: &Supervisor,
     t_load: Instant,
 ) -> Result<Vec<PathBuf>> {
-    let (m, cfg) = crate::load::open(&a.model, &a.splits)?;
+    if !crate::universal::wants_gpu(a.cpu, a.vulkan, a.sycl) {
+        if crate::minicpm::is_minicpm(a.model_file()) {
+            return session_minicpm(a, sup, t_load);
+        }
+        if crate::moe_arch::is_general_moe(a.model_file()) {
+            return session_general_moe(a, sup, t_load);
+        }
+    }
+    if crate::universal::detect_arch(a.model_file()).is_some() {
+        return session_universal(a, sup, t_load);
+    }
+    #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+    if crate::nemochonk::is_nemochonk(a.model_file()) {
+        return session_nemochonk(a, sup, t_load);
+    }
+    let (m, cfg) = crate::load::open(a.model_file(), &a.splits)?;
     let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
-    if a.cpu {
+    if a.cpu && crate::cpu::reference() {
         let mut model = Model::load(CpuBackend::new(), &m, &cfg)?;
         if a.spec.iter().any(|s| s == "mtp") {
             model.load_mtp(&m)?;
         }
-        serve(a, &m, &model, t_load, a.gpu.ram_bytes()?, false, sup)?;
+        serve(
+            a,
+            &m,
+            &mut model,
+            t_load,
+            a.gpu.ram_bytes()?,
+            Placement::default(),
+            sup,
+        )?;
+        return Ok(files);
+    }
+    if a.cpu {
+        let mut model = Model::load(crate::cpu::backend(&a.gpu, a.threads)?, &m, &cfg)?;
+        if a.spec.iter().any(|s| s == "mtp") {
+            model.load_mtp(&m)?;
+        }
+        serve(
+            a,
+            &m,
+            &mut model,
+            t_load,
+            a.gpu.ram_bytes()?,
+            Placement::default(),
+            sup,
+        )?;
         return Ok(files);
     }
     if let Some(idx) = a.vulkan {
@@ -388,11 +508,24 @@ fn session(
             let mtp = a.spec.iter().any(|s| s == "mtp");
             let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
             let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
-            let mut model = Model::load(rustico_vulkan::VulkanBackend::new(idx)?, &m, &cfg)?;
+            let mut model = Model::load(
+                rustico_vulkan::VulkanBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, false, sup)?;
+            serve(
+                a,
+                &m,
+                &mut model,
+                t_load,
+                ram_left,
+                Placement::default(),
+                sup,
+            )?;
             return Ok(files);
         }
         #[cfg(not(feature = "vulkan"))]
@@ -404,11 +537,24 @@ fn session(
             let mtp = a.spec.iter().any(|s| s == "mtp");
             let need = crate::gpu::device_need(&a.gpu, &m, &cfg, mtp)?;
             let ram_left = crate::gpu::check_device(&a.gpu, &need, device_memory(a))?;
-            let mut model = Model::load(rustico_sycl::SyclBackend::new(idx)?, &m, &cfg)?;
+            let mut model = Model::load(
+                rustico_sycl::SyclBackend::new(idx)?
+                    .with_engram_cache(rustico_moe::parse_size(&a.gpu.engram_cache)? as usize),
+                &m,
+                &cfg,
+            )?;
             if mtp {
                 model.load_mtp(&m)?;
             }
-            serve(a, &m, &model, t_load, ram_left, false, sup)?;
+            serve(
+                a,
+                &m,
+                &mut model,
+                t_load,
+                ram_left,
+                Placement::default(),
+                sup,
+            )?;
             return Ok(files);
         }
         #[cfg(not(feature = "sycl"))]
@@ -417,14 +563,36 @@ fn session(
     #[cfg(feature = "cuda")]
     {
         let mtp = a.spec.iter().any(|s| s == "mtp");
-        let (model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp)?;
+        let rows: Vec<usize> = match a.idle_batch {
+            Some(i) => vec![a.batch.max(i)],
+            None => crate::inspect::RESIDENT_BATCHES
+                .into_iter()
+                .filter(|&r| r > a.batch)
+                .chain([a.batch])
+                .collect(),
+        };
+        let (mut model, plan) = crate::gpu::load_with_mtp(&a.gpu, &m, &cfg, mtp, &rows)?;
+        // With every expert in VRAM no cached one gives way to a big batch: the plan's size.
+        let idle = if plan.options.experts_vram {
+            plan.options.max_batch
+        } else {
+            IDLE_BATCH_CUDA
+        };
         // What the plan keeps in RAM (experts, embedding, K/V, Engram rows) comes off the budget.
         let ram_left = a
             .gpu
             .ram_bytes()?
             .map(|b| b.saturating_sub(plan.bytes_in(rustico_moe::Place::Ram)));
         let hybrid = plan.slots_per_layer() < cfg.moe.n_expert as usize;
-        let r = serve(a, &m, &model, t_load, ram_left, hybrid, sup);
+        let r = serve(
+            a,
+            &m,
+            &mut model,
+            t_load,
+            ram_left,
+            Placement { hybrid, idle },
+            sup,
+        );
         crate::gpu::finish(&a.gpu, &model, &m)?;
         r?;
         Ok(files)
@@ -433,34 +601,936 @@ fn session(
     bail!("built without CUDA: use --cpu")
 }
 
-/// Prompt tokens per layer-major super-chunk on CUDA while nothing is generating (`K2.4`).
-const IDLE_BATCH_CUDA: usize = 8192;
+/// [`session`] for NemoChonk, which runs its own forward on a CUDA, SYCL or Vulkan device: no
+/// speculation, vision or Qwen4 options.
+fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(model_path)
+    } else {
+        let mut all = vec![model_path.to_path_buf()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", model_path.display()))?;
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
+    let n_ctx = runner.net.ctx();
+    let batch = a.batch.clamp(1, crate::minicpm::MAX_CHUNK);
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: batch,
+            idle_chunk: 0,
+            prompt_checkpoints: false,
+            max_queue: a.max_queue,
+        },
+    )?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            mtp: use_mtp,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device("cpu");
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on cpu; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
+}
 
-fn serve<B: Backend>(
+fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(model_path)
+    } else {
+        let mut all = vec![model_path.to_path_buf()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", model_path.display()))?;
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
+    let n_ctx = runner.net.ctx();
+    let batch = a.batch.clamp(1, crate::moe_arch::MAX_CHUNK);
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: batch,
+            idle_chunk: 0,
+            prompt_checkpoints: false,
+            max_queue: a.max_queue,
+        },
+    )?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            mtp: use_mtp,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device("cpu");
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on cpu; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
+}
+
+fn session_universal(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(model_path)
+    } else {
+        let mut all = vec![model_path.to_path_buf()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", model_path.display()))?;
+    if a.cpu {
+        return session_universal_on(a, &m, CpuBackend::new(), sup, t_load);
+    }
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        return session_universal_on(a, &m, rustico_vulkan::VulkanBackend::new(idx)?, sup, t_load);
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            if !rustico_sycl::is_stub()
+                && rustico_model::Arch::from_header(m.header())
+                    .is_some_and(rustico_model::Arch::is_inkling2)
+            {
+                return session_sycl_inkling2(a, &m, idx, sup, t_load);
+            }
+            return session_universal_on(a, &m, rustico_sycl::SyclBackend::new(idx)?, sup, t_load);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        session_universal_on(
+            a,
+            &m,
+            rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+            sup,
+            t_load,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    session_universal_on(a, &m, CpuBackend::new(), sup, t_load)
+}
+
+fn session_universal_on<B: Backend>(
     a: &Args,
     m: &rustico_gguf::GgufModel,
-    model: &Model<'_, B>,
-    t_load: Instant,
-    ram_left: Option<u64>,
-    hybrid: bool,
+    backend: B,
     sup: &Supervisor,
-) -> Result<()>
-where
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
+    t_load: Instant,
+) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(cv);
+    }
+    let media_ok = rustico_engine::Forward::media_supported(&runner);
+    let n_ctx = runner.n_ctx;
+    let dev = runner.device_name.clone();
+    let batch = a.batch.clamp(1, crate::universal::MAX_CHUNK);
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let sched_cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: batch,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: a.max_queue,
+    };
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(&dev);
+        let state = match (&a.mmproj, media_ok) {
+            (Some(p), true) => {
+                let t = Instant::now();
+                let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
+                let cache_bytes = rustico_moe::parse_size(&a.vision_cache_ram)? as usize;
+                let enc = crate::vision::ImageTower::load(
+                    p,
+                    !on_cpu,
+                    a.sycl.filter(|_| !on_cpu),
+                    cache_bytes,
+                )?;
+                eprintln!(
+                    "vision: {} on the {}, loaded in {:.1} s",
+                    p.display(),
+                    if enc.on_gpu() { "GPU" } else { "CPU" },
+                    t.elapsed().as_secs_f64()
+                );
+                state
+                    .with_vision(std::sync::Arc::new(enc))
+                    .with_remote_media(a.allow_remote_media)
+            }
+            (Some(_), false) => {
+                eprintln!(
+                    "warning: --mmproj ignored (this architecture does not support vision yet)"
+                );
+                state
+            }
+            (None, _) => state,
+        };
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on {dev}; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = if let Some(draft_path) = &a.draft_model {
+        let draft_m = rustico_gguf::GgufModel::open(draft_path)
+            .with_context(|| format!("opening draft model {}", draft_path.display()))?;
+        let use_cpu = a.draft_device == crate::run::DraftDevice::Cpu
+            || (a.draft_device == crate::run::DraftDevice::Auto && a.cpu);
+        macro_rules! run_draft_sched {
+            ($draft:expr) => {{
+                let pair = rustico_engine::DraftSpecRunner::new(runner, $draft)
+                    .map_err(anyhow::Error::msg)?;
+                let mut sched = Scheduler::new(pair, sched_cfg)?;
+                sched.enable_speculative(rustico_engine::SpecConfig {
+                    max_draft: a.draft_max.max(1),
+                    ngram_n: a.ngram_n.max(1),
+                    mtp: true,
+                    force: a.spec_force,
+                    ..Default::default()
+                })?;
+                sched.attach(&sup.client);
+                sched.run()
+            }};
+        }
+        #[cfg(feature = "sycl")]
+        if !use_cpu && let Some(idx) = a.sycl {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_sycl::SyclBackend::new(idx)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            let stats = run_draft_sched!(d);
+            eprintln!(
+                "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+                 cache), {} generated",
+                stats.requests_done,
+                stats.requests_cancelled,
+                stats.requests_failed,
+                stats.prompt_tokens,
+                stats.cached_tokens,
+                stats.generated_tokens
+            );
+            return Ok(files);
+        }
+        #[cfg(feature = "cuda")]
+        if !use_cpu && !a.cpu && a.sycl.is_none() && a.vulkan.is_none() {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            let stats = run_draft_sched!(d);
+            eprintln!(
+                "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+                 cache), {} generated",
+                stats.requests_done,
+                stats.requests_cancelled,
+                stats.requests_failed,
+                stats.prompt_tokens,
+                stats.cached_tokens,
+                stats.generated_tokens
+            );
+            return Ok(files);
+        }
+        if crate::minicpm::is_minicpm(draft_path) {
+            let d = crate::minicpm::Runner::load(&draft_m, n_ctx, a.threads)?;
+            run_draft_sched!(d)
+        } else {
+            let d = crate::universal::UniversalRunner::load(CpuBackend::new(), &draft_m, n_ctx)?;
+            run_draft_sched!(d)
+        }
+    } else {
+        let mut sched = Scheduler::new(runner, sched_cfg)?;
+        let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+        if max_draft > 0 {
+            sched.enable_speculative(rustico_engine::SpecConfig {
+                max_draft,
+                ngram_n: a.ngram_n.max(1),
+                force: a.spec_force,
+                ..Default::default()
+            })?;
+        }
+        sched.attach(&sup.client);
+        sched.run()
+    };
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
+}
+
+#[cfg(feature = "sycl")]
+fn session_sycl_inkling2(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    device_idx: usize,
+    sup: &Supervisor,
+    t_load: Instant,
+) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    let n_slots = a.gpu.parallel.max(1);
+    let mut runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
+    let n_ctx = runner.n_ctx;
+    let dev = runner.device_name.clone();
+    let batch = a.batch.clamp(1, crate::universal::MAX_CHUNK);
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: batch,
+            idle_chunk: 0,
+            prompt_checkpoints: false,
+            max_queue: a.max_queue,
+        },
+    )?;
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+    if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            mtp: use_mtp,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(&dev);
+        let state = match &a.mmproj {
+            Some(p) => {
+                let t = Instant::now();
+                let sycl_vis = if a.vision_device == VisionDevice::Cpu {
+                    None
+                } else {
+                    Some(device_idx)
+                };
+                let cache_bytes = rustico_moe::parse_size(&a.vision_cache_ram)? as usize;
+                let enc = crate::vision::ImageTower::load(p, false, sycl_vis, cache_bytes)?;
+                eprintln!(
+                    "vision: {} on the {}, loaded in {:.1} s",
+                    p.display(),
+                    if enc.on_gpu() { "GPU" } else { "CPU" },
+                    t.elapsed().as_secs_f64()
+                );
+                state
+                    .with_vision(std::sync::Arc::new(enc))
+                    .with_remote_media(a.allow_remote_media)
+            }
+            None => state,
+        };
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on {dev}; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn session_nemochonk(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    crate::nemochonk::refuse(&[
+        (a.ngram_cache.is_some(), "--ngram-cache"),
+        (a.ngram_static.is_some(), "--ngram-static"),
+        (a.cpu, "--cpu"),
+    ])?;
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        return serve_nemochonk(
+            a,
+            sup,
+            t_load,
+            rustico_vulkan::nemochonk::VulkanNemo::new(idx)?,
+            "vulkan",
+        );
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        return serve_nemochonk(a, sup, t_load, rustico_sycl::SyclDevice::new(idx)?, "sycl");
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    return serve_nemochonk(
+        a,
+        sup,
+        t_load,
+        rustico_cuda::nemochonk::CudaNemo::new(0)?,
+        "cuda",
+    );
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: add --sycl N or --vulkan N")
+}
+
+#[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
+fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
+    a: &Args,
+    sup: &Supervisor,
+    t_load: Instant,
+    dev: D,
+    device: &str,
+) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(model_path)
+    } else {
+        let mut all = vec![model_path.to_path_buf()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", model_path.display()))?;
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
     let addr: SocketAddr = format!("{}:{}", a.host, a.port)
         .parse()
         .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
     if a.batch == 0 {
         bail!("--batch must be at least 1");
     }
-    let cuda = !a.cpu && a.vulkan.is_none() && a.sycl.is_none();
-    let mut idle = a
-        .idle_batch
-        .unwrap_or(if cuda { IDLE_BATCH_CUDA } else { 0 });
+    let n_slots = a.gpu.parallel.max(1);
+    let n_ctx = a.gpu.slot_ctx();
+    let threads = a
+        .threads
+        .unwrap_or_else(|| rustico_cpu::threads::physical_cores().len().max(1));
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
     let chat_defaults = a.chat_opts.defaults()?;
+    let batch = a.batch.min(crate::nemochonk::MAX_CHUNK);
+    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max.min(batch - 1))?;
+    let mut runner = crate::nemochonk::load(
+        &m,
+        &crate::nemochonk::LoadOptions {
+            memory: device_memory(a),
+            vram_budget: rustico_moe::parse_budget(&a.gpu.vram_budget)?,
+            ram_budget: a.gpu.ram_bytes()?,
+            ctx: n_ctx,
+            n_seq: n_slots,
+            chunk: batch,
+            threads,
+            max_draft,
+            usage: Some(crate::nemochonk::usage_path(model_path)),
+            adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
+            cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
+            cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
+            adaptive_topk: a.adaptive_topk.then(|| rustico_nemochonk::AdaptiveTopK {
+                min_k: a.adaptive_topk_min.max(1),
+                cum_mass: a.adaptive_topk_mass,
+                ..Default::default()
+            }),
+            mtp_file: a.drafter.clone(),
+            draft_vocab: a.draft_vocab.clone(),
+        },
+        dev,
+    )?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: batch,
+            idle_chunk: 0,
+            prompt_checkpoints: !a.no_prompt_checkpoints,
+            max_queue: a.max_queue,
+        },
+    )?;
+    if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
+        sched.enable_speculative(rustico_engine::SpecConfig {
+            max_draft,
+            mtp: use_mtp,
+            ngram_n: a.ngram_n.max(1),
+            force: a.spec_force,
+            ..Default::default()
+        })?;
+    }
+    let prefix_ram = rustico_moe::parse_size(&a.prefix_cache_ram)?;
+    if prefix_ram > 0 {
+        sched.enable_prefix_cache(a.prefix_block, prefix_ram as usize)?;
+        if let Some(dir) = &a.kv_disk_cache {
+            let max = rustico_moe::parse_size(&a.kv_disk_max)?;
+            sched.enable_disk_cache(dir, disk_tag(a, true), max, a.kv_disk_zstd)?;
+        }
+    } else if a.kv_disk_cache.is_some() {
+        bail!("--kv-disk-cache needs --prefix-cache-ram");
+    }
+    if let Some(dir) = &a.slot_save_path {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        sched.enable_slot_files(disk_tag(a, false), a.kv_disk_zstd)?;
+    }
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(device);
+        let state = match &a.mmproj {
+            Some(p) => {
+                let t = Instant::now();
+                let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
+                let cache_bytes = rustico_moe::parse_size(&a.vision_cache_ram)? as usize;
+                let enc = crate::vision::ImageTower::load(
+                    p,
+                    !on_cpu && a.sycl.is_none(),
+                    a.sycl.filter(|_| !on_cpu),
+                    cache_bytes,
+                )?;
+                eprintln!(
+                    "vision: {} on the {}, loaded in {:.1} s",
+                    p.display(),
+                    if enc.on_gpu() { "GPU" } else { "CPU" },
+                    t.elapsed().as_secs_f64()
+                );
+                state
+                    .with_vision(std::sync::Arc::new(enc))
+                    .with_remote_media(a.allow_remote_media)
+            }
+            None => state,
+        };
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on {device}; {n_slots} slot(s) of {n_ctx} positions; listening on \
+         http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(files)
+}
+
+/// Prompt tokens per layer-major super-chunk on CUDA while nothing is generating (`K2.4`).
+#[cfg(feature = "cuda")]
+const IDLE_BATCH_CUDA: usize = 8192;
+
+/// The state the handlers of one model share: tokenizer, template, defaults, the image tower.
+/// `managed`: the model is one of several (`--config`); the registry answers for the API key and
+/// CORS, and there is no router.
+#[allow(clippy::too_many_arguments)]
+fn build_state(
+    a: &Args,
+    sup: &Supervisor,
+    tok: Tokenizer,
+    chat: Option<rustico_tokenizer::ChatTemplate>,
+    chat_defaults: rustico_server::reasoning::ChatDefaults,
+    cfg: &SchedulerConfig,
+    device: &str,
+    managed: bool,
+) -> Result<AppState> {
+    let name = a.alias.clone().unwrap_or_else(|| {
+        a.model_file()
+            .file_name()
+            .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+    });
+    let state = AppState::new(
+        sup.client.clone(),
+        tok,
+        chat,
+        ServerConfig {
+            model_name: name,
+            n_ctx: cfg.n_ctx,
+            n_slots: cfg.n_slots,
+            api_key: if managed { None } else { a.api_key.clone() },
+            slot_save_path: a.slot_save_path.clone(),
+        },
+    );
+    let state = state
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_cors_origins(
+            a.cors_origin
+                .iter()
+                .filter(|_| !managed)
+                .flat_map(|s| s.split(','))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+        .with_device(device);
+    let state = match &a.ui_dir {
+        Some(d) => state.with_ui_dir(d.clone()),
+        None => state,
+    };
+    let state = match &a.mmproj {
+        Some(p) => {
+            let t = std::time::Instant::now();
+            let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
+            let enc = crate::vision::ImageTower::load(
+                p,
+                !on_cpu,
+                a.sycl.filter(|_| !on_cpu),
+                rustico_moe::parse_size(&a.vision_cache_ram)? as usize,
+            )?;
+            eprintln!(
+                "vision: {} on the {}, loaded in {:.1} s",
+                p.display(),
+                if enc.on_gpu() { "GPU" } else { "CPU" },
+                t.elapsed().as_secs_f64()
+            );
+            state
+                .with_vision(std::sync::Arc::new(enc))
+                .with_remote_media(a.allow_remote_media)
+        }
+        None => state,
+    };
+    let state = match a.router.as_ref().filter(|_| !managed) {
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            let rc = rustico_server::router::RouterConfig::parse(&text)?;
+            eprintln!(
+                "router: {} upstream(s), {} alias(es)",
+                rc.upstreams.len(),
+                rc.aliases.len()
+            );
+            let name = state.cfg.model_name.clone();
+            state.with_router(std::sync::Arc::new(rustico_server::router::Router::new(
+                rc,
+                Some(name),
+            )))
+        }
+        None => state,
+    };
+    Ok(state)
+}
+
+/// What the memory plan of a CUDA model decides for the server.
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    /// Some experts run on the CPU.
+    hybrid: bool,
+    /// `--idle-batch` when not given.
+    idle: usize,
+}
+
+fn serve<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    model: &mut Model<'_, B>,
+    t_load: Instant,
+    ram_left: Option<u64>,
+    placed: Placement,
+    sup: &Supervisor,
+) -> Result<()>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    if let Some(cv) = a
+        .steering
+        .load(model.dims.layers.len(), model.dims.n_embd)?
+    {
+        model.set_control_vector(&cv)?;
+    }
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    if a.batch == 0 {
+        bail!("--batch must be at least 1");
+    }
+    let mut idle = a.idle_batch.unwrap_or(placed.idle);
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let mut chat_defaults = a.chat_opts.defaults()?;
+    chat_defaults.tool_dialect = chat_defaults.tool_dialect.resolve(
+        chat.as_ref().map_or("", |c| c.source()),
+        m.header().architecture().unwrap_or(""),
+    );
+    eprintln!("tool-call syntax: {:?}", chat_defaults.tool_dialect);
     let cfg = SchedulerConfig {
         n_slots: a.gpu.parallel.max(1),
         n_ctx: a.gpu.slot_ctx(),
@@ -571,7 +1641,9 @@ where
             ngram_n: a.ngram_n.max(1),
             force: a.spec_force,
             mtp: a.spec.iter().any(|m| m == "mtp"),
-            mtp_min_p: a.spec_min_p.unwrap_or(if hybrid { 0.5 } else { 0.0 }),
+            mtp_min_p: a
+                .spec_min_p
+                .unwrap_or(if placed.hybrid { 0.5 } else { 0.0 }),
             ..Default::default()
         })?;
     }
@@ -599,79 +1671,39 @@ where
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_none();
-    if first {
-        let name = a.alias.clone().unwrap_or_else(|| {
-            a.model
-                .file_name()
-                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
-        });
-        let state = AppState::new(
-            sup.client.clone(),
+    if let Some(entry) = &sup.entry {
+        // One of several models: the registry's server routes to this state while it is loaded.
+        let state = build_state(
+            a,
+            sup,
             tok,
             chat,
-            ServerConfig {
-                model_name: name,
-                n_ctx: cfg.n_ctx,
-                n_slots: cfg.n_slots,
-                api_key: a.api_key.clone(),
-                slot_save_path: a.slot_save_path.clone(),
-            },
-        );
-        let state = state
-            .with_model_control(sup.ctl.clone())
-            .with_chat_defaults(chat_defaults)
-            .with_capture(a.capture_requests)
-            .with_device(model.backend().name());
-        let state = match &a.ui_dir {
-            Some(d) => state.with_ui_dir(d.clone()),
-            None => state,
-        };
-        let state = match &a.mmproj {
-            Some(p) => {
-                let t = std::time::Instant::now();
-                let on_cpu = a.cpu || a.vision_device == VisionDevice::Cpu;
-                let enc = crate::vision::ImageTower::load(
-                    p,
-                    !on_cpu,
-                    a.sycl.filter(|_| !on_cpu),
-                    rustico_moe::parse_size(&a.vision_cache_ram)? as usize,
-                )?;
-                eprintln!(
-                    "vision: {} on the {}, loaded in {:.1} s",
-                    p.display(),
-                    if enc.on_gpu() { "GPU" } else { "CPU" },
-                    t.elapsed().as_secs_f64()
-                );
-                state
-                    .with_vision(std::sync::Arc::new(enc))
-                    .with_remote_media(a.allow_remote_media)
-            }
-            None => state,
-        };
-        let state = match &a.router {
-            Some(p) => {
-                let text = std::fs::read_to_string(p)
-                    .with_context(|| format!("reading {}", p.display()))?;
-                let rc = rustico_server::router::RouterConfig::parse(&text)?;
-                eprintln!(
-                    "router: {} upstream(s), {} alias(es)",
-                    rc.upstreams.len(),
-                    rc.aliases.len()
-                );
-                let name = state.cfg.model_name.clone();
-                state.with_router(std::sync::Arc::new(rustico_server::router::Router::new(
-                    rc,
-                    Some(name),
-                )))
-            }
-            None => state,
-        };
+            chat_defaults,
+            &cfg,
+            model.backend().name(),
+            true,
+        )?;
+        entry.publish(std::sync::Arc::new(state));
+    } else if first {
+        let state = build_state(
+            a,
+            sup,
+            tok,
+            chat,
+            chat_defaults,
+            &cfg,
+            model.backend().name(),
+            false,
+        )?;
         let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
         *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
+    let listening = match &sup.entry {
+        Some(_) => "ready".to_string(),
+        None => format!("listening on http://{addr} (Ctrl-C to stop)"),
+    };
     eprintln!(
-        "loaded in {:.1} s on {}; {} slot(s) of {} positions; listening on http://{addr} \
-         (Ctrl-C to stop)",
+        "loaded in {:.1} s on {}; {} slot(s) of {} positions; {listening}",
         t_load.elapsed().as_secs_f64(),
         model.backend().name(),
         cfg.n_slots,
@@ -706,6 +1738,9 @@ where
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         stats
     });
+    if let Some(e) = &sup.entry {
+        e.unpublish();
+    }
     if block {
         crate::drafter::report(&stats);
     } else if stats.spec_verifies > 0 {
@@ -780,7 +1815,7 @@ const ENGRAM_STATS_ROWS: usize = 1 << 20;
 
 /// The model files: name, size and mtime of each.
 fn model_files(a: &Args) -> String {
-    std::iter::once(&a.model)
+    std::iter::once(a.model_file())
         .chain(&a.splits)
         .map(|p| {
             let m = std::fs::metadata(p).ok();
@@ -827,4 +1862,324 @@ fn disk_tag(a: &Args, with_block: bool) -> u64 {
         },
         if a.cpu { "cpu" } else { "gpu" },
     ])
+}
+
+/// How much free device memory may fall short of what the group had when empty before a load
+/// is refused (a leak, or something else took the memory).
+const VRAM_REFUSE: f64 = 0.90;
+/// … and before it is only reported.
+const VRAM_WARN: f64 = 0.98;
+
+/// `rustico serve --config models.yaml`: one supervisor thread per model (the loop of
+/// [`run`], with the group's token taken before each load), and the registry's HTTP server on
+/// this thread.
+fn run_config(path: &std::path::Path, cli: &Args, cli_matches: &clap::ArgMatches) -> Result<()> {
+    use crate::config_yaml::{Config, Problem};
+    use rustico_server::manager::{Entry, Registry, RouteDefaults, SwapGroup};
+    use std::sync::Arc;
+
+    let cfg = Config::load(path)?;
+    let problems = cfg.validate(true);
+    for p in &problems {
+        eprintln!("{p}");
+    }
+    if problems.iter().any(Problem::is_error) {
+        bail!(
+            "{}: the configuration has errors (see `rustico config check`)",
+            path.display()
+        );
+    }
+    if !cfg.upstreams.is_empty() {
+        eprintln!("warning: `upstreams` are not served yet (use --router with a single model)");
+    }
+    for (n, r) in &cfg.routes {
+        if r.defaults.tool_parser.is_some() {
+            eprintln!("warning: route {n}: `tool_parser` is not applied per route yet");
+        }
+    }
+    let typed = |f: &str| {
+        cli_matches
+            .value_source(f)
+            .is_some_and(|s| s == clap::parser::ValueSource::CommandLine)
+    };
+    let host = if typed("host") {
+        cli.host.clone()
+    } else {
+        cfg.server.host.clone().unwrap_or_else(|| cli.host.clone())
+    };
+    let port = if typed("port") {
+        cli.port
+    } else {
+        cfg.server.port.unwrap_or(cli.port)
+    };
+    let api_key = cli.api_key.clone().or_else(|| cfg.server.api_key.clone());
+    let cors_text = if typed("cors_origin") {
+        cli.cors_origin.clone()
+    } else {
+        cfg.server
+            .cors_origin
+            .clone()
+            .or_else(|| cli.cors_origin.clone())
+    };
+    let cors: Vec<String> = cors_text
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .with_context(|| format!("bad address {host}:{port}"))?;
+    let drain = Duration::from_secs_f64(cfg.server.drain_timeout_s.unwrap_or(30.0).max(0.0));
+
+    // Models, in the file's (alphabetical) order, with their own arguments.
+    let ids: Vec<&String> = cfg.models.keys().collect();
+    let mut groups: std::collections::HashMap<String, Arc<SwapGroup>> =
+        std::collections::HashMap::new();
+    let mut parsed = Vec::new();
+    for (idx, id) in ids.iter().enumerate() {
+        let m = &cfg.models[*id];
+        let (mut args, matches) =
+            parse_args(&m.argv(id, &cfg)).with_context(|| format!("model {id}"))?;
+        args.config = None;
+        let done = apply_profile(&mut args, &matches)?;
+        apply_hardware(&mut args, &matches, &done)?;
+        let group = match (&m.group, cfg.group_of(m)) {
+            (Some(name), Some(g)) if g.swap => Some(
+                groups
+                    .entry(name.clone())
+                    .or_insert_with(|| SwapGroup::new(name, drain))
+                    .clone(),
+            ),
+            _ => None,
+        };
+        let idle = match args.idle_unload {
+            Some(s) if s > 0.0 => Some(Duration::from_secs_f64(s)),
+            _ => None,
+        };
+        let entry = Entry::new(
+            idx,
+            id,
+            m.aliases.clone(),
+            group,
+            m.pinned,
+            idle,
+            args.max_queue,
+        );
+        parsed.push((args, matches, entry));
+    }
+    if let Some((a, _, _)) = parsed.first() {
+        if a.log_lines > 0 {
+            rustico_server::logs::install(a.log_lines)?;
+        }
+        let threads = match a.threads {
+            Some(n) => n,
+            None => std::thread::available_parallelism()?.get(),
+        };
+        rustico_cpu::reference::set_threads(threads);
+    }
+    let entries: Vec<Arc<Entry>> = parsed.iter().map(|p| p.2.clone()).collect();
+    let routes: Vec<(String, usize, RouteDefaults)> = cfg
+        .routes
+        .iter()
+        .filter_map(|(n, r)| {
+            let idx = ids.iter().position(|i| **i == r.target)?;
+            let d = &r.defaults;
+            Some((
+                n.clone(),
+                idx,
+                RouteDefaults {
+                    temperature: d.temperature,
+                    top_p: d.top_p,
+                    enable_thinking: d.enable_thinking,
+                    system_prompt: d.system_prompt.clone(),
+                },
+            ))
+        })
+        .collect();
+    let registry = Registry::new(entries, routes, api_key, cors);
+    // Hot reload of `models.yaml`: the routes are replaced; whatever else changed needs a restart.
+    let snapshot: std::collections::BTreeMap<String, Vec<String>> = ids
+        .iter()
+        .map(|id| ((*id).clone(), cfg.models[*id].argv(id, &cfg)))
+        .collect();
+    let route_of = |cfg: &Config, ids: &[String]| -> Vec<(String, usize, RouteDefaults)> {
+        cfg.routes
+            .iter()
+            .filter_map(|(n, r)| {
+                let idx = ids.iter().position(|i| *i == r.target)?;
+                let d = &r.defaults;
+                Some((
+                    n.clone(),
+                    idx,
+                    RouteDefaults {
+                        temperature: d.temperature,
+                        top_p: d.top_p,
+                        enable_thinking: d.enable_thinking,
+                        system_prompt: d.system_prompt.clone(),
+                    },
+                ))
+            })
+            .collect()
+    };
+    let ids_owned: Vec<String> = ids.iter().map(|s| (*s).clone()).collect();
+    let cfg_path = path.to_path_buf();
+    type Dev = (bool, Option<usize>, Option<usize>);
+    let group_devices: Vec<(String, Dev)> = {
+        let mut v: Vec<(String, Dev)> = Vec::new();
+        for (a, _, e) in &parsed {
+            if let Some(g) = &e.group
+                && !v.iter().any(|x| x.0 == g.name)
+            {
+                v.push((g.name.clone(), (a.cpu, a.vulkan, a.sycl)));
+            }
+        }
+        v
+    };
+    registry.set_hooks(rustico_server::manager::Hooks {
+        reload: Box::new(move || {
+            let new = Config::load(&cfg_path).map_err(|e| format!("{e:#}"))?;
+            let problems = new.validate(false);
+            if let Some(p) = problems.iter().find(|p| p.is_error()) {
+                return Err(format!(
+                    "the configuration has errors, nothing changed: {p}"
+                ));
+            }
+            let mut notes = Vec::new();
+            for id in new.models.keys() {
+                match snapshot.get(id) {
+                    None => notes.push(format!("model {id} was added")),
+                    Some(old) if *old != new.models[id].argv(id, &new) => {
+                        notes.push(format!("model {id}: its options changed"));
+                    }
+                    _ => {}
+                }
+            }
+            for id in snapshot.keys() {
+                if !new.models.contains_key(id) {
+                    notes.push(format!("model {id} was removed"));
+                }
+            }
+            Ok(rustico_server::manager::Reload {
+                routes: route_of(&new, &ids_owned),
+                notes,
+            })
+        }),
+        memory: Box::new(move || {
+            group_devices
+                .iter()
+                .filter_map(|(g, (cpu, vk, sy))| {
+                    let (total, free) = crate::gpu::device_memory(*cpu, *vk, *sy)?;
+                    Some((g.clone(), total, free))
+                })
+                .collect()
+        }),
+    });
+
+    let baselines: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicU64>> = groups
+        .keys()
+        .map(|k| (k.clone(), Arc::new(std::sync::atomic::AtomicU64::new(0))))
+        .collect();
+    let mut workers = Vec::new();
+    for (args, matches, entry) in parsed {
+        let base = entry
+            .group
+            .as_ref()
+            .and_then(|g| baselines.get(&g.name).cloned());
+        if entry.pinned {
+            entry.control.request_load();
+        }
+        workers.push(std::thread::spawn(move || {
+            supervise(args, matches, entry, base)
+        }));
+    }
+    eprintln!(
+        "serving {} model(s) ({} name(s)) on http://{addr} (Ctrl-C to stop)",
+        registry.entries.len(),
+        rustico_server::manager::describe(&registry).len()
+    );
+    let r = rustico_server::manager::serve(registry, addr);
+    for w in workers {
+        let _ = w.join();
+    }
+    r.context("HTTP server")
+}
+
+/// The loop of one model of `--config`: waits to be asked, takes its group's token (so the
+/// group's other model has left the device), loads, serves until unloaded, releases the token.
+fn supervise(
+    a: Args,
+    matches: clap::ArgMatches,
+    entry: std::sync::Arc<rustico_server::manager::Entry>,
+    baseline: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) {
+    use rustico_server::lifecycle::{ModelState, Next};
+    use std::sync::atomic::Ordering;
+    let sup = Supervisor {
+        client: entry.client.clone(),
+        ctl: entry.control.clone(),
+        server: std::sync::Mutex::new(None),
+        entry: Some(entry.clone()),
+    };
+    loop {
+        if sup.ctl.wait_next() == Next::Quit {
+            break;
+        }
+        // Loading from here on: requests for the model wait, also while the group is freed.
+        sup.ctl.set_state(ModelState::Loading);
+        if let Some(g) = &entry.group
+            && !g.acquire(entry.idx)
+        {
+            break;
+        }
+        let t_load = Instant::now();
+        let refused = baseline.as_ref().and_then(|b| {
+            let free = device_memory(&a).map(|m| m.1).filter(|f| *f > 0)?;
+            let want = b.load(Ordering::Relaxed);
+            if want == 0 {
+                b.store(free, Ordering::Relaxed);
+                return None;
+            }
+            let ratio = free as f64 / want as f64;
+            if ratio < VRAM_WARN {
+                eprintln!(
+                    "{}: {} MiB of device memory free before the load, {} MiB when the group was empty",
+                    entry.id,
+                    free >> 20,
+                    want >> 20
+                );
+            }
+            (ratio < VRAM_REFUSE).then(|| {
+                format!(
+                    "only {} MiB of device memory is free, {} MiB when the group was empty: the previous model did not give it back",
+                    free >> 20,
+                    want >> 20
+                )
+            })
+        });
+        let result = match refused {
+            Some(why) => Err(anyhow::anyhow!(why)),
+            None => session(&a, &matches, &sup, t_load),
+        };
+        entry.unpublish();
+        match result {
+            Ok(files) => {
+                drop_file_cache(&files);
+                if !sup.ctl.quitting() {
+                    eprintln!("{}: unloaded; RAM and device memory released", entry.id);
+                    sup.ctl.set_state(ModelState::Unloaded);
+                }
+            }
+            Err(e) => {
+                eprintln!("{}: loading failed: {e:#}", entry.id);
+                sup.ctl.load_failed(format!("{e:#}"));
+            }
+        }
+        if let Some(g) = &entry.group {
+            g.release(entry.idx);
+        }
+        if sup.ctl.quitting() {
+            break;
+        }
+    }
 }

@@ -88,6 +88,12 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/moe_dpas.cpp");
     println!("cargo:rerun-if-changed=cpp/lm_head.cpp");
     println!("cargo:rerun-if-changed=cpp/prefill.cpp");
+    println!("cargo:rerun-if-changed=cpp/mxfp4.cpp");
+    println!("cargo:rerun-if-changed=cpp/mxfp4_esimd.cpp");
+    println!("cargo:rerun-if-changed=cpp/gdp.cpp");
+    println!("cargo:rerun-if-changed=cpp/mqa.cpp");
+    println!("cargo:rerun-if-changed=cpp/nemo.cpp");
+    println!("cargo:rerun-if-changed=cpp/inkling2.cpp");
     println!("cargo:rerun-if-changed=cpp/ctx.h");
     println!("cargo:rerun-if-changed=cpp/rsycl.h");
     println!("cargo:rerun-if-changed=cpp/dequant.h");
@@ -103,7 +109,20 @@ fn main() {
         println!("cargo:warning=rustico-sycl: no oneAPI (icpx) found, building the host stub");
         let mut objs = Vec::new();
         for src in [
-            "rsycl", "blocks", "gemm", "vision", "dpas", "moe_dpas", "lm_head", "prefill",
+            "rsycl",
+            "blocks",
+            "gemm",
+            "vision",
+            "dpas",
+            "moe_dpas",
+            "lm_head",
+            "prefill",
+            "mxfp4",
+            "mxfp4_esimd",
+            "gdp",
+            "mqa",
+            "nemo",
+            "inkling2",
         ] {
             let obj = out.join(format!("{src}.o"));
             let st = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()))
@@ -218,7 +237,7 @@ fn main() {
         assert!(st.success(), "compiling lib{name}.so with icpx failed");
     };
 
-    const XL_SRCS: &[&str] = &["cpp/prefill.cpp"];
+    const XL_SRCS: &[&str] = &["cpp/prefill.cpp", "cpp/mxfp4_esimd.cpp"];
     build_sycl_so(
         "rsycl",
         &[
@@ -229,6 +248,11 @@ fn main() {
             "cpp/dpas.cpp",
             "cpp/moe_dpas.cpp",
             "cpp/lm_head.cpp",
+            "cpp/mxfp4.cpp",
+            "cpp/gdp.cpp",
+            "cpp/mqa.cpp",
+            "cpp/nemo.cpp",
+            "cpp/inkling2.cpp",
         ],
         false,
         &[],

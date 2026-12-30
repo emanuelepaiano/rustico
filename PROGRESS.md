@@ -34,6 +34,679 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 17) — NemoChonk Vision (Pixtral `--vision-only` + `--mmproj`) e scaling contesti 90K–400K su B60
+- **Modifiche**:
+  - `crates/rustico-cli/src/convert_nemochonk.rs`: aggiunto `--vision-only` per estrarre i 276 tensori Pixtral (`vision_encoder.*`, `pre_mm_projector_norm.*`, `patch_merger.*`, `vision_language_adapter.*`) in un `mmproj` GGUF standard (`clip.projector_type = "pixtral"`, 3.34 GB in 9.7 s) con permutazione automatica delle colonne di `mm.patch_merger.weight` da PyTorch `nn.Unfold` `[c * m² + s]` a patch-major `[s * ve + c]` compatibile con `rustico-vision` / llama.cpp.
+  - `crates/rustico-nemochonk/src/lib.rs`, `crates/rustico-cli/src/{nemochonk,serve}.rs`: aggiunto `State::attach_media`, sostituzione embedding multimodali in `run_layers`, `media_supported()` / `attach_media()` su `Runner` e supporto `--mmproj` in `session_nemochonk`.
+  - `docs/bench/2026-12-30-nemochonk-b60-vram-aware-topk.md`: aggiunti i benchmark completi 90K, 128K, 150K, 200K, 250K, 300K e 400K.
+- **Verifica live su Intel Arc Pro B60**:
+  - Estratto `/home/lele/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf` (3.34 GB, 276 tensori, 9.7 s).
+  - Test immagine live su `rustico serve --mmproj ... --ctx 204800 --adaptive-topk` (quadrato rosso su sfondo blu): risposta esatta (*"A red square on a blue background."*).
+  - Scaling contesti (`--adaptive-topk`, KV `Q8_0/Q8_0`, indexer `F16`, output bit-identico su tutti i 64 token): **90K = 41.53 tok/s** (18.7 GiB VRAM), **128K = 40.51 tok/s** (18.4 GiB), **150K = 40.76 tok/s** (18.3 GiB), **200K = 40.47 tok/s** (18.0 GiB), **250K = 39.03 tok/s** (17.7 GiB), **300K = 28.52 tok/s** (17.4 GiB), **400K = 26.19 tok/s** (16.8 GiB).
+  - `cargo test -p rustico-nemochonk` (5/5 ok), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+
+### 2026-12-30 (parte 16) — NemoChonk VRAM-aware `--adaptive-topk`: **40.11 tok/s** su 1× Intel Arc Pro B60 24 GB
+- **Modifiche**:
+  - `crates/rustico-nemochonk/src/lib.rs` (`prune_adaptive_topk`) + `mtp.rs`: reso `--adaptive-topk` **VRAM-aware** sui layer ibridi VRAM/RAM: tutti gli expert del top-K già residenti in VRAM vengono tenuti gratis (eseguiti in parallelo dalla GPU dietro alla CPU), contribuendo subito alla massa cumulativa, mentre gli expert in RAM vengono aggiunti in ordine di peso decrescente solo fino al raggiungimento di `min_k` e `cum_mass`. Su setup 100% VRAM (DGX Spark, 2× B60) mantiene il pruning standard per peso. Aggiornato test unitario `adaptive_topk_pruning_respects_floor_and_mass` con caso ibrido VRAM/RAM.
+  - `docs/bench/2026-12-30-nemochonk-b60-vram-aware-topk.md`: salvato benchmark B60.
+- **Risultati misurati su Intel Arc Pro B60** (`NemoChonk-Nano-95B-A7B-balanced.gguf`, `--sycl 0 --ctx 2048 --chat --temp 0 -n 64 --adaptive-topk`):
+  - **Decode**: **40.11 tok/s** (**1.86×** rispetto ai 21.56 tok/s baseline, superati i 40 tok/s su un 95B su singola GPU 24 GB!), prefill **72.96 tok/s**.
+  - Expert su GPU: **66.1% → 78.1%** (+12 punti), swap PCIe **52 → 35**, `host+enq` sceso a **16.46 ms/call**.
+  - Output greedy (64 token): **bit-identico** al run precedente.
+- **Verifica**: `cargo fmt --all`, `cargo test -p rustico-nemochonk` (5/5 ok), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+
+### 2026-12-30 (parte 15) — Analisi `wiesion/NemoChonkXe2` (Opzione A): `route_buf` fuso + kernel Xe2 ESIMD MXFP4 (opt-in)
+- **Modifiche**:
+  - `crates/rustico-nemochonk/src/lib.rs`: aggiunto `Work::route_buf` per copiare `logits` + `latent` in un unico buffer contiguo e fare **1 sola `buf_read_at` D2H invece di 2** per layer MoE (dimezza le sync PCIe di routing da 56 → 28 per token).
+  - `crates/rustico-sycl/cpp/mxfp4_esimd.cpp`, `build.rs`, `cpp/rsycl.h`, `src/mxfp4.rs`: implementato kernel Intel Xe2 ESIMD FP16 MXFP4 (`rsycl_mxfp4_experts_esimd`) con bit-trick E2M1→FP16 da `wiesion/NemoChonkXe2` adattato al layout GGUF 17-byte + skip zero-block `ReLU²` e test unitario `mxfp4_esimd_matches_dp4a` su B60. Scoperti e fissati due quirk critici di oneAPI 2026.3 ESIMD (`esimd::block_load/store` default `OWORD` 16B → `esimd::element_aligned`; `esimd::reduce(..., std::plus<float>{})` restituisce spazzatura/NaN → `std::plus<>()`).
+  - `THIRD_PARTY.md`: aggiunte attribuzioni Apache-2.0 per `wiesion/NemoChonkXe2` e `sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark`.
+  - `docs/bench/2026-12-30-nemochonk-b60-esimd.md`: benchmark A/B e micro-benchmark isolato su Intel Arc Pro B60.
+- **Risultati misurati su Intel Arc Pro B60**:
+  - Correttezza `mxfp4_esimd_matches_dp4a`: **ok** (`max_abs=1.55` su `25468.45`, errore relativo 0.006%).
+  - Micro-benchmark isolato (2 expert, dense `h`, layout GGUF 17 byte): **`dp4a` = 85.8 µs** vs **`esimd` = 183.4 µs (0.47×)**. Su layout GGUF 17-byte interleaved (non repacked split), `dp4a` subgroup-16 resta ~2× più veloce di ESIMD; `rsycl_mxfp4_experts_esimd` è quindi lasciato **opt-in** (`RUSTICO_SYCL_ESIMD_MXFP4=1`) e il default resta `dp4a`.
+  - `Work::route_buf` (attivo di default): riduce la fase `route` da **7.14 → 6.00 ms/call** (**−1.14 ms/call**, −16%). End-to-end su 1× B60 24 GiB il collo resta `host+enq` (~31–36 ms/call per gli expert in DDR4 RAM).
+- **Verifica**: `cargo fmt --all`, `cargo test --release -p rustico-sycl --lib mxfp4_esimd_matches_dp4a` (ok), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+
+### 2026-12-30 (parte 14) — Ottimizzazioni CUDA / DGX Spark (`sm_121`) per NemoChonk e Control Vectors
+- **Modifiche**:
+  - `crates/rustico-cuda/kernels/nemochonk.cu`:
+    - `__dp4a` hardware (`__CUDA_ARCH__ >= 610`) in `dot4` per tutti i kernel MXFP4.
+    - `ReLU²` zero-block skip (`if (db == 0.0f) continue`) in `nc_mxfp4_mv` e `nc_mxfp4_mv_grouped`.
+    - `nc_mxfp4_mv_grouped`: kernel multi-token (fino a 8 token per gruppo per expert, decodifica ogni blocco MXFP4 una sola volta in registri, ideale per prefill e `verify` MTP su DGX Spark).
+    - `nc_argmax_rows`: selezione argmax 100% su GPU (zero D2H di 1 MB di logits per token).
+    - `nc_steer_streams` e `nc_steer_rows`: kernel CUDA 100% GPU per `--control-vector` (`add` & `project`) su NemoChonk e Qwen4/universal.
+  - `crates/rustico-cuda/src/{nemochonk,backend}.rs`: cablati `mxfp4_experts` grouped (quando `tokens > 1`), `argmax_row`, `argmax_rows`, `steer_streams` su `CudaNemo` e `steer_rows` su `CudaBackend`.
+  - `crates/rustico-nemochonk/src/mtp.rs` + `crates/rustico-cli/src/nemochonk.rs`: caricamento automatico **100% VRAM** dei 512 expert MXFP4 del layer 40 MTP (~1.7 GB) quando tutti gli expert del modello base stanno già in VRAM (`plan.host_experts == 0 && vram >= 52 GiB`, es. DGX Spark 128 GB), eseguendo anche `mtp_draft` interamente su GPU.
+- **Verifica**:
+  - `cargo build --release --features cuda,sycl` (con `/usr/local/cuda/bin/nvcc` reale), `cargo clippy --workspace --all-targets --features cuda,sycl -- -D warnings` (0 warning), `cargo test -p rustico-nemochonk` 5/5 verdi.
+  - Nota hardware (`AGENTS.md §6`): non eseguito benchmark runtime su DGX Spark (`sm_121a`) perché non presente localmente (compilabile su Spark con `CUDA_ARCHS=121 cargo build --release`).
+
+### 2026-12-30 (parte 13) — NemoChonk MTP (`layer 40`) + Reduced Draft Head 32K + `--mtp-only` extractor
+- **Modifiche**:
+  - `crates/rustico-cli/src/convert_nemochonk.rs`: aggiunto `--mtp-only` per estrarre i 27 tensori di `mtp_layers.0.*` in un GGUF standalone da 1.78 GB in ~10 s senza riconvertire il modello base da 50 GB.
+  - `crates/rustico-nemochonk/src/mtp.rs` + `lib.rs`: implementato `NemoMtp` (layer 40 DSA Attention + Latent MoE con fix `drafter-shortcut` pre-add + Shared FFN + Reduced Draft Head 32K opzionale con copia diretta delle righe quantizzate da `output.weight`), sincronizzazione KV incrementale e rollback `truncate`.
+  - `crates/rustico-cli/src/{nemochonk,run,serve,bench,cvector}.rs`: supporto `--spec mtp --drafter <mtp.gguf> --draft-vocab <vocab.json>` + riserva VRAM 512 MiB nel planner `split()`.
+- **Verifica** (`docs/bench/2026-12-30-nemochonk-b60-mtp.md`):
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `rustico-nemochonk` 5/5 verdi.
+  - Test live su Intel Arc Pro B60 (`NemoChonk-Nano-95B-A7B-balanced.gguf` + `mtp-balanced.gguf` + `draft-vocab-32k.json`, `k=2`, `--spec-force`): **67.3% acceptance rate** (**2.30 tok/pass**, 70% pos 1 / 59% pos 2, identico al 67.1% DGX Spark); tuttavia su 1× B60 24 GB con 25.9 GiB di expert in DDR4 RAM la verifica di 3 token costa 94.8 ms/pass (`~3.3×` plain), quindi **15.97 tok/s** vs **33.9–34.8 tok/s** di `--adaptive-topk` plain. Su 1× B60 24 GB conviene usare `--adaptive-topk` senza `--spec-force`.
+
+### 2026-12-30 (parte 12) — Ottimizzazioni NemoChonk per B60: `ReLU²` zero-block skip (CPU+SYCL) + Adaptive Top-K (`--adaptive-topk`)
+- **Modifiche**:
+  - `crates/rustico-cpu/src/kernels/mxfp4.rs` + `crates/rustico-sycl/cpp/mxfp4.cpp`: salto dei blocchi Q8 con scala `0.0` (100% bit-identico, sfrutta gli zeri esatti di `ReLU²` nella proiezione `down` degli expert sia in RAM che in VRAM).
+  - `crates/rustico-nemochonk/src/lib.rs`: `AdaptiveTopK` (`min_k=5, cum_mass=0.87, exclude_layers=[0, 1, 27]`, portato da `Mistral5-Nano-Lean-NVFP4-DGX-Spark` / `0x666c6f`), con unit test `adaptive_topk_pruning_respects_floor_and_mass`.
+  - `crates/rustico-cli/src/{nemochonk,run,serve,bench,cvector}.rs`: flag `--adaptive-topk`, `--adaptive-topk-min`, `--adaptive-topk-mass` in `run` e `serve`.
+- **Verifica** (`docs/bench/2026-12-30-nemochonk-b60-adaptive-topk.md`):
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `rustico-nemochonk` 5/5 verdi, `rustico-cpu mxfp4` 7/7 verdi.
+  - Benchmark A/B live su Intel Arc Pro B60 (`NemoChonk-Nano-95B-A7B-balanced.gguf`, `--sycl 0`, `-n 64`, `--temp 0`):
+    - Standard (10 expert + zero-block skip): **21.56 tok/s** decode, 20.67 tok/s prefill.
+    - `--adaptive-topk` (`5 / 0.87`): **33.87 tok/s** decode (**1.57×**), 66.65 tok/s prefill, **output identico su tutti i 64 token**.
+    - `--adaptive-topk --adaptive-topk-min 6 --adaptive-topk-mass 0.90`: **34.80 tok/s** decode (**1.61×**), 61.92 tok/s prefill, **output identico su tutti i 64 token**.
+
+### 2026-12-30 (parte 11) — Control Vectors (`add` & `project`) anche su Qwen4 (`qwen4exp`) e Mistral NemoChonk (`nemochonk`)
+- **Modifiche**:
+  - `crates/rustico-backend/src/backend.rs` + `crates/rustico-sycl/src/backend.rs`: `Backend::steer_rows` (fallback host + override 100% GPU SYCL via `rsycl_ink_steer`).
+  - `crates/rustico-model/src/qwen4exp/graph.rs`: `Model::{set_control_vector, begin_capture, take_capture}` e hook per-layer su tutti gli stream Hyper-Connections (`n * hc.count` righe) in `forward`, `forward_group`, `forward_layer_major` (zero overhead quando disattivo, `Sync`-safe con `AtomicBool + Mutex`).
+  - `crates/rustico-nemochonk/src/{device,lib}.rs` + `crates/rustico-sycl/cpp/{rsycl.h,inkling2.cpp}` + `crates/rustico-sycl/src/nemochonk.rs`: `NemoDevice::steer_streams` (fallback host + kernel SYCL 100% GPU `rsycl_nemo_steer_streams` su `[t, n_embd, ns]` interleaved) e `NemoChonk::{set_control_vector, begin_capture, take_capture}`.
+  - `crates/rustico-cli/src/{nemochonk,run,serve,cvector}.rs`: cablati `--control-vector` / `--steering-mode` / `--control-vector-scale` / `--control-vector-layers` in `run`/`serve` e generazione in `rustico control-vector` sia per `qwen4exp` che per `nemochonk`.
+- **Verifica**:
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+  - Test live su Intel Arc Pro B60 (`--sycl 0`, `--temp 0`):
+    - **Qwen4-35B-A3B (`qwen4exp`)**: generazione `style.gguf` (40 × 2048) in 28.1 s; baseline **87.26 tok/s**, `project scale=0.0` (40/40 layer) bit-identico **92.02 tok/s**, `project scale=1.0` (`10..35`) **86.68 tok/s**.
+    - **Mistral NemoChonk-95B-A7B (`nemochonk`)**: generazione `style.gguf` (40 × 3072) in 55.2 s; `project scale=0.0` (40/40 layer) **22.07 tok/s**, `project scale=1.0` (`10..40`) **25.99 tok/s**.
+
+### 2026-12-30 (parte 10) — Activation Steering & Control Vectors (`--control-vector`, `--steering-mode add|project`, `rustico control-vector`)
+- **Modifiche**:
+  - `crates/rustico-model/src/control_vector.rs`: `ControlVector` e `SteeringMode::{Add, Project}` compatibili con il formato GGUF `llama.cpp` (`direction.1`..`direction.N`, F32/F16/BF16), `ControlVector::from_contrastive` e `ControlVector::save_gguf`.
+  - `crates/rustico-sycl/cpp/{rsycl.h,inkling2.cpp}` e `crates/rustico-sycl/src/inkling2.rs`: kernel 100% GPU `rsycl_ink_steer` (modalità `add` e `project` con `sycl::reduce_over_group`, zero trasferimenti host↔GPU) + `set_control_vector` + `begin_capture`/`take_capture`.
+  - `crates/rustico-model/src/universal/{dense,moe,qwen35moe,lfm2,inkling2}.rs` e `crates/rustico-cpu/src/{minicpm,moe_arch}.rs`: hook per-layer di steering (`apply_host`) e cattura degli hidden states dell'ultimo token.
+  - `crates/rustico-cli/src/{cvector,universal,run,serve,main}.rs`: flag `--control-vector`, `--control-vector-scale`, `--control-vector-layers`, `--steering-mode add|project` in `run` e `serve`, più sottocomando `rustico control-vector --model ... --pos <FILE> --neg <FILE> --out <FILE.gguf>` per generare vettori contrastivi su GPU/CPU.
+- **Verifica**:
+  - `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), 3/3 unit test `rustico_model::control_vector` verdi (incluso roundtrip GGUF).
+  - Test live su Intel Arc Pro B60 (`Inkling-2-Mini-B60-Q4_0`, `--sycl 0`): generazione `style.gguf` (48 layer × 2304 embd, 4+4 prompt) in 9.8 s; `project` con `scale=0.0` bit-identico al baseline (**43.07 vs 42.12 tok/s**, zero regressione); `add` (`scale=-2.0`, `10..40`) **42.63 tok/s** e `project` (`scale=1.0`, `10..40`) **42.74 tok/s**.
+
+### 2026-12-30 (parte 9) — Chiusura M22 (S3: MTP `deepseek2`/`qwen35moe`) e M23 (V3 `lfm2`, V4 `minicpmv`, V5 `pixtral`)
+- **Modifiche**:
+  - `rustico-vision/src/{config,encoder}.rs`: aggiunti `Projector::Lfm2V` (`lfm2`/`lfm3vl`: SigLIP + pixel-unshuffle + `mm.input_norm` + MLP), `Projector::MiniCpmV` (`resampler` Perceiver cross-attention con 2D sinusoidal pos emb + `minicpmv4_6`/`4_7`), `Projector::Pixtral` (`pixtral`: RMSNorm + 2D RoPE interleaved + SwiGLU + `mm.patch_merger` + `v.token_embd.img_break`).
+  - `rustico-model/src/universal/{mod,lfm2,moe,qwen35moe}.rs`: `Lfm2Gpu::forward_with_media`, `MtpHead<'m, B>` opzionale (`blk.{n_layer}.{enorm,hnorm,eh_proj}` / `mtp.*`) integrato in `GeneralMoeGpu` (`deepseek2`) e `Qwen35MoeGpu` (`qwen35moe`).
+  - `rustico-cpu/src/minicpm.rs`, `rustico-cli/src/{minicpm,universal,vision}.rs`, `rustico-server/src/lib.rs`: `MiniCpmCpu::forward_with_media` + `media_supported`/`attach_media` su tutti i runner universali e CPU MiniCPM, `UniversalRunner::{mtp_supported, mtp_draft}`, placeholder `<|image_pad|>`, `<|unused_200054|>`, `<image>`, `[IMG]`.
+- **Verifica**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, `cargo build --release --features sycl`, `rustico-model`, `rustico-vision`, `rustico-engine`, `universal_arch` tutti verdi.
+
+### 2026-12-30 (parte 8) — M23 V2: Vision `qwen3vl_merger` + `qwen2.5vl_merger`/`qwen2vl_merger` e mRoPE 3D per `qwen35moe`, `qwen3`, `qwen3moe`, `qwen2`
+- **Modifiche**:
+  - `rustico-vision/src/{config,encoder}.rs`: aggiunti `Projector::Qwen2Vl` (`qwen2vl_merger`) e `Projector::Qwen25Vl` (`qwen2.5vl_merger`) con RMSNorm, SwiGLU FFN opzionale (`ffn_gate`), attenzione a finestre (`clip.vision.n_wa_pattern`), proiettore `mm.0`/`mm.1` e `position_embd` opzionale. `qwen3vl_merger` (Qwen3-VL / Qwen3.5-VL / Qwen3.6-VL) continua a girare su GPU CUDA e SYCL.
+  - `rustico-model/src/{minicpm,moe_arch,qwen35moe}.rs` e `universal/{mod,dense,moe,qwen35moe}.rs`: parsing di `{arch}.rope.dimension_sections`, `apply_mrope_neox` (sia a sezioni contigue che interleaved IMRoPE per `qwen35moe`) e `forward_with_media` su `DenseGpu`, `GeneralMoeGpu` e `Qwen35MoeGpu`. Aggiunti 2 test unitari mRoPE 3D in `universal/mod.rs`.
+  - `rustico-cli/src/{universal,vision}.rs`: `UniversalRunner::{media_supported, attach_media}` esteso a `Dense`, `Moe` e `Qwen35Moe` (in aggiunta a `Inkling2`).
+- **Verifica**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, `rustico-model` (mRoPE 3D), `rustico-vision` (6/6) e `universal_arch` (4/4) verdi.
+
+### 2026-12-30 (parte 7) — M22 S2: Universal Draft-Model Speculative Decoding (`--draft-model`, **+59,3%** su `MiniCPM4.1-8B` CPU)
+- **Modifiche**:
+  - `rustico-engine/src/{draft_spec,lib}.rs`: `DraftSpecRunner<T, D>` generico su qualsiasi coppia `(target, draft)` con stesso vocabolario; agganciato a `mtp_draft` (greedy bit-identico) e `mtp_draft_sampled` (speculative sampling esatto a `temp > 0`); sincronizzazione stato a zero forward ridondanti su draft pure-KV (`spec_restore` O(1) + avanzamento del solo token finale su `m == k`). Unit test verde (drafter identico e discordante).
+  - `rustico-cli/src/{run,serve}.rs`: aggiunti `--draft-model <FILE>` e `--draft-device auto|gpu|cpu`, cablati su `run_universal_on`, `run_sycl_inkling2`, `run_minicpm`, `run_general_moe` e `session_universal_on`.
+- **Benchmark salvato** (`docs/bench/2026-12-30-m22-s2-draft-model.md`, `MiniCPM4-0.5B → MiniCPM4.1-8B`, prosa tecnica libera, `temp = 0`):
+  - **CPU (16 thread)**: **3,56 → 5,67 tok/s (+59,3%, 1,59×)**, 49,3% accettazione, 2,33 tok/pass, **bit-identico**;
+  - **SYCL B60 (`--sycl 0`)**: **bit-identico** (47,0% accettazione, 2,23 tok/pass).
+- **Verifica**: `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `draft_spec` test verde.
+
+### 2026-12-30 (parte 6) — M23 V1: Completamento Vision `inkling2v` su CUDA e motore universale (`Inkling2Gpu`)
+- **Modifiche**:
+  - `rustico-cuda/{kernels/vision.cu,src/vision.rs,src/lib.rs}`: aggiunti 6 kernel CUDA (`vit_gelu_erf`, `vit_mul_row`, `vit_pack_qkv`, `vit_rope_norm`, `vit_prepend_cls`, `vit_merge_patches`) e `VitGpu::encode_inkling2v`.
+  - `rustico-model/src/universal/inkling2.rs`: aggiunto `Inkling2Gpu::forward_embeddings(..., apply_tok_norm: bool, ...)` (salta `tok_norm` sui token immagine).
+  - `rustico-cli/src/{vision,universal,serve}.rs`: cablato `VitGpu::encode_inkling2v` su CUDA e `UniversalRunner::{media_supported, attach_media}` + `--mmproj` in `session_universal_on` (coprendo CUDA, Vulkan e CPU).
+- **Verifica**: `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `rustico-vision` (6/6) e `universal_arch` (4/4) verdi.
+
+### 2026-12-30 (parte 5) — M22 S1: Speculative Decoding N-gram su `SyclInkling2`, `UniversalRunner` (tutti i 12 modelli) e `MiniCpmCpu` (**+71,7%** su `Inkling-2-Mini` B60)
+- **Modifiche**:
+  - `rustico-sycl/src/inkling2.rs`: aggiunti `SyclInkling2::verify` (logits per tutte le `t` posizioni del batch in un solo pass) e `spec_begin`/`spec_rollback` 100% GPU D2D (`SpecBackup` dei 48×4 buffer `conv_*`, zero trasferimenti host↔GPU).
+  - `rustico-model/src/universal/{dense,moe,qwen35moe,lfm2,inkling2}.rs` e `rustico-cpu/src/{minicpm,moe_arch}.rs`: aggiunto `verify` multi-token su tutte le architetture universali e CPU veloci.
+  - `rustico-cli/src/{universal,minicpm,moe_arch,run,serve}.rs`: implementati `Forward::{spec_supported, spec_begin, spec_rollback, spec_restore, verify}` (con `spec_restore` a costo zero su tutti i modelli pure-KV) e cablato `--spec ngram` in `run` e `serve`.
+- **Benchmark salvato** (`docs/bench/2026-12-30-m22-s1-ngram-speculative.md`, `temp = 0`, 100% **bit-identico** su tutti e 3):
+  - `Inkling-2-Mini-B60-Q4_0` (B60 `--sycl 0`): **28,15 → 48,33 tok/s (+71,7%, 1,72×)**, 78,1% accettazione, 4,45 tok/pass;
+  - `MiniCPM4.1-8B-Q4_K_M` (B60 `--sycl 0`): **13,73 → 18,78 tok/s (+36,8%, 1,37×)**, 88,8% accettazione, 0,00 s rollback;
+  - `MiniCPM4-0.5B-Q4_K_M` (CPU): **45,93 → 45,49 tok/s** (bit-identico, 0,00 s rollback).
+- **Verifica**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, build `--release --features sycl` OK.
+
+### 2026-12-30 (parte 4) — Pianificazione M22 (Speculative universale/MTP) e M23 (Vision multi-architettura)
+- Creato `docs/piano-vision-speculative-multimodello.md` e aggiunte le milestone **M22** (`S1`–`S3`: n-gram su `SyclInklingRunner`/`UniversalRunner`/`MiniCpmCpu`, `--draft-model` universale, MTP per `deepseek2`/`qwen35moe`) e **M23** (`V1`–`V5`: `inkling2v` su CUDA/universale, `qwen3vl`/`qwen2.5vl` su `qwen35moe`/`qwen3`/`qwen3moe`/`qwen2`, `lfm2`/`lfm3vl`, `minicpmv`, `pixtral`) in `MILESTONES.md`.
+
+### 2026-12-30 (parte 3) — Supporto Vision `inkling2v` per Inkling 2 (CPU + GPU SYCL su Intel Arc Pro B60)
+- **Modifiche**:
+  - `rustico-vision/src/{config,preprocess,encoder,lib}.rs`: aggiunto proiettore `Projector::Inkling2V` (metadati `clip.vision.projector_type = "inkling2v"`, pre-processore padding `-1.0` senza resize sotto `max_pixels`, interpolazione posizionale bilineare half-pixel, token CLS `v.class_embd + v.class_position_embd.weight`, `v.pre_ln`, 2D RoPE a coppie adiacenti `(2i, 2i+1)`, LayerScale `ls1`/`ls2`, `gelu_erf`, patch merge 2×2 e proiettore `mm.1`/`mm.2`). Aggiunti test unitari in `preprocess.rs` e `encoder.rs`.
+  - `rustico-sycl/{cpp/vision.cpp,cpp/rsycl.h,src/vision.rs,src/lib.rs}`: aggiunti 5 kernel SYCL (`rsycl_vit_gelu_erf`, `rsycl_vit_mul_row`, `rsycl_vit_pack_qkv`, `rsycl_vit_rope_norm`, `rsycl_vit_merge_patches`) e `VitSycl::encode_inkling2v` per l'encoding 100% su GPU B60.
+  - `rustico-sycl/src/inkling2.rs`: aggiunto `SyclInkling2::forward_embeddings(..., apply_tok_norm: bool, ...)` che salta `token_embd_norm` sugli embedding immagine (come in `llama.cpp`).
+  - `rustico-cli/src/{vision,universal,describe,serve}.rs` e `rustico-server/src/lib.rs`: cablato `SyclInklingRunner::{media_supported, attach_media}` + supporto `<|unused_200054|>` in `describe --sycl` e `serve --mmproj`.
+- **Verifica dal vivo su B60** (`Inkling-2-Mini-B60-Q4_0.gguf` + `mmproj-Inkling-2-Mini-BF16.gguf`, `--sycl 0`, immagine sintetica 320×240 casa rossa/sole giallo/prato verde/cielo azzurro):
+  - Vision encoder SYCL GPU: **2,54 s** (8×6 = 48 token);
+  - Prefill (83 token): **0,52 s (160,8 tok/s)**;
+  - Decode (`ctx 8192`): **33,5 tok/s**; descrizione completamente accurata di tutti gli oggetti, colori e posizioni.
+- **Verifica qualità**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, `cargo test --workspace` verde.
+
+### 2026-12-30 (parte 2) — Backend SYCL 100% GPU-residente per Inkling 2 (`SyclInkling2`, **42,1–46,1 tok/s**, **5,5×**, `pp512` **154,9 tok/s**)
+- **Modifiche**:
+  - `rustico-sycl/cpp/inkling2.cpp`, `rsycl.h`, `build.rs`: 10 nuovi kernel SYCL dedicati (`rsycl_ink_depth_mix`, `rsycl_ink_concat_norm`, `rsycl_ink_control_apply`, `rsycl_ink_shortconv`, `rsycl_ink_clip_tau`, `rsycl_ink_kv_store`, `rsycl_ink_rel_attn` con online softmax + sink + output gate, `rsycl_ink_sigmoid_topk`, `rsycl_ink_add`, `rsycl_ink_softcap`) + stub host per build senza oneAPI. Zero modifiche ai kernel di `qwen4exp`/`nemochonk`.
+  - `rustico-sycl/src/{inkling2,lib}.rs`: `SyclInkling2` 100% residente in VRAM (tutti i 48 slot KV + 4× conv history + block residual ring + 3 passate loop + MoE SiTU + `q8_keep` su `in0`, zero round-trip host↔GPU tra i layer), con `checkpoint`/`rewind` per lo scheduler.
+  - `rustico-cli/src/{universal,run,bench,serve}.rs`: `SyclInklingRunner` cablato automaticamente in `run`, `bench` e `serve` quando `--sycl` è attivo su `inkling2`/`inkling2_loop`.
+- **Benchmark salvato** (`docs/bench/2026-12-30-inkling2-sycl-b60.md`, `Inkling-2-Mini-B60-Q4_0`, B60 `--sycl 0`, `ctx 4096`):
+  - Caricamento: **11,6 s → 6,6 s**;
+  - `pp512`: **11,15 → 154,92 tok/s (+13,9×)**;
+  - `tg128` (`bench`): **8,38 → 42,13 tok/s (+5,03×)**;
+  - `run --temp 0` (32 tok): **46,10 tok/s (+5,50×, picco 48,18)**, output greedy **bit-identico**;
+  - OpenCL (`--sycl 2`): `pp512 60,78 tok/s`, `tg128 37,61 tok/s`.
+- **Verifica**: `clippy -p rustico-sycl -p rustico-cli --features sycl -- -D warnings` 0 warning, build `--release --features sycl` OK.
+
+### 2026-12-30 — Download impacchettato singolo via `copy_rows` + `apply_control_qkv` per Inkling 2 (**18,41 tok/s**, **2,20×**)
+- **Modifiche**:
+  - `rustico-model/src/universal/mod.rs`: `DeviceScratch::matmul_shared_in` e `matmul_batch` impacchettano tutti gli output in `out_buf` su GPU via `Backend::copy_rows` asincrono ed eseguono un **singolo** `download` D2H (1 sync invece di 6–8).
+  - `rustico-model/src/universal/inkling2.rs`: aggiunto `apply_control_qkv` (2 sync per Q/K/V invece di 9) e batching unico delle 6–8 proiezioni di attenzione anche nei layer full-attention e con `messages`.
+- **Misure su `Inkling-2-Mini-B60-Q4_0` (Intel Arc Pro B60, `--sycl 0`, `ctx 4096`)**:
+  - Caricamento: **7,2 s**;
+  - `rustico run --temp 0`: decode **18,41 tok/s** (**2,20×** vs 8,38 iniziale), prompt **24,37 tok/s**, output greedy **bit-identico**;
+  - `rustico bench --pp 128 --tg 64`: **tg 17,38 tok/s**, **pp 27,02 tok/s**.
+  - Test `universal_arch` 4/4 verdi, `clippy -D warnings` (SYCL/CUDA) pulito.
+
+### 2026-12-29 (parte 2) — Kernel SYCL fuso `FusedMoe` (`rsycl_situ_split` + `matvec_ids` + `moe_combine`) per Inkling 2 su B60 (**16,41 tok/s**, **1,96×**)
+- **Modifiche**:
+  - `rustico-sycl/cpp/{rsycl.h,blocks.cpp}`, `rustico-sycl/src/kernels.rs`: aggiunto kernel SYCL `rsycl_situ_split` (`beta * tanh(g/beta) * sigmoid(g) * lb * tanh(u/lb)` su `gate|up` fuso).
+  - `rustico-backend/src/backend.rs`, `rustico-sycl/src/backend.rs`, `rustico-{cpu,cuda,vulkan}`: aggiunti hook opzionali `prepare_fused_moe` / `fused_moe_situ` (`SyclFusedMoe` tiene i 128 esperti in 2 buffer VRAM contigui per layer invece di 6.144 slice separati, eseguendo `matvec_ids → situ_split → matvec_ids → moe_combine` interamente su GPU).
+  - `rustico-model/src/universal/{mod,inkling2}.rs`: `Inkling2Gpu` usa automaticamente il percorso `Fused` su SYCL con fallback `Split` sugli altri backend.
+- **Misure su `Inkling-2-Mini-B60-Q4_0` (Intel Arc Pro B60, `--sycl 0`, `ctx 4096`)**:
+  - Caricamento: **11,6 s → 8,7 s**;
+  - Decode (`bench --pp 128 --tg 64`): **8,38 → 12,34 → 16,41 tok/s (1,96×)**, prefill **23,85 tok/s**, output greedy **bit-identico**.
+  - Test `universal_arch` 4/4 verdi, `clippy -D warnings` (SYCL/CUDA) pulito, zero impatto su `qwen4exp`/`nemochonk`/`minicpm`.
+
+### 2026-12-29 — Test dal vivo `Inkling-2-Mini-B60-Q4_0` su Intel Arc Pro B60 + batching GPU `DeviceScratch` (+47%)
+- **Conversione e verifica dal vivo**:
+  - `Inkling-2-Mini-Q8_0.gguf` (27,8 GB) convertito in `Inkling-2-Mini-B60-Q4_0.gguf` (`13,80 GiB`, 350 tensori riquantizzati `Q8_0→Q4_0`/`Q6_K`/`Q8_0`, 354 sensibili preservati `F32`) in **93,3 s** (`151 MB/s`) con `rustico requant --preset b60-q4_0`.
+  - Fix da GGUF reale (`63e4758`): pre-tokenizer `"inkling2"` (`ignore_merges = true`), `arr[i32]` su `head_count`, decodifica `Q8_0` in `load_f32_tensor`, skip espansione `INT8` su `_exps` in `SyclBackend::prepare_matrix` (caricamento B60: **10,5 s**, 13,8 GiB compatti in VRAM).
+- **Ottimizzazione `DeviceScratch` (`matmul_shared_in`, `matmul_batch`)**:
+  - `rustico-model/src/universal/{mod,inkling2}.rs`: accodamento back-to-back sulla GPU per proiezioni di attenzione, 8 esperti MoE (`gate_up_exps` + `down_exps`) e loop control (`ctrl_gain` + `ctrl_forget`).
+  - **Risultato su `Inkling-2-Mini-B60-Q4_0` (B60 `--sycl 0`, `ctx 4096`, `--temp 0`)**: decode **8,38 → 12,34 tok/s (+47,3%)**, prompt **11,15 → 16,05 tok/s**, output greedy **bit-identico**.
+  - Test `universal_arch` 4/4 verdi, `clippy -D warnings` pulito.
+
+### 2026-12-28 (parte 4) — Convertitore universale GGUF → GGUF (`rustico requant`)
+- **Modifiche**:
+  - `rustico-cli/src/{requant,main}.rs`: aggiunto sottocomando `rustico requant --model <in.gguf> --out <out.gguf> --preset b60-q4_0|b60|q4_0|q8_0 [--type PAT=TYPE]`. Converte in streaming e multi-thread qualsiasi GGUF (singolo o multi-split) mantenendo tutti i metadati e i tensori 1D/sensibili intatti, quantizzando trunk ed esperti in `Q4_0` (o `Q4_K`), `output.weight` in `Q6_K`, router/piccoli gate in `Q8_0`.
+- **Verifica**: `requant::tests::requant_b60_q4_0_roundtrip` verde, `clippy -D warnings` (CPU-only, CUDA, SYCL) 0 warning, build `--release --features sycl` OK.
+
+### 2026-12-28 (parte 3) — Supporto GPU `qwen35moe` (Qwen3.5/3.6-35B-A3B) + accelerazione `Backend::moe_ffn` nativo su `qwen3moe` (Qwen3-Coder-30B-A3B)
+- **Modifiche**:
+  - `rustico-model/src/arch.rs`, `qwen35moe.rs`, `universal/qwen35moe.rs`: aggiunta architettura `Qwen35Moe` (`"qwen35moe"`) fedele a `llama.cpp/src/models/qwen35moe.cpp` (3:1 Gated DeltaNet + gated GQA con QK-norm + NeoX RoPE + MoE con shared expert gated via `Backend::prepare_moe`/`Backend::moe_ffn` nativo GPU e fallback per `ffn_gate_up_exps` fuso).
+  - `rustico-model/src/universal/{mod,moe}.rs`: aggiunto `DeviceScratch::moe_ffn`; `GeneralMoeGpu<B>` ora instrada `qwen3moe` (**Qwen3-Coder-30B-A3B**) e `mixtral` direttamente sui kernel GPU nativi `Backend::moe_ffn` (DPAS/XMX su B60 SYCL, MMQ + cache esperti su RTX 3060 CUDA, Vulkan).
+  - `rustico-cli/src/universal.rs`: cablato `Qwen35Moe` in `run`, `bench`, `serve` su SYCL, CUDA, Vulkan e CPU.
+  - `rustico-cpu/tests/universal_arch.rs`: aggiunti test `toy_qwen35moe_native_and_fused_prefill_equals_decode` e `toy_qwen3moe_native_backend_moe_prefill_equals_decode`.
+- **Verifica**: `universal_arch` 4/4 verdi, `rustico-model --lib` 12/12 verdi, `clippy -D warnings` (CPU-only, CUDA, SYCL) 0 warning, build `--release --features sycl` OK.
+
+### 2026-12-28 (parte 2) — Motore universale GPU (SYCL/CUDA/Vulkan) per M20 + LFM2.5 (`lfm2`/`lfm2moe`) + Inkling 2 (`inkling2`/`inkling2_loop`)
+- **Modifiche**:
+  - `rustico-model/src/arch.rs`, `lfm2.rs`, `inkling2.rs`: aggiunte le architetture `Lfm2`, `Lfm2Moe`, `Inkling2`, `Inkling2Loop` con parser GGUF e validazione tensori fedeli ai sorgenti `llama.cpp` (`lfm2.cpp`, `lfm2moe.cpp`, `lfm-base.cpp`, `inkling2.cpp`, `inkling2-loop.cpp`).
+  - `rustico-model/src/universal/{mod,dense,moe,lfm2,inkling2}.rs`: motore generico `<B: Backend>` che prepara tutte le matrici quantizzate in VRAM (`B::prepare_matrix`) ed esegue tutti i matmul/embed sulla GPU (`B::matmul`, `B::embed`) su **SYCL (B60)**, **CUDA (RTX 3060)**, **Vulkan** e **CPU**, senza toccare `qwen4exp`, `nemochonk` o il percorso CPU di `minicpm`.
+  - `rustico-cli/src/{universal,run,bench,serve,main}.rs`: `UniversalRunner<B>` che implementa `Forward` con `checkpoint`/`rewind` per `run`, `bench` e `serve` su `--sycl`, `--vulkan`, CUDA (default) e `--cpu`.
+  - `rustico-cpu/tests/universal_arch.rs`: test end-to-end sintetici GGUF `prefill == decode` (< `1e-4`) per `lfm2`, `lfm2moe`, `inkling2`, `inkling2_loop`.
+- **Test e misure dal vivo su GPU reali**:
+  - `universal_arch`: 2/2 verdi (`lfm2`/`lfm2moe`, `inkling2`/`inkling2_loop`); `rustico-model --lib`: 12/12 verdi; `clippy -D warnings` (CPU-only, CUDA, SYCL): 0 warning; build `--release --features sycl`: OK.
+  - `MiniCPM4-0.5B-QAT-Int4` (`ctx 4096`, `pp256 / tg64`):
+    - Intel Arc Pro B60 (`--sycl 0`): **`pp 261,02 tok/s`, `tg 111,20 tok/s`** (`run --temp 0`: **`131,46 tok/s`**)
+    - NVIDIA RTX 3060 (CUDA): **`pp 256,71 tok/s`, `tg 162,85 tok/s`** (`run --temp 0`: **`155,76 tok/s`**)
+    - Output greedy **identico parola per parola** tra SYCL B60 e CUDA RTX 3060; CPU invariata (**`59,22 tok/s`**).
+  - `MiniCPM4.1-8B-Q4_K_M` su Intel Arc Pro B60 (`--sycl 0`, `ctx 4096`): **`tg 23,78 tok/s`** (6× rispetto ai 3,95 tok/s su CPU).
+
+### 2026-12-28 — Riallineamento `feature/platform-multimodel-roadmap` a `develop` + implementazione M20 (P4.0–P4.4)
+- **Riallineamento (`151a36e`)**: merge di `develop` (`8f9e04d`, con NemoChonk, MiniCPM, M14c, M15, M16) in `feature/platform-multimodel-roadmap` preservando sia tutte le ottimizzazioni di `develop` sia la piattaforma multi-modello (`ModelManager`, `config.yaml`, `/v1/messages`, `client_compat.rs`, multi-dialetto `toolcalls.rs`, `/models` UI).
+- **M20 (P4.0–P4.4) — zero impatto sul percorso caldo di `qwen4exp`, `nemochonk`, `minicpm`**:
+  - `rustico-model/src/arch.rs`: `enum Arch` (`Qwen4Exp`, `NemoChonk`, `MiniCpm`, `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe`, `DeepSeek2`, `Mixtral`).
+  - `rustico-model/src/minicpm.rs`, `rustico-cpu/src/minicpm.rs`: esteso il motore denso CPU a `qwen2` (QKV bias + NeoX RoPE) e `qwen3` (QK-norm per-head + NeoX RoPE) con `forward_hidden` per `/v1/embeddings`; test sintetico `toy_qwen2_and_qwen3_prefill_equals_decode_and_embeddings` verde.
+  - `rustico-model/src/moe_arch.rs`, `rustico-cpu/src/moe_arch.rs`, `rustico-cli/src/moe_arch.rs`: `GeneralMoeConfig` e `GeneralMoeCpu` per `qwen3moe` (GQA + QK-norm + softmax top-k `norm_topk_prob`), `mixtral` (GQA + sliding window + softmax top-k) e `deepseek2` (MLA con cache latente compressa + RoPE decoupled + sigmoid group-limited top-k con `exp_probs_b` + shared experts + leading dense layers), cablati in `run`, `bench`, `serve` con `Forward` e `checkpoint`/`rewind` O(1). Test sintetico `toy_qwen3moe_mixtral_and_deepseek2_prefill_equals_decode` verde su tutte e 3 le architetture.
+  - `rustico-tokenizer/src/lib.rs`, `rustico-tokenizer/src/tests.rs`: aggiunti i pre-tokenizer `qwen2`, `llama-bpe`, `llama3`, `deepseek-llm`, `deepseek-v3`, `default`; aggiornato il test `unsupported_pre_tokenizer` da `"llama-bpe"` (ora supportato) a `"unknown-future-pre"` (nota regola 6 `AGENTS.md`).
+- **Verifica test e zero regressioni**:
+  - Test unitari `--release`: `rustico-cpu` 61/61 (1 ignored), `rustico-model` 13/13, `rustico-server` 136/136, `rustico-tokenizer` 9/9 — **219/219 verdi**.
+  - `clippy --no-default-features --all-targets -- -D warnings` e `clippy -p rustico-cli --features sycl -- -D warnings`: **0 warning**; build release SYCL OK.
+  - Benchmark di regressione:
+    - `MiniCPM4-0.5B-QAT-Int4` (CPU, 8 thread, `--ctx 4096 --pp 512 --tg 128`): **`pp512 191,07 tok/s`, `tg128 55,61 tok/s`** (vs baseline 151,9 / 51,64 — nessuna regressione).
+    - `Qwen4-35B-A3B-Q4_0` (Intel Arc Pro B60, `--sycl 0 --ctx 8192 --pp 512 --tg 128`, plain): **`pp512 1167,64 tok/s`, `tg128 82,67 tok/s`** (invariato rispetto alla baseline).
+- **Aperto / futuro**: mancano GGUF reali in locale per `qwen3moe`/`deepseek2`/`mixtral` (golden test vs llama.cpp e futuri kernel GPU CUDA/SYCL se richiesti); branch `feature/platform-multimodel-roadmap` pronto per eventuale merge in `develop` su conferma dell'utente.
+
+### 2026-12-27 (parte 8) — Supporto MiniCPM / Llama densi su CPU-only + kernel `dot4` Q4_0/Q8_0 (`feature/minicpm-cpu`)
+- **Modifiche**:
+  - `rustico-tokenizer/src/lib.rs`: aggiunto supporto SentencePiece `"llama"` (`tokenizer.ggml.scores`, `▁`, fallback byte `<0xXX>`).
+  - `rustico-model/src/minicpm.rs`, `rustico-cpu/src/minicpm.rs`, `rustico-cli/src/{minicpm,run,bench,serve,main}.rs`: configurazione GGUF e motore CPU veloce per `minicpm` (copre `MiniCPM4-0.5B` e `MiniCPM4/4.1-8B`) e `llama` densi, con `FastMatrix`, μP scaling (`embedding_scale`/`residual_scale`/`logit_scale`), LongRoPE `NORM`, attenzione GQA parallela con `float::dot` + `float::axpy` AVX-512/AVX2 FMA, integrato in `run`, `bench`, `serve`.
+  - `rustico-cpu/src/kernels/q8.rs`, `rustico-cpu/src/fast/matrix.rs`: kernel 4-righe `dot4` VNNI e AVX2 per `Q4_0` e `Q8_0` (bit-identici allo scalare).
+- **Misure CPU-only** (`docs/bench/2026-12-27-minicpm-cpu.md`, i7-11800H senza GPU, `MiniCPM4-0.5B-QAT-Int4_gptq_aware_q4_0.gguf`):
+  - `pp512 @0`: **`151,9 tok/s`**, `tg128 @0`: **`51,64 tok/s`**;
+  - `pp512 @1024`: **`96,0 tok/s`** (3,48× vs KV F16 scalare), `tg128 @1024`: **`40,82 tok/s`** (2,17×), `fill 1024`: **`7,1 s`** (2,73×).
+- **Test**: `rustico-tokenizer` 11/11, `rustico-cpu --lib` 59/59, `clippy -D warnings` pulito (CPU-only e SYCL).
+
+### 2026-12-27 (parte 7) — M14c CPU multi-token (`Q8_0`/`Q4_0`/`BF16`), M16 gauge memoria SYCL + tooltip grafici, verifica M6/M0
+- **M14c (`feature/m14c-cpu-multitoken`, mergiato in `develop`)**:
+  - `rustico-cpu/src/kernels/q8.rs`: kernel decode-once multi-token (`M = 1..=8`) AVX-512 VNNI e AVX2 per `Q8_0` e `Q4_0`, bit-identici al singolo token (`multi_token_is_bit_identical_to_single_token` verde).
+  - `rustico-cpu/src/kernels/float.rs`: `dot_bf16_multi` (`M = 2..=8`, `per_isa!` AVX-512/AVX2/scalare) con test di accuratezza (`1e-5`).
+  - `rustico-cpu/src/fast/matrix.rs`: collegati `q8::dot_multi_fn` e `float::dot_bf16_multi` in `FastMatrix::tile`.
+  - Test: `rustico-cpu --lib` 59/59 verdi, `clippy -D warnings` pulito.
+- **M16 (`feature/m16-dashboard-sycl-mem`)**:
+  - `rustico-sycl/src/{lib,backend}.rs`: tracciamento atomico `in_use`/`peak`/`budget` sui `DeviceBuf` (`SyclDevice::memory_stats`) esposto via `SyclBackend::report` (`vram_pool_in_use_bytes`, `vram_pool_peak_bytes`, `vram_pool_budget_bytes`).
+  - `web/js/dashboard.js`: tooltip hover sui grafici `<canvas>` (`chart()`) e riga `experts uploaded to VRAM` condizionale.
+  - Test: `rustico-server --lib` 104/104 verdi, `clippy -p rustico-sycl -p rustico-server --all-targets -- -D warnings` pulito.
+- **M6 / M0**: verificati `rustico-kv` L2 disco versionato (`RKVB` v1 + `zstd` opzionale) e `LICENSE` (`Apache-2.0`) già presenti; spuntati in `MILESTONES.md`.
+
+### 2026-12-27 (parte 6) — Chiusura M15 Vision: `rustico inspect --mmproj` (`feature/m15-inspect-mmproj`)
+- **Modifiche**:
+  - `rustico-cli/src/{main,inspect}.rs`: aggiunto `--mmproj` a `rustico inspect --vram-budget …` che mostra architettura, pesi transitori (`852,54 MiB` su `mmproj-BF16.gguf`), attivazioni stimate (1k/4k patch), scelta automatica di placement (`GPU resident` / `GPU transient` / `CPU fallback`) e conferma `0 B` sottratti alla cache esperti MoE.
+  - `MILESTONES.md`, `docs/piano-vision-sycl.md`: spuntato `V2.3` e chiuso il piano di memoria di **M15**.
+- **Test**: `rustico-cli inspect::tests` 3/3 verdi (`vision_plan_placement_modes`), `clippy -p rustico-cli --no-default-features -- -D warnings` pulito, verifica dal vivo su `Qwen4-35B-A3B-Q4_0` + `mmproj-BF16.gguf`.
+
+### 2026-12-27 (parte 5) — Chiusura M21 (NemoChonk): KV cache quantizzata (`f16` / `q8_0`) su CUDA e Vulkan (`feature/nemochonk-kv-cuda-vulkan`)
+- **Modifiche**:
+  - `rustico-nemochonk/src/lib.rs`: esportato `pub fn kv_row_bytes`.
+  - `rustico-cuda/kernels/nemochonk.cu`, `rustico-cuda/src/nemochonk.rs`: kernel PTX `nc_kv_store_f16`, `nc_kv_store_q8_0`, `nc_mqa_index_kv`, `nc_mqa_logits_kv`, `nc_mqa_values_kv` (supporto `F32`/`F16`/`Q8_0` e percorso denso senza upload di `ids`).
+  - `rustico-vulkan/shaders/{nc_kv_store_f16,nc_kv_store_q8_0,mqa_index_kv,mqa_logits_kv,mqa_values_kv}.comp`, `rustico-vulkan/src/nemochonk.rs`: stessi percorsi KV quantizzati in GLSL 450 puro (`packHalf2x16`/`unpackHalf2x16`, Q8_0 a coppie di blocchi da 68 byte = 17 `uint32` allineati senza dipendenze da subgroup size).
+  - `MILESTONES.md`: chiusa **M21** (spuntato `F9` + `F9c`).
+- **Test reali GPU**:
+  - CUDA (RTX 3060 Laptop): `rustico-cuda --test nemochonk` 2/2 verdi (`KV F16/F16` toy `2.29e-3`, `indexer F16` `1.88e-4`, `MQA F16` `2.27e-4` denso / `2.37e-4` sparso, `MQA Q8_0` `4.80e-3` denso / `4.71e-3` sparso).
+  - Vulkan (Intel TGL GT1): `rustico-vulkan --test nemochonk` 2/2 verdi con errori identici a CUDA (`2.29e-3`, `1.88e-4`, `2.27e-4`/`2.37e-4`, `4.80e-3`/`4.71e-3`).
+  - `clippy -p rustico-nemochonk -p rustico-cuda -p rustico-vulkan --all-targets -- -D warnings`: pulito.
+
+### 2026-12-27 (parte 4) — NemoChonk su B60: decode v3 (CPU MXFP4 `dot8`, tuning adattivo, `verify_argmax` + `bench --verify`) (`feature/nemochonk-decode-v3`)
+- Merge di `feature/nemochonk-perf-v2` in `develop` (`35d7e12`, locale senza push), poi nuovo branch `feature/nemochonk-decode-v3`.
+- **Modifiche**:
+  - `rustico-cpu/src/kernels/mxfp4.rs`: `Correction` pre-negata per `vpdpbusd`, nuovo kernel `dot8_avx512` (8 righe/iterazione, bit-identico allo scalare), `TILE_UP = 128`, `PREFETCH_ROWS = 8`.
+  - `rustico-nemochonk/src/adapt.rs`: `HALF_LIFE = 200.0`, `MARGIN = 12.0`, `SWAPS_PER_DECODE = 2` (riduce churn Thunderbolt in decode).
+  - `rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/src/nemochonk.rs`, `rustico-cli/src/{nemochonk,bench}.rs`: `argmax_rows` + `verify_argmax` su dispositivo, matvec `output` batched in `verify`, supporto `--verify` in `rustico bench` per NemoChonk.
+  - `rustico-sycl/src/nemochonk.rs`: fix `repack_matrix` per escludere `GgmlType::F32` (mantiene esatti i router `F32` e il toy model).
+- **Misure** (`docs/bench/2026-12-27-nemochonk-sycl-perf.md`):
+  - CPU MXFP4 `mxfp4_latent_bench` (8 thread): **`18,8 GB/s`** (2 esperti/call) e **`17,9 GB/s`** (6 esperti/call, **+42%** vs ~12,6 GB/s, vicino al tetto DDR4 19,2 GB/s).
+  - Decode 64k su B60 (`KV Q8_0/Q8_0`, prompt Rust 32 tok): adattivo **`27,05 tok/s`** (**+14,6%** vs fisso `23,61 tok/s`, quota su scheda `63,7% → 69,4%`, 113 swap, `follow 0,41 ms/call`); warm **`28,23 tok/s`**.
+  - `rustico bench --verify 1,2,3,4` (codice Rust, 50,3% su scheda): `k=1` 61,12 ms (`1,00×`), `k=2` 93,58 ms (`1,53×`, tetto `1,31×`), `k=3` 157,79 ms (`2,58×`), `k=4` 197,95 ms (`3,24×`). **Decisione**: non implementare MTP su 24 GB (su MoE offloaded 128 esperti `k` token attivano quasi `k×` esperti host distinti in DDR4, annullando il margine dopo il costo del draft MoE).
+- **Test**: `rustico-cpu --lib` 58/58, `rustico-nemochonk --lib` 4/4, `rustico-sycl --test nemochonk` 2/2 (errore `1.8e-6`, `verify` bit-identico, `verify_argmax` verificato), `clippy -D warnings` pulito (SYCL e no-default-features).
+
+### 2026-12-27 (parte 3) — NemoChonk su B60: batched MQA, MXFP4 M=8, fusioni e XMX/DPAS (`feature/nemochonk-perf-v2`)
+- Merge di `feature/nemochonk-prefill` in `develop` (`170d33b`, locale senza push), poi nuovo branch `feature/nemochonk-perf-v2`.
+- **Modifiche**:
+  - `rustico-sycl/cpp/mqa.cpp`, `rustico-sycl/src/{mqa,nemochonk}.rs`, `rustico-nemochonk/src/{device,lib}.rs`: `rsycl_mqa_attend_prefill_kv` batched (causale densa senza `ids` e sparsa a sub-batch da 16 token, elimina ~10.000 lanci/chunk e copie `q_one`/`out_one`).
+  - `rustico-sycl/cpp/mxfp4.cpp`, `rustico-sycl/src/mxfp4.rs`: `rsycl_mxfp4_experts_grouped` esteso da 4 a **8 token** per gruppo.
+  - `rustico-sycl/cpp/{nemo,gdp}.cpp`, `rustico-nemochonk/src/{device,lib}.rs`: fusi `add + stream_write` (`rsycl_nc_add_stream_write`, −28 lanci/token) e `conv + conv_state_update` in `gdp.cpp` (−32 lanci/token).
+  - `rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/src/nemochonk.rs`: `repack_matrix` (`repack_i8` al caricamento, liberando il buffer raw) + `matvec_repacked` (`dpas_i8_prefill` XMX per `tokens >= 16`, `dpas_i8` per decode; disattivabile con `RUSTICO_SYCL_NO_DPAS=1`).
+- **Misure B60** (`docs/bench/2026-12-27-nemochonk-sycl-perf.md`):
+  - `rustico bench --sycl 0 --ctx 4096 --expert-cache 0 --depth 0,2200 --pp 256 --tg 0` (warm): **`pp256 @0: 202,1 tok/s` (3,37× vs 60,0)**, **`pp256 @2200: 152,6 tok/s` (3,06× vs 49,9)**, **`fill 2200: 10,8 s` (3,69× vs 39,8 s)**.
+  - Decode 64k adattivo (128 tok, `KV Q8_0/Q8_0`): **`28,10 tok/s`** (**2,14×** vs `13,13` prima del fix margine RAM, prompt `37,25` vs `6,79 tok/s`, 66,6% esperti su scheda).
+  - Shortlist `W4G128` per `output` valutata e scartata su 24 GB (402 MiB ≈ 126 esperti in meno per ~1,3 ms).
+- **Test**: `rustico-sycl` `gdp` (2,8e-7), `mqa` (2/2), `mxfp4_experts` (1,6e-7), `nemochonk` `toy_model` (2/2) tutti verdi; `clippy -D warnings` pulito (SYCL+CUDA+Vulkan e solo CPU).
+
+### 2026-12-27 (parte 2) — NemoChonk su B60: prefill 2× più veloce (`feature/nemochonk-prefill`)
+- Merge di `feature/nemochonk-perf` in `develop` (`5bcf34f`, locale senza push), poi nuovo branch `feature/nemochonk-prefill`.
+- **Modifiche**:
+  - `rustico-cpu/src/kernels/mxfp4.rs`: kernel AVX-512 multi-token `dot4_multi_avx512` (decodifica ogni blocco di 4 righe una volta per 2–4 token dello stesso esperto, bit-identico allo scalare, sia `up` che `down`).
+  - `rustico-cli/src/nemochonk.rs`: `MAX_CHUNK` alzato a `256` su GPU ≥ 8 GiB (resta `64` sotto 8 GiB).
+  - `rustico-sycl/cpp/mqa.cpp`, `rustico-sycl/src/{mqa,nemochonk}.rs`, `rustico-nemochonk/src/{device,lib}.rs`: `rsycl_indexer_scores_kv_batch` (fino a 16 token per lancio/sync nel prefill sparso > 2048).
+  - `rustico-sycl/cpp/mxfp4.cpp`, `rustico-sycl/src/mxfp4.rs`: `rsycl_mxfp4_experts_grouped` (raggruppa per esperto fino a 4 token, decodifica ogni blocco MXFP4 una sola volta in registri).
+- **Misure B60** (`rustico bench --sycl 0 --ctx 4096 --expert-cache 0 --depth 0,2200 --pp 256 --tg 0`, `docs/bench/2026-12-27-nemochonk-sycl-perf.md`):
+  - `pp256 @ depth 0`: `60,0` → **`127,8 tok/s`** (**2,13×**).
+  - `pp256 @ depth 2200` (sparso > 2048): `49,9` → **`88,4 tok/s`** (**1,77×**).
+  - `fill 2200`: `39,8 s` → **`18,8 s`** (**2,12×**); `host+enq` `43,2 s → 8,8 s` (**4,9×**).
+- **Test**: `rustico-cpu` MXFP4 6/6 (incluso nuovo `the_four_row_multi_token_kernel_matches_the_scalar_one` bit-identico), `rustico-sycl` `mxfp4_experts` (`1,6e-7..2,5e-7`), `nemochonk` `toy_model` 2/2 (`1,8e-6` / `2,29e-3`), `clippy -D warnings` pulito (SYCL+CUDA+Vulkan e solo CPU).
+- **Aperto**: ora il collo nel prefill è il lato GPU denso + `mqa_attend` eseguito token-per-token (`route` 13,1 s su 23,7 s).
+
+### 2026-12-27 — NemoChonk su B60: prestazioni SYCL/CPU e `rustico bench` (`feature/nemochonk-perf`)
+- **Profilo e ottimizzazioni SYCL** (`rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/src/nemochonk.rs`, `rustico-sycl/cpp/{nemo.cpp,rsycl.h}`):
+  - `keep_input`/`release_input` (`keep_q8`) sui matvec con input condiviso in `gdp`, `attention` e `route` (~212 `quantize_q8_1` in meno/token).
+  - Kernel fuso `rsycl_nc_stream_read_rms_norm` (−101 lanci/token).
+  - Riduzione esperti residenti su GPU (`rsycl_nc_combine_experts`): elimina i 28 D2H sincroni di `experts_out` per token (`combine d2h` `1,73 → 0,00 ms/call`).
+  - `argmax` su dispositivo (`NemoDevice::argmax_row` + `Forward::forward_argmax`, `rsycl_argmax_rows`): elimina il download da 1 MiB di logit in greedy (`head` `2,90 → 2,17 ms/call`).
+  - Zero-copy in `attention()` per `t == 1`; profiler a fasi `RUSTICO_NEMO_PROFILE=1` e `rustico_sycl::print_profile()` su `Runner::drop`.
+- **Esperti CPU MXFP4** (`rustico-cpu/src/kernels/mxfp4.rs`): fusi `relu_sqr + quantize_q8 + correction` dentro lo stage `up` per tile `32` (eliminati il buffer `h` e il passo seriale) e pipeline `up → down` a barriera singola in `run_beside` (i worker avviano `down` senza attendere `enqueue()`).
+- **Supporto CLI/server** (`rustico-cli/src/{nemochonk,run,serve,bench}.rs`): default thread CPU ai core fisici (8 invece di 16) con pinning nel `ThreadPool`; margine RAM 6 GiB per il pre-warming adattivo; aggiunto `rustico bench` per NemoChonk.
+- **Misure B60** (`docs/bench/2026-12-27-nemochonk-sycl-perf.md`, `--sycl 0 -t 8 --ctx 4096 --temp 0 --expert-cache 0 -n 64`): `23,18 → 27,61 → 31,96 tok/s` (quota su scheda 57,6% → 60,3% → 68,0% con `.usage` aggiornato); `rustico bench` su token casuali (34,2% su scheda): `pp256 26,4 tok/s`, `tg64 17,16 tok/s`.
+- **KV cache quantizzata (`f16`/`q8_0`)** (`rustico-moe/src/nemochonk.rs`, `rustico-nemochonk/src/{device,lib}.rs`, `rustico-sycl/cpp/mqa.cpp`, `rustico-sycl/src/{mqa,nemochonk}.rs`, `rustico-cli/src/{nemochonk,inspect,run,serve,bench}.rs`):
+  - Supporto `--cache-type-k`/`--cache-type-v` (`f32`, `f16`, `q8_0` layout GGUF 34 B/32 val, chiavi indexer `f16`; default `q8_0` su SYCL, fallback automatico a `f32` su CUDA/Vulkan) + percorso denso senza upload di `ids` quando `cells <= 2048`.
+  - VRAM a 64k (`--vram-budget 22G`): stato `1,30 → 0,44 GiB` (**+276 esperti residenti**, 5.607 totali); a 128k `0,83 GiB` (5.482 esperti, più che a 64k in f32).
+  - B60 end-to-end a `--ctx 65536` (`KV Q8_0/Q8_0`, `--expert-cache 0`): prompt **54,62 tok/s**, decode **33,67 tok/s** (18,8 GiB esperti residenti, 66,4% usi su scheda).
+  - Test `rustico-sycl --test mqa` (`dim = 256`): indexer `F16` `2,20e-4`, MQA `F16` `1,92e-4`, MQA `Q8_0` `3,21e-3` (denso) / `4,29e-3` (sparso); `toy_model` `F16` `2,29e-3` + `export_rows`/`import_rows` identici.
+- **Test**: `rustico-cpu` 56 verdi, `rustico-moe` 3 verdi, `rustico-nemochonk` 4 verdi, `rustico-sycl` `mqa` 2 verdi + `nemochonk` 2 verdi, `clippy -D warnings` pulito (SYCL+CUDA e solo CPU).
+- **Aperti / prossimi passi**: confronto A/B con `.usage` congelato; prefill > 2048 token (selezione top-k dell'indexer su GPU invece di sync per token in `attention()`); `mxfp4` multi-token decode-once in prefill/verify; KV quantizzata anche su CUDA/Vulkan.
+
+### 2026-12-25 — Solo CPU veloce (`feature/cpu-performance`, M14c)
+- Nuovo `FastCpuBackend` (`crates/rustico-cpu/src/fast/`), usato da `--cpu` in `run`, `serve` e `bench`; il riferimento f32
+  non è cambiato (`RUSTICO_CPU_REFERENCE=1`, e i test). Kernel nuovi: `kernels/{float,q8,kquants}.rs`.
+- Q4_K sul portatile: generazione 0,78 → 7,1–7,4 tok/s, prompt da 8 token 0,68 → 16–22, da 256 token 44; con `--spec mtp`
+  7,3–7,8 contro 6,4–6,9. Il limite è la RAM (19–20 GB/s). `docs/bench/2026-12-25-cpu-only.it.md`.
+- `dot_fn`/`dot_multi_fn` ora danno i kernel AVX-512 anche per Q4_K/Q5_K/Q6_K: cambia anche il percorso ibrido (stessi bit,
+  `bench-experts` 10,3–10,8 → 12,6–13,2 GB/s); sulla RTX 3060 generazione 14,7–14,9 → 17,8–18,4 tok/s, testo identico.
+- Test: 390 ok, 0 falliti (senza i crate cuda/sycl/vulkan), clippy pulito; `golden_fast` sul modello Q4_K: KL 1,16e-2 dal
+  riferimento contro 1,49e-2 del solo arrotondamento a 8 bit (21 token).
+- Aperti: perplexity del backend veloce, prompt dei modelli Q4_0 (10,8 tok/s).
+
+### 2026-12-24 (parte 4) — CI di `main`
+- Release 0.4.0 pubblicata (9 pacchetti e `SHA256SUMS`).
+- La CI falliva dal 21/12: `ubuntu-latest` è passato a Ubuntu 26.04 e `shaderc-sys` non si compilava (`uint32_t` non
+  dichiarato). `CXXFLAGS="-include cstdint"` in `ci.yml`; prova con una pull request.
+- Superato quello, clippy 1.101 (in locale c'è la 1.100.1) segnalava tre chiusure inutili in `rustico-server/src/hw.rs`: corrette.
+- I test, mai partiti prima su GitHub, fallivano senza GPU in `argmax`, `moe_route`, `dn_lazy` (CUDA) e `prefill` (SYCL):
+  ora si saltano con una nota, come gli altri. Sulla RTX 3060 i sei test CUDA passano; `prefill` non rieseguito sulla B60.
+
+### 2026-12-24 (parte 3) — Release 0.4.0
+- `feature/docker-qwen4-compose` e gli esperti adattivi uniti in `develop`; versione 0.4.0, changelog, README.
+- `release/0.4.0` staccato da `develop`, `develop` unito in `main`, tag `release-0.4.0`: i pacchetti li compila GitHub Actions.
+- **Non incluso**: `feature/platform-multimodel-roadmap` (M17–M21 della piattaforma), da riallineare a `develop`.
+
+### 2026-12-24 (parte 2) — NemoChonk: esperti sulla scheda che seguono il testo (`feature/nemochonk-adaptive-experts`)
+- **Fatto** (M21 F9a): `rustico-nemochonk/src/adapt.rs` tiene un punteggio per esperto (usi recenti sopra le statistiche passate); dopo ogni passaggio `NemoChonk::follow` sovrascrive i posti dei meno usati con esperti appena eseguiti dalla CPU. Vale per CUDA, Vulkan e SYCL. Attivo di default in `run` e `serve`; `--expert-cache 0` lo spegne (altri valori danno errore con NemoChonk, prima erano ignorati).
+- **Decisione**: con la speculazione gli esperti restano fissi. Scheda e CPU arrotondano in modo diverso, quindi gli scambi potrebbero cambiare il testo greedy, che per AGENTS.md §6 deve restare identico. Senza speculazione il testo può dipendere un poco da ciò che è stato eseguito prima.
+- **Simulazione** su scelte del router registrate, posti come sulla B60: usi sulla scheda da 37/70/37% a 77/83/79% (codice, italiano, matematica).
+- **RTX 3060 6 GB, modello vero**: usi sulla scheda da 1,2–1,4% a 28,2%; velocità senza un guadagno stabile dimostrato. Due prove adattive molto lente, con il disco già lento prima di ogni scambio, non ripetute in 4 prove successive: causa non accertata. Dettagli in `docs/bench/2026-12-24-nemochonk-esperti-adattivi.md`.
+- **Log**: `serve` con NemoChonk scriveva sempre "on sycl"; ora scrive il dispositivo vero. All'uscita stampa quota sulla scheda e scambi.
+- **Test**: modello giocattolo contro la CPU con esperti che si spostano, su CUDA, Vulkan e SYCL (un dispositivo del portatile, non la B60); test unitari dei crate toccati e clippy del workspace puliti. Non rilanciata l'intera suite del workspace.
+- **B60** (F9b): la versione tarata in simulazione era più lenta (circa 15 contro 21 tok/s): esperti usciti dalla scheda riletti dal disco e attese sui trasferimenti. Ora un esperto esce solo se è già in RAM (`rustico-cpu/src/pager.rs`, un thread a parte), la RAM occupata resta costante, i trasferimenti si accodano, margine 10 usi. Risultato: 26,8 → 29,6 tok/s (+10%), usi sulla scheda 48% → 68%, prove alternate.
+- **Corretto un difetto preesistente**: `read_ahead` leggeva solo i primi 128 KiB di ogni matrice.
+- **Corretta la build solo CPU** (`--no-default-features`), rotta in `develop` dal commit che ha aggiunto `log.rs`: la riga `cfg` del modulo NemoChonk era finita su `log`.
+- **Suite `rustico-sycl` sulla B60**: 28 test verdi prima delle ultime modifiche; dopo, rilanciati i test NemoChonk su SYCL, CUDA e Vulkan e quelli unitari. `memmap2` aggiunto ai dev-dependencies di `rustico-cpu` (già nel workspace).
+- **Prossimo passo**: merge su decisione dell'utente; poi `MAX_CHUNK` e tempo di accodamento sulla B60.
+
+### 2026-12-24 — Ripresa a metà risposta dopo un "out of memory" (`feature/resume-after-oom`)
+- **Scheduler** (`rustico-engine/src/scheduler.rs`): se un passaggio fallisce per memoria durante il decode, lo slot torna al checkpoint del prompt (o a uno stato vuoto, se manca o se ci sono immagini), rivaluta i token già generati e continua dal token già campionato. Il campionatore non si muove. Limite: 2 riprese senza almeno 64 token nuovi in mezzo.
+- **Corretti due difetti della parte 10**: in un passaggio con più richieste veniva ripresa solo la prima; `make_room` rinunciava quando bastava la memoria appena liberata dal pool.
+- **Corretta un'affermazione della parte 10**: gli errori non finivano nel log, perché nessun `Subscriber` di `tracing` era installato. Ora lo fa `rustico-cli/src/log.rs` (avvisi ed errori su stderr). Dipendenza: `tracing` in `rustico-cli`, già nel grafo.
+- **`Model::rewind`** ora azzera anche la cattura di una verifica speculativa interrotta.
+- **Test**: ogni operazione del modello finto fallisce a turno, da sola e insieme alla successiva, in 8 configurazioni (semplice, campionata, n-gram, MTP, a blocchi, senza checkpoint, immagini): stesso testo. Con MTP campionato si controlla solo la lunghezza.
+- **Modello vero** (RTX 3060 6 GB, IQ3_XXS, MTP): 5 guasti iniettati nel pool con una patch non salvata, sequenza di numeri identica, pause fino a 1,4 s; GPU riempita da un altro processo a metà risposta: sequenza esatta.
+- **Velocità, GPU libera**, binario di prima della parte 10 contro il nuovo, percorsi fissati: decode mediano 39,8 e 37,1 contro 46,8, 38,0 e 35,8 tok/s. Portatile a 68-72 °C, dispersione ampia: nessun rallentamento visibile, non un benchmark.
+- **Non provato**: `seldon`, immagini e più richieste insieme col modello vero.
+- **Prossimo passo**: merge in `develop` e aggiornamento di `seldon`, su decisione dell'utente.
+
+### 2026-12-23 (parte 10) — GPU condivisa e playground (`feature/shared-gpu-and-playground`)
+- **Segnalazioni**: lo streaming di client esterni compariva nel playground; "CUDA out of memory" in un client ad agente.
+- **Playground** (`web/js/playground.js`): `followRunning()` si agganciava a qualunque richiesta in streaming. Tolto; l'endpoint `/api/requests/{id}/live` resta.
+- **Out of memory, causa riprodotta**: il budget `auto` è la VRAM libera all'avvio. Se poi un altro programma ne prende una parte, la cache degli esperti teneva la sua e ogni richiesta falliva (`new state: … CUDA_ERROR_OUT_OF_MEMORY`), senza riprendersi e senza traccia nel log. Che sia lo stesso errore visto dall'utente non è confermato: il testo esatto manca.
+- **Correzione** (`rustico-cuda/src/{pool,paged,backend,device}.rs`): il pool rilegge la memoria libera a ogni passo (`limit`, gauge `vram_pool_limit_bytes`) e cede gli esperti più freddi; un'allocazione fallita libera i blocchi in cache e riprova. Nuovo `Backend::make_room`: lo usano `new_state` e lo scheduler, che ricomincia un prompt fallito per memoria al massimo 2 volte, solo se nulla è stato generato. Un errore durante il decode fallisce ancora. A GPU non condivisa la logica è la stessa di prima.
+- **Log**: ogni richiesta fallita è registrata con il suo errore.
+- **Dipendenza**: `tracing` anche in `rustico-engine` (già usata da `rustico-server`).
+- **Prove** (RTX 3060 6 GB, IQ3_XXS, un altro processo lascia 32 MiB liberi): prima 0 richieste riuscite, ora tutte quelle completate (182, 8,9k e 26,7k token di prompt); decode 25 tok/s condivisa, 40-48 dopo che la memoria si è liberata, senza riavvio. GPU libera, vecchio e nuovo alternati: 2,3-2,6 s contro 2,3-3,3 s sulle richieste corte, 4,8-5,3 contro 4,8-5,0 s su 3k token. Portatile a 67-86 °C: misure indicative, non un benchmark.
+- **Test**: workspace senza SYCL e clippy puliti; nuovo `a_prompt_short_of_memory_starts_again`; playground provato nel browser con uno streaming esterno in corso. Il testo greedy non è un confronto valido qui: varia anche tra due avvii del binario vecchio.
+- **Non completato**: `forward_multi_matches_single_cpu` (percorso CPU, oltre 5 minuti, fermato dal limite di tempo); la variante CUDA passa.
+- **Non provato**: `seldon`, ComfyUI vero, più richieste insieme a GPU condivisa, Vulkan e SYCL (lì `make_room` non fa nulla).
+- **Prossimo passo**: merge in `develop`, su decisione dell'utente.
+
+### 2026-12-23 (parte 9) — Caccia ai difetti delle chiamate agli strumenti (`feature/tool-call-hunt`)
+- **Metodo**: confronto con Strata (`terminal/serve/frontend.py`, MIT), poi prova di ogni sospetto sul parser della parte 8.
+- **Difetti corretti** (`rustico-server/src/{toolcalls,quote,lib}.rs`, `rustico-tokenizer/src/lib.rs`): esempio in un blocco di codice preso per una chiamata vera; valore che cita una chiamata intera troncato; id `call_0` uguali a ogni risposta; argomenti troncati nella cronologia → 400 su tutta la conversazione; token di controllo citati nei messaggi letti come veri; chiamata scritta nel ragionamento persa; `tool_choice` ignorato; tipi `anyOf`, `True`/`False` e `null` lasciati come stringhe; nomi quasi giusti (`tools.write`, `mcp_pg_nav`) non riconosciuti; chiamata in JSON lasciata come testo; `</think>` isolato visibile; `finish_reason` `tool_calls` su risposte tagliate dal limite.
+- **Test cambiato**: `leaves_non_object_and_unparseable_arguments` fissava il vecchio comportamento (argomenti lasciati com'erano, il template dava errore); ora è `arguments_that_are_no_object_are_kept_under_a_name`.
+- **Verifiche**: `rustico-server` 104 test, `rustico-tokenizer` 11, clippy pulito; sette casi più lo streaming col modello vero (IQ3_XXS, CUDA 6 GB). Non provato: dsh, `seldon`, Mistral col modello vero. La chiamata nel ragionamento è coperta solo dai test: il modello non l'ha mai prodotta.
+- **Limite**: una chiamata lunga arriva al client solo quando è completa.
+- **Prossimo passo**: merge in `develop`, su decisione dell'utente.
+
+### 2026-12-23 (parte 8) — Tag delle chiamate agli strumenti nel testo (`feature/tool-call-parser`)
+- **Segnalazione**: un `</function>` visibile nella risposta, con un client ad agente e Qwen4.
+- **Causa** (`rustico-server/src/toolcalls.rs`): il parser chiudeva la chiamata al primo `</function>`, anche se faceva parte di un argomento, e lasciava passare come testo ogni tag di chiusura in più. Riprodotto col modello vero chiedendo un file che contiene quei tag: contenuto troncato, resto nel testo e chiamate inventate. L'uscita grezza del caso segnalato non c'è: quale delle due vie l'abbia prodotto non è confermato.
+- **Correzione**: un valore finisce al `</parameter>` seguito da un altro tag; i tag di chiusura isolati all'inizio della risposta o dopo una chiamata si scartano; `<tool_call>` arriva al parser; senza quel marcatore vale solo il nome di uno strumento della richiesta. I valori tengono rientri e righe vuote e prendono il tipo dichiarato nello schema (prima numeri e booleani restavano stringhe).
+- **Test**: `rustico-server` 93, `rustico-cli` 48 (1 ignorato), clippy pulito; col modello vero (IQ3_XXS, CUDA 6 GB) gli stessi casi danno chiamate intere e nessun tag nel testo, anche in streaming.
+- **Limite**: un valore che cita una chiamata intera, chiusure comprese, finisce lì. La sintassi Mistral non è cambiata.
+- **Prossimo passo**: merge in `develop` e nuova immagine Docker, su decisione dell'utente.
+
+### 2026-12-23 (parte 7) — Compose per Qwen4 su 12 GB (`feature/docker-qwen4-compose`)
+- **Merge** della parte 6 in `develop` (57180fe, solo locale); il branch parte da lì.
+- **Nuovi**: `docker/compose.qwen4.yaml` e `docker/.env.qwen4.example`. Statistiche in una cartella montata (rustico sostituisce i file), utente `PUID:PGID`, `stop_signal: SIGINT` (con SIGTERM non le salverebbe).
+- **Provato** sul portatile (6 GB, IQ3_XXS, `CTX=16000`): immagine da 5,63 GB costruita in 4 minuti, pronto in 17 s con la GPU, risposta corretta, arresto in 2 s con statistiche salvate. Chiude il punto aperto sull'avvio del container con GPU.
+- **Non provato**: avvio su `seldon` con IQ3_S e 128k (lì Docker richiede `sudo`).
+
+### 2026-12-23 (parte 6) — CUDA: meno attese della GPU in decode (`feature/sycl-qwen4-b60-perf`)
+- **Merge** della parte 5 in `develop` (452c522, solo locale). Quanto segue è solo nel branch.
+- **Profilo** `nsys` sul server vero (`seldon`, 12 GB): GPU al lavoro per ~70% del tempo.
+- **Modifiche** (`rustico-cuda/src/{backend,hostio}.rs`, `rustico-moe/src/cache.rs`, `rustico-cpu/src/kernels/experts.rs`, `rustico-backend/src/host.rs`): shared expert durante il routing, esperti CPU avviati accanto ai lanci GPU, meno interrogazioni al driver, primi 8 esperti senza ordinare tutto.
+- **Risultati**: testo nuovo 56 → 61 tok/s (Q4_K_M) e 67 → 75 (IQ3_S). `docs/bench/2026-12-23-cuda-attese-decode.md`.
+- **Corretto** in `rustico-cpu/src/threads.rs`: un thread che si addormentava mentre arrivava un lavoro poteva non vedere la sveglia (fino a 50 ms persi).
+- **Non provato**: guadagno sul portatile da 6 GB; suite SYCL (usa lo stesso `host::route`), B60 scollegata.
+
+### 2026-12-23 (parte 5) — Bozze lunghe e speculazione su Vulkan (`feature/sycl-qwen4-b60-perf`)
+- **Merge**: il branch fino a 2448397 è in `develop` (3f1bbef, solo locale), con la modifica di NemoChonk, per decisione dell'utente. Quanto segue non è ancora in `develop`.
+- **Bozze** (`rustico-spec/src/ngram.rs`, `scheduler.rs`): con MTP, la bozza presa dal testo della richiesta può superare i 4 token dopo 8 uguali, con lunghezza adattiva. Riscritture sulla 12 GB 107 → 202 tok/s (IQ3_S) e 92 → 144 (Q4_K_M) con `--draft-max 48`; il resto invariato entro il 4%.
+- **Vulkan** (`backend.rs`, `argmax.comp`, `hist_at.comp`): `snapshots_supported`, `truncate_attention`, argmax sulla scheda. Ritorno indietro 43–49 → 2,4 ms su 12 layer, verifica −17%.
+- **Misure**: `docs/bench/2026-12-23-bozze-lunghe-e-vulkan.md`.
+- **Test**: workspace senza CUDA/SYCL 361 verdi, `rustico-cuda` 41, Vulkan `snapshots` 4 (nuovi) e golden 3 (1 nuovo) sulla 3060; clippy pulito (CUDA, Vulkan, solo CPU).
+- **Non provato**: Vulkan col modello intero e suite SYCL (B60 scollegata); SYCL usa anch'esso le bozze lunghe.
+- **Aperto**: su Vulkan gli esperti che non entrano nella scheda non hanno un percorso veloce sulla CPU, come invece su CUDA.
+
+### 2026-12-23 (parte 4) — Qwen4 sulla RTX 3060 12 GB (`feature/sycl-qwen4-b60-perf`)
+- **Fatto**: binario e test copiati su un server con la 12 GB; nessuna modifica al codice.
+- **Misure** (`docs/bench/2026-12-23-qwen4-cuda-12gb.md`): IQ3_S 73–74 tok/s con MTP e prompt lungo a ~1.110 tok/s (62% degli esperti sulla scheda); UD-Q4_K_M 58 tok/s, 60,6 con `--cpu-threads 14`.
+- **`RUSTICO_MAX_UPLOADS` 2 e 4**: nessun effetto, il predefinito resta 1. Chiude il punto aperto sui 12 GB.
+- **Speculazione** (stesso bench): MTP +29% (IQ3_S) e +36% (Q4_K_M); lunghezza delle bozze e soglia nel rumore, predefiniti invariati. n-gram + MTP: circa +14% sulle riscritture, −13% circa sul codice nuovo.
+- **Idea aperta**: usare la bozza n-gram solo quando la corrispondenza è lunga, altrimenti l'MTP.
+- **Test**: `rustico-cuda` 41 verdi sulla 12 GB; golden non eseguiti lì.
+- **Non provato**: NemoChonk sulla 12 GB (52 GB di file, 35 GB liberi sul disco).
+- **Prossimo passo**: B60, suite `rustico-sycl` e misura di NemoChonk, poi merge in `develop`.
+
+### 2026-12-23 (parte 3) — NemoChonk: esperti che non stanno tutti in RAM (`feature/sycl-qwen4-b60-perf`)
+- **Merge**: questo branch (fino a 8794d19, con NemoChonk) è in `develop` (1e04bf6, solo locale). Quanto segue non è ancora in `develop`.
+- **Causa**: con esperti più grandi della RAM l'avvio non ne leggeva nessuno; la prima risposta leggeva 19 GiB dal disco.
+- **Fatto**: `warm_host_experts` (`rustico-cli/src/nemochonk.rs`) legge i più usati lasciando 3 GiB liberi, con 8 lettori; `NemoChonk::read_ahead` (`rustico-nemochonk`) chiede al disco gli esperti di un layer appena il router li sceglie; `read_ahead` comune in `rustico_cpu::engram`.
+- **Misure** (`docs/bench/2026-12-23-nemochonk-esperti-dal-disco.md`), CUDA 6 GB a freddo: primo token 14,3 → 4,9 s, prime due risposte 5,9 → 8,7 e 7,4 → 10,9 tok/s, testo identico. Avvio 7 → 20–27 s. A regime invariato (14–15 tok/s).
+- **Test**: workspace senza CUDA/SYCL 355 verdi (1 nuovo), `rustico-cuda` 41; clippy pulito (CUDA, SYCL+Vulkan). **B60 scollegata**: suite SYCL non eseguita e nessuna misura lì. Golden di NemoChonk contro llama.cpp non rieseguiti.
+- **Prossimo passo**: alla riconnessione della B60, suite `rustico-sycl` e misura di NemoChonk.
+
+### 2026-12-23 (parte 2) — CUDA: tutti gli esperti in VRAM quando ci stanno (`feature/sycl-qwen4-b60-perf`)
+- **Planner** (`crates/rustico-moe/src/plan.rs`): `PlanOptions::experts_vram`, con la memoria di una passata riservata (`pass_scratch`: senza cache non ci sono slot da prestare).
+- **CLI** (`gpu.rs`, `inspect.rs`, `serve.rs`): `ExpertPlacement::Vram` se il piano ci sta, altrimenti ibrida come prima; `--expert-cache` forza l'ibrida; `serve` sceglie il batch a riposo più grande che entra. `inspect` mostra la scelta.
+- **Misure** (`docs/bench/2026-12-23-engram-vulkan-e-cuda-12gb.md` §4), 8 layer sulla 6 GB: a regime uguale all'ibrida; prima richiesta +27% (batch 512) e +42% (2048); RAM del piano da 12,8 a 1,2 GB. **Modello intero, e avvio dalla CLI in questa modalità, non provati**: serve una scheda da 16 GB o più.
+- **6 GB**: resta ibrida, 49–52 tok/s con MTP.
+- **Test**: workspace 354 verdi, `rustico-cuda` 41, golden CUDA 7/7 (nuovo `tests/resident.rs`); clippy pulito (CUDA, solo CPU, SYCL).
+- **Prossimo passo**: 12 GB (§5 del bench).
+
+### 2026-12-23 — Righe Engram in anticipo anche su Vulkan, analisi CUDA per 12 GB e oltre (`feature/sycl-qwen4-b60-perf`)
+- **Vulkan** (`crates/rustico-vulkan/src/backend.rs`): cache di righe `EngramRows`, `engram_prefetch`/`hot_rows`/`warm`, `--engram-cache` rispettato in `run`, `serve` e `bench`. Calcolo delle righe comune ai tre backend in `rustico_backend::host::hash_rows_ahead` (test nuovo).
+- **Misure** (`docs/bench/2026-12-23-engram-vulkan-e-cuda-12gb.md`): B60 Vulkan, prompt nuovi 138 → 160 tok/s (1.704 token) e 140 → 151 (3.178), testo identico; decode invariato. CUDA 6 GB a freddo: prima richiesta da 8.798 token 43,6 s, con `--pre-fault` 10,9 s.
+- **Test**: workspace senza CUDA/SYCL 353 verdi; `rustico-cuda` 41; `rustico-sycl` **non rieseguito sulla B60**, scollegata dopo il riavvio (il 22/12 29 verdi; da allora in SYCL è cambiato solo il calcolo delle righe da chiedere in anticipo, ora in `hash_rows_ahead`); golden Vulkan sulla B60 2/2; clippy pulito.
+- **Nota**: un decode a 10 tok/s segnalato sulla 3060 dipendeva da Sunshine attivo sulla stessa GPU, non da rustico (stesso comando: 38–42 tok/s, con la CPU a 94–97 °C).
+- **Prossimo passo** (proposto, non iniziato): `ExpertPlacement::Vram` dalla CLI quando il piano tiene tutti gli esperti in VRAM (16 GB e oltre); per i 12 GB, cache piena già all'avvio e più caricamenti per layer.
+
+### 2026-12-22 — Qwen4 su B60: prefill di testo vero e prompt lunghi (`feature/sycl-qwen4-b60-perf`)
+- **Richiesta**: margine di prefill e decode con `serve --sycl 0 --ctx 200000 --spec mtp --spec-force`. Branch staccato da `feature/nemochonk`, non mergiato.
+- **Causa principale**: `SyclBackend` non anticipava le righe Engram; ogni pagina della tabella era un page fault sincrono con la GPU ferma. `rustico bench` non lo mostrava (token uguali a ogni esecuzione, page cache calda).
+- **Fatto**: `EngramRows` nel backend SYCL (`backend.rs`), con `--engram-cache` ora rispettato; attenzione sparsa XMX per il prefill (`qsa_union`, `qsa_attend_sparse_prefill`) e punteggi a tessere (`qsa_scores_prefill`) in `cpp/prefill.cpp`; `Forward::prefetch_next` chiamato dallo scheduler dopo un pezzo di prompt; letture di stati e KV senza doppie copie. I kernel di decode e verifica non sono cambiati.
+- **Risultati** (`docs/bench/2026-12-22-sycl-qwen4-prefill-lungo.md`): prefill 562 → 1.186 tok/s (2,5k token), 614 → 1.202 (11k), 596 → 1.088 (46k); decode +10–23% alla prima richiesta, +2–4% a caldo, invariato dopo 46k.
+- **Qualità**: a 8192 token top-1 95,31% col riferimento f32 come prima, KL 0,0144 contro 0,0132. Oltre 2048 token il testo greedy può differire da prima (bf16 nel prefill); `RUSTICO_SYCL_NO_SPARSE_XMX=1` torna al kernel f32.
+- **Test**: `rustico-sycl` 29 verdi (2 nuovi, più `long_prefill` golden), workspace 422 verdi, 0 falliti, 36 ignorati; clippy pulito anche con le feature `sycl`, `vulkan`, `golden`.
+- **Aperto**: Vulkan ha lo stesso difetto (`VkBackend` non implementa `engram_prefetch`); con `--idle-batch` maggiore di `--prefix-block` la cache dei prefissi non salva blocchi.
+
+### 2026-12-22 (parte 14) — M21 F5j: speculazione n-gram per NemoChonk (`feature/nemochonk`, non mergiato)
+- **Fatto**: `NemoChonk::{enable_verify, verify, keep}` nel forward condiviso, quindi su SYCL, Vulkan e CUDA; `--spec ngram` in `run` e `serve` (`mtp` e `dflash2` rifiutati). Dopo un rifiuto si riesegue solo la ricorrenza GDP dagli ingressi salvati. `serve` ora rifiuta `--ngram-cache` e `--ngram-static` con questo modello: prima li ignorava.
+- **Correttezza**: greedy identico a quello senza speculazione sul modello vero (tre backend) e bit per bit sul modello giocattolo. Bozze limitate a 14 token.
+- **Velocità, B60** (`docs/bench/2026-12-22-nemochonk-ngram.md`): codice 30,8 → 37,3 tok/s (45,5 con `--spec-force --draft-max 4`), riassunto 30,9 → 33,2 (37,5), solo se le statistiche d'uso conoscono quel tipo di testo; altrimenti nessun guadagno. Spenta se non richiesta.
+- **Test**: `cargo test --release --workspace` 420 verdi, 0 falliti, 36 ignorati; clippy pulito con e senza `sycl`/`vulkan`; server provato con tre richieste (greedy e campionata).
+- **Aperto**: una corsa interrotta a 280 s con esperti letti dal disco, non riprodotta e di causa non accertata; modello di costo automatico prudente; velocità su Vulkan e CUDA non misurata.
+
+### 2026-12-22 (parte 13) — M21 F5h: revisione delle prestazioni di NemoChonk (`feature/nemochonk`, non mergiato)
+- **Causa principale trovata col profilo**: il kernel SYCL degli esperti (`cpp/mxfp4.cpp`) leggeva i blocchi da 17 byte un byte alla volta: circa 40 GB/s, 60% del tempo dei kernel in decode e 84% nel prompt. Ora legge parole allineate: 132–217 GB/s.
+- **Forward condiviso**: gli esperti su CPU partono mentre il thread chiamante accoda il lavoro della scheda (`ThreadPool::run_beside`, `LatentExperts::run_beside`); giova anche a Vulkan e CUDA. Il router ordina solo i 10 esperti che servono.
+- **Residenti**: scelti per uso su tutti gli strati insieme (`most_used_experts`); corretta la riserva di 1 GiB sottratta due volte dalla CLI col budget automatico.
+- **Risultati, B60 SYCL** (`docs/bench/2026-12-22-nemochonk-revisione.md`): stesso test, decode 22–24 → 42 tok/s, prompt 39–42 → 97–106 tok/s; `rustico run` 26–31 tok/s (17–22 nelle misure precedenti). Vulkan 12 → 15–17, CUDA 12,5 → 14–15 con gli esperti in page cache.
+- **Correttezza**: kernel e accodamento danno logit identici bit per bit su 48 posizioni; contro llama.cpp 24/24 sul contesto lungo e test sul modello vero verdi su SYCL, Vulkan e CUDA.
+- **Test**: `cargo test --release --workspace` 419 verdi, 0 falliti, 36 ignorati; clippy pulito con e senza `sycl`/`vulkan`.
+- **MTP rimisurato (F5i)**: un passo da 4 token costa ora 2,1 volte quello da 1 (era 2,7); guadagno atteso sotto il 20% fino all'80% di accettazione (accettazione non misurata, costo della bozza stimato): resta non implementato.
+- **Aperto**: server non rimisurato; la prima corsa della CLI resta lenta (19,4 s per il primo prompt).
+
+### 2026-12-22 (parte 12) — M21 F5–F8: prestazioni, Vulkan e CUDA (`feature/nemochonk`, non mergiato)
+- **Fatto**: esperti residenti scelti per uso; kernel CPU MXFP4 a 4 righe (AVX-512) e sovrapposizione con la scheda; forward spostato nel crate `rustico-nemochonk` dietro il trait `NemoDevice`; backend Vulkan (`shaders/`, `src/nemochonk.rs`, `VkDevice::kick`) e CUDA (`kernels/nemochonk.cu`, `src/nemochonk.rs`); `rustico run` e `serve` su CUDA, SYCL e Vulkan; esperti su host letti in anticipo.
+- **Correttezza**: su tutti e tre i backend top-1 13/13 sul modello vero e 24/24 su 3010 token contro llama.cpp (KL massima: SYCL 6,2e-2, Vulkan 3,0e-2, CUDA 4,7e-2); modello giocattolo entro 3e-6 dal riferimento CPU.
+- **Velocità**: B60 SYCL decode 18 tok/s (17–22 con `run`), Vulkan 12; RTX 3060 (esperti dal disco) CUDA 6,5–7 tok/s a freddo, 12,5 con gli esperti in page cache, Vulkan 2,2 (`docs/bench/2026-12-22-nemochonk-*.md`).
+- **Decisioni**: niente MTP (un passo da 4 token costa 2,7 volte quello da 1); un `--ram-budget` troppo piccolo non rifiuta più NemoChonk, gli esperti si leggono dal disco con un avviso.
+- **Test**: `cargo test --release --workspace` 415 verdi, 0 falliti; clippy pulito con e senza `sycl`/`vulkan`; golden Vulkan verdi su B60 e RTX 3060 (con il Qwen4 Q4_K al posto del modello mancante).
+- **Aperto**: caricamento di circa 65 s sulla B60; Vulkan più lento di SYCL (matvec in f32); nessuna decodifica speculativa né immagini. Il merge in `develop` aspetta il via dell'utente.
+
+### 2026-12-22 (parte 11) — M21 F4: NemoChonk nel server (`feature/nemochonk`)
+- **Fatto**: `NemoChonkSycl` prende fino a 64 token per chiamata, con `State` e `Checkpoint` separati dai pesi; `rustico-cli/src/nemochonk.rs` (`Forward`) e ramo dedicato in `serve`; in `rustico-server` i tag `[THINK]`, il parser `[TOOL_CALLS]nome[ARGS]{…}`, `reasoning_effort` low/high/max e il BOS non doppio. Il percorso Qwen4 non cambia (formato scelto dal template). La correzione di `hc_fuse` è portata anche su questo branch.
+- **Verifiche sul server, B60**: completamento, ragionamento separato in `reasoning_content`, tool call e turno con il risultato dello strumento, cache dei prefissi, slot salvato e ripristinato dopo un riavvio con la stessa risposta di una corsa da zero.
+- **Velocità**: decode circa 14 token/s a contesto corto con gli esperti in memoria (3–9 alle prime richieste), prompt di 256 token a blocchi 22 token/s: il limite sono gli esperti letti dalla RAM.
+- **Non fatto**: `rustico run` per questo modello; speculative, immagini.
+
+### 2026-12-22 (parte 10) — M21 F3e: forward completo sulla B60 (`feature/nemochonk`)
+- **Fatto**: `rustico-sycl/src/nemochonk.rs` (`NemoChonkSycl`), `cpp/nemo.cpp` (flussi, ReLU², LayerNorm, somma); router, scelta delle celle ed esperti non residenti sulla CPU. Il generatore del modello giocattolo è in `rustico-cpu/tests/common/`. `rustico-sycl` dipende ora da `rustico-model` (configurazione); `rustico-moe` solo nei test.
+- **Risultati**: modello giocattolo uguale al riferimento CPU entro 1,5e-6 con 0, 7 e 16 esperti residenti; modello vero top-1 13/13 contro llama.cpp, KL ≤ 8,8e-3; **15,6–15,9 token/s** a contesto corto (7,05 alla prima corsa) (`docs/bench/2026-12-22-nemochonk-forward-b60.md`).
+- **Soglia cambiata**: nel confronto livello per livello `kqv_out` ha soglia 1e-1 invece di 3e-2 (massimo visto 6,3e-2): in f32 puro scheda e CPU coincidono entro 5e-6, quindi lo scarto è l'arrotondamento q8_1 contro Q8_K.
+- **Test**: `cargo test --release --workspace` 407 verdi, 0 falliti, 28 ignorati; `hc_fuse` interrotto dal crash già noto (corretto su `feature/hc-fuse-crash`), verde in serie. Clippy pulito.
+- **Aperto**: il prompt si legge un token alla volta; residenti i primi esperti di ogni livello (mancano statistiche d'uso); non ancora in CLI e server (F4).
+- **Prossimo passo**: F4, server, template e tool.
+
+### 2026-12-22 (parte 9) — M21 F3d: indexer e attenzione su SYCL (`feature/nemochonk`)
+- **Fatto**: `indexer_scores`, `top_cells` e `mqa_attend` funzioni pubbliche del riferimento CPU; `rustico-sycl/cpp/mqa.cpp` e `src/mqa.rs` (`SyclDevice::{indexer_scores, mqa_attend}`), la scelta delle celle resta sulla CPU; test e misura in `tests/mqa.rs`.
+- **Risultati**: coincide con la CPU entro 3e-6; a livello 0,5 ms a 2048 celle, 0,65 a 8192, 1,3–1,6 a 32k (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`). Un token per chiamata: il prefill a blocchi non c'è.
+- **Test**: `cargo test --release --workspace` 406 verdi, 0 falliti, 26 ignorati; `hc_fuse` interrotto dal crash già noto (corretto su `feature/hc-fuse-crash`), verde in serie. Clippy pulito.
+- **Prossimo passo**: F3e, forward completo (norme, flussi, router, aggiunta alla cache) con la MoE divisa.
+
+### 2026-12-22 (parte 8) — M21 F3c: livello GDP su SYCL (`feature/nemochonk`)
+- **Fatto**: il blocco GDP del riferimento CPU è ora la funzione `gdp_token` (con `GdpDims`, `GdpInputs`, `GdpWeights`); `rustico-sycl/cpp/gdp.cpp` e `src/gdp.rs` (`SyclDevice::gdp`, più token per chiamata); test e misura in `tests/gdp.rs`.
+- **Risultati**: scheda e CPU coincidono entro 5e-7 con qualunque divisione dei token; 47–71 µs a livello con un token, 24 µs a token con 64 o 512 (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`).
+- **Test**: `cargo test --release --workspace` 405 verdi, 0 falliti, 25 ignorati; `hc_fuse` (2 test) interrotto in quell'esecuzione per un errore di memoria preesistente (vedi Problemi noti), verde se rilanciato. Clippy pulito.
+- **Prossimo passo**: F3d, indexer e MQA su SYCL.
+
+### 2026-12-22 (parte 7) — M21 F3a, F3b: scambi scheda–CPU ed esperti MXFP4 su SYCL (`feature/nemochonk`)
+- **Fatto**: F3 divisa in F3a–F3e. `rustico-sycl/cpp/mxfp4.cpp` e `src/mxfp4.rs` (`SyclDevice::mxfp4_experts`), test contro i kernel CPU e misura ignorata in `tests/mxfp4_experts.rs`. Nessun percorso di Qwen4 toccato.
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-sycl-costi.md`): scambio 12–28 µs (≈0,6 ms a token), il rischio Thunderbolt del piano non si presenta; esperti sulla B60 0,90 ms a livello (37,3 GB/s); scheda e CPU coincidono entro 2e-7.
+- **Prossimo passo**: F3c, GDP su SYCL.
+
+### 2026-12-22 (parte 6) — M21 F2: piano di memoria e kernel CPU MXFP4 (`feature/nemochonk`)
+- **Fatto**: `rustico-cpu/src/kernels/mxfp4.rs` (Q8_0 come ggml; scalare, AVX2, AVX-512 VNNI **bit-identici**; `LatentExperts`); `rustico-moe/src/nemochonk.rs` (divisione scheda/RAM senza copie doppie); `inspect --vram-budget` e `bench-experts` riconoscono `nemochonk`.
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-esperti-cpu.md`): 8 thread 12,6 GB/s (74 ms per 280 esperti), limitato dalla memoria; con 22 GiB di scheda 5532 esperti residenti su 14336, 27,4 GiB in RAM.
+- **Errore di misura e rimedio**: una corsa `--pages huge` su 28 livelli chiedeva ~45 GiB di memoria anonima su 38 GB; l'app si è chiusa mentre girava. Ora il benchmark rifiuta copie che lascerebbero meno di 4 GiB liberi.
+- **Non fatto / non deciso**: quali esperti rendere residenti (serve una statistica d'uso), rilascio delle pagine mmap (arriva col backend), integrazione dei kernel nel forward.
+- **Prossimo passo**: F3, kernel SYCL e MoE divisa.
+
+### 2026-12-22 (parte 5) — M21 F1e: modello vero contro llama.cpp (`feature/nemochonk`)
+- **Fatto**: test ignorato `matches_llama_cpp_on_the_released_model` (livello per livello e a corsa libera), `tools/nemochonk-toy/real.sh`, `forward_with` per sostituire lo stato dopo ogni livello; `act_dump` con `ACT_DUMP_NO_REPACK=1` (il repacking non sta in RAM).
+- **Bug trovato e corretto** (`ggml_round.rs`): un blocco di soli valori minuscoli (ReLU² → 1e-44) ha scala 0; ggml dà 0, l'emulazione calcolava `0 × ∞ = NaN`, che azzerava la MoE di un token. Riguarda l'emulazione dell'arrotondamento usata anche dai golden di qwen4exp. Il confronto ora fallisce sui NaN (prima `f32::max` li scartava).
+- **Risultati** (`docs/bench/2026-12-22-nemochonk-riferimento.md`): 13 token, top-1 13/13, KL ≤ 8,5e-3; livello per livello `l_out` ≤ 3,3e-3. Il modello completa "The capital of Italy is" con " Rome".
+- **Test**: workspace 397 verdi, 0 falliti, 23 ignorati; clippy `-D warnings` pulito; golden dei blocchi Qwen4 su CPU 9/9 (358 s), con l'emulazione corretta.
+- **Non verificato**: contesti oltre 2048 token (selezione dell'indexer sul modello vero), prompt diversi da questo.
+- **Prossimo passo**: F2, planner scheda/RAM e kernel CPU MXFP4.
+
+### 2026-12-22 (parte 4) — M21 F1d: forward NemoChonk f32 su CPU (`feature/nemochonk`)
+- **Fatto**: `rustico-cpu/src/reference/nemochonk.rs`, forward completo di un token (residuo a 3 stream, FFN densa ReLU², MoE latente, GDP, indexer, attenzione MQA). Confronto in `tests/golden_nemochonk.rs` con un modellino a pesi casuali costruito dal test (4 livelli, top-k 8, 24 token); riferimenti (284 KB) generati con llama.cpp 71cc0a444 su CPU da `tools/nemochonk-toy/build.sh`. `act_dump` accetta `ids:1,2,3` per modelli senza vocabolario.
+- **Risultati**: F32 ed esperti MXFP4: 12 tensori intermedi e logit con scarto massimo ≈ 1e-6 del valore massimo (soglia del test 1e-5). Workspace: 396 test verdi, 0 falliti, 22 ignorati; clippy `-D warnings` pulito.
+- **Pareggi nell'indexer**: una cella che nessuna testa "gradisce" ha punteggio esattamente 0; al top-k llama.cpp non garantisce quale prende fra quelle pari, rustico prende la più vecchia. Con 2 teste nel modellino succedeva spesso (ora 16). Il modello vero ha 4 teste: oltre 2048 token un confronto con llama.cpp può differire per questo.
+- **Non fatto**: nessuna esecuzione sul modello vero (F1e).
+- **Prossimo passo**: F1e, logit del modello vero contro llama.cpp.
+
+### 2026-12-22 (parte 3) — M21 F1c: tokenizer `tekken-num3` (`feature/nemochonk`)
+- `split_tekken_num3` in `rustico-tokenizer`, tabella maiuscole/minuscole generata da `unicode-data.cpp` (le tabelle N/L/M sono rimaste identiche).
+- Golden `tests/golden/tokenizer/tekken/` da llama.cpp 71cc0a444 (compilato a parte, CPU): 3110 testi × 2, 133207 token, 0 differenze, attributi compresi
+  (`RUSTICO_NEMOCHONK_GGUF=… cargo test -p rustico-tokenizer --features golden tekken -- --ignored`).
+- Template di chat non ancora verificato (F4).
+
+### 2026-12-22 (parte 2) — M21 F1-conv: safetensors di Mistral → GGUF (`feature/nemochonk`)
+- Scaricato il rilascio ufficiale (revisione `001e8a39`, 63,3 GB, SHA-256 verificati) in `~/models/NemoChonk-Nano-95B-A7B-Preview-safetensors`.
+- Nuovo `rustico convert-nemochonk` (`crates/rustico-cli/src/convert_nemochonk.rs`): 1048 tensori, 51,9 GB in 395 s, in
+  `~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-balanced.gguf`.
+- Verifiche: forme contro `NemoChonkConfig`; conteggi per tipo, parametri, dimensione dei dati e numero di merge uguali al GGUF di llama.cpp letto
+  in F0.
+- Con il permesso dell'utente riscaricato l'header (32 MiB) di `APEX-I-Balanced`: tutte le chiavi comuni sono identiche (token, merge, tipi,
+  template, iperparametri); stessi 1048 tensori con stesse forme e tipi. Mancano solo chiavi descrittive (`general.tags`, `languages`,
+  `size_label`, `quantize.imatrix.*`). **Non** confrontati i byte dei tensori.
+
+### 2026-12-22 — M21 NemoChonk: piano, F0, F1a, F1b (`feature/nemochonk`, non mergiato)
+- Piano `docs/piano-nemochonk.md`, milestone M21, decisione D-056.
+- F0: letti `nemochonk.cpp` di llama.cpp (71cc0a444) e i primi 32 MiB di `APEX-I-Balanced` e `APEX-I-Compact` (solo header).
+- F1a: dequantizzazione MXFP4 in `rustico-quant`, golden da ggml (`tests/golden/dequant/mxfp4.bin`).
+- F1b: `crates/rustico-model/src/nemochonk/` (config e forme dei tensori); su entrambi gli header le forme coincidono e il numero di tensori pure
+  (test ignorato `matches_the_published_gguf`, `RUSTICO_NEMOCHONK_GGUF`). In `config.rs` solo visibilità di `Meta` a `pub(crate)`.
+- Test: `cargo test --workspace --release --no-fail-fast` 368 passati, 0 falliti, 17 ignorati; clippy -D warnings ok. **Le suite `rustico-sycl`
+  non girano**: abort del driver (`drm_neo.cpp:1693`), anche `sycl-ls` abortisce; B60 in D3cold.
+- Prossimo passo: F1c (tokenizer `tekken-num3`, serve compilare llama.cpp aggiornato per i golden). Per F1-conv e F1e servono i safetensors ufficiali (63,3 GB).
+
+### 2026-12-22 — Crash intermittente di `hc_fuse` (`feature/hc-fuse-crash`)
+- **Causa**: `gpus()` in `rustico-sycl/cpp/rsycl.cpp` chiamava `sycl::device::get_devices` a ogni uso; con due `SyclBackend::new` in parallelo lo heap si corrompeva in libsycl (backtrace con `gdb-oneapi`). Con `--test-threads=1` o un test per volta non succedeva (0 su 200 ciascuno).
+- **Correzione**: elenco dei dispositivi (e dei nomi) costruito una sola volta con un'inizializzazione statica thread-safe.
+- **Verifica**: prima 16 crash su 300, dopo 0 su 371; clippy pulito, `cargo test --release --workspace` 388 verdi, 0 falliti, 20 ignorati.
+### 2026-12-21 (parte 15) — M19 (P3.3): selettore di modello nella dashboard e nel playground
+- **Cosa**: le pagine mandano l'header `X-Rustico-Model` (scelto con il selettore nella barra laterale, che compare solo con `serve --config`, salvato nel browser); il registro (`manager.rs`) lo usa per scegliere il modello quando la richiesta non ha `model` nel body, e risponde da solo a `GET /api/model`, `POST /api/model/load|unload` anche a modello scarico (la dashboard mostra "model unloaded / Load model"). `/ui` serve la dashboard anche senza modelli caricati. Il playground aveva già il menu dei modelli da `/v1/models`: ora mostra anche lo stato.
+- **Test**: nuovo `the_dashboard_header_picks_the_model_even_when_it_is_unloaded`; `rustico-server` 135 verdi, clippy ok. Provato nel browser su `serve --config --cpu` a modello scarico: selettore "qwen4 · unloaded", dashboard con Load model. Non provato con un modello caricato; con il modello scarico lo stream delle statistiche mostra "reconnecting…" (risponde 503 finché non è caricato).
+- Nessuna modifica a kernel, backend, modello, scheduler.
+
+### 2026-12-21 (parte 14) — M21 (P5): stress di swap, guide dei client (`feature/platform-multimodel-roadmap`)
+- **Cosa**: test `concurrent_requests_for_three_models_never_overlap_on_the_device` (60 richieste concorrenti su 3 modelli e un alias di un gruppo swap; tutte 200, load e drop si alternano senza mai due modelli sul device, a fine prova nulla resta caricato; ripetuto 7 volte, stabile); guide §4c in `docs/GUIDA.md` e `GUIDA.it.md` (`serve --config`, API di load/unload/reload, tabella dei cinque client); `config check` su `docs/config.example.yaml`: 0 errori, 1 avviso (gruppo `cpu-aux` senza modelli).
+- **Limiti dichiarati**: i payload dei client (Claude Code, OpenCode, Goose, `dsh`, OpenWebUI) sono testati in `client_compat.rs`, ma i client veri non sono stati avviati; le impostazioni nella guida sono da verificare. Il controllo della VRAM è sulla 3060 (P3.2), il test unitario usa supervisori finti.
+- **Test**: `rustico-server` 134, `rustico-cli` 47, clippy `-D warnings` e fmt ok.
+- **Non fatto**: release 0.4.0 (bump, CHANGELOG, tag).
+
+### 2026-12-21 (parte 13) — M20 (P4) rinviata per decisione dell'utente
+- Letto M20: P4.0 (`LoadedModel` come dispatch per architettura) tocca il percorso di decode. Chiesto come procedere: se si riprende, **solo crate/file nuovi** senza modificare `qwen4exp`, kernel, backend, scheduler; sul modello di test l'utente ha deciso di **non supportare per ora** altre architetture (nessun GGUF `qwen3moe` in locale). Nessun codice scritto; annotato in MILESTONES.
+- **Prossimo passo**: M21 (suite E2E con payload reali dei client, guide, release 0.4.0).
+
+### 2026-12-21 (parte 12) — M19 (P3.3): load/unload via API, reload delle route, pagina Models (`feature/platform-multimodel-roadmap`)
+- **Cosa**: in `rustico-server/src/manager.rs` `POST /api/models/load` e `/api/models/unload` (nome o alias nel body `{"model": ...}`; load su un gruppo tenuto da un modello `pinned` → 409; unload annulla le richieste in corso e libera la memoria, come `POST /api/model/unload`), `POST /api/config/reload`, `/api/models` con `groups` (modello sul device, memoria totale/libera), pagina `/models` (`web/models.html`, `web/js/models.js`: stato, Load/Unload, barre di memoria per gruppo, bottone reload) servita dal registro anche senza modelli caricati; `GET /` senza modelli caricati rimanda a `/models`. In `serve.rs` i due hook (`Hooks`) che rileggono il file e misurano la memoria del device di ogni gruppo.
+- **Limite del reload a caldo**: sostituisce solo le **route** (nomi con default); modelli aggiunti, rimossi o con opzioni cambiate vengono elencati in `restart_needed`, perché ogni modello ha il suo supervisore e il suo `AppState` creati all'avvio. Un file con errori lascia tutto com'è (422).
+- **Non toccato**: kernel, backend, modello, scheduler. Con un modello caricato `/` e `/ui/*` restano la dashboard di quel modello (i file statici ora li serve il registro, senza `--ui-dir`).
+- **Test**: 3 nuovi in `manager` (swap del gruppo via API con alias, 404/400, pinned → 409, gruppi con memoria, reload che sostituisce le route, reload senza hook → 422, pagina e js serviti); `rustico-server` 133 verdi, `rustico-cli` 47, clippy `-D warnings` e fmt ok. Prova su `serve --config --cpu` con modello scarico: `/` → 307 a `/models`, `/api/models`, reload senza e con modifica (segnala `its options changed`). Non provati su GPU load/unload via API (la logica è la stessa dello swap già misurato) e la pagina nel browser.
+- **Non fatto**: selettore di modello nel playground e nella dashboard del singolo modello; `upstreams` e `tool_parser` per route.
+- **Prossimo passo**: M20 (P4, nuove architetture MoE) oppure il selettore nel playground.
+
+### 2026-12-21 (parte 11) — M19 (P3.2): 10 swap sulla 3060, chiusa (`feature/platform-multimodel-roadmap`)
+- Con la GPU libera (hai fermato il tuo `serve`): `docs/bench/2026-12-21-model-swap-3060.md`. 20 swap tra `GSQ-RCO-IQ3_XXS` e `B60-Q4_K` con `serve --config` sulla 3060: richiesta con swap 11,5–12 s (iq3) e ~20 s (q4k); **memoria dopo lo scarico 121 MiB in tutti i 20 punti**, picco con modello caricato identico dal sesto ciclo (iq3 5035 MiB, q4k 4939–4971 MiB), controllo VRAM mai scattato; `expert_stats` salvate e rilette; 5 richieste concorrenti su due modelli tutte 200, con un solo load per modello.
+- Il Q4_0 non è caricabile sul percorso ibrido CUDA (nessun dot product Q4_0 per gli esperti sulla CPU): errore chiaro al load, il gettone del gruppo viene rilasciato e il modello successivo parte.
+- **Prossimo passo**: P3.3 (dashboard con selettore e barre VRAM, `POST /api/models/load|unload`, `POST /api/config/reload`).
+
+### 2026-12-21 (parte 10) — M19 (P3.2): `ModelManager` e `serve --config` implementati (`feature/platform-multimodel-roadmap`)
+- **Cosa**: `rustico-server/src/manager.rs` (registro dei nomi, smistamento per `model`, default delle route, arbitro dei gruppi `swap`, `/v1/models` e `/api/models` con stato) e in `rustico-cli/src/serve.rs` `serve --config models.yaml` (`run_config`, un supervisore per modello, `supervise`). Ho aggiunto `--config` a `serve` e reso `--model` obbligatorio solo senza `--config`. In `lib.rs` solo estrazioni di funzioni (`cors_with`, `model_card` e `unix_now` visibili al crate).
+- **Percorso a modello singolo**: il blocco che costruiva `AppState` è diventato `build_state()`, con le stesse istruzioni nello stesso ordine; `serve --model` parte e risponde come prima (provato su `--cpu`). Nessuna modifica a `rustico-engine`, `rustico-model`, kernel, backend, scheduler.
+- **Prova reale** (backend CPU, perché la 3060 è occupata dal tuo `serve` su :8182, che non ho toccato): gruppo `swap` con due modelli sullo stesso GGUF IQ3_XXS, richieste `alpha` → `beta` → `fast/alpha` (route con `temperature 0` e `enable_thinking false`): ogni richiesta ha scaricato l'altro modello e caricato il suo (`loads` 2 e 1, "unloading … to make room", memoria rilasciata), risposte corrette, Ctrl-C pulito. Non è la misura di VRAM richiesta dall'accettazione di P3: i 10 swap sulla 3060 con la VRAM registrata restano da fare a GPU libera.
+- **Test**: 6 nuovi in `manager` (swap A→B→A con ordine dei load, un solo load con 4 richieste concorrenti, FIFO tra due in attesa, pinned → 409, nome sconosciuto → 404, listing con stato, default di route); `rustico-server` 130 verdi, `rustico-cli` 47, `fmt` e `clippy --workspace --all-targets -D warnings` ok.
+- **Scostamenti dall'ADR-008**: soglie sulla VRAM libera a 98% (avviso) e 90% (rifiuto) invece del solo 2%, per non rifiutare un carico se un altro programma usa un po' di memoria; oltre `drain_timeout_s` le richieste in corso vengono **cancellate** (`cancel_all`, lo stesso meccanismo del bottone Unload) invece di aspettarle; `upstreams` e `tool_parser` per route sono accettati ma non ancora applicati (avviso all'avvio).
+- **Non fatto**: i 10 swap con VRAM sulla GPU (serve la 3060 libera); più modelli in gruppi diversi caricati insieme su backend diversi (previsto, non provato); dashboard e `POST /api/models/load|unload`, `POST /api/config/reload` (P3.3).
+
+### 2026-12-21 (parte 9) — M19 (P3.2): progetto del `ModelManager`, nessun codice (`feature/platform-multimodel-roadmap`)
+- Scritto `docs/adr/ADR-008-model-manager.it.md` (proposta). Scoperte che ne guidano la forma: il ciclo carica → serve → scarica con drop completo e salvataggio delle statistiche esiste già (`run`/`session`, usato da `--idle-unload`); `ModelControl` fa già il coalescing; `Client::shutdown` è già un drain. Manca solo che `AppState` (tokenizer, template, vision, grammatiche) è uno solo, e che il gestore tokenizza prima di `ensure_loaded`.
+- Proposta: un `AppState` per modello invariato, con sopra un livello di smistamento per nome (`manager.rs`), un supervisore per modello e un gettone per i gruppi `swap`, controllo della VRAM libera prima di ogni carico; `serve --model` resta sul percorso attuale. Nessuna modifica a motore, kernel, backend. In attesa di approvazione.
+
+### 2026-12-21 (parte 8) — M19 (P3.1): `models.yaml` e `rustico config check` (`feature/platform-multimodel-roadmap`)
+- **Vincolo rispettato**: solo `rustico-cli` (nuovo `config_yaml.rs`, un helper `parse_args` e tre accessor in `serve.rs`, il sottocomando in `main.rs`) e documentazione. Nessuna modifica a motore, kernel, backend, scheduler o decode. La riga di `admit` (`854fb1e`) resta: l'utente ha detto di tenerla.
+- **Schema**: `server`, `groups` (`swap`, `backend`, `device`, `vram_budget`), `models` (path, `splits`, `mmproj`, `aliases`, `ctx`, `parallel`, budget, tipi KV, `spec*`, `pre_fault`, stats, template, `tool_parser`, `default_thinking`, `ttl_s` con 0 = mai, `pinned`, `flags` libero), `routes` di primo livello (`target` + `defaults`), `upstreams`, `server.drain_timeout_s`; `~` espanso nei percorsi. Lo schema segue il `docs/config.example.yaml` già presente (che resta com'è e viene validato dal comando: 0 errori, 1 avviso `cpu-aux` senza modelli, perché l'esempio di bge-m3 è commentato). Per errore l'avevo sovrascritto con un mio esempio; l'ho ripristinato e ho adattato il parser. Chiavi sconosciute rifiutate (`deny_unknown_fields`).
+- **Scelta**: una voce di modello diventa la lista di argomenti di `rustico serve` (`Model::argv`) e viene riparsata con clap (`serve::parse_args`): ogni opzione ha una sola definizione e un modello dal file si comporta come gli stessi flag da riga di comando. `flags:` accetta qualunque altra opzione di `serve`; quelle già coperte da chiavi tipate sono errore.
+- **`rustico config check --config F [--no-files]`**: nomi univoci (id, alias, route), gruppi e backend validi, file esistenti, un solo `pinned` per gruppo `swap`, upstream `http://`, flag riparsati da clap, e per ogni modello la stima del piano di memoria (`rustico_moe::plan`): su Qwen4-35B-A3B Q4_0, ctx 16384, budget 5,8G → 3064 MiB fissi + 17712 MiB di esperti, 16% degli esperti in cache.
+- **Test**: 6 unitari (`config_yaml`), `rustico-cli` 46 verdi, `fmt` e `clippy -D warnings` ok (build senza CUDA). Provato a mano sul GGUF vero.
+- **Dipendenza nuova**: `serde_yaml_ng` 0.10 (fork mantenuto di `serde_yaml`, licenza MIT/Apache) + `serde` con derive nel crate CLI; `serde_yml` è deprecato. Durante il lavoro ho eseguito `git checkout Cargo.lock` scartando la tua modifica non committata: conteneva solo l'allineamento delle versioni del workspace (0.3.0 → 0.3.5), che cargo ha rigenerato identico.
+- **Non fatto**: `routes` e `ttl_s` per modello sono parsati e validati ma non ancora usati dal server; `serve --config` non esiste ancora. **Prossimo passo**: P3.2, `ModelManager` (swap con drain, drop completo di scheduler/modello/backend, verifica VRAM libera, coalescing) in `rustico-server` + supervisore in `serve.rs`: è la parte che tocca il ciclo di vita del modello, da progettare prima di scrivere codice.
+
+### 2026-12-21 (parte 7) — M18 (P2): endpoint Anthropic `/v1/messages` (`feature/platform-multimodel-roadmap`)
+- **Vincolo dell'utente rispettato**: nessuna modifica a kernel, backend (`rustico-cuda`/`sycl`/`cpu`/`vulkan`), modello o percorso di decode. P2 vive solo in `rustico-server` (nuovo `anthropic.rs`, due route in `lib.rs`) più test. (Dalla sessione precedente resta una sola riga fuori da `rustico-server` che tocca lo scheduler: il pareggio nella scelta dello slot in `admit`, commit `854fb1e`, non sul percorso di decode; da ripristinare se la si vuole fuori.)
+- **Come**: la richiesta Anthropic è tradotta in una richiesta chat OpenAI e passa da `chat_completions` (stessi template, tools, thinking, grammatica); la risposta è tradotta indietro, JSON o flusso di eventi. Chiudere lo stream del client fa cadere quello interno e annulla la richiesta nello scheduler. `count_tokens` renderizza il template (con i tools) e conta con il tokenizer del server; le immagini valgono un segnaposto.
+- **Mappatura**: vedi la doc del modulo (`system`, blocchi `text`/`image`/`tool_use`/`tool_result`/`thinking`, `tools`, `tool_choice`, `thinking`, `stop_sequences`, `top_k`). Il blocco `thinking` senza `thinking` nella richiesta segue il default del server; i blocchi di testo vuoti o fatti di soli spazi non vengono emessi; `stop_reason`: `end_turn`/`max_tokens`/`tool_use`.
+- **Test**: 6 end to end (messaggio con thinking + testo + `tool_use` e `usage`; sequenza di eventi con due `tool_use` parallele e indici contigui; secondo turno con `tool_result` e prompt catturato nell'ordine giusto; `tool_choice: any` forzato con grammatica; `count_tokens`; errori in forma Anthropic) e 4 unitari. `rustico-server` 124 verdi, `fmt` e `clippy -D warnings` ok.
+- **Non fatto / non provato**: sessione con Claude Code vero e un modello vero; `ping` dopo 10 s e cancellazione non coperti da test (il modello a copione finisce subito); `cache_control` non forza checkpoint; con `--router` la route non è registrata (resta il proxy `/v1/{*rest}`); un 401 del controllo chiave ha il formato OpenAI. **Prossimo passo**: M19 (P3, `models.yaml` + `ModelManager`), che tocca il ciclo di vita del modello: da fare con cautela sulle parti di caricamento.
+
+### 2026-12-21 (parte 6) — M17: residui di P1 chiusi o decisi (`feature/platform-multimodel-roadmap`)
+- **Immagini su L2 disco**: verificato con un test di riavvio (`images_reach_the_disk_tier_and_come_back_after_a_restart`, `scheduler/tests.rs`): stessa immagine e stesso testo ripartono dai blocchi salvati (32 token, immagine registrata prima dei blocchi), un'altra immagine no. Il codice già funzionava: `warm_from_disk` riceve il prompt con le chiavi derivate dall'immagine.
+- **MTP dopo un'immagine**: provato un ripiego plain per le richieste con immagini; ritirato perché il test esistente `multimodal_request_finishing_in_spec_step_does_not_panic` e il PROGRESS di M15 mostrano che la speculazione con immagini è voluta e provata sulla B60. Nessuna modifica al codice (vedi voce di decisione).
+- **`--parallel 1`**: la conversazione sopravvive a una richiesta ausiliaria solo con la prefix cache attiva (`--prefix-cache-ram`, di default 0): i blocchi del prompt restano e si ripristinano; documentato in MILESTONES.
+- **Argomenti incrementali**: scartati, D-055. **`strict` con `auto`**: resta fuori, serve una grammatica a innesco nel motore.
+- **ADR-007** aggiornato (it/en) con dialetti, `tool_choice`, id, messaggi e i punti aperti. `rustico-engine` scheduler 38 verdi; `rustico-engine` 59 e `rustico-server` 114 verdi, `fmt`/`clippy -D warnings` ok.
+- **Stato di M17**: P1.1–P1.4 chiuse; resta la prova manuale con client e modello reali. **Prossimo passo**: M18 (P2, `/v1/messages`).
+
+### 2026-12-21 (parte 5) — M17: test end to end con payload dei client (`feature/platform-multimodel-roadmap`)
+- **Fatto** (`crates/rustico-server/src/client_compat.rs`, `tests.rs`): modello a copione (`Script`: risponde a ogni richiesta col testo dato, byte per byte, logit netti per resistere a qualsiasi temperatura) dietro l'HTTP vero, con il **template Qwen4 reale** (`tests/golden/chat-template/qwen4.jinja`, `include_str!`). `with_server_model` in `tests.rs` rende il banco generico su modello e contesto (contesto > 64: un passaggio per prompt, niente checkpoint).
+- **7 scenari**: OpenCode (stream + `include_usage`, due tool call parallele nel formato nativo con wrapper, thinking → `reasoning_content`, un solo `finish_reason: tool_calls`, id distinti, usage su chunk a parte, prompt con i tools > 100 token); Goose (storia con `assistant.tool_calls` + `tool`, risposta finale `stop` con `reasoning_content`); `dsh` (`developer`, `reasoning_content` nella storia, risultato `tool` ad array, `tool_choice: required` + `parallel_tool_calls: false`: il copione rispetta la grammatica, una sola chiamata con argomenti secondo lo schema; il prompt catturato mostra `system` al posto di `developer`, il ragionamento precedente e il risultato appiattito); 400 con messaggio per tool forzato inesistente; `tool_choice: none` lascia il testo-chiamata nel `content`; dialetto Hermes rilevato dal template (libero e forzato con grammatica Hermes); OpenWebUI (preflight CORS, card del modello, chat in streaming con parti di contenuto, richiesta ausiliaria del titolo).
+- **Risultato**: 7/7 verdi al primo giro dopo l'aggiustamento del banco di prova; nessun difetto nuovo trovato nel codice di P1. `rustico-server` 114, `rustico-engine` 58, `fmt`/`clippy -D warnings` ok, stabile su 3 esecuzioni.
+- **Limiti dichiarati**: i payload sono ricostruiti dal comportamento documentato dei client, non catturati da una sessione viva; il modello è un copione, quindi niente qualità di generazione; manca ancora la prova manuale con OpenCode/Goose/`dsh`/OpenWebUI e un modello vero. **Prossimo passo**: P2 (`/v1/messages`) o i residui di P1 (argomenti incrementali in streaming).
+
+### 2026-12-21 (parte 4) — M17 (P1.4): OpenWebUI — `/v1/models`, CORS, slot (`feature/platform-multimodel-roadmap`)
+- **`/v1/models`** (`lib.rs::model_card`): oltre a `id`/`owned_by`/`meta`, ora `name`, `status` (`loaded|loading|unloading|unloaded`, da `ModelControl`), `context_length` e `capabilities {chat, tools, reasoning, vision, embeddings}` (tools = c'è un chat template; reasoning = il template cita `enable_thinking`/`reasoning_effort`/`<think>`; vision = c'è `--mmproj`); col router le stesse voci vanno sul modello locale.
+- **CORS** (`cors` middleware, `--cors-origin`/`RUSTICO_CORS_ORIGIN`, elenco separato da virgole o `*`): risponde al preflight prima del controllo della chiave, aggiunge gli header anche a 401 e altri errori, fa eco all'origine se è in elenco (`Vary: Origin`). **Spento di default** (D-054, scostamento dal piano, motivato). In più `auth` accetta la chiave anche come `x-api-key` (serve ai client Anthropic, P2.1).
+- **Slot caldo** (`Scheduler::admit`): a parità di token riusabili e senza slot vuoti, una richiesta nuova prende lo slot con **meno token in cache** invece del primo per indice: con `--parallel ≥ 2` il titolo/tag di OpenWebUI non cancella più la conversazione lunga. Con `--parallel 1` non c'è scelta (la cache del prefisso salva il resto, se attiva).
+- **Test** (4 nuovi lato server, 1 nello scheduler): card del modello con e senza template; CORS spento/acceso/`*`, preflight senza chiave, 401 leggibile, origine estranea; `x-api-key`; lo slot lungo sopravvive a una richiesta estranea e si riprende con `cached ≥ 40`. `rustico-server` 107, `rustico-engine` scheduler 37 verdi, `fmt`/`clippy -D warnings` ok.
+- **Non fatto**: prefix cache con immagini su L2 disco e ripiego MTP dopo un'immagine; nessuna prova con OpenWebUI vero; con `--parallel 1` una richiesta ausiliaria sovrascrive lo slot. **Prossimo passo**: chiusura di M17 con i test dei payload reali dei client (voce finale), poi P2.
+
+### 2026-12-21 (parte 3) — M17 (P1.3): messaggi agentic adattati al template (`feature/platform-multimodel-roadmap`)
+- **Fatto** (`crates/rustico-server/src/messages.rs`, chiamato da `chat_completions` dopo `normalize_tool_arguments`): `messages::normalize(messages, sorgente_template)`: `developer` → `system` salvo template che cita `developer`; contenuti ad array di soli testi (o stringhe) di `system`/`developer`/`assistant`/`tool` uniti in stringa (parti non testuali e contenuti `user` intatti); contenuto `tool` oggetto/numero → JSON in stringa, assente/`null` → `""`; sugli `assistant`, `reasoning` letto come `reasoning_content`, che resta solo se il template contiene `reasoning_content` (e non è vuoto), altrimenti viene tolto. Il template Qwen4 conosce già tutti e tre i casi, quindi per Qwen4 cambia solo l'unione degli array e `tool`.
+- `max_completion_tokens` esisteva già (`GenFields::params`, priorità su `max_tokens`). `stream_options.include_usage` già emetteva il chunk finale `choices: []` con `usage` dopo quello di `finish_reason`; ora c'è un test che lo verifica con `tools` + `reasoning_format: deepseek`.
+- **Test** (7 nuovi): 5 unitari in `messages.rs` e 2 HTTP: un template severo che rifiuta ruolo `developer`, contenuti non stringa e `reasoning_content` accetta la conversazione di un agente (developer, user ad array, assistant con tool_calls e thoughts, tool ad array); chiusura dello stream con usage. `rustico-server` 104 verdi, `fmt` e `clippy -D warnings` ok.
+- **Non fatto**: nessuna prova con client reali (OpenCode, Goose, dsh); `name` dei messaggi tool non toccato; turni `assistant` con `content: null` lasciati come sono (il template Qwen4 li gestisce, altri non verificati). **Prossimo passo**: P1.4 (metadati di `/v1/models`, `--cors-origin`, protezione dello slot dalle richieste ausiliarie di OpenWebUI).
+
+### 2026-12-21 (parte 2) — M17 (P1.2): `tool_choice` con vincolo GBNF (`feature/platform-multimodel-roadmap`)
+- **Fatto**: `ToolChoice { Auto, None, Required, Function(nome) }` da `tool_choice` (stringa o `{"type":"function","function":{"name"}}`); `toolcalls::tool_grammar(dialetto, tools, scelta, parallel)` costruisce una GBNF dalla sintassi del dialetto attivo con gli argomenti vincolati allo schema `parameters` di ogni tool (`rustico_engine::grammar::schemas_to_gbnf`, regole senza collisioni tra schemi, più `gbnf_literal`). `none`: i tools non arrivano al template e non si parsa nulla; `required`: una o più chiamate di un tool qualsiasi; funzione forzata: solo quel tool; `parallel_tool_calls: false`: una sola chiamata. `ChatRequest` ha `tool_choice` e `parallel_tool_calls`; la grammatica entra in `GenParams.grammar` (quindi anche il thinking si spegne se la richiesta non dice altro, come per `response_format`). 400 se: nome non presente in `tools`, `required` senza tools o con lista vuota, valore non valido, o scelta forzata insieme a `response_format`/`json_schema`/`grammar`.
+- **Qwen4**: gli argomenti forzati escono come un unico oggetto JSON dentro `<function=nome>` (letto da `arguments_to_json`), non come blocchi `<parameter=…>`: il testo di un blocco non ha escaping da vincolare. **Correzione collaterale**: il template Qwen4 chiede `<tool_call>\n<function=…>…</function>\n</tool_call>` e il parser lasciava i due tag del wrapper nel `content`; ora li toglie (anche a pezzi da 1 carattere); un `<tool_call>` isolato resta testo.
+- **Test** (11 nuovi): valori di `tool_choice`; per ogni dialetto la grammatica accetta una chiamata ben formata, rifiuta prosa, argomento obbligatorio mancante e altro tool, e ciò che accetta torna indietro dal parser del dialetto; `required` con più tool e chiamate parallele contro `parallel=false`; errori e no-op; wrapper Qwen4; 400 via HTTP. `rustico-server` 97, `rustico-engine` 57, `rustico-cli` 40 verdi; `fmt` e `clippy -D warnings` ok.
+- **Non fatto / non provato**: `strict: true` con `tool_choice: auto` (serve una grammatica attivata dal primo marcatore, il motore non la ha); nessuna prova con un modello reale (le grammatiche sono verificate solo contro i parser). **Prossimo passo**: P1.3 (`max_completion_tokens` già c'è; `developer`, messaggi `tool`, `reasoning_content` nei turni, `include_usage`).
+
+### 2026-12-21 — M17 (P1.1): parser di tool call multi-dialetto (`feature/platform-multimodel-roadmap`)
+- **Fatto** (`crates/rustico-server/src/toolcalls.rs`, `reasoning.rs`, `lib.rs`; `rustico-tokenizer/src/chat.rs`; `rustico-cli/src/{chatopts,serve,main}.rs`): `ToolDialect { Qwen4, HermesJson, DeepSeek, Mistral, Auto }` con `FromStr` e `detect(template, arch)` (prima i marcatori del template: `<function=` → Qwen4, `tool▁calls▁begin` → DeepSeek, `[TOOL_CALLS]` → Mistral, `<tool_call>` → Hermes; poi l'architettura). `Parser::with_dialect`; Qwen4 invariato (`Qwen4Parser`), gli altri tre su un `BlockParser` unico (blocco aperto/chiuso da tag, oppure fino alla fine del valore JSON per Mistral, con scansione che ignora le parentesi nelle stringhe). DeepSeek legge sia la forma V3/R1 (`function<sep>nome` + fence ```json) sia quella V3.1 (`nome<sep>{…}`). Un blocco il cui corpo non è una chiamata valida resta `content` letterale; nessun byte perso.
+- `ChatTemplate::source()`, `ChatDefaults.tool_dialect`, flag `--tool-parser auto|qwen4|hermes_json|deepseek|mistral` (`RUSTICO_TOOL_PARSER`), risolto all'avvio con architettura del GGUF e stampato; id delle chiamate ora unici (`call_` + 24 hex, non più `call_0`) per non ripetersi tra i turni.
+- `Cmd::Run` in `main.rs` ora `Box<run::Args>` (il nuovo flag ha spinto `ChatArgs` oltre la soglia di `clippy::large_enum_variant`).
+- **Test**: 7 nuovi in `toolcalls` (Hermes, DeepSeek V3/R1 e V3.1, Mistral con `]`/`}` dentro stringhe, testo non valido o non chiuso, nomi e rilevamento), tutti con chunking da 1 carattere a intero; `rustico-server` 91, `rustico-tokenizer`, `rustico-cli` 40 verdi, `fmt` e `clippy -D warnings` (workspace senza `rustico-sycl`) ok. **Non provato** con un modello reale che scriva Hermes/DeepSeek/Mistral (nessun modello di quelle famiglie in locale): i formati sono ricavati dai template ufficiali, da verificare con P4.
+- **Aperto**: `arguments` incrementale in streaming, `parallel_tool_calls` come campo di richiesta, `tool_choice` (P1.2), ADR-007 da aggiornare con i dialetti. **Prossimo passo**: P1.2 (`tool_choice` + GBNF per dialetto).
+
 ### 2026-12-20 (parte 12) — Tuning Playground `temp=0,7`, `--pre-fault` e tenuta termica CPU (`docs/bench/2026-12-20-cuda-playground-thermal.md`)
 - Diagnosticato dal server live (`/api/stats`) il calo progressivo su generazioni lunghe da Playground: `ThreadPool::spin = 1500 µs` bruciava 400–700% CPU continui durante i gap GPU spingendo il laptop a `90 °C / 1,6 GHz` (`15,5 tok/s`); inoltre `mtp_draft_sampled` usava `cum_q < 0,25` (69% rollback su 6 GB) e `SpecCosts::decode_ms` restava congelato sul picco cold-start (`41 ms`).
 - **Fix applicati**:
@@ -2765,7 +3438,16 @@
   preset esistenti (DQ-X2). — Il GPTQ simmetrico int4 g128 è esattamente `(q−8)·scala`: nessuna riquantizzazione, nessun tipo nuovo, kernel
   Q4_0 minimo. — Scartati: lettura diretta dei safetensors (APP.md; non più veloce, avvio più lento), tipo da 66 byte/128 (rimandato, serve un kernel).
 - **D-053 (2026-12-19)** — `APP.md` aggiornato su richiesta esplicita dell'utente (nuova §14 e ritocchi a §4.1, §8.1, §9, §11, §12): backend SYCL/Vulkan, tool calling, quantize, distribuzione con `scripts/package-release.sh` e `release.yml`. Il branch `website` (GitHub Pages) non va mai cancellato (AGENTS.md §9).
+- **D-056 (2026-12-21)** — Porting di `nemochonk` (NemoChonk Nano) con target **Arc Pro B60 + 25–32 GB di RAM**, scelta dell'utente, su
+  `feature/nemochonk`, **senza merge finché non lo chiede**. Riapre il rinvio delle nuove architetture; si estende per aggiunta e `qwen4exp` resta
+  invariato. NemoChonk è esentato dal requisito di girare sulla RTX 3060 (AGENTS.md §7). GGUF prodotto in locale dai safetensors ufficiali di Mistral, non da quantizzazioni di terzi (correzione dell'utente, 2026-12-22). Numeri D-056/M21
+  per non collidere con `feature/platform-multimodel-roadmap`. Piano: `docs/piano-nemochonk.md`.
+
+- **D-054 (2026-12-21, confermata dall'utente)** — `--cors-origin` è **spento di default**, non `*` come scriveva `docs/piano-piattaforma-multimodello.md` (P1.4). Motivo: un server locale senza chiave con `*` lascerebbe a qualunque pagina web aperta nel browser dell'utente la possibilità di generare testo, leggere i log e scaricare il modello (`/api/model/unload`). Chi usa una UI nel browser passa `--cors-origin '*'` (o un elenco di origini, `RUSTICO_CORS_ORIGIN`); OpenWebUI che chiama dal suo backend non ne ha bisogno. Alternativa se si preferisce il default del piano: cambiare il valore di partenza in `serve.rs`.
+- **D-055 (2026-12-21)** — Gli argomenti delle tool call **non** vanno in streaming incrementale (`function.arguments` a pezzi): ogni chiamata esce intera alla chiusura. Motivo: il formato nativo Qwen4 (`<parameter=k>valore</parameter>`) si converte in JSON solo a blocco finito; per gli altri dialetti il corpo è già JSON, ma i client previsti (OpenCode, Goose, `dsh`, OpenWebUI) ricostruiscono la chiamata dai frammenti e funzionano anche con un frammento solo, e non c'è una misura che mostri un timeout su scritture lunghe (lo stream ha il keep-alive). Da riaprire se un client lo richiede.
+- **Voce del piano superata (P1.4, MTP dopo un'immagine)**: `docs/piano-piattaforma-multimodello.md` chiedeva un ripiego plain se MTP è attivo su un turno con immagine; la speculazione con immagini però funziona ed è stata provata sulla B60 (`--spec mtp --spec-force --mmproj`, test `multimodal_request_finishing_in_spec_step_does_not_panic`), quindi spegnerla toglierebbe una funzione che va. Nessuna modifica.
 ## Problemi noti / domande aperte
+- [x] **`rustico-sycl --test hc_fuse` si interrompeva a volte** (2026-12-22, B60, circa 5% delle esecuzioni: abort `malloc(): unaligned tcache chunk detected` o segfault): due thread che chiamano `sycl::device::get_devices` insieme corrompono lo heap dentro libsycl (oneAPI 2026.3, `detail::parseAllowList`). `rustico-sycl` ora enumera i dispositivi una volta sola.
 - [x] **Batch SYCL non identico** (2026-12-17, corretto con D-049; `docs/bench/2026-12-17-roofline-b60.md` §3): con `serve --sycl 2
   --parallel 4` il prompt `essay3` di `scripts/stream_bench.py` in greedy dà 434 token da solo (12/12) e a volte
   512 con 4 richieste uguali insieme. Contraddice l'identità bit per bit di `multi_seq` sul percorso SYCL: va

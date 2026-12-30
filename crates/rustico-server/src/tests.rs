@@ -30,9 +30,9 @@ fn byte_chars() -> Vec<char> {
     t
 }
 
-const EOG: u32 = 256;
+pub(crate) const EOG: u32 = 256;
 
-fn toy_tokenizer() -> Tokenizer {
+pub(crate) fn toy_tokenizer() -> Tokenizer {
     let mut tokens: Vec<String> = byte_chars().iter().map(|c| c.to_string()).collect();
     tokens.push("<|im_end|>".into());
     let n = tokens.len();
@@ -151,14 +151,48 @@ fn with_server_chat<R>(
     defaults: crate::reasoning::ChatDefaults,
     f: impl AsyncFnOnce(Router) -> R,
 ) -> R {
+    with_server_cors(api_key, routing, chat, defaults, &[], f)
+}
+
+fn with_server_cors<R>(
+    api_key: Option<&str>,
+    routing: Option<&str>,
+    chat: Option<rustico_tokenizer::ChatTemplate>,
+    defaults: crate::reasoning::ChatDefaults,
+    cors: &[&str],
+    f: impl AsyncFnOnce(Router) -> R,
+) -> R {
+    with_server_model(Fake, 64, api_key, routing, chat, defaults, cors, f)
+}
+
+/// Like `with_server_cors`, over any model and context size.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_server_model<M, R>(
+    model: M,
+    n_ctx: usize,
+    api_key: Option<&str>,
+    routing: Option<&str>,
+    chat: Option<rustico_tokenizer::ChatTemplate>,
+    defaults: crate::reasoning::ChatDefaults,
+    cors: &[&str],
+    f: impl AsyncFnOnce(Router) -> R,
+) -> R
+where
+    M: Forward + Send,
+    M::Error: Send,
+    M::State: Send,
+    M::Checkpoint: Send,
+{
+    // A large context is for scripted models that need each prompt in one pass.
+    let big = n_ctx > 64;
     let sched = Scheduler::new(
-        Fake,
+        model,
         SchedulerConfig {
             n_slots: 2,
-            n_ctx: 64,
-            prefill_chunk: 16,
+            n_ctx,
+            prefill_chunk: if big { n_ctx } else { 16 },
             idle_chunk: 0,
-            prompt_checkpoints: true,
+            prompt_checkpoints: !big,
             max_queue: 0,
         },
     )
@@ -172,13 +206,14 @@ fn with_server_chat<R>(
             chat,
             ServerConfig {
                 model_name: "toy".into(),
-                n_ctx: 64,
+                n_ctx,
                 n_slots: 2,
                 api_key: api_key.map(Into::into),
                 slot_save_path: None,
             },
         )
         .with_chat_defaults(defaults)
+        .with_cors_origins(cors.iter().map(|c| c.to_string()).collect())
         .with_capture(8);
         if let Some(t) = routing {
             let cfg = crate::router::RouterConfig::parse(t).unwrap();
@@ -198,7 +233,12 @@ fn with_server_chat<R>(
     })
 }
 
-async fn call(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, String) {
+pub(crate) async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, String) {
     let req = Http::builder()
         .method(method)
         .uri(uri)
@@ -1028,5 +1068,247 @@ fn embeddings_and_their_options() {
         }
         let (s, _) = call(&app, "POST", "/v1/rerank", json!({"query": "q"})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    });
+}
+
+#[test]
+fn tool_choice_is_validated_before_the_request_runs() {
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        Default::default(),
+        async |app| {
+            for extra in [
+                json!({"tools": tools, "tool_choice": {"type": "function", "function": {"name": "g"}}}),
+                json!({"tool_choice": "required"}),
+                json!({"tools": tools, "tool_choice": "sometimes"}),
+                json!({"tools": tools, "tool_choice": "required", "response_format": {"type": "json_object"}}),
+            ] {
+                let (st, body) = call(
+                    &app,
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(extra.clone()),
+                )
+                .await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{extra}: {body}");
+            }
+            // `none` and `required` with a known tool are accepted.
+            for choice in [
+                json!("none"),
+                json!("required"),
+                json!({"type": "function", "function": {"name": "f"}}),
+            ] {
+                let (st, body) = call(
+                    &app,
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(json!({"tools": tools, "tool_choice": choice})),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK, "{choice}: {body}");
+            }
+        },
+    );
+}
+
+/// A template that refuses what an agentic client sends unless the server adapts it first.
+fn strict_template() -> rustico_tokenizer::ChatTemplate {
+    rustico_tokenizer::ChatTemplate::new(
+        "{% for m in messages %}\
+         {% if m.role not in ('system', 'user', 'assistant', 'tool') %}{{ raise_exception('role ' ~ m.role) }}{% endif %}\
+         {% if m.role != 'user' and m.content is not string %}{{ raise_exception('content of ' ~ m.role) }}{% endif %}\
+         {% if m['reasoning' ~ '_content'] is defined %}{{ raise_exception('thoughts') }}{% endif %}\
+         {{ m.content }}{% endfor %}",
+        "",
+        "",
+    )
+    .unwrap()
+}
+
+#[test]
+fn agentic_messages_reach_a_strict_template_in_a_shape_it_accepts() {
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    with_server_chat(
+        None,
+        None,
+        Some(strict_template()),
+        Default::default(),
+        async |app| {
+            let body = json!({
+                "messages": [
+                    {"role": "developer", "content": "be brief"},
+                    {"role": "user", "content": [{"type": "text", "text": "weather?"}]},
+                    {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+                     "reasoning_content": "I should call f",
+                     "tool_calls": [{"id": "call_1", "type": "function",
+                                     "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "sunny"}]},
+                ],
+                "tools": tools, "max_completion_tokens": 8, "temperature": 0,
+            });
+            let (st, resp) = call(&app, "POST", "/v1/chat/completions", body).await;
+            assert_eq!(st, StatusCode::OK, "{resp}");
+        },
+    );
+}
+
+#[test]
+fn usage_chunk_closes_a_stream_after_the_finish_chunk() {
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        Default::default(),
+        async |app| {
+            let (st, body) = call(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                chat_body(
+                    json!({"stream": true, "stream_options": {"include_usage": true},
+                             "tools": tools, "reasoning_format": "deepseek"}),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let chunks: Vec<Value> = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|d| *d != "[DONE]")
+                .map(|d| serde_json::from_str(d).unwrap())
+                .collect();
+            let n = chunks.len();
+            assert!(n >= 3, "{body}");
+            let last = &chunks[n - 1];
+            assert_eq!(last["choices"], json!([]), "usage chunk has no choices");
+            assert!(
+                last["usage"]["total_tokens"].as_u64().unwrap() > 0,
+                "{last}"
+            );
+            let finish = &chunks[n - 2];
+            assert!(
+                finish["choices"][0]["finish_reason"].is_string(),
+                "{finish}"
+            );
+            assert!(
+                chunks[..n - 1]
+                    .iter()
+                    .all(|c| c.get("usage").is_none_or(|u| u.is_null()))
+            );
+        },
+    );
+}
+
+#[test]
+fn models_lists_state_context_and_abilities() {
+    with_server_chat(
+        None,
+        None,
+        Some(think_template()),
+        Default::default(),
+        async |app| {
+            let (st, body) = call(&app, "GET", "/v1/models", json!(null)).await;
+            assert_eq!(st, StatusCode::OK);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let m = &v["data"][0];
+            assert_eq!(m["id"], "toy");
+            assert_eq!(m["status"], "loaded");
+            assert_eq!(m["context_length"], 64);
+            assert_eq!(m["owned_by"], "rustico");
+            assert_eq!(m["capabilities"]["vision"], false);
+            assert_eq!(m["capabilities"]["tools"], true);
+            assert_eq!(m["capabilities"]["reasoning"], true);
+            assert_eq!(m["meta"]["n_ctx"], 64);
+        },
+    );
+    // Without a chat template there is no chat.
+    with_server(None, async |app| {
+        let (_, body) = call(&app, "GET", "/v1/models", json!(null)).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["data"][0]["capabilities"]["chat"], false);
+        assert_eq!(v["data"][0]["capabilities"]["tools"], false);
+    });
+}
+
+async fn raw(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)]) -> Response<Body> {
+    let mut b = Http::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    app.clone()
+        .oneshot(b.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+#[test]
+fn cors_is_off_by_default_and_answers_preflight_when_on() {
+    with_server(Some("k"), async |app| {
+        let r = raw(&app, "GET", "/health", &[("origin", "http://ui.test")]).await;
+        assert!(r.headers().get("access-control-allow-origin").is_none());
+    });
+    with_server_cors(
+        Some("k"),
+        None,
+        None,
+        Default::default(),
+        &["http://ui.test"],
+        async |app| {
+            // The preflight carries no key and still succeeds.
+            let r = raw(
+                &app,
+                "OPTIONS",
+                "/v1/chat/completions",
+                &[
+                    ("origin", "http://ui.test"),
+                    ("access-control-request-method", "POST"),
+                    (
+                        "access-control-request-headers",
+                        "authorization,content-type",
+                    ),
+                ],
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::NO_CONTENT);
+            let h = r.headers();
+            assert_eq!(h["access-control-allow-origin"], "http://ui.test");
+            assert_eq!(
+                h["access-control-allow-headers"],
+                "authorization,content-type"
+            );
+            assert!(
+                h["access-control-allow-methods"]
+                    .to_str()
+                    .unwrap()
+                    .contains("POST")
+            );
+            // A refused request still carries the header, so the browser can read the 401.
+            let r = raw(&app, "GET", "/v1/models", &[("origin", "http://ui.test")]).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(r.headers()["access-control-allow-origin"], "http://ui.test");
+            // Another origin gets nothing.
+            let r = raw(&app, "GET", "/health", &[("origin", "http://evil.test")]).await;
+            assert!(r.headers().get("access-control-allow-origin").is_none());
+        },
+    );
+    with_server_cors(None, None, None, Default::default(), &["*"], async |app| {
+        let r = raw(&app, "GET", "/health", &[("origin", "http://any.test")]).await;
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    });
+}
+
+#[test]
+fn the_key_may_come_as_x_api_key() {
+    with_server(Some("k"), async |app| {
+        let ok = raw(&app, "GET", "/v1/models", &[("x-api-key", "k")]).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let bad = raw(&app, "GET", "/v1/models", &[("x-api-key", "nope")]).await;
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        let bearer = raw(&app, "GET", "/v1/models", &[("authorization", "Bearer k")]).await;
+        assert_eq!(bearer.status(), StatusCode::OK);
     });
 }

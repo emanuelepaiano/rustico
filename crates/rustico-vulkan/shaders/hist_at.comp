@@ -1,0 +1,16 @@
+#version 450
+// The convolution history (last h inputs of every channel) after the first n tokens of a pass, from
+// the history before it and the inputs of the pass.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer B { float before[]; };
+layout(std430, binding = 2) writeonly buffer H { float hist[]; };
+layout(push_constant) uniform P { uint n; uint width; uint h; } p;
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.width) return;
+    for (uint i = 0u; i < p.h; i++) {
+        const int at = int(p.n + i) - int(p.h);
+        hist[c * p.h + i] = at >= 0 ? x[uint(at) * p.width + c] : before[c * p.h + i + p.n];
+    }
+}

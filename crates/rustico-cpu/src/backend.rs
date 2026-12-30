@@ -57,6 +57,7 @@ impl Backend for CpuBackend {
     type Attention<'m> = QsaWeights<'m>;
     type Moe<'m> = MoeWeights<'m>;
     type Engram<'m> = EngramWeights<'m>;
+    type FusedMoe<'m> = ();
 
     type DeltaNetState = DeltaNetState;
     type AttentionState = QsaCache;

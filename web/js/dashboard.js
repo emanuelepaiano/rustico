@@ -37,6 +37,23 @@ function chart(c, series, unit = '') {
     });
     x.stroke();
   }
+  c._meta = { series, unit, L, w };
+  if (!c._tip) {
+    c._tip = true;
+    c.addEventListener('mousemove', e => {
+      const m = c._meta;
+      if (!m || !m.series.length) return;
+      const r = c.getBoundingClientRect(), rel = (e.clientX - r.left - m.L) / Math.max(m.w - m.L, 1);
+      if (rel < 0 || rel > 1) { c.title = ''; return; }
+      const parts = m.series.map(s => {
+        const n = s.n || s.data.length;
+        const idx = Math.min(s.data.length - 1, Math.max(0, Math.round(rel * Math.max(n - 1, 1))));
+        const v = s.data[idx];
+        return v == null ? null : (s.label ? s.label + ': ' : '') + fmt(v, v < 10 ? 1 : 0) + m.unit;
+      }).filter(Boolean);
+      c.title = parts.join(' · ');
+    });
+  }
 }
 
 function heat(c, s) {
@@ -169,17 +186,17 @@ export function mount(root) {
       [fmt(s.uptime_s / 60, 0) + ' min', s.model + ' · ' + s.n_slots + '×' + s.n_ctx + ' ctx'],
     ].map(([b, l]) => `<div><b>${esc(b)}</b><span>${esc(l)}</span></div>`).join('');
     hist.dec.n = hist.pre.n = hist.hit.n = N;
-    chart(q('#c-tp'), [{ data: hist.dec, color: '--a', n: N }, { data: hist.pre, color: '--c', n: N }]);
+    chart(q('#c-tp'), [{ data: hist.dec, color: '--a', n: N, label: 'decode' }, { data: hist.pre, color: '--c', n: N, label: 'prefill' }], ' tok/s');
     const rr = rec.slice(0, 60).reverse();
-    chart(q('#c-lat'), [{ data: rr.map(r => r.ttft_ms), color: '--b', bars: true }, { data: rr.map(r => r.decode_tok_s > 0 ? 1000 / r.decode_tok_s : null), color: '--a', n: rr.length }], ' ms');
-    chart(q('#c-hit'), [{ data: hist.hit, color: '--a', n: N }], '%');
+    chart(q('#c-lat'), [{ data: rr.map(r => r.ttft_ms), color: '--b', bars: true, label: 'TTFT' }, { data: rr.map(r => r.decode_tok_s > 0 ? 1000 / r.decode_tok_s : null), color: '--a', n: rr.length, label: 'inter-token' }], ' ms');
+    chart(q('#c-hit'), [{ data: hist.hit, color: '--a', n: N, label: 'hit rate' }], '%');
     const g = s.device.gauges, c0 = s.cache;
     const bar = (l, v, m) => `<div>${l}: ${mb(v)}${m ? ' / ' + mb(m) : ''}</div><div class="bar"><i style="width:${m ? Math.min(100, 100 * v / m) : 0}%"></i></div>`;
     const hs = s.host, pin = g.host_pinned_bytes;
     q('#mem').innerHTML = (g.vram_pool_in_use_bytes == null ? '<div class="mut">no memory report from this backend</div>'
       : '<div class="mut" style="font-size:12px">GPU</div>' + bar('VRAM pool in use', g.vram_pool_in_use_bytes, g.vram_pool_budget_bytes) + bar('VRAM pool peak', g.vram_pool_peak_bytes, g.vram_pool_budget_bytes)
       + (g.kv_paged_used_bytes != null ? bar('K/V rows (paged)', g.kv_paged_used_bytes, g.kv_paged_mapped_bytes) : '')
-      + `<div class="kv"><span>experts uploaded to VRAM</span><span>${fmt(g.expert_cache_uploads, 0)} (${mb(g.expert_cache_upload_bytes)})</span></div>`)
+      + (g.expert_cache_uploads != null ? `<div class="kv"><span>experts uploaded to VRAM</span><span>${fmt(g.expert_cache_uploads, 0)} (${mb(g.expert_cache_upload_bytes)})</span></div>` : ''))
       + (hs ? '<div class="mut" style="font-size:12px;margin-top:10px">Host RAM</div>' + bar('machine in use', hs.total - hs.available, hs.total) + bar('process heap (caches, buffers)', hs.rss_anon, hs.total) + bar('process mapped model (resident)', hs.rss_file, hs.total) + (pin != null ? bar('pinned (DMA, staging, K/V in RAM)', pin, g.host_pinned_peak_bytes) : '') : '')
       + (c0.prefix_ram ? bar('prefix cache (RAM tier)', c0.prefix_ram.bytes_used, c0.prefix_ram.bytes_budget) : '');
     const pr = c0.prefix_ram, dk = c0.prefix_disk, ng = c0.ngram;

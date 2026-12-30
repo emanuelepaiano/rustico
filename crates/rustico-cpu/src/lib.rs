@@ -6,9 +6,14 @@
 
 mod backend;
 pub mod engram;
+pub mod fast;
 pub mod hwbench;
 pub mod kernels;
+pub mod minicpm;
+pub mod moe_arch;
+pub mod pager;
 pub mod reference;
 pub mod threads;
 
 pub use backend::CpuBackend;
+pub use fast::FastCpuBackend;

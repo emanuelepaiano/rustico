@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32) in;
+#include "gdp_head.glsl"
+layout(std430, binding = 0) buffer M { float mixed[]; };
+// L2 norm of every q and k (the k of one step and group)
+void main() {
+    const uint vec = gl_WorkGroupID.x, t = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    const uint base = t * CHANNELS + vec * p.n;
+    float sum = 0.0;
+    for (uint i = lane; i < p.n; i += 32u) sum += mixed[base + i] * mixed[base + i];
+    const float scale = inversesqrt(subgroupAdd(sum) + 1e-6);
+    for (uint i = lane; i < p.n; i += 32u) mixed[base + i] *= scale;
+}

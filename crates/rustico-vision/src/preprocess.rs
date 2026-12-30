@@ -1,4 +1,4 @@
-use crate::VisionConfig;
+use crate::{Projector, VisionConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PreprocessError {
@@ -86,6 +86,9 @@ impl<'a> Preprocessor<'a> {
         if img.w > 65536 || img.h > 65536 {
             return Err(PreprocessError::TooLarge { w: img.w, h: img.h });
         }
+        if self.cfg.projector == Projector::Inkling2V {
+            return self.run_inkling2v(img);
+        }
         let (tw, th) = self.target_size(img.w, img.h);
         let r = resize_bicubic(img, tw, th);
         let n = tw * th;
@@ -93,6 +96,44 @@ impl<'a> Preprocessor<'a> {
         for (i, px) in r.data.chunks_exact(3).enumerate() {
             for c in 0..3 {
                 data[c * n + i] = (px[c] as f32 / 255.0 - self.cfg.mean[c]) / self.cfg.std[c];
+            }
+        }
+        Ok(PreprocessedImage { w: tw, h: th, data })
+    }
+
+    /// `mtmd_image_preprocessor_inkling2v::preprocess`: only resize when aligned area exceeds
+    /// `max_pixels`, then pad right/bottom to a multiple of `align` with `-1.0` in raw pixel
+    /// space before `(px - mean*255) / (std*255)` normalization.
+    fn run_inkling2v(&self, img: &Rgb8) -> Result<PreprocessedImage, PreprocessError> {
+        let align = self.cfg.align();
+        let align_up = |x: usize| x.div_ceil(align) * align;
+        let too_large = self.cfg.max_pixels > 0
+            && (align_up(img.w) as u64) * (align_up(img.h) as u64) > self.cfg.max_pixels as u64;
+        let resized;
+        let src = if too_large {
+            let (rw, rh) = self.target_size(img.w, img.h);
+            resized = resize_bicubic(img, rw, rh);
+            &resized
+        } else {
+            img
+        };
+        let tw = align_up(src.w);
+        let th = align_up(src.h);
+        let n = tw * th;
+        let mut data = vec![0f32; 3 * n];
+        let pad_val: [f32; 3] =
+            std::array::from_fn(|c| (-1.0 / 255.0 - self.cfg.mean[c]) / self.cfg.std[c]);
+        for c in 0..3 {
+            data[c * n..(c + 1) * n].fill(pad_val[c]);
+        }
+        for y in 0..src.h {
+            for x in 0..src.w {
+                let s_idx = (y * src.w + x) * 3;
+                let d_idx = y * tw + x;
+                for c in 0..3 {
+                    data[c * n + d_idx] =
+                        (src.data[s_idx + c] as f32 / 255.0 - self.cfg.mean[c]) / self.cfg.std[c];
+                }
             }
         }
         Ok(PreprocessedImage { w: tw, h: th, data })
@@ -206,6 +247,7 @@ mod tests {
 
     fn cfg() -> VisionConfig {
         VisionConfig {
+            projector: Projector::Qwen3Vl,
             n_embd: 1152,
             n_ff: 4304,
             n_layer: 27,
@@ -219,6 +261,7 @@ mod tests {
             std: [0.5; 3],
             min_pixels: 8 * 1024,
             max_pixels: 2116 * 1024,
+            n_wa_pattern: 0,
         }
     }
 
@@ -285,5 +328,40 @@ mod tests {
         assert_eq!((d.w, d.h), (5, 3));
         assert_eq!(&d.data[0..3], &[0, 0, 7]);
         assert!(decode(b"not an image").is_err());
+    }
+
+    #[test]
+    fn inkling2v_pads_without_resizing_small_images() {
+        let c = VisionConfig {
+            projector: Projector::Inkling2V,
+            n_embd: 1024,
+            n_ff: 4096,
+            n_layer: 23,
+            n_head: 16,
+            patch_size: 20,
+            n_pos_side: 32,
+            merge: 2,
+            proj_dim: 2304,
+            eps: 1e-5,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            min_pixels: 40 * 40,
+            max_pixels: 32 * 32 * 40 * 40,
+            n_wa_pattern: 0,
+        };
+        let img = Rgb8 {
+            w: 50,
+            h: 30,
+            data: vec![255; 50 * 30 * 3],
+        };
+        let out = Preprocessor::new(&c).run(&img).unwrap();
+        // Aligned up to 80×40 without resizing.
+        assert_eq!((out.w, out.h), (80, 40));
+        assert_eq!(out.n_tokens(&c), 2);
+        // Real pixel (0, 0) = (255/255 - 0.5)/0.5 = 1.0
+        assert!((out.data[0] - 1.0).abs() < 1e-6);
+        // Padded pixel (50, 0) = (-1/255 - 0.5)/0.5
+        let want_pad = (-1.0 / 255.0 - 0.5) / 0.5;
+        assert!((out.data[50] - want_pad).abs() < 1e-6);
     }
 }

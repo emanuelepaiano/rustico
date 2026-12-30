@@ -278,3 +278,32 @@ pub fn schema_to_gbnf(schema: &Value) -> Result<String, GrammarError> {
     }
     Ok(out)
 }
+
+/// A GBNF literal that matches exactly `s`.
+pub fn gbnf_literal(s: &str) -> String {
+    lit(s)
+}
+
+/// GBNF for several schemas at once, for grammars that embed them (tool-call arguments): the
+/// prelude and the rules of every schema (names do not collide) without a `root`, plus the rule
+/// name that matches each schema, in order.
+pub fn schemas_to_gbnf(schemas: &[Value]) -> Result<(String, Vec<String>), GrammarError> {
+    let mut out = String::from(PRELUDE);
+    let mut roots = Vec::with_capacity(schemas.len());
+    let mut n = 0;
+    for schema in schemas {
+        let mut c = Conv {
+            root: schema,
+            rules: Vec::new(),
+            by_body: HashMap::new(),
+            refs: HashMap::new(),
+            n,
+        };
+        roots.push(c.visit(schema, 0)?);
+        n = c.n;
+        for (name, body) in &c.rules {
+            out.push_str(&format!("{name} ::= {body}\n"));
+        }
+    }
+    Ok((out, roots))
+}

@@ -52,6 +52,9 @@ fn reuse_limit(class: usize) -> usize {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
     pub budget: usize,
+    /// What the pool can really hold now: less than `budget` when another program took part of
+    /// the device's memory ([`MemPool::refresh_limit`]).
+    pub limit: usize,
     /// Bytes taken from the driver: in use plus cached.
     pub reserved: usize,
     pub in_use: usize,
@@ -64,10 +67,38 @@ pub struct PoolStats {
     pub misses: u64,
 }
 
+impl PoolStats {
+    /// Bytes that can still be taken, cached blocks included.
+    pub fn room(&self) -> usize {
+        self.limit.saturating_sub(self.in_use)
+    }
+
+    /// Another program holds device memory the budget counted on.
+    pub fn shared(&self) -> bool {
+        self.limit < self.budget
+    }
+
+    /// The [`room`](Self::room) the expert cache may fill: on a shared device the last part
+    /// stays free for the passes.
+    pub(crate) fn cache_room(&self) -> usize {
+        let keep = if self.shared() { SHARED_MARGIN } else { 0 };
+        self.room().saturating_sub(keep)
+    }
+}
+
+/// Device memory left to the driver when another program shares the device.
+const DRIVER_SLACK: usize = 64 << 20;
+
+/// More slack for a pass while the device is shared: what it takes beside its scratch (K/V
+/// pages, checkpoints) no longer has the plan's reserve to fall back on.
+pub(crate) const SHARED_MARGIN: usize = 256 << 20;
+
 struct State {
     stats: PoolStats,
     /// Cached blocks by size.
     free: BTreeMap<usize, Vec<CudaSlice<u8>>>,
+    /// An allocation failed since the last [`MemPool::take_short`].
+    short: bool,
 }
 
 impl State {
@@ -93,9 +124,11 @@ impl MemPool {
             state: Arc::new(Mutex::new(State {
                 stats: PoolStats {
                     budget,
+                    limit: budget,
                     ..PoolStats::default()
                 },
                 free: BTreeMap::new(),
+                short: false,
             })),
         }
     }
@@ -114,6 +147,26 @@ impl MemPool {
         self.lock().stats
     }
 
+    /// Asks the driver how much memory is free (a few microseconds) and updates
+    /// [`PoolStats::limit`].
+    pub fn refresh_limit(&self) -> Result<PoolStats> {
+        let (free, _) = self.device.mem_info()?;
+        let mut st = self.lock();
+        let s = &mut st.stats;
+        s.limit = s.budget.min(s.reserved + free.saturating_sub(DRIVER_SLACK));
+        Ok(*s)
+    }
+
+    /// Whether an allocation failed since the previous call.
+    pub(crate) fn take_short(&self) -> bool {
+        std::mem::take(&mut self.lock().short)
+    }
+
+    /// Records a failed allocation made outside the pool.
+    pub(crate) fn note_short(&self) {
+        self.lock().short = true;
+    }
+
     /// The highest `in_use` since the previous call (or the start); the window restarts at the
     /// current `in_use`.
     pub fn take_window_peak(&self) -> usize {
@@ -129,6 +182,9 @@ impl MemPool {
         // As in `alloc`: freed blocks may still be read by queued work.
         if self.device.synchronize().is_ok() {
             st.trim();
+            // The driver keeps what is freed on a stream for that stream; K/V pages and other
+            // programs need it back.
+            self.device.release_freed();
         }
     }
 
@@ -158,6 +214,7 @@ impl MemPool {
                     st.trim();
                 }
                 if st.stats.reserved + class > st.stats.budget {
+                    st.short = true;
                     return Err(CudaError::OutOfBudget {
                         requested: class,
                         in_use: st.stats.in_use,
@@ -166,7 +223,27 @@ impl MemPool {
                 }
                 // SAFETY: the block is uninitialized; `DeviceBuf` documents its contents as
                 // unspecified until written, and only plain-old-data types are ever copied out.
-                let block = unsafe { stream.inner.alloc::<u8>(class)? };
+                let mut block = unsafe { stream.inner.alloc::<u8>(class) };
+                if block.is_err() && st.stats.cached > 0 {
+                    // Within the budget, but the device is full (another program uses it too):
+                    // the cached blocks of other sizes may make the room.
+                    self.device.synchronize()?;
+                    st.trim();
+                    // SAFETY: as above.
+                    block = unsafe { stream.inner.alloc::<u8>(class) };
+                }
+                st.short |= block.is_err();
+                let block = block.map_err(|e| {
+                    let mib = |b: usize| b >> 20;
+                    CudaError::Driver(format!(
+                        "no device memory for {} MiB more ({} MiB in use, budget {} MiB, {} MiB \
+                         free): {e:?}",
+                        mib(class),
+                        mib(st.stats.in_use),
+                        mib(st.stats.budget),
+                        mib(self.device.mem_info().map_or(0, |m| m.0)),
+                    ))
+                })?;
                 st.stats.reserved += class;
                 st.stats.misses += 1;
                 (class, block)
@@ -193,6 +270,7 @@ impl MemPool {
             st.trim();
         }
         if st.stats.reserved + bytes > st.stats.budget {
+            st.short = true;
             return Err(CudaError::OutOfBudget {
                 requested: bytes,
                 in_use: st.stats.in_use,

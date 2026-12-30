@@ -16,7 +16,7 @@ use std::collections::{BinaryHeap, HashMap};
 use rustico_gguf::{GgufHeader, Value};
 
 pub use chat::{ChatTemplate, ChatTemplateError};
-pub use pretok::split_qwen35;
+pub use pretok::{split_qwen35, split_tekken_num3};
 
 pub type TokenId = u32;
 
@@ -66,15 +66,18 @@ impl TokenType {
     }
 }
 
-/// Pre-tokenizer selected by `tokenizer.ggml.pre`.
+/// Pre-tokenizer selected by `tokenizer.ggml.pre` (or SentencePiece for `model == "llama"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreTokenizer {
     Qwen35,
+    TekkenNum3,
+    LlamaSpm,
 }
 
 pub struct Tokenizer {
     tokens: Vec<String>,
     types: Vec<TokenType>,
+    scores: Vec<f32>,
     token_to_id: HashMap<String, TokenId>,
     /// Interned merge-part strings → id, and (left, right) ids → merge rank.
     part_id: HashMap<String, u32>,
@@ -83,6 +86,8 @@ pub struct Tokenizer {
     special: Vec<TokenId>,
     pre: PreTokenizer,
     ignore_merges: bool,
+    add_space_prefix: bool,
+    byte_tokens: [Option<TokenId>; 256],
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     pub bos: Option<TokenId>,
@@ -128,14 +133,21 @@ const K_PRE: &str = "tokenizer.ggml.pre";
 const K_TOKENS: &str = "tokenizer.ggml.tokens";
 const K_TYPES: &str = "tokenizer.ggml.token_type";
 const K_MERGES: &str = "tokenizer.ggml.merges";
+const K_SCORES: &str = "tokenizer.ggml.scores";
 
 impl Tokenizer {
     pub fn from_gguf(h: &GgufHeader) -> Result<Self> {
         let model = h.get_str(K_MODEL).ok_or(TokenizerError::Missing(K_MODEL))?;
         let pre = h.get_str(K_PRE).unwrap_or("default");
         let (pre_kind, ignore_merges) = match (model, pre) {
-            ("gpt2", "qwen35") => (PreTokenizer::Qwen35, false),
-            ("gpt2", "qwen4") => (PreTokenizer::Qwen35, true),
+            (
+                "gpt2",
+                "qwen35" | "qwen2" | "llama-bpe" | "llama3" | "deepseek-llm" | "deepseek-v3"
+                | "default",
+            ) => (PreTokenizer::Qwen35, false),
+            ("gpt2", "qwen4" | "inkling2") => (PreTokenizer::Qwen35, true),
+            ("gpt2", "tekken-num3") => (PreTokenizer::TekkenNum3, true),
+            ("llama", _) => (PreTokenizer::LlamaSpm, false),
             _ => {
                 return Err(TokenizerError::Unsupported {
                     model: model.into(),
@@ -178,26 +190,53 @@ impl Tokenizer {
             }
             None => vec![TokenType::Normal; tokens.len()],
         };
+        let mut byte_tokens = [None; 256];
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         for (i, t) in tokens.iter().enumerate() {
             // llama.cpp keeps the last id for duplicate texts.
             token_to_id.insert(t.clone(), i as TokenId);
+            if types[i] == TokenType::Byte
+                && let Some(b) = t
+                    .strip_prefix("<0x")
+                    .and_then(|s| s.strip_suffix('>'))
+                    .and_then(|hx| u8::from_str_radix(hx, 16).ok())
+            {
+                byte_tokens[b as usize] = Some(i as TokenId);
+            }
         }
 
-        let merges = str_array(K_MERGES)?;
+        let mut scores = Vec::new();
         let mut part_id: HashMap<String, u32> = HashMap::new();
-        let mut ranks = HashMap::with_capacity(merges.len());
-        for (rank, m) in merges.iter().enumerate() {
-            // llama.cpp splits at the first space after byte 0; malformed entries never match.
-            let Some(sp) = m.bytes().skip(1).position(|b| b == b' ').map(|p| p + 1) else {
-                continue;
-            };
-            let mut intern = |s: &str| {
-                let n = part_id.len() as u32;
-                *part_id.entry(s.to_owned()).or_insert(n)
-            };
-            let (l, r) = (intern(&m[..sp]), intern(&m[sp + 1..]));
-            ranks.entry((l, r)).or_insert(rank as u32);
+        let mut ranks = HashMap::new();
+        if pre_kind == PreTokenizer::LlamaSpm {
+            if let Some(a) = h.get(K_SCORES).and_then(Value::as_array).map(|a| a.1) {
+                scores = a
+                    .iter()
+                    .map(|v| v.as_f64().map(|x| x as f32))
+                    .collect::<Option<_>>()
+                    .ok_or(TokenizerError::Invalid {
+                        key: K_SCORES,
+                        msg: "expected floats".into(),
+                    })?;
+            }
+            if scores.len() != tokens.len() {
+                scores.resize(tokens.len(), 0.0);
+            }
+        } else {
+            let merges = str_array(K_MERGES)?;
+            ranks.reserve(merges.len());
+            for (rank, m) in merges.iter().enumerate() {
+                // llama.cpp splits at the first space after byte 0; malformed entries never match.
+                let Some(sp) = m.bytes().skip(1).position(|b| b == b' ').map(|p| p + 1) else {
+                    continue;
+                };
+                let mut intern = |s: &str| {
+                    let n = part_id.len() as u32;
+                    *part_id.entry(s.to_owned()).or_insert(n)
+                };
+                let (l, r) = (intern(&m[..sp]), intern(&m[sp + 1..]));
+                ranks.entry((l, r)).or_insert(rank as u32);
+            }
         }
 
         let mut special: Vec<TokenId> = (0..tokens.len() as TokenId)
@@ -241,12 +280,17 @@ impl Tokenizer {
             byte_to_char,
             tokens,
             types,
+            scores,
             token_to_id,
             part_id,
             ranks,
             special,
             pre: pre_kind,
             ignore_merges,
+            add_space_prefix: h
+                .get_bool("tokenizer.ggml.add_space_prefix")
+                .unwrap_or(pre_kind == PreTokenizer::LlamaSpm),
+            byte_tokens,
         })
     }
 
@@ -290,6 +334,21 @@ impl Tokenizer {
         out
     }
 
+    /// Tokenizes `text` as ordinary text: no special token of any kind, not even the user-defined
+    /// ones [`encode`](Self::encode) always matches.
+    pub fn encode_plain(&self, text: &str) -> Vec<TokenId> {
+        let mut out = Vec::new();
+        self.encode_fragment(text, &mut out);
+        out
+    }
+
+    /// The texts of the special tokens, longest first.
+    pub fn special_texts(&self) -> impl Iterator<Item = &str> {
+        self.special
+            .iter()
+            .map(|&id| self.tokens[id as usize].as_str())
+    }
+
     /// Bytes of one token (`token_to_piece`); control tokens only when `special`.
     pub fn token_bytes(&self, id: TokenId, special: bool) -> Vec<u8> {
         let (Some(text), Some(ty)) = (self.tokens.get(id as usize), self.token_type(id)) else {
@@ -301,6 +360,9 @@ impl Tokenizer {
                 text.as_bytes().to_vec()
             }
             TokenType::Normal => {
+                if self.pre == PreTokenizer::LlamaSpm {
+                    return text.replace('\u{2581}', " ").into_bytes();
+                }
                 let mut v = Vec::with_capacity(text.len());
                 for c in text.chars() {
                     match self.char_to_byte.get(&c) {
@@ -380,8 +442,14 @@ impl Tokenizer {
     }
 
     fn encode_fragment(&self, text: &str, out: &mut Vec<TokenId>) {
+        if self.pre == PreTokenizer::LlamaSpm {
+            self.encode_spm(text, out);
+            return;
+        }
         let words = match self.pre {
             PreTokenizer::Qwen35 => split_qwen35(text),
+            PreTokenizer::TekkenNum3 => split_tekken_num3(text),
+            PreTokenizer::LlamaSpm => unreachable!(),
         };
         let mut word = String::new();
         let mut bpe = Bpe::default();
@@ -411,6 +479,85 @@ impl Tokenizer {
                                 out.push(id);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_spm(&self, text: &str, out: &mut Vec<TokenId>) {
+        if text.is_empty() {
+            return;
+        }
+        let mut escaped = String::with_capacity(text.len() + 4);
+        if self.add_space_prefix {
+            escaped.push('\u{2581}');
+        }
+        for c in text.chars() {
+            if c == ' ' {
+                escaped.push('\u{2581}');
+            } else {
+                escaped.push(c);
+            }
+        }
+        let mut symbols = Vec::with_capacity(escaped.len());
+        for (start, ch) in escaped.char_indices() {
+            let i = symbols.len();
+            symbols.push(Symbol {
+                start,
+                len: ch.len_utf8(),
+                prev: i.checked_sub(1),
+                next: Some(i + 1),
+            });
+        }
+        if let Some(last) = symbols.last_mut() {
+            last.next = None;
+        }
+        let mut heap: BinaryHeap<SpmBigram> = BinaryHeap::new();
+        let try_push = |heap: &mut BinaryHeap<SpmBigram>, syms: &[Symbol], l: usize, r: usize| {
+            let (sl, sr) = (&syms[l], &syms[r]);
+            if sl.len == 0 || sr.len == 0 {
+                return;
+            }
+            let merged = &escaped[sl.start..sl.start + sl.len + sr.len];
+            if let Some(&id) = self.token_to_id.get(merged) {
+                heap.push(SpmBigram {
+                    left: l,
+                    right: r,
+                    len: sl.len + sr.len,
+                    score: self.scores[id as usize],
+                });
+            }
+        };
+        for i in 1..symbols.len() {
+            try_push(&mut heap, &symbols, i - 1, i);
+        }
+        while let Some(b) = heap.pop() {
+            let (l, r) = (symbols[b.left], symbols[b.right]);
+            if l.len == 0 || r.len == 0 || l.len + r.len != b.len || l.next != Some(b.right) {
+                continue;
+            }
+            symbols[b.left].len += r.len;
+            symbols[b.left].next = r.next;
+            if let Some(n) = r.next {
+                symbols[n].prev = Some(b.left);
+            }
+            symbols[b.right].len = 0;
+            if let Some(p) = l.prev {
+                try_push(&mut heap, &symbols, p, b.left);
+            }
+            if let Some(n) = r.next {
+                try_push(&mut heap, &symbols, b.left, n);
+            }
+        }
+        for sym in symbols.iter().filter(|s| s.len > 0) {
+            let piece = &escaped[sym.start..sym.start + sym.len];
+            if let Some(&id) = self.token_to_id.get(piece) {
+                out.push(id);
+            } else {
+                for &b in piece.as_bytes() {
+                    if let Some(id) = self.byte_tokens[b as usize] {
+                        out.push(id);
                     }
                 }
             }
@@ -510,6 +657,31 @@ impl Bpe {
                 size: l.len + r.len,
             });
         }
+    }
+}
+
+/// SentencePiece merge candidate; highest score first, leftmost on ties.
+#[derive(PartialEq)]
+struct SpmBigram {
+    left: usize,
+    right: usize,
+    len: usize,
+    score: f32,
+}
+
+impl Eq for SpmBigram {}
+
+impl Ord for SpmBigram {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+impl PartialOrd for SpmBigram {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

@@ -86,6 +86,29 @@ int rsycl_zero(rsycl_ctx*, void* dst, size_t bytes);
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w[r % w_rows]; w_rows == 0: no scale. One row = ncols.
 int rsycl_rms_norm(rsycl_ctx*, const float* x, const float* w, float* y, int rows, int ncols, int w_rows, float eps);
 int rsycl_swiglu(rsycl_ctx*, const float* g, const float* u, float* o, int n);
+// Inkling2 fused gate|up SiTU: gu is [slots, 2*ff], o is [slots, ff].
+int rsycl_situ_split(rsycl_ctx*, const float* gu, float* o, int slots, int ff, float beta, float lb);
+// Dedicated Inkling2 / Inkling2-Loop GPU kernels (cpp/inkling2.cpp).
+int rsycl_ink_depth_mix(rsycl_ctx*, const float* blocks_ring, int n_blocks, const float* cur,
+                        const float* query, float* out, int n_queries, int t, int e, int block_stride);
+int rsycl_ink_concat_norm(rsycl_ctx*, const float* cur, const float* msg, float* out, int t, int e);
+int rsycl_ink_control_apply(rsycl_ctx*, const float* cur, const float* msg, const float* gain,
+                            const float* forget, float* out, int n);
+int rsycl_ink_shortconv(rsycl_ctx*, const float* cur, const float* weight, const float* dyn_taps,
+                        float* state, float* out, int n_ch, int n_heads, int n_conv, int t);
+int rsycl_ink_clip_tau(rsycl_ctx*, float* x, const float* scale, float threshold, int pos0,
+                       int log_floor, float log_alpha, int apply_tau, int head_dim, int n_head, int t);
+int rsycl_ink_kv_store(rsycl_ctx*, const float* k, const float* v, float* k_cache, float* v_cache,
+                       int pos0, int kv_dim, int t);
+int rsycl_ink_rel_attn(rsycl_ctx*, const float* q, const float* k_cache, const float* v_cache,
+                       const float* rel, const float* rel_bias, const float* sinks, const float* gate,
+                       float* out, int pos0, int nh, int nkv, int hd, int n_rel, int extent,
+                       int swa_win, int t);
+int rsycl_ink_sigmoid_topk(rsycl_ctx*, const float* logits, const float* bias, uint32_t* ids,
+                           float* wts, int n_exp, int n_used, float scale, int t);
+int rsycl_ink_add(rsycl_ctx*, const float* x, float* y, int n);
+int rsycl_ink_softcap(rsycl_ctx*, float* x, float cap, int n);
+int rsycl_ink_steer(rsycl_ctx*, float* x, const float* dir, float scale, int mode, int t, int e);
 // NeoX / M-RoPE in place on x (tokens x heads x head_dim); pos = 4 int32 per token.
 int rsycl_rope(rsycl_ctx*, float* x, const int32_t* pos, int tokens, int heads, int head_dim, int n_dims,
                float theta_scale, int s0, int s1, int s2, int s3, int interleaved);
@@ -183,9 +206,14 @@ int rsycl_vit_layernorm(rsycl_ctx*, const float* x, const float* w, const float*
 int rsycl_vit_to_half(rsycl_ctx*, const void* src, int ty, void* dst, size_t n);
 int rsycl_vit_linear_xmx(rsycl_ctx*, const void* x, const void* w, const float* b, float* y, int n, int k, int m);
 int rsycl_vit_gelu(rsycl_ctx*, float* x, size_t n);
+int rsycl_vit_gelu_erf(rsycl_ctx*, float* x, size_t n);
 int rsycl_vit_add(rsycl_ctx*, float* y, const float* x, size_t n);
+int rsycl_vit_mul_row(rsycl_ctx*, float* x, const float* s, int rows, int e);
+int rsycl_vit_pack_qkv(rsycl_ctx*, const float* q, const float* k, const float* v, float* qkv, int n, int e);
 int rsycl_vit_rope(rsycl_ctx*, float* qkv, const float* rope, int n, int heads, int hd);
+int rsycl_vit_rope_norm(rsycl_ctx*, float* qkv, const float* rope, int n, int heads, int hd);
 int rsycl_vit_attention(rsycl_ctx*, const float* qkv, float* out, int n, int heads, int hd, float scale);
+int rsycl_vit_merge_patches(rsycl_ctx*, const float* src, float* dst, int nx, int ny, int merge, int e);
 
 // Load-time repacking + ESIMD XMX/DPAS bf16 kernels (cpp/dpas.cpp, Fase 1).
 // Repacks a GGUF matrix (`rows x cols`) into per-row symmetric int8 VNNI [128 k x 16 n] tiles
@@ -261,10 +289,79 @@ int rsycl_moe_dpas_dn_prefill(rsycl_ctx*, const void* h_bf16_in, const void* blo
                               size_t expert_stride, size_t dn_codes_off, size_t dn_scales_off);
 int rsycl_qsa_attend_dense_prefill(rsycl_ctx*, const float* q, const float* kc, const float* vc, const float* gate,
                                    float* o, int n_head, int n_kv, int hd, int n, int dense_pos0);
+int rsycl_qsa_scores_prefill(rsycl_ctx*, const float* q, const float* pooled, float* scores, int pos0, int idx_heads,
+                             int ihd, int kpool, int nbmax, int n);
+// Prefill over the selected cells (`rsycl_qsa_select`): the union of the KV blocks of each 8 tokens,
+// then the same XMX attention as the dense one over that union.
+int rsycl_qsa_union(rsycl_ctx*, const uint32_t* cells, const uint32_t* count, uint32_t* un, int pos0, int kpool,
+                    int stride, int un_stride, int n);
+int rsycl_qsa_attend_sparse_prefill(rsycl_ctx*, const float* q, const float* kc, const float* vc, const uint32_t* un,
+                                    const float* gate, float* o, int n_head, int n_kv, int hd, int un_stride,
+                                    int kpool, int n, int pos0);
 int rsycl_dn_delta_norm_gate_prefill(rsycl_ctx*, const float* conv, const float* ba, const float* qkvz,
                                      const float* dt_bias, const float* a, const float* norm_w, float* ssm,
                                      float* normed, int n, int n_v, int n_k, int hd, int ch, int qk, int stride,
                                      float eps);
+
+
+// NemoChonk's latent experts (mxfp4.cpp): out[i] = down[ids[i]] * relu^2(up[ids[i]] * x), MXFP4.
+// out[p] = down[e_p] * relu^2(up[e_p] * x[t_p]) for the n pairs (e_p, t_p) in device memory.
+int rsycl_mxfp4_experts(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden, const uint32_t* pairs,
+                        int n, int tokens, const float* x, float* out, void* scratch, float limit);
+int rsycl_mxfp4_experts_esimd(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden,
+                              const uint32_t* pairs, int n, const float* x, float* out, void* scratch, float limit);
+int rsycl_mxfp4_experts_grouped(rsycl_ctx* c, const void* up, const void* down, int latent, int hidden,
+                                const uint32_t* groups, int n_groups, int n, int tokens, const float* x, float* out,
+                                void* scratch, float limit);
+
+// NemoChonk's GDP layer (gdp.cpp). All buffers are f32 device memory.
+typedef struct {
+    int groups, state, value, steps, kernel;
+    float decay_min, rms_eps;
+} rsycl_gdp_dims;
+typedef struct {
+    const float *q, *k, *v, *alpha, *beta, *gate, *conv, *dt, *a, *norm;
+    float *conv_state, *ssm, *scratch, *out;
+} rsycl_gdp_buffers;
+int rsycl_gdp(rsycl_ctx* c, const rsycl_gdp_dims* dims, const rsycl_gdp_buffers* buf, int tokens);
+
+// NemoChonk's sparse attention (mqa.cpp). All buffers but `ids` are f32 device memory.
+int rsycl_indexer_scores(rsycl_ctx* c, const float* q, const float* w, const float* index, float* score, int heads,
+                         int dim, int cells);
+int rsycl_indexer_scores_kv(rsycl_ctx* c, const float* q, const float* w, const void* index, float* score, int heads,
+                            int dim, int cells, int index_ty);
+int rsycl_indexer_scores_kv_batch(rsycl_ctx* c, const float* q, const float* w, const void* index, float* score,
+                                  int heads, int dim, int pos, int t, int index_ty);
+int rsycl_mqa_attend(rsycl_ctx* c, const float* q, const float* keys, const float* values, const uint32_t* ids,
+                     float* scratch, float* out, int heads, int dim, int n);
+int rsycl_mqa_attend_kv(rsycl_ctx* c, const float* q, const void* keys, const void* values, const uint32_t* ids,
+                        float* scratch, float* out, int heads, int dim, int n, int k_ty, int v_ty);
+// Batched MQA attention for `t` tokens starting at `pos`:
+// - if `ids == NULL`: dense causal, token `tok` attends to `0 .. (pos + tok + 1)` (stride `pos + t`)
+// - if `ids != NULL`: sparse, token `tok` attends to `n` cells `ids[tok * n .. (tok + 1) * n]`
+int rsycl_mqa_attend_prefill_kv(rsycl_ctx* c, const float* q, const void* keys, const void* values,
+                                const uint32_t* ids, float* scratch, float* out, int heads, int dim, int pos, int t,
+                                int n, int k_ty, int v_ty);
+// Stores `rows` f32 vectors of `dim` into `dst` at row `pos` in KV type `ty` (0=F32, 1=F16, 2=Q8_0).
+int rsycl_kv_store(rsycl_ctx* c, const float* src, void* dst, int pos, int rows, int dim, int ty);
+
+// NemoChonk's elementwise steps (nemo.cpp), one token, f32 device memory.
+int rsycl_nc_stream_init(rsycl_ctx* c, const float* x, float* streams, int n, int ns);
+int rsycl_nc_stream_read(rsycl_ctx* c, const float* streams, const float* w, float* x, int n, int ns);
+int rsycl_nc_stream_read_rms_norm(rsycl_ctx* c, const float* streams, const float* w, const float* norm, float* y,
+                                  int tokens, int n, int ns, float eps);
+int rsycl_nc_stream_write(rsycl_ctx* c, float* streams, const float* mix, const float* write, const float* u, int n,
+                          int ns);
+int rsycl_nc_relu_sqr(rsycl_ctx* c, float* x, int n, float limit);
+int rsycl_nc_layer_norm(rsycl_ctx* c, const float* x, const float* w, const float* b, float* y, int n, int rows,
+                        float eps);
+int rsycl_nc_add(rsycl_ctx* c, const float* a, const float* b, float* y, int n);
+int rsycl_nc_add_stream_write(rsycl_ctx* c, float* streams, const float* mix, const float* write, const float* a,
+                              const float* b, int n, int ns);
+int rsycl_nc_combine_experts(rsycl_ctx* c, const float* experts_out, const uint32_t* starts, const float* weights,
+                             float* latent, int tokens, int dim);
+int rsycl_nemo_steer_streams(rsycl_ctx* c, float* streams, const float* dir, float scale, int mode, int t, int e,
+                             int ns);
 
 #ifdef __cplusplus
 }

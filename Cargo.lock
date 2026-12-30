@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-backend"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustico-gguf",
  "thiserror",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -725,6 +725,7 @@ dependencies = [
  "rustico-kv",
  "rustico-model",
  "rustico-moe",
+ "rustico-nemochonk",
  "rustico-quant",
  "rustico-server",
  "rustico-spec",
@@ -732,14 +733,18 @@ dependencies = [
  "rustico-tokenizer",
  "rustico-vision",
  "rustico-vulkan",
+ "serde",
  "serde_json",
+ "serde_yaml_ng",
+ "tracing",
 ]
 
 [[package]]
 name = "rustico-cpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
+ "memmap2",
  "rustico-backend",
  "rustico-engine",
  "rustico-gguf",
@@ -752,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-cuda"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cudarc",
  "rustico-backend",
@@ -760,13 +765,14 @@ dependencies = [
  "rustico-gguf",
  "rustico-model",
  "rustico-moe",
+ "rustico-nemochonk",
  "rustico-quant",
  "thiserror",
 ]
 
 [[package]]
 name = "rustico-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustico-backend",
  "rustico-kv",
@@ -774,11 +780,12 @@ dependencies = [
  "rustico-spec",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
 name = "rustico-gguf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "memmap2",
  "thiserror",
@@ -786,14 +793,14 @@ dependencies = [
 
 [[package]]
 name = "rustico-kv"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "zstd",
 ]
 
 [[package]]
 name = "rustico-model"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustico-backend",
  "rustico-gguf",
@@ -802,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-moe"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustico-backend",
  "rustico-gguf",
@@ -811,8 +818,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustico-nemochonk"
+version = "0.4.0"
+dependencies = [
+ "rustico-cpu",
+ "rustico-gguf",
+ "rustico-model",
+]
+
+[[package]]
 name = "rustico-quant"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustico-gguf",
  "thiserror",
@@ -820,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -842,19 +858,21 @@ dependencies = [
 
 [[package]]
 name = "rustico-spec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "rustico-sycl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustico-backend",
  "rustico-cpu",
  "rustico-gguf",
  "rustico-model",
+ "rustico-moe",
+ "rustico-nemochonk",
  "rustico-quant",
  "rustico-tokenizer",
  "rustico-vulkan",
@@ -863,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-tokenizer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
@@ -874,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "rustico-vision"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "rustico-gguf",
@@ -884,13 +902,15 @@ dependencies = [
 
 [[package]]
 name = "rustico-vulkan"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ash",
  "rustico-backend",
  "rustico-cpu",
  "rustico-gguf",
  "rustico-model",
+ "rustico-moe",
+ "rustico-nemochonk",
  "rustico-quant",
  "shaderc",
  "thiserror",
@@ -977,6 +997,19 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "serde_yaml_ng"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -1246,6 +1279,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "utf8parse"

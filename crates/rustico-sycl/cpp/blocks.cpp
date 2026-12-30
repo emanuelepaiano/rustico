@@ -12,6 +12,7 @@ int rsycl_copy(rsycl_ctx*, void*, const void*, size_t) STUB()
 int rsycl_zero(rsycl_ctx*, void*, size_t) STUB()
 int rsycl_rms_norm(rsycl_ctx*, const float*, const float*, float*, int, int, int, float) STUB()
 int rsycl_swiglu(rsycl_ctx*, const float*, const float*, float*, int) STUB()
+int rsycl_situ_split(rsycl_ctx*, const float*, float*, int, int, float, float) STUB()
 int rsycl_rope(rsycl_ctx*, float*, const int32_t*, int, int, int, int, float, int, int, int, int, int) STUB()
 int rsycl_hc(rsycl_ctx*, int, int, int, int, int, int, const float*, const float*, float*, float*) STUB()
 int rsycl_hc_combine_norm(rsycl_ctx*, int, int, int, float, float*, const float*, const float*, const float*,
@@ -141,6 +142,23 @@ int rsycl_swiglu(rsycl_ctx* c, const float* g, const float* u, float* o, int n) 
     return items(c, (size_t)n, [=](nd_item<1> it) {
         const size_t i = it.get_global_id(0);
         if (i < (size_t)n) o[i] = g[i] / (1.f + sycl::exp(-g[i])) * u[i];
+    });
+}
+
+int rsycl_situ_split(rsycl_ctx* c, const float* gu, float* o, int slots, int ff, float beta, float lb) {
+    const size_t total = (size_t)slots * (size_t)ff;
+    const float inv_beta = 1.f / beta;
+    const float inv_lb = lb > 0.f ? 1.f / lb : 0.f;
+    return items(c, total, [=](nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const size_t s = idx / (size_t)ff;
+        const size_t i = idx % (size_t)ff;
+        const float g = gu[s * (size_t)(2 * ff) + i];
+        const float u = gu[s * (size_t)(2 * ff) + (size_t)ff + i];
+        const float act = beta * sycl::tanh(g * inv_beta) / (1.f + sycl::exp(-g));
+        const float lin = lb > 0.f ? lb * sycl::tanh(u * inv_lb) : u;
+        o[idx] = act * lin;
     });
 }
 

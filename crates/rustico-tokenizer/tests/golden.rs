@@ -19,8 +19,8 @@ fn tokenizer() -> Tokenizer {
     Tokenizer::from_gguf(&f.header).unwrap()
 }
 
-fn corpus() -> Vec<String> {
-    let b = std::fs::read(golden_dir().join("corpus.bin")).unwrap();
+fn corpus(dir: &Path) -> Vec<String> {
+    let b = std::fs::read(dir.join("corpus.bin")).unwrap();
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -38,9 +38,23 @@ fn parse_ids(s: &str) -> Vec<u32> {
 #[test]
 #[ignore]
 fn matches_llama_cpp() {
-    let t = tokenizer();
-    let texts = corpus();
-    let expected = std::fs::read_to_string(golden_dir().join("expected.txt")).unwrap();
+    check_encoding(&tokenizer(), &golden_dir());
+}
+
+/// The Tekken tokenizer of NemoChonk, from the GGUF in `RUSTICO_NEMOCHONK_GGUF`.
+#[test]
+#[ignore]
+fn tekken_matches_llama_cpp() {
+    let p = std::env::var("RUSTICO_NEMOCHONK_GGUF").expect("RUSTICO_NEMOCHONK_GGUF not set");
+    let f = GgufFile::open(Path::new(&p)).unwrap();
+    let t = Tokenizer::from_gguf(&f.header).unwrap();
+    check_encoding(&t, &golden_dir().join("tekken"));
+    check_attributes(&t, &golden_dir().join("tekken"));
+}
+
+fn check_encoding(t: &Tokenizer, dir: &Path) {
+    let texts = corpus(dir);
+    let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
     let lines: Vec<&str> = expected.lines().collect();
     assert_eq!(lines.len(), texts.len());
     let (mut fails, mut n_tokens) = (0, 0);
@@ -75,8 +89,11 @@ fn matches_llama_cpp() {
 #[test]
 #[ignore]
 fn token_attributes_match_llama_cpp() {
-    let t = tokenizer();
-    let attrs = std::fs::read_to_string(golden_dir().join("attrs.txt")).unwrap();
+    check_attributes(&tokenizer(), &golden_dir());
+}
+
+fn check_attributes(t: &Tokenizer, dir: &Path) {
+    let attrs = std::fs::read_to_string(dir.join("attrs.txt")).unwrap();
     let mut want = vec![4u32; t.n_vocab()]; // LLAMA_TOKEN_ATTR_NORMAL
     for l in attrs.lines() {
         let (id, a) = l.split_once(' ').unwrap();

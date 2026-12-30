@@ -118,6 +118,7 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), Quant
         GgmlType::IQ1_M => block_iq1_m,
         GgmlType::IQ4_NL => block_iq4_nl,
         GgmlType::IQ4_XS => block_iq4_xs,
+        GgmlType::MXFP4 => block_mxfp4,
         other => return Err(QuantError::Unsupported(other)),
     };
     if ty == GgmlType::F32 {
@@ -135,6 +136,29 @@ pub fn is_supported(ty: GgmlType) -> bool {
     let mut y = vec![0.0; ty.block_size() as usize];
     let b = vec![0u8; ty.type_size() as usize];
     dequantize(ty, &b, &mut y).is_ok()
+}
+
+// ---- OCP microscaling --------------------------------------------------------------------
+
+/// E2M1 values times two (ggml `kvalues_fp4`); the E8M0 scale carries the missing half.
+const FP4_X2: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Half of the E8M0 scale, `2^(e - 128)` (ggml `GGML_E8M0_TO_FP32_HALF`).
+fn e8m0_half(e: u8) -> f32 {
+    match e {
+        0 | 1 => f32::from_bits(0x0020_0000 << e),
+        _ => f32::from_bits((e as u32 - 1) << 23),
+    }
+}
+
+/// One exponent byte and 16 bytes of nibbles: the low nibble of byte `j` is value `j`, the high
+/// one value `j + 16`.
+fn block_mxfp4(b: &[u8], y: &mut [f32]) {
+    let d = e8m0_half(b[0]);
+    for (j, &q) in b[1..17].iter().enumerate() {
+        y[j] = FP4_X2[(q & 0x0f) as usize] as f32 * d;
+        y[j + 16] = FP4_X2[(q >> 4) as usize] as f32 * d;
+    }
 }
 
 // ---- 32-element blocks -------------------------------------------------------------------
