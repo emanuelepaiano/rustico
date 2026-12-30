@@ -29,6 +29,7 @@ struct Block {
     out: (Vec<f32>, Vec<f32>),
     ls1: Option<Vec<f32>>,
     ls2: Option<Vec<f32>>,
+    gate: Option<(Vec<f32>, Vec<f32>)>,
     up: (Vec<f32>, Vec<f32>),
     down: (Vec<f32>, Vec<f32>),
 }
@@ -92,7 +93,10 @@ impl VisionEncoder {
         let p = cfg.patch_size;
         let pn = 3 * p * p * e;
         let mut patch_w = load(f, "v.patch_embd.weight", pn)?;
-        if cfg.projector == Projector::Qwen3Vl {
+        if matches!(
+            cfg.projector,
+            Projector::Qwen3Vl | Projector::Qwen2Vl | Projector::Qwen25Vl
+        ) {
             for (a, b) in patch_w
                 .iter_mut()
                 .zip(load(f, "v.patch_embd.weight.1", pn)?)
@@ -105,8 +109,10 @@ impl VisionEncoder {
             let bw = load_opt(f, b, n_out)?.unwrap_or_else(|| vec![0.0; n_out]);
             Ok((load(f, w, n_in * n_out)?, bw))
         };
-        let norm =
-            |w: &str, b: &str| -> Result<_, EncoderError> { Ok((load(f, w, e)?, load(f, b, e)?)) };
+        let norm = |w: &str, b: &str| -> Result<_, EncoderError> {
+            let bw = load_opt(f, b, e)?.unwrap_or_else(|| vec![0.0; e]);
+            Ok((load(f, w, e)?, bw))
+        };
         let cls = if cfg.projector == Projector::Inkling2V {
             let mut c = load(f, "v.class_embd", e)?;
             let cp = load(f, "v.class_position_embd.weight", e)?;
@@ -141,6 +147,11 @@ impl VisionEncoder {
                 b.extend_from_slice(&vb);
                 (w, b)
             };
+            let gate = if f.header.tensor(&n("ffn_gate.weight")).is_some() {
+                Some(pair(&n("ffn_gate.weight"), &n("ffn_gate.bias"), e, ff)?)
+            } else {
+                None
+            };
             blocks.push(Block {
                 ln1: norm(&n("ln1.weight"), &n("ln1.bias"))?,
                 ln2: norm(&n("ln2.weight"), &n("ln2.bias"))?,
@@ -148,6 +159,7 @@ impl VisionEncoder {
                 out: pair(&n("attn_out.weight"), &n("attn_out.bias"), e, e)?,
                 ls1: load_opt(f, &n("ls1.weight"), e)?,
                 ls2: load_opt(f, &n("ls2.weight"), e)?,
+                gate,
                 up: pair(&n("ffn_up.weight"), &n("ffn_up.bias"), e, ff)?,
                 down: pair(&n("ffn_down.weight"), &n("ffn_down.bias"), ff, e)?,
             });
@@ -163,20 +175,29 @@ impl VisionEncoder {
                 pair("mm.0.weight", "mm.0.bias", m, m)?,
                 pair("mm.2.weight", "mm.2.bias", m, cfg.proj_dim)?,
             ),
+            Projector::Qwen2Vl | Projector::Qwen25Vl => (
+                pair("mm.0.weight", "mm.0.bias", m, m)?,
+                pair("mm.1.weight", "mm.1.bias", m, cfg.proj_dim)?,
+            ),
             Projector::Inkling2V => (
                 pair("mm.1.weight", "mm.1.bias", m, m)?,
                 pair("mm.2.weight", "mm.2.bias", m, cfg.proj_dim)?,
             ),
         };
+        let pos = if cfg.n_pos_side > 0 {
+            load(
+                f,
+                "v.position_embd.weight",
+                e * cfg.n_pos_side * cfg.n_pos_side,
+            )?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             cfg: cfg.clone(),
             patch_w,
             patch_b,
-            pos: load(
-                f,
-                "v.position_embd.weight",
-                e * cfg.n_pos_side * cfg.n_pos_side,
-            )?,
+            pos,
             cls,
             pre_ln,
             blocks,
@@ -223,8 +244,10 @@ impl VisionEncoder {
             token_coords(nx, ny, m)
         };
 
-        // Patch embedding + bias + interpolated position embedding.
-        let pos = if is_ink {
+        // Patch embedding + bias + optional interpolated position embedding.
+        let pos = if self.pos.is_empty() {
+            Vec::new()
+        } else if is_ink {
             interpolated_positions_half_pixel(&self.pos, c.n_pos_side, e, nx, ny)
         } else {
             interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny)
@@ -247,7 +270,12 @@ impl VisionEncoder {
             }
             for (o, r) in row.iter_mut().enumerate() {
                 let w = &self.patch_w[o * 3 * p * p..][..3 * p * p];
-                *r = dot(w, &patch) + self.patch_b[o] + pos[(py * nx + px) * e + o];
+                let p_add = if pos.is_empty() {
+                    0.0
+                } else {
+                    pos[(py * nx + px) * e + o]
+                };
+                *r = dot(w, &patch) + self.patch_b[o] + p_add;
             }
         });
 
@@ -258,17 +286,37 @@ impl VisionEncoder {
         } else {
             rope_table(&coords, hd)
         };
+        let is_rms = c.projector == Projector::Qwen25Vl;
+        let norm_fn = |inp: &[f32], wb: &(Vec<f32>, Vec<f32>), out: &mut [f32]| {
+            if is_rms {
+                rms_norm_rows(inp, &wb.0, e, c.eps, out);
+            } else {
+                layer_norm(inp, wb, e, c.eps, out);
+            }
+        };
+        let win_id: Option<Vec<usize>> = if c.n_wa_pattern > 0 && !is_ink {
+            let win = (112 / p).max(1);
+            let nwx = nx.div_ceil(win);
+            Some(
+                coords
+                    .iter()
+                    .map(|&(py, px)| (py / win) * nwx + (px / win))
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
         trace("inp_pos_emb", &x);
         let mut cur = vec![0f32; n * e];
         if let Some(pre) = &self.pre_ln {
-            layer_norm(&x, pre, e, c.eps, &mut cur);
+            norm_fn(&x, pre, &mut cur);
             x.copy_from_slice(&cur);
         }
         let act = if is_ink { gelu_erf } else { gelu };
         for (li, b) in self.blocks.iter().enumerate() {
             // Attention.
-            layer_norm(&x, &b.ln1, e, c.eps, &mut cur);
+            norm_fn(&x, &b.ln1, &mut cur);
             let mut qkv = vec![0f32; n * 3 * e];
             linear(&cur, &b.qkv.0, &b.qkv.1, e, 3 * e, &mut qkv);
             for t in 0..n {
@@ -290,7 +338,10 @@ impl VisionEncoder {
                     }
                 }
             }
-            let ctx = attention(&qkv, n, c.n_head, hd);
+            let use_win = win_id
+                .as_deref()
+                .filter(|_| c.n_wa_pattern > 0 && (li + 1) % c.n_wa_pattern != 0);
+            let ctx = attention_windowed(&qkv, n, c.n_head, hd, use_win);
             let mut proj = vec![0f32; n * e];
             linear(&ctx, &b.out.0, &b.out.1, e, e, &mut proj);
             if let Some(ls1) = &b.ls1 {
@@ -304,10 +355,18 @@ impl VisionEncoder {
                 *a += b;
             }
             // Feed-forward.
-            layer_norm(&x, &b.ln2, e, c.eps, &mut cur);
+            norm_fn(&x, &b.ln2, &mut cur);
             let mut h = vec![0f32; n * c.n_ff];
             linear(&cur, &b.up.0, &b.up.1, e, c.n_ff, &mut h);
-            h.iter_mut().for_each(|v| *v = act(*v));
+            if let Some(gate) = &b.gate {
+                let mut g = vec![0f32; n * c.n_ff];
+                linear(&cur, &gate.0, &gate.1, e, c.n_ff, &mut g);
+                for (hv, &gv) in h.iter_mut().zip(&g) {
+                    *hv *= gv / (1.0 + (-gv).exp());
+                }
+            } else {
+                h.iter_mut().for_each(|v| *v = act(*v));
+            }
             linear(&h, &b.down.0, &b.down.1, c.n_ff, e, &mut proj);
             if let Some(ls2) = &b.ls2 {
                 for row in proj.chunks_exact_mut(e) {
@@ -323,7 +382,7 @@ impl VisionEncoder {
         }
 
         if let Some(post) = &self.post_ln {
-            layer_norm(&x, post, e, c.eps, &mut cur);
+            norm_fn(&x, post, &mut cur);
         } else {
             cur.copy_from_slice(&x);
         }
@@ -644,6 +703,16 @@ fn linear(x: &[f32], w: &[f32], b: &[f32], n_in: usize, n_out: usize, out: &mut 
     });
 }
 
+fn rms_norm_rows(x: &[f32], w: &[f32], e: usize, eps: f32, out: &mut [f32]) {
+    for (xr, or) in x.chunks_exact(e).zip(out.chunks_exact_mut(e)) {
+        let ss: f32 = xr.iter().map(|v| v * v).sum::<f32>() / e as f32;
+        let inv = 1.0 / (ss + eps).sqrt();
+        for i in 0..e {
+            or[i] = xr[i] * inv * w[i];
+        }
+    }
+}
+
 fn layer_norm(x: &[f32], wb: &(Vec<f32>, Vec<f32>), e: usize, eps: f32, out: &mut [f32]) {
     for (xr, or) in x.chunks_exact(e).zip(out.chunks_exact_mut(e)) {
         let mean = xr.iter().sum::<f32>() / e as f32;
@@ -680,27 +749,47 @@ fn gelu(x: f32) -> f32 {
     }
 }
 
-/// Full (unmasked) multi-head attention over `qkv` rows `[q | k | v]`.
-fn attention(qkv: &[f32], n: usize, heads: usize, hd: usize) -> Vec<f32> {
+/// Full or window-masked multi-head attention over `qkv` rows `[q | k | v]`.
+fn attention_windowed(
+    qkv: &[f32],
+    n: usize,
+    heads: usize,
+    hd: usize,
+    win_id: Option<&[usize]>,
+) -> Vec<f32> {
     let e = heads * hd;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut out = vec![0f32; n * e];
     par_chunks(&mut out, e, |t, row| {
         let mut sc = vec![0f32; n];
+        let my_win = win_id.map(|w| w[t]);
         for h in 0..heads {
             let q = &qkv[t * 3 * e + h * hd..][..hd];
             let mut max = f32::NEG_INFINITY;
             for (j, s) in sc.iter_mut().enumerate() {
+                if let (Some(mw), Some(ws)) = (my_win, win_id)
+                    && ws[j] != mw
+                {
+                    *s = f32::NEG_INFINITY;
+                    continue;
+                }
                 *s = dot(q, &qkv[j * 3 * e + e + h * hd..][..hd]) * scale;
                 max = max.max(*s);
             }
             let mut sum = 0.0;
             for s in sc.iter_mut() {
-                *s = (*s - max).exp();
-                sum += *s;
+                if s.is_finite() {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                } else {
+                    *s = 0.0;
+                }
             }
             let o = &mut row[h * hd..][..hd];
-            for (j, s) in sc.iter().enumerate() {
+            for (j, &s) in sc.iter().enumerate() {
+                if s == 0.0 {
+                    continue;
+                }
                 let v = &qkv[j * 3 * e + 2 * e + h * hd..][..hd];
                 let w = s / sum;
                 for i in 0..hd {

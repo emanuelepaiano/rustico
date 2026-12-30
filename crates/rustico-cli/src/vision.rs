@@ -229,6 +229,12 @@ impl ImageTower {
 
     #[cfg(feature = "cuda")]
     fn open_gpu(file: &Arc<GgufFile>, cfg: &VisionConfig) -> Result<Gpu> {
+        if matches!(
+            cfg.projector,
+            rustico_vision::Projector::Qwen2Vl | rustico_vision::Projector::Qwen25Vl
+        ) {
+            anyhow::bail!("qwen2/2.5-vl projector uses CPU reference encoder");
+        }
         let spec = rustico_cuda::VitSpec {
             n_embd: cfg.n_embd,
             n_head: cfg.n_head,
@@ -249,6 +255,12 @@ impl ImageTower {
 
     #[cfg(feature = "sycl")]
     fn open_sycl(file: &Arc<GgufFile>, cfg: &VisionConfig, idx: usize) -> Result<SyclGpu> {
+        if matches!(
+            cfg.projector,
+            rustico_vision::Projector::Qwen2Vl | rustico_vision::Projector::Qwen25Vl
+        ) {
+            anyhow::bail!("qwen2/2.5-vl projector uses CPU reference encoder");
+        }
         let spec = rustico_sycl::VitSpec {
             n_embd: cfg.n_embd,
             n_head: cfg.n_head,

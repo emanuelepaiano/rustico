@@ -299,7 +299,17 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
-        self.forward_inner(st, tokens, want_logits, false)
+        self.forward_inner(st, tokens, &[], want_logits, false)
+    }
+
+    pub fn forward_with_media(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        tokens: &[u32],
+        media: &[crate::qwen4exp::Media],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        self.forward_inner(st, tokens, media, want_logits, false)
     }
 
     pub fn verify(
@@ -308,7 +318,7 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
         tokens: &[u32],
     ) -> Result<Vec<f32>, UniversalError<B::Error>> {
         Ok(self
-            .forward_inner(st, tokens, true, true)?
+            .forward_inner(st, tokens, &[], true, true)?
             .unwrap_or_default())
     }
 
@@ -316,6 +326,7 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
         &mut self,
         st: &mut Qwen35MoeState,
         tokens: &[u32],
+        media: &[crate::qwen4exp::Media],
         want_logits: bool,
         all_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
@@ -342,6 +353,16 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
         let mut x = vec![0f32; t * e];
         self.scratch
             .embed(&self.backend, &self.embd, tokens, &mut x)?;
+        for (m, dst_row, src_row, rows) in crate::qwen4exp::media::overlaps(media, st.pos, t) {
+            x[dst_row * e..(dst_row + rows) * e]
+                .copy_from_slice(&m.embeds[src_row * e..(src_row + rows) * e]);
+        }
+        let mrope = crate::qwen4exp::media::rope_positions(media, st.pos, t);
+        let mrope_sec = self.cfg.mrope_sections.unwrap_or_else(|| {
+            let half = self.cfg.rope_dims / 2;
+            let s = half / 3;
+            [half - 2 * s, s, s]
+        });
         let mut h = vec![0f32; t * e];
         let mut o = vec![0f32; t * e];
 
@@ -498,26 +519,52 @@ impl<'m, B: Backend + 'm> Qwen35MoeGpu<'m, B> {
                         let qt = &mut q[tok * q_dim..(tok + 1) * q_dim];
                         let kt = &mut k[tok * kv_dim..(tok + 1) * kv_dim];
                         let vt = &v[tok * kv_dim..(tok + 1) * kv_dim];
-                        apply_rope(
-                            qt,
-                            nh,
-                            hd,
-                            self.cfg.rope_dims,
-                            pos as f32,
-                            self.cfg.rope_freq_base,
-                            None,
-                            true,
-                        );
-                        apply_rope(
-                            kt,
-                            nkv,
-                            hd,
-                            self.cfg.rope_dims,
-                            pos as f32,
-                            self.cfg.rope_freq_base,
-                            None,
-                            true,
-                        );
+                        if let Some(pos4) = &mrope {
+                            let thw = [pos4[4 * tok], pos4[4 * tok + 1], pos4[4 * tok + 2]];
+                            super::apply_mrope_neox(
+                                qt,
+                                nh,
+                                hd,
+                                self.cfg.rope_dims,
+                                thw,
+                                mrope_sec,
+                                self.cfg.rope_freq_base,
+                                None,
+                                true,
+                            );
+                            super::apply_mrope_neox(
+                                kt,
+                                nkv,
+                                hd,
+                                self.cfg.rope_dims,
+                                thw,
+                                mrope_sec,
+                                self.cfg.rope_freq_base,
+                                None,
+                                true,
+                            );
+                        } else {
+                            apply_rope(
+                                qt,
+                                nh,
+                                hd,
+                                self.cfg.rope_dims,
+                                pos as f32,
+                                self.cfg.rope_freq_base,
+                                None,
+                                true,
+                            );
+                            apply_rope(
+                                kt,
+                                nkv,
+                                hd,
+                                self.cfg.rope_dims,
+                                pos as f32,
+                                self.cfg.rope_freq_base,
+                                None,
+                                true,
+                            );
+                        }
                         kc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(kt);
                         vc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(vt);
                         gqa_attend(

@@ -19,6 +19,7 @@ pub struct Qwen35MoeConfig {
     pub rms_eps: f32,
     pub rope_freq_base: f32,
     pub rope_dims: usize,
+    pub mrope_sections: Option<[usize; 3]>,
     pub ssm_d_conv: usize,
     pub ssm_d_inner: usize,
     pub ssm_d_state: usize,
@@ -111,6 +112,20 @@ impl Qwen35MoeConfig {
 
         let tied_output = h.tensor("output.weight").is_none();
 
+        let mrope_sections = h
+            .get(&format!("{arch}.rope.dimension_sections"))
+            .and_then(|v| v.as_array())
+            .and_then(|(_, a)| {
+                if a.len() >= 3 {
+                    Some([
+                        a[0].as_u64()? as usize,
+                        a[1].as_u64()? as usize,
+                        a[2].as_u64()? as usize,
+                    ])
+                } else {
+                    None
+                }
+            });
         Ok(Self {
             arch: arch.to_owned(),
             n_layer,
@@ -123,6 +138,7 @@ impl Qwen35MoeConfig {
             rms_eps,
             rope_freq_base,
             rope_dims,
+            mrope_sections,
             ssm_d_conv,
             ssm_d_inner,
             ssm_d_state,

@@ -148,7 +148,17 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
-        let hidden = self.run_layers(st, tokens)?;
+        self.forward_with_media(st, tokens, &[], want_logits)
+    }
+
+    pub fn forward_with_media(
+        &mut self,
+        st: &mut DenseState,
+        tokens: &[u32],
+        media: &[crate::qwen4exp::Media],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
+        let hidden = self.run_layers(st, tokens, media)?;
         if !want_logits || tokens.is_empty() {
             return Ok(None);
         }
@@ -182,7 +192,7 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
         if t == 0 {
             return Ok(Vec::new());
         }
-        let hidden = self.run_layers(st, tokens)?;
+        let hidden = self.run_layers(st, tokens, &[])?;
         let e = self.cfg.n_embd;
         let mut normed = vec![0f32; t * e];
         rms_norm_rows(
@@ -209,7 +219,7 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
         st: &mut DenseState,
         tokens: &[u32],
     ) -> Result<Vec<f32>, UniversalError<B::Error>> {
-        let hidden = self.run_layers(st, tokens)?;
+        let hidden = self.run_layers(st, tokens, &[])?;
         let e = self.cfg.n_embd;
         let mut out = vec![0f32; e];
         if !tokens.is_empty() {
@@ -228,6 +238,7 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
         &mut self,
         st: &mut DenseState,
         tokens: &[u32],
+        media: &[crate::qwen4exp::Media],
     ) -> Result<Vec<f32>, UniversalError<B::Error>> {
         let t = tokens.len();
         if t == 0 {
@@ -259,6 +270,16 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
                 *v *= s;
             }
         }
+        for (m, dst_row, src_row, rows) in crate::qwen4exp::media::overlaps(media, st.pos, t) {
+            x[dst_row * e..(dst_row + rows) * e]
+                .copy_from_slice(&m.embeds[src_row * e..(src_row + rows) * e]);
+        }
+        let mrope = crate::qwen4exp::media::rope_positions(media, st.pos, t);
+        let mrope_sec = self.cfg.mrope_sections.unwrap_or_else(|| {
+            let half = self.cfg.rope_dims / 2;
+            let s = half / 3;
+            [half - 2 * s, s, s]
+        });
 
         let mut h = vec![0f32; t * e];
         let mut q = vec![0f32; t * q_dim];
@@ -307,26 +328,52 @@ impl<'m, B: Backend + 'm> DenseGpu<'m, B> {
                 let qt = &mut q[tok * q_dim..(tok + 1) * q_dim];
                 let kt = &mut k[tok * kv_dim..(tok + 1) * kv_dim];
                 let vt = &v[tok * kv_dim..(tok + 1) * kv_dim];
-                apply_rope(
-                    qt,
-                    nh,
-                    hd,
-                    self.cfg.rope_dims,
-                    pos as f32,
-                    self.cfg.rope_freq_base,
-                    factors,
-                    self.cfg.rope_neox,
-                );
-                apply_rope(
-                    kt,
-                    nkv,
-                    hd,
-                    self.cfg.rope_dims,
-                    pos as f32,
-                    self.cfg.rope_freq_base,
-                    factors,
-                    self.cfg.rope_neox,
-                );
+                if let Some(pos4) = &mrope {
+                    let thw = [pos4[4 * tok], pos4[4 * tok + 1], pos4[4 * tok + 2]];
+                    super::apply_mrope_neox(
+                        qt,
+                        nh,
+                        hd,
+                        self.cfg.rope_dims,
+                        thw,
+                        mrope_sec,
+                        self.cfg.rope_freq_base,
+                        factors,
+                        false,
+                    );
+                    super::apply_mrope_neox(
+                        kt,
+                        nkv,
+                        hd,
+                        self.cfg.rope_dims,
+                        thw,
+                        mrope_sec,
+                        self.cfg.rope_freq_base,
+                        factors,
+                        false,
+                    );
+                } else {
+                    apply_rope(
+                        qt,
+                        nh,
+                        hd,
+                        self.cfg.rope_dims,
+                        pos as f32,
+                        self.cfg.rope_freq_base,
+                        factors,
+                        self.cfg.rope_neox,
+                    );
+                    apply_rope(
+                        kt,
+                        nkv,
+                        hd,
+                        self.cfg.rope_dims,
+                        pos as f32,
+                        self.cfg.rope_freq_base,
+                        factors,
+                        self.cfg.rope_neox,
+                    );
+                }
                 kc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(kt);
                 vc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(vt);
                 gqa_attend(
