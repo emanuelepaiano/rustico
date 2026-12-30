@@ -34,6 +34,17 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 17) — NemoChonk Vision (Pixtral `--vision-only` + `--mmproj`) e scaling contesti 90K–400K su B60
+- **Modifiche**:
+  - `crates/rustico-cli/src/convert_nemochonk.rs`: aggiunto `--vision-only` per estrarre i 276 tensori Pixtral (`vision_encoder.*`, `pre_mm_projector_norm.*`, `patch_merger.*`, `vision_language_adapter.*`) in un `mmproj` GGUF standard (`clip.projector_type = "pixtral"`, 3.34 GB in 9.7 s) con permutazione automatica delle colonne di `mm.patch_merger.weight` da PyTorch `nn.Unfold` `[c * m² + s]` a patch-major `[s * ve + c]` compatibile con `rustico-vision` / llama.cpp.
+  - `crates/rustico-nemochonk/src/lib.rs`, `crates/rustico-cli/src/{nemochonk,serve}.rs`: aggiunto `State::attach_media`, sostituzione embedding multimodali in `run_layers`, `media_supported()` / `attach_media()` su `Runner` e supporto `--mmproj` in `session_nemochonk`.
+  - `docs/bench/2026-12-30-nemochonk-b60-vram-aware-topk.md`: aggiunti i benchmark completi 90K, 128K, 150K, 200K, 250K, 300K e 400K.
+- **Verifica live su Intel Arc Pro B60**:
+  - Estratto `/home/lele/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf` (3.34 GB, 276 tensori, 9.7 s).
+  - Test immagine live su `rustico serve --mmproj ... --ctx 204800 --adaptive-topk` (quadrato rosso su sfondo blu): risposta esatta (*"A red square on a blue background."*).
+  - Scaling contesti (`--adaptive-topk`, KV `Q8_0/Q8_0`, indexer `F16`, output bit-identico su tutti i 64 token): **90K = 41.53 tok/s** (18.7 GiB VRAM), **128K = 40.51 tok/s** (18.4 GiB), **150K = 40.76 tok/s** (18.3 GiB), **200K = 40.47 tok/s** (18.0 GiB), **250K = 39.03 tok/s** (17.7 GiB), **300K = 28.52 tok/s** (17.4 GiB), **400K = 26.19 tok/s** (16.8 GiB).
+  - `cargo test -p rustico-nemochonk` (5/5 ok), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning).
+
 ### 2026-12-30 (parte 16) — NemoChonk VRAM-aware `--adaptive-topk`: **40.11 tok/s** su 1× Intel Arc Pro B60 24 GB
 - **Modifiche**:
   - `crates/rustico-nemochonk/src/lib.rs` (`prune_adaptive_topk`) + `mtp.rs`: reso `--adaptive-topk` **VRAM-aware** sui layer ibridi VRAM/RAM: tutti gli expert del top-K già residenti in VRAM vengono tenuti gratis (eseguiti in parallelo dalla GPU dietro alla CPU), contribuendo subito alla massa cumulativa, mentre gli expert in RAM vengono aggiunti in ordine di peso decrescente solo fino al raggiungimento di `min_k` e `cum_mass`. Su setup 100% VRAM (DGX Spark, 2× B60) mantiene il pruning standard per peso. Aggiornato test unitario `adaptive_topk_pruning_respects_floor_and_mass` con caso ibrido VRAM/RAM.

@@ -197,12 +197,19 @@ pub struct State<B> {
     layers: Vec<LayerState<B>>,
     pos: usize,
     mtp: Option<mtp::MtpState<B>>,
+    /// Attached image embeddings for multimodal prefill: `(start_pos, n_tokens, embeds)`.
+    media: Vec<(usize, usize, std::sync::Arc<Vec<f32>>)>,
 }
 
 impl<B> State<B> {
     /// Tokens seen.
     pub fn pos(&self) -> usize {
         self.pos
+    }
+
+    /// Registers pre-encoded image embeddings on this state for multimodal prefill.
+    pub fn attach_media(&mut self, media: Vec<(usize, usize, std::sync::Arc<Vec<f32>>)>) {
+        self.media = media;
     }
 
     /// Convolution history and SSM of every GDP layer.
@@ -1127,6 +1134,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             layers,
             pos: 0,
             mtp: None,
+            media: Vec::new(),
         })
     }
 
@@ -1540,9 +1548,23 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         let embd = Matrix::new(ty, dims[0] as usize, dims[1] as usize, data)
             .map_err(|e| weight_error::<D>(name, e))?;
         let mut e = vec![0.0; n];
-        for (&token, row) in tokens.iter().zip(e.chunks_mut(n_embd)) {
-            embd.row(token as usize, row)
-                .map_err(|e| weight_error::<D>(name, e))?;
+        for (i, (&token, row)) in tokens.iter().zip(e.chunks_mut(n_embd)).enumerate() {
+            let pos = st.pos + i;
+            let mut from_media = false;
+            for (start, count, embeds) in &st.media {
+                if pos >= *start && pos < *start + *count {
+                    let off = (pos - *start) * n_embd;
+                    if off + n_embd <= embeds.len() {
+                        row.copy_from_slice(&embeds[off..off + n_embd]);
+                        from_media = true;
+                        break;
+                    }
+                }
+            }
+            if !from_media {
+                embd.row(token as usize, row)
+                    .map_err(|e| weight_error::<D>(name, e))?;
+            }
         }
         self.dev.buf_write_async(&self.w.embd, &bytes_of(&e))?;
         self.dev.stream_init(&self.w.embd, &self.w.streams, n, ns)?;

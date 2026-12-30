@@ -21,7 +21,7 @@ When a MoE layer has both resident (VRAM) and offloaded (RAM) experts among the 
 
 This simultaneously **increases GPU utilization (66% → 78%)**, **cuts CPU host-expert work (`host+enq` → 16.46 ms/call)**, **reduces PCIe swaps (52 → 35)**, and **preserves bit-identical greedy output** while breaking **40 tok/s** on a 95B model on a single 24 GB GPU.
 
-## Long-Context Allocation Scaling (2K to 200K, KV `Q8_0/Q8_0`, `--adaptive-topk`)
+## Long-Context Allocation Scaling (2K to 400K, KV `Q8_0/Q8_0`, `--adaptive-topk`)
 
 | Context (`--ctx`) | Experts VRAM | Experts RAM | Prefill (32 tok) | Decode (`tg64`) | Experts on GPU | Swaps | `host+enq` |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -30,6 +30,12 @@ This simultaneously **increases GPU utilization (66% → 78%)**, **cuts CPU host
 | `131072` (128K) | 18.4 GiB | 26.2 GiB | 62.69 tok/s | **40.51 tok/s** | 77.4% | 28 | 18.14 ms |
 | `153600` (150K) | 18.3 GiB | 26.3 GiB | 71.74 tok/s | **40.76 tok/s** | 77.6% | 25 | 17.15 ms |
 | `204800` (200K) | 18.0 GiB | 26.6 GiB | 83.81 tok/s | **40.47 tok/s** | 77.9% | 21 | 17.01 ms |
+| `256000` (250K) | 17.7 GiB | 26.9 GiB | 45.55 tok/s | **39.03 tok/s** | 78.0% | 17 | 21.16 ms |
+| `307200` (300K) | 17.4 GiB | 27.2 GiB | 51.58 tok/s | 28.52 tok/s | 77.6% | 17 | 30.29 ms |
+| `409600` (400K) | 16.8 GiB | 27.8 GiB | 48.26 tok/s | 26.19 tok/s | 76.9% | 17 | 33.06 ms |
 
-At 200K context, NemoChonk's hybrid GDP + DSA Sparse Attention with `Q8_0/Q8_0` KV cache + `F16` indexer uses only **1.2 GiB** of extra VRAM (~0.3 GiB per 50K tokens), keeping **18.0 GiB of experts on the B60** and sustaining **40.47 tok/s** with bit-identical greedy output.
+### Sweet-Spot Recommendations (Intel Arc Pro B60 24 GiB + 38 GiB RAM)
+- **With Vision (`--mmproj NemoChonk-Nano-95B-A7B-mmproj.gguf`, 3.34 GB CPU)**: `--ctx 204800` (200K) → **40.47 tok/s**, 18.0 GiB experts in VRAM, 26.6 GiB experts + 3.34 GB vision in RAM (~8 GiB free).
+- **Text-only max speed**: `--ctx 256000` (250K) → **39.03 tok/s** (17.7 GiB VRAM / 26.9 GiB RAM).
+- **Extreme context**: `--ctx 307200` (300K) / `--ctx 409600` (400K) run cleanly without OOM at **26–28.5 tok/s**.
 
