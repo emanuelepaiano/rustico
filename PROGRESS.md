@@ -34,6 +34,13 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 8) — M23 V2: Vision `qwen3vl_merger` + `qwen2.5vl_merger`/`qwen2vl_merger` e mRoPE 3D per `qwen35moe`, `qwen3`, `qwen3moe`, `qwen2`
+- **Modifiche**:
+  - `rustico-vision/src/{config,encoder}.rs`: aggiunti `Projector::Qwen2Vl` (`qwen2vl_merger`) e `Projector::Qwen25Vl` (`qwen2.5vl_merger`) con RMSNorm, SwiGLU FFN opzionale (`ffn_gate`), attenzione a finestre (`clip.vision.n_wa_pattern`), proiettore `mm.0`/`mm.1` e `position_embd` opzionale. `qwen3vl_merger` (Qwen3-VL / Qwen3.5-VL / Qwen3.6-VL) continua a girare su GPU CUDA e SYCL.
+  - `rustico-model/src/{minicpm,moe_arch,qwen35moe}.rs` e `universal/{mod,dense,moe,qwen35moe}.rs`: parsing di `{arch}.rope.dimension_sections`, `apply_mrope_neox` (sia a sezioni contigue che interleaved IMRoPE per `qwen35moe`) e `forward_with_media` su `DenseGpu`, `GeneralMoeGpu` e `Qwen35MoeGpu`. Aggiunti 2 test unitari mRoPE 3D in `universal/mod.rs`.
+  - `rustico-cli/src/{universal,vision}.rs`: `UniversalRunner::{media_supported, attach_media}` esteso a `Dense`, `Moe` e `Qwen35Moe` (in aggiunta a `Inkling2`).
+- **Verifica**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` 0 warning, `rustico-model` (mRoPE 3D), `rustico-vision` (6/6) e `universal_arch` (4/4) verdi.
+
 ### 2026-12-30 (parte 7) — M22 S2: Universal Draft-Model Speculative Decoding (`--draft-model`, **+59,3%** su `MiniCPM4.1-8B` CPU)
 - **Modifiche**:
   - `rustico-engine/src/{draft_spec,lib}.rs`: `DraftSpecRunner<T, D>` generico su qualsiasi coppia `(target, draft)` con stesso vocabolario; agganciato a `mtp_draft` (greedy bit-identico) e `mtp_draft_sampled` (speculative sampling esatto a `temp > 0`); sincronizzazione stato a zero forward ridondanti su draft pure-KV (`spec_restore` O(1) + avanzamento del solo token finale su `m == k`). Unit test verde (drafter identico e discordante).

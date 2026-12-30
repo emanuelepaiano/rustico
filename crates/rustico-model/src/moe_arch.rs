@@ -62,6 +62,7 @@ pub struct GeneralMoeConfig {
     pub rms_eps: f32,
     pub rope_freq_base: f32,
     pub rope_dims: usize,
+    pub mrope_sections: Option<[usize; 3]>,
     pub rope_neox: bool,
     pub attention: AttentionKind,
     pub router: RouterKind,
@@ -202,6 +203,20 @@ impl GeneralMoeConfig {
             _ => unreachable!(),
         };
 
+        let mrope_sections = h
+            .get(&format!("{prefix}.rope.dimension_sections"))
+            .and_then(|v| v.as_array())
+            .and_then(|(_, a)| {
+                if a.len() >= 3 {
+                    Some([
+                        a[0].as_u64()? as usize,
+                        a[1].as_u64()? as usize,
+                        a[2].as_u64()? as usize,
+                    ])
+                } else {
+                    None
+                }
+            });
         Ok(Self {
             arch,
             arch_prefix: prefix.to_owned(),
@@ -220,6 +235,7 @@ impl GeneralMoeConfig {
             rms_eps: f_opt("attention.layer_norm_rms_epsilon", 1e-5),
             rope_freq_base: f_opt("rope.freq_base", 10_000.0),
             rope_dims,
+            mrope_sections,
             rope_neox,
             attention,
             router,

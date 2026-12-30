@@ -567,6 +567,7 @@ mod tests {
             max_pixels: 1024 * 1024,
             mean: [0.5; 3],
             std: [0.5; 3],
+            n_wa_pattern: 0,
         };
         let weights = 900 << 20;
         let res = format_vision_plan_parts("mmproj.gguf", &cfg, weights, 6 << 30);

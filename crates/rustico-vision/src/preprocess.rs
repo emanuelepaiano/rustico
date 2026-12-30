@@ -261,6 +261,7 @@ mod tests {
             std: [0.5; 3],
             min_pixels: 8 * 1024,
             max_pixels: 2116 * 1024,
+            n_wa_pattern: 0,
         }
     }
 
@@ -346,6 +347,7 @@ mod tests {
             std: [0.5; 3],
             min_pixels: 40 * 40,
             max_pixels: 32 * 32 * 40 * 40,
+            n_wa_pattern: 0,
         };
         let img = Rgb8 {
             w: 50,

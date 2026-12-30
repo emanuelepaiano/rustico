@@ -3,6 +3,8 @@ use rustico_gguf::GgufHeader;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Projector {
     Qwen3Vl,
+    Qwen2Vl,
+    Qwen25Vl,
     Inkling2V,
 }
 
@@ -10,7 +12,9 @@ pub enum Projector {
 pub enum ConfigError {
     #[error("not an mmproj file (general.type = {0:?})")]
     NotMmproj(Option<String>),
-    #[error("unsupported projector {0:?} (supported: qwen3vl_merger, inkling2v)")]
+    #[error(
+        "unsupported projector {0:?} (supported: qwen3vl_merger, qwen2.5vl_merger, qwen2vl_merger, inkling2v)"
+    )]
     Projector(String),
     #[error("missing or invalid metadata key {0}")]
     Key(&'static str),
@@ -38,6 +42,8 @@ pub struct VisionConfig {
     /// Pixel limits of the preprocessing (llama.cpp defaults: 8 to 2116 merged tokens).
     pub min_pixels: usize,
     pub max_pixels: usize,
+    /// Window-attention pattern period for `qwen2.5vl_merger` (0 = full attention on all layers).
+    pub n_wa_pattern: usize,
 }
 
 impl VisionConfig {
@@ -53,6 +59,8 @@ impl VisionConfig {
             .unwrap_or("");
         let projector = match proj {
             "qwen3vl_merger" => Projector::Qwen3Vl,
+            "qwen2vl_merger" => Projector::Qwen2Vl,
+            "qwen2.5vl_merger" => Projector::Qwen25Vl,
             "inkling2v" => Projector::Inkling2V,
             _ => return Err(ConfigError::Projector(proj.to_string())),
         };
@@ -79,14 +87,23 @@ impl VisionConfig {
         }
         let patch_size = u("clip.vision.patch_size")?;
         let merge = u("clip.vision.spatial_merge_size").unwrap_or(2);
-        let pos = h
-            .tensor("v.position_embd.weight")
-            .ok_or(ConfigError::Key("v.position_embd.weight"))?;
-        let n_pos_side = (pos.dims.get(1).copied().unwrap_or(0) as f64).sqrt() as usize;
+        let n_pos_side = match projector {
+            Projector::Qwen2Vl | Projector::Qwen25Vl => {
+                h.tensor("v.position_embd.weight").map_or(0, |pos| {
+                    (pos.dims.get(1).copied().unwrap_or(0) as f64).sqrt() as usize
+                })
+            }
+            _ => {
+                let pos = h
+                    .tensor("v.position_embd.weight")
+                    .ok_or(ConfigError::Key("v.position_embd.weight"))?;
+                (pos.dims.get(1).copied().unwrap_or(0) as f64).sqrt() as usize
+            }
+        };
         // `set_limit_image_tokens` / `set_default_max_tokens` in llama.cpp mtmd.
         let area = (patch_size * merge).pow(2);
         let (default_min_tok, default_max_tok) = match projector {
-            Projector::Qwen3Vl => (8usize, 46 * 46),
+            Projector::Qwen3Vl | Projector::Qwen2Vl | Projector::Qwen25Vl => (8usize, 46 * 46),
             Projector::Inkling2V => (1usize, 32 * 32),
         };
         let min_pixels = h
@@ -96,6 +113,7 @@ impl VisionConfig {
             .get_u64("clip.vision.image_max_pixels")
             .map_or(4096 * area, |v| v as usize)
             .min(default_max_tok * area);
+        let n_wa_pattern = h.get_u64("clip.vision.n_wa_pattern").unwrap_or(0) as usize;
         Ok(Self {
             projector,
             n_embd: u("clip.vision.embedding_length")?,
@@ -111,6 +129,7 @@ impl VisionConfig {
             std: triple("clip.vision.image_std")?,
             min_pixels: min_pixels.min(max_pixels),
             max_pixels,
+            n_wa_pattern,
         })
     }
 

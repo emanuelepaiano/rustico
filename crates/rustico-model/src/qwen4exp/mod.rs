@@ -12,7 +12,7 @@ use rustico_gguf::GgufModel;
 use crate::{LayerKind, ModelConfig};
 
 mod graph;
-mod media;
+pub(crate) mod media;
 pub use graph::{
     Checkpoint, GraphError, LOGIT_ROWS, Logits, MTP_BATCH, Model, MtpState, State, Workspace,
 };

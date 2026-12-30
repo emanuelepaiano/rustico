@@ -551,6 +551,57 @@ pub(crate) fn apply_rope(
     }
 }
 
+/// Applies 3D multimodal NeoX RoPE (Qwen2-VL / Qwen2.5-VL / Qwen3-VL / Qwen3.5-VL) to `n_head`
+/// heads using `(t, h, w)` positions and section lengths `sections`.
+/// When `interleaved` is true (IMRoPE, Qwen3.5 / Qwen4), pairs cycle `(t, h, w)` up to `3 * s1`,
+/// then `t`; otherwise sections are contiguous `[0..s0)` → `t`, `[s0..s0+s1)` → `h`,
+/// `[s0+s1..s0+s1+s2)` → `w`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_mrope_neox(
+    x: &mut [f32],
+    n_head: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    pos_thw: [i32; 3],
+    sections: [usize; 3],
+    freq_base: f32,
+    factors: Option<&[f32]>,
+    interleaved: bool,
+) {
+    let half = rot_dim / 2;
+    let inv_dim = -2.0 / (2 * half) as f32;
+    let [s0, s1, s2] = sections;
+    for h in 0..n_head {
+        let head = &mut x[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let pos = if interleaved {
+                if i < s1 * 3 {
+                    pos_thw[i % 3]
+                } else {
+                    pos_thw[0]
+                }
+            } else if i < s0 {
+                pos_thw[0]
+            } else if i < s0 + s1 {
+                pos_thw[1]
+            } else if i < s0 + s1 + s2 {
+                pos_thw[2]
+            } else {
+                pos_thw[0]
+            } as f32;
+            let mut freq = freq_base.powf(i as f32 * inv_dim);
+            if let Some(f) = factors {
+                freq /= f[i];
+            }
+            let (s, c) = (pos * freq).sin_cos();
+            let a = head[i];
+            let b = head[i + half];
+            head[i] = a * c - b * s;
+            head[i + half] = a * s + b * c;
+        }
+    }
+}
+
 /// Causal GQA attention over `k_cache` / `v_cache` (`[max_ctx, n_head_kv * head_dim]`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gqa_attend(
@@ -681,5 +732,73 @@ pub(crate) fn route_experts(
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod mrope_tests {
+    use super::*;
+
+    #[test]
+    fn mrope_diagonal_matches_1d_neox_rope_for_both_layouts() {
+        let orig: Vec<f32> = (0..128).map(|i| (i as f32 * 0.13).sin()).collect();
+        let mut r1d = orig.clone();
+        apply_rope(&mut r1d, 2, 64, 64, 7.0, 1_000_000.0, None, true);
+
+        let mut r_contig = orig.clone();
+        apply_mrope_neox(
+            &mut r_contig,
+            2,
+            64,
+            64,
+            [7, 7, 7],
+            [11, 11, 10],
+            1_000_000.0,
+            None,
+            false,
+        );
+        let mut r_inter = orig;
+        apply_mrope_neox(
+            &mut r_inter,
+            2,
+            64,
+            64,
+            [7, 7, 7],
+            [11, 11, 10],
+            1_000_000.0,
+            None,
+            true,
+        );
+        assert_eq!(r1d, r_contig);
+        assert_eq!(r1d, r_inter);
+    }
+
+    #[test]
+    fn mrope_rotates_t_h_w_sections_independently() {
+        let orig: Vec<f32> = (0..64).map(|i| (i as f32 * 0.21).cos()).collect();
+        let mut out = orig.clone();
+        apply_mrope_neox(
+            &mut out,
+            1,
+            64,
+            64,
+            [3, 5, 9],
+            [11, 11, 10],
+            10_000.0,
+            None,
+            false,
+        );
+        let mut ref_t = orig.clone();
+        let mut ref_h = orig.clone();
+        let mut ref_w = orig;
+        apply_rope(&mut ref_t, 1, 64, 64, 3.0, 10_000.0, None, true);
+        apply_rope(&mut ref_h, 1, 64, 64, 5.0, 10_000.0, None, true);
+        apply_rope(&mut ref_w, 1, 64, 64, 9.0, 10_000.0, None, true);
+        assert_eq!(&out[0..11], &ref_t[0..11]);
+        assert_eq!(&out[11..22], &ref_h[11..22]);
+        assert_eq!(&out[22..32], &ref_w[22..32]);
+        assert_eq!(&out[32..43], &ref_t[32..43]);
+        assert_eq!(&out[43..54], &ref_h[43..54]);
+        assert_eq!(&out[54..64], &ref_w[54..64]);
     }
 }

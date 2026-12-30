@@ -25,6 +25,7 @@ pub struct MiniCpmConfig {
     pub logit_scale: f32,
     pub rope_freq_base: f32,
     pub rope_dims: usize,
+    pub mrope_sections: Option<[usize; 3]>,
     pub rope_orig_ctx: usize,
     /// `true` for NeoX half-split RoPE (`qwen2`, `qwen3`), `false` for NORM adjacent-pair RoPE (`minicpm`, `llama`).
     pub rope_neox: bool,
@@ -91,6 +92,20 @@ impl MiniCpmConfig {
             .get_u64(&format!("{arch}.rope.scaling.original_context_length"))
             .map_or(n_ctx, |v| v as usize);
         let logit_scale = f_opt("logit_scale", 1.0);
+        let mrope_sections = h
+            .get(&format!("{arch}.rope.dimension_sections"))
+            .and_then(|v| v.as_array())
+            .and_then(|(_, a)| {
+                if a.len() >= 3 {
+                    Some([
+                        a[0].as_u64()? as usize,
+                        a[1].as_u64()? as usize,
+                        a[2].as_u64()? as usize,
+                    ])
+                } else {
+                    None
+                }
+            });
         Ok(Self {
             arch: arch.to_owned(),
             name: h.get_str("general.name").map(str::to_owned),
@@ -108,6 +123,7 @@ impl MiniCpmConfig {
             logit_scale: if logit_scale == 0.0 { 1.0 } else { logit_scale },
             rope_freq_base: f_opt("rope.freq_base", 10_000.0),
             rope_dims,
+            mrope_sections,
             rope_orig_ctx,
             rope_neox: matches!(arch, "qwen2" | "qwen3"),
             has_qkv_bias: h.tensor("blk.0.attn_q.bias").is_some(),

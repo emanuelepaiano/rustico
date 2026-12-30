@@ -54,9 +54,18 @@ pub enum UniversalNet<'m, B: Backend + 'm> {
 
 #[derive(Clone)]
 pub enum UniversalState {
-    Dense(DenseState),
-    Moe(GeneralMoeGpuState),
-    Qwen35Moe(Qwen35MoeState),
+    Dense {
+        inner: DenseState,
+        media: Vec<rustico_engine::scheduler::Media>,
+    },
+    Moe {
+        inner: GeneralMoeGpuState,
+        media: Vec<rustico_engine::scheduler::Media>,
+    },
+    Qwen35Moe {
+        inner: Qwen35MoeState,
+        media: Vec<rustico_engine::scheduler::Media>,
+    },
     Lfm2(Lfm2State),
     Inkling2 {
         inner: Inkling2State,
@@ -67,9 +76,18 @@ pub enum UniversalState {
 impl UniversalState {
     pub fn reset(&mut self) {
         match self {
-            Self::Dense(s) => s.reset(),
-            Self::Moe(s) => s.reset(),
-            Self::Qwen35Moe(s) => s.reset(),
+            Self::Dense { inner, media } => {
+                inner.reset();
+                media.clear();
+            }
+            Self::Moe { inner, media } => {
+                inner.reset();
+                media.clear();
+            }
+            Self::Qwen35Moe { inner, media } => {
+                inner.reset();
+                media.clear();
+            }
             Self::Lfm2(s) => s.reset(),
             Self::Inkling2 { inner, media } => {
                 inner.reset();
@@ -222,9 +240,18 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
 
     pub fn new_state_inner(&self) -> UniversalState {
         match &self.net {
-            UniversalNet::Dense(n) => UniversalState::Dense(n.new_state()),
-            UniversalNet::Moe(n) => UniversalState::Moe(n.new_state()),
-            UniversalNet::Qwen35Moe(n) => UniversalState::Qwen35Moe(n.new_state()),
+            UniversalNet::Dense(n) => UniversalState::Dense {
+                inner: n.new_state(),
+                media: Vec::new(),
+            },
+            UniversalNet::Moe(n) => UniversalState::Moe {
+                inner: n.new_state(),
+                media: Vec::new(),
+            },
+            UniversalNet::Qwen35Moe(n) => UniversalState::Qwen35Moe {
+                inner: n.new_state(),
+                media: Vec::new(),
+            },
             UniversalNet::Lfm2(n) => UniversalState::Lfm2(n.new_state()),
             UniversalNet::Inkling2(n) => UniversalState::Inkling2 {
                 inner: n.new_state(),
@@ -240,10 +267,14 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, UniversalError<B::Error>> {
         match (&mut self.net, st) {
-            (UniversalNet::Dense(n), UniversalState::Dense(s)) => n.forward(s, tokens, want_logits),
-            (UniversalNet::Moe(n), UniversalState::Moe(s)) => n.forward(s, tokens, want_logits),
-            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe(s)) => {
-                n.forward(s, tokens, want_logits)
+            (UniversalNet::Dense(n), UniversalState::Dense { inner, media }) => {
+                n.forward_with_media(inner, tokens, media, want_logits)
+            }
+            (UniversalNet::Moe(n), UniversalState::Moe { inner, media }) => {
+                n.forward_with_media(inner, tokens, media, want_logits)
+            }
+            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe { inner, media }) => {
+                n.forward_with_media(inner, tokens, media, want_logits)
             }
             (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.forward(s, tokens, want_logits),
             (UniversalNet::Inkling2(n), UniversalState::Inkling2 { inner, media }) => {
@@ -303,9 +334,13 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
         tokens: &[u32],
     ) -> Result<Vec<f32>, UniversalError<B::Error>> {
         match (&mut self.net, st) {
-            (UniversalNet::Dense(n), UniversalState::Dense(s)) => n.verify(s, tokens),
-            (UniversalNet::Moe(n), UniversalState::Moe(s)) => n.verify(s, tokens),
-            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe(s)) => n.verify(s, tokens),
+            (UniversalNet::Dense(n), UniversalState::Dense { inner, .. }) => {
+                n.verify(inner, tokens)
+            }
+            (UniversalNet::Moe(n), UniversalState::Moe { inner, .. }) => n.verify(inner, tokens),
+            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe { inner, .. }) => {
+                n.verify(inner, tokens)
+            }
             (UniversalNet::Lfm2(n), UniversalState::Lfm2(s)) => n.verify(s, tokens),
             (UniversalNet::Inkling2(n), UniversalState::Inkling2 { inner, .. }) => {
                 n.verify(inner, tokens)
@@ -341,9 +376,9 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
 
     fn checkpoint(&mut self, st: &Self::State) -> Result<Self::Checkpoint, Self::Error> {
         match st {
-            UniversalState::Dense(s) => Ok(UniversalCheckpoint::Pos(s.pos())),
-            UniversalState::Moe(s) => Ok(UniversalCheckpoint::Pos(s.pos())),
-            UniversalState::Qwen35Moe(_)
+            UniversalState::Dense { inner, .. } => Ok(UniversalCheckpoint::Pos(inner.pos())),
+            UniversalState::Moe { inner, .. } => Ok(UniversalCheckpoint::Pos(inner.pos())),
+            UniversalState::Qwen35Moe { .. }
             | UniversalState::Lfm2(_)
             | UniversalState::Inkling2 { .. } => {
                 Ok(UniversalCheckpoint::Full(Box::new(st.clone())))
@@ -353,8 +388,8 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
 
     fn rewind(&mut self, st: &mut Self::State, cp: &Self::Checkpoint) -> Result<(), Self::Error> {
         match (st, cp) {
-            (UniversalState::Dense(s), UniversalCheckpoint::Pos(p)) => s.rewind(*p),
-            (UniversalState::Moe(s), UniversalCheckpoint::Pos(p)) => s.rewind(*p),
+            (UniversalState::Dense { inner, .. }, UniversalCheckpoint::Pos(p)) => inner.rewind(*p),
+            (UniversalState::Moe { inner, .. }, UniversalCheckpoint::Pos(p)) => inner.rewind(*p),
             (s, UniversalCheckpoint::Full(saved)) => *s = (**saved).clone(),
             _ => {}
         }
@@ -401,13 +436,13 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
         m: usize,
     ) -> Result<bool, Self::Error> {
         match (st, &self.spec_cp) {
-            (UniversalState::Dense(s), Some(UniversalCheckpoint::Pos(p0))) => {
-                s.rewind(p0 + m + 1);
+            (UniversalState::Dense { inner, .. }, Some(UniversalCheckpoint::Pos(p0))) => {
+                inner.rewind(p0 + m + 1);
                 self.spec_cp = None;
                 Ok(true)
             }
-            (UniversalState::Moe(s), Some(UniversalCheckpoint::Pos(p0))) => {
-                s.rewind(p0 + m + 1);
+            (UniversalState::Moe { inner, .. }, Some(UniversalCheckpoint::Pos(p0))) => {
+                inner.rewind(p0 + m + 1);
                 self.spec_cp = None;
                 Ok(true)
             }
@@ -416,7 +451,13 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
     }
 
     fn media_supported(&self) -> bool {
-        matches!(self.net, UniversalNet::Inkling2(_))
+        matches!(
+            self.net,
+            UniversalNet::Dense(_)
+                | UniversalNet::Moe(_)
+                | UniversalNet::Qwen35Moe(_)
+                | UniversalNet::Inkling2(_)
+        )
     }
 
     fn attach_media(
@@ -424,8 +465,12 @@ impl<B: Backend> Forward for UniversalRunner<'_, B> {
         st: &mut Self::State,
         media: &[rustico_engine::scheduler::Media],
     ) -> Result<(), Self::Error> {
-        if let UniversalState::Inkling2 { media: dst, .. } = st {
-            *dst = media.to_vec();
+        match st {
+            UniversalState::Dense { media: dst, .. }
+            | UniversalState::Moe { media: dst, .. }
+            | UniversalState::Qwen35Moe { media: dst, .. }
+            | UniversalState::Inkling2 { media: dst, .. } => *dst = media.to_vec(),
+            UniversalState::Lfm2(_) => {}
         }
         Ok(())
     }

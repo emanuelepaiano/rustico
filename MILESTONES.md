@@ -481,7 +481,7 @@ Ordine: **M22 S1 → M23 V1 → M23 V2 → M22 S2 → M23 V3–V5 / M22 S3**.
 
 ### M23 — Vision multi-architettura e multi-backend (`--mmproj`)
 - [x] V1 Completamento `inkling2v` su CUDA (`rustico-cuda/kernels/vision.cu` + `VitGpu::encode_inkling2v`), `Inkling2Gpu::forward_embeddings` (senza `tok_norm` sulle posizioni immagine) e `UniversalRunner::{media_supported, attach_media}` + `serve --mmproj` per CUDA / Vulkan / CPU
-- [ ] V2 Riuso `qwen3vl_merger` + aggiunta `qwen2.5vl_merger` in `rustico-vision` / `VitSycl` / `VitGpu`, più `forward_embeddings` + mRoPE 3D in `Qwen35MoeGpu`, `GeneralMoeGpu` (`qwen3moe`) e `DenseGpu` (`qwen2`, `qwen3`) per Qwen3.5/3.6-VL, Qwen3-VL e Qwen2.5-VL
+- [x] V2 Riuso `qwen3vl_merger` + aggiunta `qwen2.5vl_merger` / `qwen2vl_merger` (RMSNorm, SwiGLU, window attention `n_wa_pattern`, `mm.0`/`mm.1`) in `rustico-vision`, più `forward_with_media` + **mRoPE 3D** (contiguo e interleaved IMRoPE) in `Qwen35MoeGpu`, `GeneralMoeGpu` (`qwen3moe`) e `DenseGpu` (`qwen2`, `qwen3`) e `UniversalRunner::{media_supported, attach_media}` per Qwen3.5/3.6-VL, Qwen3-VL e Qwen2.5-VL
 - [ ] V3 Proiettore `lfm2` / `lfm3vl` (SigLIP2 NaFlex + pixel-unshuffle + MLP) in `rustico-vision` (CPU + SYCL/CUDA) + `Lfm2Gpu::forward_embeddings` per LFM2-VL / LFM2.5-VL
 - [ ] V4 Proiettore `minicpmv` (`resampler` / `minicpmv4_6`) in `rustico-vision` (CPU + SYCL/CUDA) + `forward_embeddings` in `MiniCpmCpu` e `DenseGpu` per MiniCPM-V 4.x
 - [ ] V5 Proiettore `pixtral` in `rustico-vision` (CPU + SYCL/CUDA) + `DenseGpu::forward_embeddings` per modelli vision su architettura `llama` (Pixtral / Mistral-Small-3.1). *(Nota: `nemochonk`, `deepseek2` e `mixtral` sono architetture testuali senza `mmproj` ufficiale)*
