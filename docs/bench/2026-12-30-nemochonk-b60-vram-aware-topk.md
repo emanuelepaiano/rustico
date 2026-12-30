@@ -21,13 +21,15 @@ When a MoE layer has both resident (VRAM) and offloaded (RAM) experts among the 
 
 This simultaneously **increases GPU utilization (66% → 78%)**, **cuts CPU host-expert work (`host+enq` → 16.46 ms/call)**, **reduces PCIe swaps (52 → 35)**, and **preserves bit-identical greedy output** while breaking **40 tok/s** on a 95B model on a single 24 GB GPU.
 
-## Long-Context Allocation Scaling (90K & 128K, KV `Q8_0/Q8_0`, `--adaptive-topk`)
+## Long-Context Allocation Scaling (2K to 200K, KV `Q8_0/Q8_0`, `--adaptive-topk`)
 
 | Context (`--ctx`) | Experts VRAM | Experts RAM | Prefill (32 tok) | Decode (`tg64`) | Experts on GPU | Swaps | `host+enq` |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | `2048` (2K) | 19.2 GiB | 25.4 GiB | 72.96 tok/s | **40.11 tok/s** | 78.1% | 35 | 16.46 ms |
 | `90112` (90K) | 18.7 GiB | 25.9 GiB | 85.25 tok/s | **41.53 tok/s** | 77.2% | 32 | 15.94 ms |
 | `131072` (128K) | 18.4 GiB | 26.2 GiB | 62.69 tok/s | **40.51 tok/s** | 77.4% | 28 | 18.14 ms |
+| `153600` (150K) | 18.3 GiB | 26.3 GiB | 71.74 tok/s | **40.76 tok/s** | 77.6% | 25 | 17.15 ms |
+| `204800` (200K) | 18.0 GiB | 26.6 GiB | 83.81 tok/s | **40.47 tok/s** | 77.9% | 21 | 17.01 ms |
 
-At 90K and 128K context, NemoChonk's hybrid GDP + DSA Sparse Attention with `Q8_0/Q8_0` KV cache uses only **0.5 GiB (90K)** / **0.8 GiB (128K)** of extra VRAM, keeping **>18.4 GiB of experts on the B60** and sustaining **40.5–41.5 tok/s** with bit-identical greedy output.
+At 200K context, NemoChonk's hybrid GDP + DSA Sparse Attention with `Q8_0/Q8_0` KV cache + `F16` indexer uses only **1.2 GiB** of extra VRAM (~0.3 GiB per 50K tokens), keeping **18.0 GiB of experts on the B60** and sustaining **40.47 tok/s** with bit-identical greedy output.
 
