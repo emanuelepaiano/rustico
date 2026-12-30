@@ -34,6 +34,15 @@
 
 ## Log sessioni
 
+### 2026-12-30 (parte 7) — M22 S2: Universal Draft-Model Speculative Decoding (`--draft-model`, **+59,3%** su `MiniCPM4.1-8B` CPU)
+- **Modifiche**:
+  - `rustico-engine/src/{draft_spec,lib}.rs`: `DraftSpecRunner<T, D>` generico su qualsiasi coppia `(target, draft)` con stesso vocabolario; agganciato a `mtp_draft` (greedy bit-identico) e `mtp_draft_sampled` (speculative sampling esatto a `temp > 0`); sincronizzazione stato a zero forward ridondanti su draft pure-KV (`spec_restore` O(1) + avanzamento del solo token finale su `m == k`). Unit test verde (drafter identico e discordante).
+  - `rustico-cli/src/{run,serve}.rs`: aggiunti `--draft-model <FILE>` e `--draft-device auto|gpu|cpu`, cablati su `run_universal_on`, `run_sycl_inkling2`, `run_minicpm`, `run_general_moe` e `session_universal_on`.
+- **Benchmark salvato** (`docs/bench/2026-12-30-m22-s2-draft-model.md`, `MiniCPM4-0.5B → MiniCPM4.1-8B`, prosa tecnica libera, `temp = 0`):
+  - **CPU (16 thread)**: **3,56 → 5,67 tok/s (+59,3%, 1,59×)**, 49,3% accettazione, 2,33 tok/pass, **bit-identico**;
+  - **SYCL B60 (`--sycl 0`)**: **bit-identico** (47,0% accettazione, 2,23 tok/pass).
+- **Verifica**: `cargo build --release --features sycl`, `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `draft_spec` test verde.
+
 ### 2026-12-30 (parte 6) — M23 V1: Completamento Vision `inkling2v` su CUDA e motore universale (`Inkling2Gpu`)
 - **Modifiche**:
   - `rustico-cuda/{kernels/vision.cu,src/vision.rs,src/lib.rs}`: aggiunti 6 kernel CUDA (`vit_gelu_erf`, `vit_mul_row`, `vit_pack_qkv`, `vit_rope_norm`, `vit_prepend_cls`, `vit_merge_patches`) e `VitGpu::encode_inkling2v`.
