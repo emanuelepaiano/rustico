@@ -84,9 +84,13 @@ pub struct Args {
     /// off.
     #[arg(long, value_delimiter = ',')]
     spec: Vec<String>,
-    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
+    /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`) or NemoChonk MTP drafter
+    /// (GGUF from `rustico convert-nemochonk --mtp-only`).
     #[arg(long)]
     drafter: Option<PathBuf>,
+    /// Optional JSON array of token IDs (e.g. 32K reduced draft vocab) for NemoChonk MTP head.
+    #[arg(long, value_name = "FILE")]
+    draft_vocab: Option<PathBuf>,
     /// Universal draft model GGUF for speculative decoding (M22 S2: any smaller model sharing
     /// the target's vocabulary, e.g. MiniCPM4-0.5B drafting for MiniCPM4.1-8B).
     #[arg(long, value_name = "FILE")]
@@ -774,7 +778,7 @@ fn run_sycl_inkling2(
 
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
 fn run_nemochonk(a: &Args, t_load: Instant, threads: usize) -> Result<()> {
-    crate::nemochonk::refuse(&[(a.drafter.is_some(), "--drafter"), (a.cpu, "--cpu")])?;
+    crate::nemochonk::refuse(&[(a.cpu, "--cpu")])?;
     if let Some(idx) = a.vulkan {
         #[cfg(feature = "vulkan")]
         {
@@ -858,6 +862,8 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
                 cum_mass: a.adaptive_topk_mass,
                 ..Default::default()
             }),
+            mtp_file: a.drafter.clone(),
+            draft_vocab: a.draft_vocab.clone(),
         },
         dev,
     )?;
@@ -867,8 +873,10 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
     }
     let mut sched = Scheduler::new(runner, cfg)?;
     if max_draft > 0 {
+        let use_mtp = a.spec.iter().any(|s| s == "mtp");
         sched.enable_speculative(rustico_engine::SpecConfig {
             max_draft,
+            mtp: use_mtp,
             force: a.spec_force,
             ..Default::default()
         })?;

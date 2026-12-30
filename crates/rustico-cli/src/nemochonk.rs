@@ -253,6 +253,10 @@ pub struct LoadOptions {
     pub cache_v: rustico_gguf::GgmlType,
     /// Optional adaptive top-k expert pruning (fewer experts per token when router mass concentrates).
     pub adaptive_topk: Option<rustico_nemochonk::AdaptiveTopK>,
+    /// Optional standalone `nemochonk_mtp` GGUF (`--drafter`) for `--spec mtp`.
+    pub mtp_file: Option<PathBuf>,
+    /// Optional JSON array of token IDs (e.g. 32K reduced draft vocabulary) for faster MTP head.
+    pub draft_vocab: Option<PathBuf>,
 }
 
 pub struct Runner<'m, D: NemoDevice> {
@@ -337,6 +341,12 @@ pub fn load<'m, D: NemoDevice>(
         }
         (k, v)
     };
+    let reserve = RESERVE
+        + if o.mtp_file.is_some() {
+            512u64 << 20
+        } else {
+            0
+        };
     let plan = split(
         model.tensors(),
         &cfg,
@@ -347,7 +357,7 @@ pub fn load<'m, D: NemoDevice>(
             ram_budget: None,
             ctx: o.ctx,
             n_seq: o.n_seq,
-            reserve: RESERVE,
+            reserve,
             cache_k,
             cache_v,
         },
@@ -418,6 +428,30 @@ pub fn load<'m, D: NemoDevice>(
             ak.min_k, ak.cum_mass, ak.exclude_layers
         );
         net.set_adaptive_topk(ak.clone());
+    }
+    if let Some(mtp_path) = &o.mtp_file {
+        let mtp_m = GgufModel::open(mtp_path)
+            .with_context(|| format!("opening MTP drafter {}", mtp_path.display()))?;
+        let vocab: Option<Vec<u32>> = match &o.draft_vocab {
+            Some(vp) => {
+                let raw = std::fs::read_to_string(vp)
+                    .with_context(|| format!("reading draft vocab {}", vp.display()))?;
+                let ids: Vec<u32> = serde_json::from_str(&raw)
+                    .with_context(|| format!("parsing draft vocab JSON {}", vp.display()))?;
+                Some(ids)
+            }
+            None => None,
+        };
+        net.load_mtp(mtp_m, vocab.as_deref())?;
+        if let Some(ids) = &vocab {
+            eprintln!(
+                "nemochonk: MTP layer 40 loaded ({}) with reduced draft head ({} tokens)",
+                mtp_path.display(),
+                ids.len()
+            );
+        } else {
+            eprintln!("nemochonk: MTP layer 40 loaded ({})", mtp_path.display());
+        }
     }
     Ok(Runner {
         net,
@@ -561,6 +595,21 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
         self.net.keep(st, 0)
     }
 
+    fn mtp_supported(&self) -> bool {
+        self.net.mtp_supported()
+    }
+
+    fn mtp_draft(
+        &mut self,
+        st: &mut Self::State,
+        last: u32,
+        k: usize,
+        _min_p: f32,
+        out: &mut Vec<u32>,
+    ) -> Result<(), D::Error> {
+        self.net.mtp_draft(st, last, k, out)
+    }
+
     fn prefix_cache_supported(&self) -> bool {
         true
     }
@@ -599,10 +648,10 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
 /// matrices another way, with other roundings: greedy output would not be that of plain decoding.
 const MAX_DRAFT: usize = 14;
 
-/// Most tokens to draft (0: no speculation); n-grams are the only drafts of this model.
+/// Most tokens to draft (0: no speculation); supports `ngram` and `mtp`.
 pub fn max_draft(spec: &[String], draft_max: usize) -> Result<usize> {
-    if let Some(m) = spec.iter().find(|m| *m != "ngram") {
-        bail!("nemochonk does not support --spec {m} (only ngram)");
+    if let Some(m) = spec.iter().find(|m| !matches!(m.as_str(), "ngram" | "mtp")) {
+        bail!("nemochonk does not support --spec {m} (only ngram, mtp)");
     }
     if spec.is_empty() {
         return Ok(0);
@@ -641,7 +690,8 @@ mod tests {
         assert_eq!(max_draft(&spec(&["ngram"]), 8).unwrap(), 8);
         assert_eq!(max_draft(&spec(&["ngram"]), 40).unwrap(), MAX_DRAFT);
         assert!(max_draft(&spec(&["ngram"]), 0).is_err());
-        assert!(max_draft(&spec(&["ngram", "mtp"]), 8).is_err());
+        assert_eq!(max_draft(&spec(&["ngram", "mtp"]), 8).unwrap(), 8);
+        assert!(max_draft(&spec(&["dflash2"]), 8).is_err());
     }
 
     #[test]
