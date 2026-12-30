@@ -50,6 +50,8 @@ pub struct Args {
     splits: Vec<PathBuf>,
     #[command(flatten)]
     chat_opts: crate::chatopts::ChatArgs,
+    #[command(flatten)]
+    steering: crate::cvector::SteeringArgs,
     /// Multimodal projector (`mmproj-*.gguf`): accept `image_url` parts in chat requests (also
     /// `RUSTICO_MMPROJ`). The vision tower runs on the GPU (streaming its weights; falls back to the CPU, ~12 s per image and 2 GB of RAM, with `--cpu` or when VRAM is short).
     #[arg(long, env = "RUSTICO_MMPROJ", value_name = "FILE")]
@@ -585,7 +587,11 @@ fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<Pa
         .parse()
         .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let mut runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
     let n_ctx = runner.net.ctx();
     let batch = a.batch.clamp(1, crate::minicpm::MAX_CHUNK);
     let tok = Tokenizer::from_gguf(m.header())?;
@@ -682,7 +688,11 @@ fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Ve
         .parse()
         .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let mut runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
     let n_ctx = runner.net.ctx();
     let batch = a.batch.clamp(1, crate::moe_arch::MAX_CHUNK);
     let tok = Tokenizer::from_gguf(m.header())?;
@@ -824,7 +834,11 @@ fn session_universal_on<B: Backend>(
         .parse()
         .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let mut runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(cv);
+    }
     let media_ok = rustico_engine::Forward::media_supported(&runner);
     let n_ctx = runner.n_ctx;
     let dev = runner.device_name.clone();
@@ -1019,7 +1033,11 @@ fn session_sycl_inkling2(
         .parse()
         .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
+    let mut runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
     let n_ctx = runner.n_ctx;
     let dev = runner.device_name.clone();
     let batch = a.batch.clamp(1, crate::universal::MAX_CHUNK);

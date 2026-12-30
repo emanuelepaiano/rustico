@@ -102,6 +102,8 @@ pub struct Args {
     #[arg(long)]
     spec_force: bool,
     #[command(flatten)]
+    steering: crate::cvector::SteeringArgs,
+    #[command(flatten)]
     gpu: GpuArgs,
 }
 
@@ -469,7 +471,11 @@ fn run_minicpm(a: &Args, t_load: Instant) -> Result<()> {
         sparams,
     } = prepare(a, &m)?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let mut runner = crate::minicpm::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
     let n_ctx = runner.net.ctx();
     let cfg = SchedulerConfig {
         n_slots,
@@ -509,7 +515,11 @@ fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
         sparams,
     } = prepare(a, &m)?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let mut runner = crate::moe_arch::Runner::load(&m, a.gpu.slot_ctx(), a.threads)?;
+    let (nl, ne) = (runner.net.config().n_layer, runner.net.config().n_embd);
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.net.set_control_vector(cv);
+    }
     let n_ctx = runner.net.ctx();
     let cfg = SchedulerConfig {
         n_slots,
@@ -591,7 +601,11 @@ fn run_universal_on<B: Backend>(
         sparams,
     } = prepare(a, m)?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let mut runner = crate::universal::UniversalRunner::load(backend, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(cv);
+    }
     let n_ctx = runner.n_ctx;
     let dev = runner.device_name.clone();
     let cfg = SchedulerConfig {
@@ -712,7 +726,11 @@ fn run_sycl_inkling2(
         sparams,
     } = prepare(a, m)?;
     let n_slots = a.gpu.parallel.max(1);
-    let runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
+    let mut runner = crate::universal::SyclInklingRunner::load(device_idx, m, a.gpu.slot_ctx())?;
+    let (nl, ne) = runner.layer_dims();
+    if let Some(cv) = a.steering.load(nl, ne)? {
+        runner.set_control_vector(&cv)?;
+    }
     let n_ctx = runner.n_ctx;
     let dev = runner.device_name.clone();
     let cfg = SchedulerConfig {

@@ -17,6 +17,7 @@ int rsycl_ink_rel_attn(rsycl_ctx*, const float*, const float*, const float*, con
 int rsycl_ink_sigmoid_topk(rsycl_ctx*, const float*, const float*, uint32_t*, float*, int, int, float, int) STUB()
 int rsycl_ink_add(rsycl_ctx*, const float*, float*, int) STUB()
 int rsycl_ink_softcap(rsycl_ctx*, float*, float, int) STUB()
+int rsycl_ink_steer(rsycl_ctx*, float*, const float*, float, int, int, int) STUB()
 
 #else  // ---- SYCL ----------------------------------------------------------------------------------
 
@@ -376,6 +377,30 @@ int rsycl_ink_softcap(rsycl_ctx* c, float* x, float cap, int n) {
     return items(c, (size_t)n, [=](nd_item<1> it) {
         const size_t i = it.get_global_id(0);
         if (i < (size_t)n) x[i] = cap * sycl::tanh(x[i] * inv_cap);
+    });
+}
+
+// Residual steering kernel: mode 0 = add (x += scale * dir), mode 1 = project (x -= scale * dot(x, dir) * dir).
+int rsycl_ink_steer(rsycl_ctx* c, float* x, const float* dir, float scale, int mode, int t, int e) {
+    if (t <= 0 || e <= 0 || scale == 0.f) return 0;
+    if (mode == 0) {
+        const size_t total = (size_t)t * (size_t)e;
+        return items(c, total, [=](nd_item<1> it) {
+            const size_t i = it.get_global_id(0);
+            if (i < total) x[i] += scale * dir[i % (size_t)e];
+        });
+    }
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>((size_t)t * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const int tok = (int)it.get_group(0);
+            const int lid = (int)it.get_local_id(0);
+            float* row = x + (size_t)tok * (size_t)e;
+            float acc = 0.f;
+            for (int i = lid; i < e; i += (int)WG) acc += row[i] * dir[i];
+            const float dot = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
+            const float k = scale * dot;
+            for (int i = lid; i < e; i += (int)WG) row[i] -= k * dir[i];
+        });
     });
 }
 

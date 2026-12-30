@@ -126,6 +126,8 @@ pub struct Inkling2Gpu<'m, B: Backend + 'm> {
     output_norm: Vec<f32>,
     output: B::Matrix<'m>,
     scratch: DeviceScratch<B>,
+    control_vector: Option<crate::ControlVector>,
+    capture_last: Option<Vec<Vec<f32>>>,
 }
 
 impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
@@ -385,6 +387,8 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
             output_norm,
             output,
             scratch,
+            control_vector: None,
+            capture_last: None,
         })
     }
 
@@ -418,6 +422,18 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
             max_ctx: self.ctx,
             slots,
         }
+    }
+
+    pub fn set_control_vector(&mut self, cv: crate::ControlVector) {
+        self.control_vector = Some(cv);
+    }
+
+    pub fn begin_capture(&mut self) {
+        self.capture_last = Some(Vec::with_capacity(self.cfg.n_slots));
+    }
+
+    pub fn take_capture(&mut self) -> Vec<Vec<f32>> {
+        self.capture_last.take().unwrap_or_default()
     }
 
     pub fn forward(
@@ -1036,6 +1052,12 @@ impl<'m, B: Backend + 'm> Inkling2Gpu<'m, B> {
         );
         let mut out = ffn_inp;
         axpy(1.0, &ffn_out, &mut out);
+        if let Some(cv) = &self.control_vector {
+            cv.apply_host(slot, &mut out);
+        }
+        if let Some(cap) = &mut self.capture_last {
+            cap.push(out[(t - 1) * e..t * e].to_vec());
+        }
         Ok(out)
     }
 

@@ -84,6 +84,8 @@ pub struct MiniCpmCpu<'m> {
     rope_factors: Option<Vec<f32>>,
     layers: Vec<Layer<'m>>,
     work: Work,
+    control_vector: Option<rustico_model::ControlVector>,
+    capture_last: Option<Vec<Vec<f32>>>,
 }
 
 fn load_tensor<'m>(
@@ -200,7 +202,21 @@ impl<'m> MiniCpmCpu<'m> {
             rope_factors,
             layers,
             work: Work::default(),
+            control_vector: None,
+            capture_last: None,
         })
+    }
+
+    pub fn set_control_vector(&mut self, cv: rustico_model::ControlVector) {
+        self.control_vector = Some(cv);
+    }
+
+    pub fn begin_capture(&mut self) {
+        self.capture_last = Some(Vec::with_capacity(self.cfg.n_layer));
+    }
+
+    pub fn take_capture(&mut self) -> Vec<Vec<f32>> {
+        self.capture_last.take().unwrap_or_default()
     }
 
     pub fn config(&self) -> &MiniCpmConfig {
@@ -446,6 +462,12 @@ impl<'m> MiniCpmCpu<'m> {
                 .wdown
                 .mul(&self.pool, &mut w.acts, &w.gate, &mut w.o, t)?;
             float::axpy(cfg.residual_scale, &w.o[..t * e], &mut w.x[..t * e]);
+            if let Some(cv) = &self.control_vector {
+                cv.apply_host(il, &mut w.x[..t * e]);
+            }
+            if let Some(cap) = &mut self.capture_last {
+                cap.push(w.x[(t - 1) * e..t * e].to_vec());
+            }
         }
 
         st.pos += t;

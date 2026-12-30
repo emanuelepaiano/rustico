@@ -244,6 +244,61 @@ impl<'m, B: Backend + 'm> UniversalRunner<'m, B> {
         }
     }
 
+    pub fn layer_dims(&self) -> (usize, usize) {
+        match &self.net {
+            UniversalNet::Dense(n) => (n.cfg().n_layer, n.cfg().n_embd),
+            UniversalNet::Moe(n) => (n.cfg().n_layer, n.cfg().n_embd),
+            UniversalNet::Qwen35Moe(n) => (n.cfg().n_layer, n.cfg().n_embd),
+            UniversalNet::Lfm2(n) => (n.cfg().n_layer, n.cfg().n_embd),
+            UniversalNet::Inkling2(n) => (n.cfg().n_slots, n.cfg().n_embd),
+        }
+    }
+
+    pub fn set_control_vector(&mut self, cv: rustico_model::ControlVector) {
+        match &mut self.net {
+            UniversalNet::Dense(n) => n.set_control_vector(cv),
+            UniversalNet::Moe(n) => n.set_control_vector(cv),
+            UniversalNet::Qwen35Moe(n) => n.set_control_vector(cv),
+            UniversalNet::Lfm2(n) => n.set_control_vector(cv),
+            UniversalNet::Inkling2(n) => n.set_control_vector(cv),
+        }
+    }
+
+    pub fn capture_last_hiddens(
+        &mut self,
+        st: &mut UniversalState,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
+        match (&mut self.net, st) {
+            (UniversalNet::Dense(n), UniversalState::Dense { inner, .. }) => {
+                n.begin_capture();
+                n.forward(inner, tokens, false)?;
+                Ok(n.take_capture())
+            }
+            (UniversalNet::Moe(n), UniversalState::Moe { inner, .. }) => {
+                n.begin_capture();
+                n.forward(inner, tokens, false)?;
+                Ok(n.take_capture())
+            }
+            (UniversalNet::Qwen35Moe(n), UniversalState::Qwen35Moe { inner, .. }) => {
+                n.begin_capture();
+                n.forward(inner, tokens, false)?;
+                Ok(n.take_capture())
+            }
+            (UniversalNet::Lfm2(n), UniversalState::Lfm2 { inner, .. }) => {
+                n.begin_capture();
+                n.forward(inner, tokens, false)?;
+                Ok(n.take_capture())
+            }
+            (UniversalNet::Inkling2(n), UniversalState::Inkling2 { inner, .. }) => {
+                n.begin_capture();
+                n.forward(inner, tokens, false)?;
+                Ok(n.take_capture())
+            }
+            _ => bail!("state/model architecture mismatch"),
+        }
+    }
+
     pub fn new_state_inner(&self) -> UniversalState {
         match &self.net {
             UniversalNet::Dense(n) => UniversalState::Dense {
@@ -552,6 +607,16 @@ impl<'m> SyclInklingRunner<'m> {
             n_vocab,
             device_name,
         })
+    }
+
+    pub fn layer_dims(&self) -> (usize, usize) {
+        let c = self.net.cfg();
+        (c.n_slots, c.n_embd)
+    }
+
+    pub fn set_control_vector(&mut self, cv: &rustico_model::ControlVector) -> Result<()> {
+        self.net.set_control_vector(cv)?;
+        Ok(())
     }
 }
 

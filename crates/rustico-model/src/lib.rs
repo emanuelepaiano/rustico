@@ -2,6 +2,7 @@
 
 pub mod arch;
 pub mod config;
+pub mod control_vector;
 pub mod dflash;
 pub mod inkling2;
 pub mod lfm2;
@@ -14,6 +15,7 @@ pub mod universal;
 
 pub use arch::Arch;
 pub use config::{ConfigError, LayerKind, ModelConfig};
+pub use control_vector::{ControlVector, ControlVectorError, SteeringMode};
 
 #[cfg(test)]
 mod tests;

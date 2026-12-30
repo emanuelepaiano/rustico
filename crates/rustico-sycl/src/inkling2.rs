@@ -113,6 +113,15 @@ unsafe extern "C" {
     ) -> c_int;
     fn rsycl_ink_add(c: *mut RawCtx, x: *const f32, y: *mut f32, n: c_int) -> c_int;
     fn rsycl_ink_softcap(c: *mut RawCtx, x: *mut f32, cap: f32, n: c_int) -> c_int;
+    fn rsycl_ink_steer(
+        c: *mut RawCtx,
+        x: *mut f32,
+        dir: *const f32,
+        scale: f32,
+        mode: c_int,
+        t: c_int,
+        e: c_int,
+    ) -> c_int;
     fn rsycl_rms_norm(
         c: *mut RawCtx,
         x: *const f32,
@@ -478,6 +487,10 @@ pub struct SyclInkling2<'m> {
     output: DevMat,
     scratch: Scratch,
     host_emb: Vec<f32>,
+    steer_dirs: Vec<Option<DeviceBuf>>,
+    steer_scale: f32,
+    steer_mode: c_int,
+    capture_last: std::cell::RefCell<Option<Vec<Vec<f32>>>>,
 }
 
 impl<'m> SyclInkling2<'m> {
@@ -694,7 +707,43 @@ impl<'m> SyclInkling2<'m> {
             output,
             scratch,
             host_emb: Vec::new(),
+            steer_dirs: Vec::new(),
+            steer_scale: 0.0,
+            steer_mode: 0,
+            capture_last: std::cell::RefCell::new(None),
         })
+    }
+
+    /// Uploads a [`rustico_model::ControlVector`] to device VRAM for zero-overhead GPU steering.
+    pub fn set_control_vector(&mut self, cv: &rustico_model::ControlVector) -> Result<()> {
+        let mut dirs = Vec::with_capacity(cv.layers.len());
+        for layer in &cv.layers {
+            if let Some(v) = layer {
+                let buf = self.dev.alloc(v.len() * 4)?;
+                // SAFETY: `v` is contiguous f32 POD.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+                buf.write(bytes)?;
+                dirs.push(Some(buf));
+            } else {
+                dirs.push(None);
+            }
+        }
+        self.steer_dirs = dirs;
+        self.steer_scale = cv.scale;
+        self.steer_mode = match cv.mode {
+            rustico_model::SteeringMode::Add => 0,
+            rustico_model::SteeringMode::Project => 1,
+        };
+        Ok(())
+    }
+
+    pub fn begin_capture(&mut self) {
+        *self.capture_last.borrow_mut() = Some(Vec::with_capacity(self.cfg.n_slots));
+    }
+
+    pub fn take_capture(&mut self) -> Vec<Vec<f32>> {
+        self.capture_last.borrow_mut().take().unwrap_or_default()
     }
 
     pub fn cfg(&self) -> &Inkling2Config {
@@ -1387,7 +1436,30 @@ impl<'m> SyclInkling2<'m> {
         // SAFETY: buffers sized for `te`.
         chk("ink_add_ffn", unsafe {
             rsycl_ink_add(c, o2, cur, te as c_int)
-        })
+        })?;
+        if let Some(Some(dir)) = self.steer_dirs.get(slot) {
+            // SAFETY: `cur` holds `t * e` f32s and `dir` holds `e` f32s.
+            chk("ink_steer", unsafe {
+                rsycl_ink_steer(
+                    c,
+                    cur,
+                    dir.ptr.cast::<f32>(),
+                    self.steer_scale,
+                    self.steer_mode,
+                    t as c_int,
+                    e as c_int,
+                )
+            })?;
+        }
+        if let Some(cap) = self.capture_last.borrow_mut().as_mut() {
+            let mut host = vec![0f32; te];
+            // SAFETY: `host` is contiguous f32 POD of length `te`.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr().cast::<u8>(), te * 4) };
+            self.scratch.cur.read(bytes)?;
+            cap.push(host[(t - 1) * e..te].to_vec());
+        }
+        Ok(())
     }
 
     pub fn forward(

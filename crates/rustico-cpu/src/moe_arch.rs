@@ -105,6 +105,8 @@ pub struct GeneralMoeCpu<'m> {
     output_norm: Vec<f32>,
     layers: Vec<Layer<'m>>,
     acts: Activations,
+    control_vector: Option<rustico_model::ControlVector>,
+    capture_last: Option<Vec<Vec<f32>>>,
 }
 
 fn load_tensor<'m>(
@@ -315,7 +317,21 @@ impl<'m> GeneralMoeCpu<'m> {
             output_norm,
             layers,
             acts: Activations::default(),
+            control_vector: None,
+            capture_last: None,
         })
+    }
+
+    pub fn set_control_vector(&mut self, cv: rustico_model::ControlVector) {
+        self.control_vector = Some(cv);
+    }
+
+    pub fn begin_capture(&mut self) {
+        self.capture_last = Some(Vec::with_capacity(self.cfg.n_layer));
+    }
+
+    pub fn take_capture(&mut self) -> Vec<Vec<f32>> {
+        self.capture_last.take().unwrap_or_default()
     }
 
     pub fn config(&self) -> &GeneralMoeConfig {
@@ -742,6 +758,12 @@ impl<'m> GeneralMoeCpu<'m> {
                     }
                     float::axpy(1.0, &o, &mut x);
                 }
+            }
+            if let Some(cv) = &self.control_vector {
+                cv.apply_host(il, &mut x);
+            }
+            if let Some(cap) = &mut self.capture_last {
+                cap.push(x[(t - 1) * e..t * e].to_vec());
             }
         }
 
