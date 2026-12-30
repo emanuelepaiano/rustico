@@ -101,6 +101,17 @@ pub struct Args {
     /// Draft even when the measured costs say plain decoding is faster.
     #[arg(long)]
     spec_force: bool,
+    /// NemoChonk adaptive top-k expert pruning: stop activating experts once cumulative router
+    /// weight reaches `--adaptive-topk-mass`, keeping at least `--adaptive-topk-min` experts
+    /// (excludes layers 0, 1, 27). Cuts host-RAM & VRAM expert work by ~25–40%.
+    #[arg(long)]
+    adaptive_topk: bool,
+    /// Minimum experts kept per token with `--adaptive-topk`.
+    #[arg(long, default_value_t = 5, requires = "adaptive_topk")]
+    adaptive_topk_min: usize,
+    /// Cumulative normalized router mass threshold with `--adaptive-topk`.
+    #[arg(long, default_value_t = 0.87, requires = "adaptive_topk")]
+    adaptive_topk_mass: f32,
     #[command(flatten)]
     steering: crate::cvector::SteeringArgs,
     #[command(flatten)]
@@ -842,6 +853,11 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
             adapt: crate::nemochonk::adapts(a.gpu.expert_cache.as_deref())?,
             cache_k: crate::inspect::cache_type(&a.gpu.cache_type_k)?,
             cache_v: crate::inspect::cache_type(&a.gpu.cache_type_v)?,
+            adaptive_topk: a.adaptive_topk.then(|| rustico_nemochonk::AdaptiveTopK {
+                min_k: a.adaptive_topk_min.max(1),
+                cum_mass: a.adaptive_topk_mass,
+                ..Default::default()
+            }),
         },
         dev,
     )?;

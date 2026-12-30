@@ -251,6 +251,8 @@ pub struct LoadOptions {
     /// `F32` KV.
     pub cache_k: rustico_gguf::GgmlType,
     pub cache_v: rustico_gguf::GgmlType,
+    /// Optional adaptive top-k expert pruning (fewer experts per token when router mass concentrates).
+    pub adaptive_topk: Option<rustico_nemochonk::AdaptiveTopK>,
 }
 
 pub struct Runner<'m, D: NemoDevice> {
@@ -409,6 +411,13 @@ pub fn load<'m, D: NemoDevice>(
     }
     if o.max_draft > 0 {
         net.enable_verify(o.max_draft + 1)?;
+    }
+    if let Some(ak) = &o.adaptive_topk {
+        eprintln!(
+            "nemochonk: adaptive top-k enabled (min={}, cum_mass={:.2}, exclude={:?})",
+            ak.min_k, ak.cum_mass, ak.exclude_layers
+        );
+        net.set_adaptive_topk(ak.clone());
     }
     Ok(Runner {
         net,

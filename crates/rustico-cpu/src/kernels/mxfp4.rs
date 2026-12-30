@@ -108,6 +108,9 @@ pub fn dot_scalar(row: &[u8], y: &[BlockQ8]) -> f32 {
     assert_eq!(row.len(), y.len() * BLOCK_BYTES);
     let mut acc = [0f32; 8];
     for (w, y) in row.chunks_exact(BLOCK_BYTES).zip(y) {
+        if y.d == 0.0 {
+            continue;
+        }
         add_block(&mut acc, w, y);
     }
     reduce(acc)
@@ -167,6 +170,9 @@ mod x86 {
         assert_eq!(row.len(), y.len() * BLOCK_BYTES);
         let mut acc = _mm256_setzero_ps();
         for (w, y) in row.chunks_exact(BLOCK_BYTES).zip(y) {
+            if y.d == 0.0 {
+                continue;
+            }
             acc = block(acc, w, y);
         }
         finish(acc)
@@ -185,6 +191,9 @@ mod x86 {
         let mut acc = [_mm512_setzero_ps(); 2];
         let p = rows.as_ptr();
         for (b, (y, c)) in y.iter().zip(c).enumerate() {
+            if y.d == 0.0 {
+                continue;
+            }
             let q = _mm512_broadcast_i64x4(activations(y));
             // SAFETY: 32 bytes.
             let c = _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(c.as_ptr().cast()) });
@@ -234,6 +243,9 @@ mod x86 {
         let mut acc = [_mm512_setzero_ps(); 4];
         let p = rows.as_ptr();
         for (b, (y, c)) in y.iter().zip(c).enumerate() {
+            if y.d == 0.0 {
+                continue;
+            }
             let q = _mm512_broadcast_i64x4(activations(y));
             // SAFETY: 32 bytes.
             let c = _mm512_broadcast_i64x4(unsafe { _mm256_loadu_si256(c.as_ptr().cast()) });
@@ -287,6 +299,9 @@ mod x86 {
         let mut acc = [[_mm512_setzero_ps(); 2]; M];
         let p = rows.as_ptr();
         for b in 0..nb {
+            if ys.iter().all(|y| y[b].d == 0.0) {
+                continue;
+            }
             // Load and decode the 4 weight rows once for block `b`.
             let mut w_pair = [_mm512_setzero_si512(); 2];
             let mut h_pair = [(0.0f32, 0.0f32); 2];
