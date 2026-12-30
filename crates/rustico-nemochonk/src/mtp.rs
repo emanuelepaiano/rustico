@@ -359,7 +359,7 @@ impl<D: NemoDevice> NemoChonk<'_, D> {
             let mut top = top_experts(&score, c.n_expert_used as usize);
             let mut weights: Vec<f32> = top.iter().map(|&ei| prob(row_logits[ei])).collect();
             if let Some(ak) = &self.adaptive_topk {
-                prune_adaptive_topk(&mut top, &mut weights, ak);
+                prune_adaptive_topk(&mut top, &mut weights, ak, &[]);
             }
             if c.expert_norm {
                 let sum = weights.iter().sum::<f32>().max(MIN_WEIGHT_SUM);

@@ -486,7 +486,19 @@ impl Default for AdaptiveTopK {
 }
 
 /// Prunes `(top, weights)` in-place according to [`AdaptiveTopK`].
-fn prune_adaptive_topk(top: &mut Vec<usize>, weights: &mut Vec<f32>, cfg: &AdaptiveTopK) {
+///
+/// When a layer has a mix of resident (VRAM, `slot[e].is_some()`) and offloaded (RAM,
+/// `slot[e].is_none()`) experts, resident experts are kept for free (the GPU runs them in parallel
+/// behind CPU host experts), contributing their full routing mass first; host experts are then
+/// added in descending weight order only until both `min_k` and `cum_mass` are satisfied.
+/// When all selected experts are on the same tier (e.g. 100% VRAM on 2x B60 / DGX Spark), standard
+/// weight-ordered pruning applies.
+fn prune_adaptive_topk(
+    top: &mut Vec<usize>,
+    weights: &mut Vec<f32>,
+    cfg: &AdaptiveTopK,
+    slot: &[Option<u32>],
+) {
     let k = top.len();
     if k <= cfg.min_k {
         return;
@@ -495,12 +507,47 @@ fn prune_adaptive_topk(top: &mut Vec<usize>, weights: &mut Vec<f32>, cfg: &Adapt
     if total <= MIN_WEIGHT_SUM {
         return;
     }
+    let n_res = top
+        .iter()
+        .filter(|&&e| slot.get(e).is_some_and(Option::is_some))
+        .count();
+    let inv = 1.0 / total;
+    if n_res > 0 && n_res < k {
+        // Hybrid VRAM/RAM layer: keep every resident expert for free, then add the heaviest host
+        // experts only until we reach both `min_k` total experts and `cum_mass` router mass.
+        let mut kept_top = Vec::with_capacity(k);
+        let mut kept_w = Vec::with_capacity(k);
+        let mut host_idx = Vec::with_capacity(k - n_res);
+        let mut cum = 0.0f32;
+        for i in 0..k {
+            if slot.get(top[i]).is_some_and(Option::is_some) {
+                kept_top.push(top[i]);
+                kept_w.push(weights[i]);
+                cum += weights[i] * inv;
+            } else {
+                host_idx.push(i);
+            }
+        }
+        host_idx.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+        for idx in host_idx {
+            if kept_top.len() < cfg.min_k || cum < cfg.cum_mass {
+                kept_top.push(top[idx]);
+                kept_w.push(weights[idx]);
+                cum += weights[idx] * inv;
+            }
+        }
+        // Keep deterministic descending weight order.
+        let mut order: Vec<usize> = (0..kept_top.len()).collect();
+        order.sort_by(|&a, &b| kept_w[b].total_cmp(&kept_w[a]).then(a.cmp(&b)));
+        *top = order.iter().map(|&i| kept_top[i]).collect();
+        *weights = order.iter().map(|&i| kept_w[i]).collect();
+        return;
+    }
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
     let mut kept_top = Vec::with_capacity(k);
     let mut kept_w = Vec::with_capacity(k);
     let mut cum = 0.0f32;
-    let inv = 1.0 / total;
     for (rank, &idx) in order.iter().enumerate() {
         if rank < cfg.min_k || cum < cfg.cum_mass {
             kept_top.push(top[idx]);
@@ -2152,7 +2199,7 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
             if let Some(ak) = &self.adaptive_topk
                 && !ak.exclude_layers.contains(&il)
             {
-                prune_adaptive_topk(&mut top, &mut weights, ak);
+                prune_adaptive_topk(&mut top, &mut weights, ak, &moe.slot);
             }
             if c.expert_norm {
                 let sum = weights.iter().sum::<f32>().max(MIN_WEIGHT_SUM);
@@ -2398,17 +2445,36 @@ mod tests {
 
     #[test]
     fn adaptive_topk_pruning_respects_floor_and_mass() {
+        let all_host = vec![None; 10];
         let mut top = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         // Strongly peaked distribution: top 5 hold >95% of mass.
         let mut w = vec![0.40, 0.25, 0.15, 0.10, 0.06, 0.01, 0.01, 0.01, 0.005, 0.005];
-        super::prune_adaptive_topk(&mut top, &mut w, &super::AdaptiveTopK::default());
+        super::prune_adaptive_topk(&mut top, &mut w, &super::AdaptiveTopK::default(), &all_host);
         assert_eq!(top.len(), 5);
         assert_eq!(top, vec![0, 1, 2, 3, 4]);
 
         // Uniform distribution: needs 9 experts to reach 0.87 cumulative mass.
         let mut top2: Vec<usize> = (0..10).collect();
         let mut w2 = vec![0.1f32; 10];
-        super::prune_adaptive_topk(&mut top2, &mut w2, &super::AdaptiveTopK::default());
+        super::prune_adaptive_topk(
+            &mut top2,
+            &mut w2,
+            &super::AdaptiveTopK::default(),
+            &all_host,
+        );
         assert_eq!(top2.len(), 9);
+
+        // Hybrid VRAM/RAM: 6 resident experts hold 0.68 mass, 4 host hold 0.12, 0.09, 0.06, 0.05.
+        // Keeping all 6 resident experts + top 2 host reaches 0.89 >= 0.87 (dropping 2 host experts).
+        let mut slots = vec![None; 10];
+        for i in [0, 1, 2, 4, 6, 8] {
+            slots[i] = Some(i as u32);
+        }
+        let mut top3: Vec<usize> = (0..10).collect();
+        let mut w3 = vec![0.20, 0.15, 0.12, 0.12, 0.09, 0.09, 0.07, 0.06, 0.05, 0.05];
+        super::prune_adaptive_topk(&mut top3, &mut w3, &super::AdaptiveTopK::default(), &slots);
+        // Kept: all 6 resident (0,1,2,4,6,8) + top 2 host (3 with 0.12, 5 with 0.09) = 8 experts, only 2 host.
+        assert_eq!(top3.len(), 8);
+        assert_eq!(top3.iter().filter(|&&e| slots[e].is_none()).count(), 2);
     }
 }
