@@ -16,6 +16,15 @@ use rustico_tokenizer::Tokenizer;
 
 use crate::gpu::GpuArgs;
 
+/// Where the `--draft-model` runs.
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DraftDevice {
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
+
 #[derive(clap::Args)]
 pub struct Args {
     /// First (or only) .gguf file of the model.
@@ -78,6 +87,13 @@ pub struct Args {
     /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
     #[arg(long)]
     drafter: Option<PathBuf>,
+    /// Universal draft model GGUF for speculative decoding (M22 S2: any smaller model sharing
+    /// the target's vocabulary, e.g. MiniCPM4-0.5B drafting for MiniCPM4.1-8B).
+    #[arg(long, value_name = "FILE")]
+    draft_model: Option<PathBuf>,
+    /// Where `--draft-model` runs: `auto` (same GPU as target, else CPU), `gpu` or `cpu`.
+    #[arg(long, value_enum, default_value = "auto", requires = "draft_model")]
+    draft_device: DraftDevice,
     /// Most tokens drafted per verification pass. With `mtp`, long drafts are only used where the
     /// answer copies the text of the request: 48 suits editing and rewriting.
     #[arg(long, default_value_t = 7)]
@@ -463,15 +479,6 @@ fn run_minicpm(a: &Args, t_load: Instant) -> Result<()> {
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(runner, cfg)?;
-    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
-    if max_draft > 0 {
-        sched.enable_speculative(rustico_engine::SpecConfig {
-            max_draft,
-            force: a.spec_force,
-            ..Default::default()
-        })?;
-    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -483,7 +490,7 @@ fn run_minicpm(a: &Args, t_load: Instant) -> Result<()> {
         inputs.iter().map(Vec::len).sum::<usize>(),
         sparams.seed
     );
-    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
 }
 
 fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
@@ -512,15 +519,6 @@ fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(runner, cfg)?;
-    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
-    if max_draft > 0 {
-        sched.enable_speculative(rustico_engine::SpecConfig {
-            max_draft,
-            force: a.spec_force,
-            ..Default::default()
-        })?;
-    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -532,7 +530,7 @@ fn run_general_moe(a: &Args, t_load: Instant) -> Result<()> {
         inputs.iter().map(Vec::len).sum::<usize>(),
         sparams.seed
     );
-    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
 }
 
 fn run_universal(a: &Args, t_load: Instant) -> Result<()> {
@@ -604,15 +602,6 @@ fn run_universal_on<B: Backend>(
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(runner, cfg)?;
-    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
-    if max_draft > 0 {
-        sched.enable_speculative(rustico_engine::SpecConfig {
-            max_draft,
-            force: a.spec_force,
-            ..Default::default()
-        })?;
-    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -624,7 +613,89 @@ fn run_universal_on<B: Backend>(
         inputs.iter().map(Vec::len).sum::<usize>(),
         sparams.seed
     );
-    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_with_optional_draft<T: Forward>(
+    a: &Args,
+    runner: T,
+    cfg: SchedulerConfig,
+    tok: &Tokenizer,
+    stop_tokens: &[u32],
+    texts: &[String],
+    inputs: &[Vec<u32>],
+    sparams: SamplerParams,
+) -> Result<()> {
+    let Some(draft_path) = &a.draft_model else {
+        let mut sched = Scheduler::new(runner, cfg)?;
+        let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+        if max_draft > 0 {
+            sched.enable_speculative(rustico_engine::SpecConfig {
+                max_draft,
+                force: a.spec_force,
+                ..Default::default()
+            })?;
+        }
+        return drive(a, sched, tok, stop_tokens, texts, inputs, sparams);
+    };
+    let draft_m = rustico_gguf::GgufModel::open(draft_path)
+        .with_context(|| format!("opening draft model {}", draft_path.display()))?;
+    let n_ctx = cfg.n_ctx;
+    let use_cpu =
+        a.draft_device == DraftDevice::Cpu || (a.draft_device == DraftDevice::Auto && a.cpu);
+
+    macro_rules! launch_draft {
+        ($draft:expr) => {{
+            let pair =
+                rustico_engine::DraftSpecRunner::new(runner, $draft).map_err(anyhow::Error::msg)?;
+            let mut sched = Scheduler::new(pair, cfg)?;
+            sched.enable_speculative(rustico_engine::SpecConfig {
+                max_draft: a.draft_max.max(1),
+                mtp: true,
+                force: a.spec_force,
+                ..Default::default()
+            })?;
+            return drive(a, sched, tok, stop_tokens, texts, inputs, sparams);
+        }};
+    }
+
+    if !use_cpu {
+        #[cfg(feature = "sycl")]
+        if let Some(idx) = a.sycl {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_sycl::SyclBackend::new(idx)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            launch_draft!(d);
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(idx) = a.vulkan {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_vulkan::VulkanBackend::new(idx)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            launch_draft!(d);
+        }
+        #[cfg(feature = "cuda")]
+        if !a.cpu && a.sycl.is_none() && a.vulkan.is_none() {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            launch_draft!(d);
+        }
+    }
+    if crate::minicpm::is_minicpm(draft_path) {
+        let d = crate::minicpm::Runner::load(&draft_m, n_ctx, a.threads)?;
+        launch_draft!(d);
+    } else {
+        let d = crate::universal::UniversalRunner::load(CpuBackend::new(), &draft_m, n_ctx)?;
+        launch_draft!(d);
+    }
 }
 
 #[cfg(feature = "sycl")]
@@ -652,15 +723,6 @@ fn run_sycl_inkling2(
         prompt_checkpoints: false,
         max_queue: 0,
     };
-    let mut sched = Scheduler::new(runner, cfg)?;
-    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
-    if max_draft > 0 {
-        sched.enable_speculative(rustico_engine::SpecConfig {
-            max_draft,
-            force: a.spec_force,
-            ..Default::default()
-        })?;
-    }
     let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
         .filter(|&t| tok.is_eog(t))
         .collect();
@@ -672,7 +734,7 @@ fn run_sycl_inkling2(
         inputs.iter().map(Vec::len).sum::<usize>(),
         sparams.seed
     );
-    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+    drive_with_optional_draft(a, runner, cfg, &tok, &stop_tokens, &texts, &inputs, sparams)
 }
 
 #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]

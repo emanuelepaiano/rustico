@@ -171,6 +171,13 @@ pub struct Args {
     /// The DFlash 2 drafter (GGUF from `rustico convert-dflash`), for `--spec dflash2`.
     #[arg(long)]
     drafter: Option<PathBuf>,
+    /// Universal draft model GGUF for speculative decoding (M22 S2: any smaller model sharing
+    /// the target's vocabulary).
+    #[arg(long, value_name = "FILE")]
+    draft_model: Option<PathBuf>,
+    /// Where `--draft-model` runs: `auto` (same GPU as target, else CPU), `gpu` or `cpu`.
+    #[arg(long, value_enum, default_value = "auto", requires = "draft_model")]
+    draft_device: crate::run::DraftDevice,
     /// Most tokens drafted per verification pass. With `mtp`, long drafts are only used where the
     /// answer copies the text of the request: 48 suits editing and rewriting.
     #[arg(long, default_value_t = 8)]
@@ -825,27 +832,14 @@ fn session_universal_on<B: Backend>(
     let tok = Tokenizer::from_gguf(m.header())?;
     let chat = a.chat_opts.template(m.header(), &tok)?;
     let chat_defaults = a.chat_opts.defaults()?;
-    let mut sched = Scheduler::new(
-        runner,
-        SchedulerConfig {
-            n_slots,
-            n_ctx,
-            prefill_chunk: batch,
-            idle_chunk: 0,
-            prompt_checkpoints: false,
-            max_queue: a.max_queue,
-        },
-    )?;
-    let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
-    if max_draft > 0 {
-        sched.enable_speculative(rustico_engine::SpecConfig {
-            max_draft,
-            ngram_n: a.ngram_n.max(1),
-            force: a.spec_force,
-            ..Default::default()
-        })?;
-    }
-    sched.attach(&sup.client);
+    let sched_cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: batch,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: a.max_queue,
+    };
     let first = sup
         .server
         .lock()
@@ -916,7 +910,88 @@ fn session_universal_on<B: Backend>(
     );
     sup.ctl
         .set_state(rustico_server::lifecycle::ModelState::Loaded);
-    let stats = sched.run();
+    let stats = if let Some(draft_path) = &a.draft_model {
+        let draft_m = rustico_gguf::GgufModel::open(draft_path)
+            .with_context(|| format!("opening draft model {}", draft_path.display()))?;
+        let use_cpu = a.draft_device == crate::run::DraftDevice::Cpu
+            || (a.draft_device == crate::run::DraftDevice::Auto && a.cpu);
+        macro_rules! run_draft_sched {
+            ($draft:expr) => {{
+                let pair = rustico_engine::DraftSpecRunner::new(runner, $draft)
+                    .map_err(anyhow::Error::msg)?;
+                let mut sched = Scheduler::new(pair, sched_cfg)?;
+                sched.enable_speculative(rustico_engine::SpecConfig {
+                    max_draft: a.draft_max.max(1),
+                    ngram_n: a.ngram_n.max(1),
+                    mtp: true,
+                    force: a.spec_force,
+                    ..Default::default()
+                })?;
+                sched.attach(&sup.client);
+                sched.run()
+            }};
+        }
+        #[cfg(feature = "sycl")]
+        if !use_cpu && let Some(idx) = a.sycl {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_sycl::SyclBackend::new(idx)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            let stats = run_draft_sched!(d);
+            eprintln!(
+                "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+                 cache), {} generated",
+                stats.requests_done,
+                stats.requests_cancelled,
+                stats.requests_failed,
+                stats.prompt_tokens,
+                stats.cached_tokens,
+                stats.generated_tokens
+            );
+            return Ok(files);
+        }
+        #[cfg(feature = "cuda")]
+        if !use_cpu && !a.cpu && a.sycl.is_none() && a.vulkan.is_none() {
+            let d = crate::universal::UniversalRunner::load(
+                rustico_cuda::CudaBackend::new(0, a.gpu.vram_bytes()? as usize)?,
+                &draft_m,
+                n_ctx,
+            )?;
+            let stats = run_draft_sched!(d);
+            eprintln!(
+                "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+                 cache), {} generated",
+                stats.requests_done,
+                stats.requests_cancelled,
+                stats.requests_failed,
+                stats.prompt_tokens,
+                stats.cached_tokens,
+                stats.generated_tokens
+            );
+            return Ok(files);
+        }
+        if crate::minicpm::is_minicpm(draft_path) {
+            let d = crate::minicpm::Runner::load(&draft_m, n_ctx, a.threads)?;
+            run_draft_sched!(d)
+        } else {
+            let d = crate::universal::UniversalRunner::load(CpuBackend::new(), &draft_m, n_ctx)?;
+            run_draft_sched!(d)
+        }
+    } else {
+        let mut sched = Scheduler::new(runner, sched_cfg)?;
+        let max_draft = crate::nemochonk::max_draft(&a.spec, a.draft_max)?;
+        if max_draft > 0 {
+            sched.enable_speculative(rustico_engine::SpecConfig {
+                max_draft,
+                ngram_n: a.ngram_n.max(1),
+                force: a.spec_force,
+                ..Default::default()
+            })?;
+        }
+        sched.attach(&sup.client);
+        sched.run()
+    };
     eprintln!(
         "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
          cache), {} generated",
