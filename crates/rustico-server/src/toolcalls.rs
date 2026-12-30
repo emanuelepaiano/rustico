@@ -229,7 +229,8 @@ impl ToolDialect {
         let a = arch.to_ascii_lowercase();
         if a.starts_with("deepseek") {
             Self::DeepSeek
-        } else if a.starts_with("mistral") || a.starts_with("mixtral") {
+        } else if a.starts_with("mistral") || a.starts_with("mixtral") || a.starts_with("nemochonk")
+        {
             Self::Mistral
         } else if a.starts_with("qwen2") || a.starts_with("qwen3") {
             Self::HermesJson
@@ -259,8 +260,9 @@ const DS_SEP: &str = "<｜tool▁sep｜>";
 enum Close {
     /// A closing tag.
     Tag(&'static str),
-    /// The end of the JSON value that starts right after the opening marker.
-    Json,
+    /// Mistral `[TOOL_CALLS]`: either legacy JSON (`[{…}]` / `{…}`) right after the marker, or
+    /// Mistral 5 / Tekken `NAME([CALL_ID]ID)?[ARGS]{…}`.
+    Mistral,
 }
 
 type Calls = Vec<(String, String)>;
@@ -299,7 +301,7 @@ impl BlockParser {
     fn end_of(&self) -> Option<(usize, usize)> {
         match self.close {
             Close::Tag(t) => self.held.find(t).map(|i| (i, t.len())),
-            Close::Json => json_end(&self.held).map(|e| (e, 0)),
+            Close::Mistral => mistral_end(&self.held).map(|e| (e, 0)),
         }
     }
 
@@ -327,10 +329,22 @@ impl BlockParser {
                 }
                 break;
             }
-            if matches!(self.close, Close::Json) {
-                // The value must start right here; anything else is not a call.
+            if matches!(self.close, Close::Mistral) {
+                // Bail out only if we already see `[ARGS]` followed by non-JSON, or if we have
+                // accumulated a huge prefix with neither JSON start nor `[ARGS]`.
                 let t = self.held.trim_start();
-                if !t.is_empty() && !t.starts_with('[') && !t.starts_with('{') {
+                if let Some(a) = self.held.find("[ARGS]") {
+                    let after = self.held[a + "[ARGS]".len()..].trim_start();
+                    if !after.is_empty() && !after.starts_with('{') && !after.starts_with('[') {
+                        out.push(Event::Content(self.open.to_owned()));
+                        self.inside = false;
+                        continue;
+                    }
+                } else if !t.is_empty()
+                    && !t.starts_with('[')
+                    && !t.starts_with('{')
+                    && (t.contains('\n') || t.len() > 256)
+                {
                     out.push(Event::Content(self.open.to_owned()));
                     self.inside = false;
                     continue;
@@ -424,6 +438,32 @@ fn json_call(v: &Value) -> Option<(String, String)> {
     Some((name.to_owned(), args_string(args)))
 }
 
+/// End of a Mistral `[TOOL_CALLS]` body: either a JSON value right after the marker (legacy v3)
+/// or `NAME([CALL_ID]ID)?[ARGS]{…}` (Mistral 5 / Tekken).
+fn mistral_end(s: &str) -> Option<usize> {
+    let t = s.trim_start();
+    if t.starts_with('[') || t.starts_with('{') {
+        return json_end(s);
+    }
+    let a = s.find("[ARGS]")?;
+    let off = a + "[ARGS]".len();
+    json_end(&s[off..]).map(|e| off + e)
+}
+
+/// Parses either legacy Mistral JSON (`[{…}]`) or Mistral 5 Tekken (`NAME([CALL_ID]ID)?[ARGS]{…}`).
+fn mistral_calls(body: &str) -> Option<Calls> {
+    let t = body.trim_start();
+    if t.starts_with('[') || t.starts_with('{') {
+        return json_calls(body);
+    }
+    let (head, args) = body.split_once("[ARGS]")?;
+    let name = head.split("[CALL_ID]").next().unwrap_or(head).trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(vec![(name.to_owned(), arguments_to_json(args.trim()))])
+}
+
 /// A JSON object or an array of them as calls; `None` when any element is not a call.
 fn json_calls(body: &str) -> Option<Calls> {
     let v: Value = serde_json::from_str(body.trim()).ok()?;
@@ -501,9 +541,11 @@ impl Parser {
                 Close::Tag(DS_CALLS_END),
                 deepseek_calls,
             )),
-            ToolDialect::Mistral => {
-                Inner::Block(BlockParser::new("[TOOL_CALLS]", Close::Json, json_calls))
-            }
+            ToolDialect::Mistral => Inner::Block(BlockParser::new(
+                "[TOOL_CALLS]",
+                Close::Mistral,
+                mistral_calls,
+            )),
         };
         Self { inner }
     }
@@ -1397,6 +1439,51 @@ trailing text
                 true
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn mistral5_tekken_tool_calls_single_multi_and_streaming() {
+        let input = "Certo! Prima controllo.[TOOL_CALLS]glob[ARGS]{\"pattern\": \"*\"}[TOOL_CALLS]read[CALL_ID]c1[ARGS]{\"path\": \"a.html\"}";
+        // Full chunk
+        let mut p = Parser::with_dialect(ToolDialect::Mistral);
+        let mut evs = p.push(input);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs,
+            vec![
+                Event::Content("Certo! Prima controllo.".into()),
+                Event::Call {
+                    name: "glob".into(),
+                    arguments: "{\"pattern\":\"*\"}".into(),
+                },
+                Event::Call {
+                    name: "read".into(),
+                    arguments: "{\"path\":\"a.html\"}".into(),
+                },
+            ]
+        );
+        // 1-char-at-a-time streaming must yield identical events (after merging content)
+        let mut p2 = Parser::with_dialect(ToolDialect::Mistral);
+        let mut evs2 = Vec::new();
+        for ch in input.chars() {
+            let mut s = [0u8; 4];
+            evs2.extend(p2.push(ch.encode_utf8(&mut s)));
+        }
+        evs2.extend(p2.finish());
+        assert_eq!(merge(evs2), evs);
+
+        // Legacy Mistral v3 JSON array still works
+        let mut p3 = Parser::with_dialect(ToolDialect::Mistral);
+        let mut evs3 =
+            p3.push("[TOOL_CALLS][{\"name\":\"glob\",\"arguments\":{\"pattern\":\"*\"}}]");
+        evs3.extend(p3.finish());
+        assert_eq!(
+            evs3,
+            vec![Event::Call {
+                name: "glob".into(),
+                arguments: "{\"pattern\":\"*\"}".into(),
+            }]
         );
     }
 }
