@@ -28,6 +28,8 @@
       <a href="#build">Compilazione AOT</a>
       <a href="#modello">Il modello</a>
       <a href="#avvio">Avvia il server</a>
+      <a href="#nemochonk">NemoChonk 95B</a>
+      <a href="#multimodello">Multi-modello &amp; Dual-GPU</a>
       <a href="#affinare">Opzioni &amp; MTP</a>
       <a href="#problemi">Problemi</a>
     </nav>
@@ -127,9 +129,59 @@ source /opt/intel/oneapi/setvars.sh
       <tr><td><strong>250K (solo testo max speed)</strong></td><td>17,7 / 26,9&nbsp;GiB</td><td><strong>39,03&nbsp;tok/s</strong></td><td>78,0%</td></tr>
       <tr><td>300K / 400K (contesti estremi)</td><td>17,4–16,8 / 27,2–27,8&nbsp;GiB</td><td>28,5–26,2&nbsp;tok/s</td><td>76,9–77,6%</td></tr>
     </table>
-    <p>Supporta anche <strong>Control Vectors</strong> (<code class="i">--control-vector</code>, modalità <code class="i">add</code> e <code class="i">project</code> 100% su GPU) e guida dedicata per B60 e DGX Spark in <a href="https://github.com/emanuelepaiano/rustico/blob/develop/docs/nemochonk-dgx-spark.md"><code>docs/nemochonk-dgx-spark.md</code></a>.</p>
+    <p>Supporta anche <strong>Control Vectors</strong> (<code class="i">--control-vector</code>, modalità <code class="i">add</code> e <code class="i">project</code> 100% su GPU), <strong>Continuous Batching nativo</strong> (<code class="i">--parallel 2/4</code>: <strong>+24,8% / +44,5%</strong> throughput aggregato, 0% overhead a singola sessione) e guida dedicata per B60 e DGX Spark in <a href="https://github.com/emanuelepaiano/rustico/blob/develop/docs/nemochonk-dgx-spark.md"><code>docs/nemochonk-dgx-spark.md</code></a>.</p>
 
-    <h2 id="affinare">6. Opzioni utili &amp; tuning MTP</h2>
+    <h2 id="multimodello">6. Multi-modello: swap su singola GPU o Dual-GPU (<code class="i">models.yaml</code>)</h2>
+    <p>Puoi servire <strong>NemoChonk</strong> (planning/review/vision) e <strong>Qwen4</strong> (scrittura codice con MTP) dietro un'unica porta OpenAI tramite <code class="i">rustico serve --config models.yaml</code>. Il comportamento dipende da <code class="i">groups:</code>:</p>
+    <ul>
+      <li><strong>Stesso <code class="i">group</code> con <code class="i">swap: true</code></strong> → al massimo 1 modello carico sulla GPU (swap automatico su richiesta; sulla B60 ~8–10&nbsp;s verso Qwen4, ~45&nbsp;s verso NemoChonk; usa <code class="i">kv_disk_cache</code> per non perdere il prefisso).</li>
+      <li><strong>Due <code class="i">group</code> su GPU diverse con <code class="i">pinned: true</code></strong> → entrambi i modelli restano residenti contemporaneamente (<strong>0&nbsp;s di switch</strong>: es. B60 SYCL + RTX 3060 CUDA, oppure 2× B60 SYCL).</li>
+    </ul>
+    <pre class="code"><span class="c"># Caso A — Swap automatico su singola Intel Arc Pro B60 (docs/models-b60-swap.example.yaml)</span>
+server:
+  host: "127.0.0.1"
+  port: 8080
+  default_ttl_s: 0
+
+groups:
+  arc-b60: { swap: true, backend: sycl, device: 0 }
+
+models:
+  nemochonk:
+    group: arc-b60
+    model: "/path/to/NemoChonk-Nano-95B-A7B-balanced.gguf"
+    mmproj: "/path/to/NemoChonk-Nano-95B-A7B-mmproj.gguf"
+    aliases: ["planner", "reviewer"]
+    ctx: 204800
+    parallel: 2
+    tool_parser: mistral
+    flags: { adaptive_topk: true, kv_disk_cache: "~/.cache/rustico/kv-nemochonk" }
+
+  qwen4:
+    group: arc-b60
+    model: "/path/to/Qwen4-35B-A3B-Q4_0-00001-of-00002.gguf"
+    aliases: ["coder"]
+    ctx: 65536
+    parallel: 2
+    spec: ["mtp"]
+    spec_force: true
+    tool_parser: qwen4
+    flags: { kv_disk_cache: "~/.cache/rustico/kv-qwen4" }</pre>
+    <pre class="code"><span class="c"># Caso B — Due GPU diverse contemporaneamente, 0 s di switch (docs/models-dual-gpu.example.yaml)</span>
+groups:
+  arc-b60:   { swap: true, backend: sycl, device: 0 }
+  gpu-coder: { swap: true, backend: cuda, device: 0 }   <span class="c"># oppure backend: sycl, device: 1</span>
+
+models:
+  nemochonk: { group: arc-b60,   pinned: true, ... }
+  qwen4:     { group: gpu-coder, pinned: true, ... }</pre>
+    <pre class="code"><span class="c"># Valida sintassi, percorsi e memoria, poi avvia</span>
+./target/release/rustico config check --config models.yaml
+source /opt/intel/oneapi/setvars.sh
+./target/release/rustico serve --config models.yaml</pre>
+    <p>File completi pronti all'uso: <a href="https://github.com/emanuelepaiano/rustico/blob/develop/docs/models-b60-swap.example.yaml"><code>docs/models-b60-swap.example.yaml</code></a> e <a href="https://github.com/emanuelepaiano/rustico/blob/develop/docs/models-dual-gpu.example.yaml"><code>docs/models-dual-gpu.example.yaml</code></a>. Per avere sia CUDA che SYCL nello stesso binario basta compilare con <code class="i">cargo build --release --features sycl</code> (CUDA è attivo di default).</p>
+
+    <h2 id="affinare">7. Opzioni utili &amp; tuning MTP</h2>
     <table>
       <tr><th>Cosa</th><th>Flag / variabile</th></tr>
       <tr><td>Speculative decoding MTP nativo</td><td><code class="i">--spec mtp --spec-force</code>: usa il layer <code class="i">blk.40</code> integrato nel modello + prompt-lookup + draft in batch. In greedy (<code class="i">temp=0</code>) è <strong>bit-identico</strong> al decode plain; con <code class="i">temp &gt; 0</code> usa Leviathan rejection sampling <strong>esatto</strong>. Speedup misurato: 122–133&nbsp;tok/s in chat/prosa, fino a 166&nbsp;tok/s su codice.</td></tr>
@@ -141,7 +193,7 @@ source /opt/intel/oneapi/setvars.sh
       <tr><td>Accesso in rete locale</td><td><code class="i">--host 0.0.0.0 --api-key &lt;chiave&gt;</code>. Non esporre mai il server senza API key.</td></tr>
     </table>
 
-    <h2 id="problemi">7. Se qualcosa va storto</h2>
+    <h2 id="problemi">8. Se qualcosa va storto</h2>
     <table>
       <tr><th>Sintomo</th><th>Cosa fare</th></tr>
       <tr><td><code class="i">sycl-ls</code> si blocca, o <em>Resizable BAR not detected</em></td><td>attiva Resizable BAR e Above 4G Decoding nel BIOS (sezione 1).</td></tr>
