@@ -11,11 +11,12 @@
   <strong>Changelog:</strong> <a href="CHANGELOG.md">CHANGELOG.md</a>
 </p>
 
-**rustico** is a standalone Rust inference engine for **Qwen4-35B-A3B**, **Mistral 5 Nano (`NemoChonk-95B-A7B`)**, **Inkling 2**, **MiniCPM**, **LFM2.5**, and **Qwen3 / Qwen3-MoE**, built to run at full speed on consumer GPUs and workstations:
+**rustico** is a standalone Rust inference engine for **Qwen4-35B-A3B**, **Mistral 5 Nano (`NemoChonk-95B-A7B`)**, **DeepSeek-V4.1 (`deepseek41` + `--ple` Engram)**, **Inkling 2**, **MiniCPM**, **LFM2.5**, and **Qwen3 / Qwen3-MoE**, built to run at full speed on consumer GPUs and workstations:
 
 - **NVIDIA CUDA (6 GB VRAM+ & DGX Spark `sm_121`):** hot MoE experts live in a VRAM cache while cold experts run in parallel on the CPU (AVX2 / AVX-512) directly on quantized GGUF blocks; 100% VRAM + MTP on 128 GB DGX Spark.
-- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** full Qwen4 on-device with ESIMD XMX/DPAS kernels, and **Mistral 5 Nano 95B-A7B at 40–41.5 tok/s** up to 200K context with **VRAM-aware `--adaptive-topk`** and **Pixtral Vision**.
-- **Production-ready server:** OpenAI-compatible API (streaming, tool calls, JSON schema & GBNF grammars, vision/multimodal, **Control Vectors / activation steering**, embeddings, rerank), built-in web dashboard & playground, Prometheus metrics, and an HTTP router.
+- **Intel Arc / Xe2 (SYCL, 24 GB VRAM):** full Qwen4 on-device with ESIMD XMX/DPAS kernels, and **Mistral 5 Nano 95B-A7B at 40–41.5 tok/s** up to 200K context with **VRAM-aware `--adaptive-topk`**, **Pixtral Vision**, and **native Continuous Batching** (`--parallel 2/4`: up to **+44.5%** aggregate throughput, 0% single-session overhead).
+- **DeepSeek-V4.1 (`deepseek41`):** full `mHC` + `CSA` (sliding window + temporal KV compression + hierarchical DSA indexer) + `--ple` external Engram table on **CUDA, SYCL, Vulkan, and CPU** with `--vram-budget` LRU expert caching.
+- **Production-ready server:** OpenAI-compatible API with **7 auto-detected tool-calling & thinking dialects** (Qwen4, Hermes/Qwen3, Mistral 5 / Tekken, DeepSeek V3/R1, DeepSeek-V4.1 DSML, Inkling-2, LFM2/LFM2.5), JSON schema & GBNF grammars, vision/multimodal, **Control Vectors / activation steering**, **multi-model single-GPU swap & dual-GPU serving (`models.yaml`)**, built-in web dashboard & playground, Prometheus metrics, and an HTTP router.
 
 ---
 
@@ -28,7 +29,7 @@ All numbers are measured and backed by dated reports in [`docs/bench/`](docs/ben
 | **NVIDIA RTX 3060 Laptop 6 GB** (`sm_86`) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` | **50.0–55.1 tok/s** | **56.5 median / 63.2 peak** (`1.94×` llama.cpp at 64k) | **881–978 tok/s** (`pp7.4k`) |
 | **NVIDIA RTX 3060 12 GB** (`sm_86`) | `Qwen4-35B-A3B` IQ3_S | **60.8 tok/s** | **72–78 tok/s**, **up to 202** rewriting code (`--draft-max 48`) | **1,105–1,116 tok/s** (`pp6.6k`) |
 | **Intel Arc Pro B60 24 GB** (`Xe2 / SYCL`) | `Qwen4-35B-A3B-AutoRound-Q4_0` | **96.2–98.0 tok/s** | **122.5–133.0 tok/s** (**166.1 peak** on code) | **2,233 tok/s** (`pp1024`), **1,088–1,202** on real text |
-| **Intel Arc Pro B60 24 GB** + 38 GB RAM | `NemoChonk-Nano-95B-A7B` (MXFP4) | **40.1–41.5 tok/s** (`--adaptive-topk`, 2K–200K + Vision) | **39.0 tok/s** @ 250K · **26.2 tok/s** @ 400K (0 OOM) | **63–89 tok/s** |
+| **Intel Arc Pro B60 24 GB** + 38 GB RAM | `NemoChonk-Nano-95B-A7B` (MXFP4) | **40.1–41.5 tok/s** (`--adaptive-topk`, 2K–200K + Vision) | **39.0 tok/s** @ 250K · **+44.5% agg.** (`--parallel 4`) | **63–89 tok/s** |
 
 > Speculative decoding (`--spec mtp --spec-force`) is **3/3 bit-identical** in greedy mode and **distribution-exact** (Leviathan sampling) at `temp > 0`.
 
@@ -42,7 +43,8 @@ All numbers are measured and backed by dated reports in [`docs/bench/`](docs/ben
 | 📘 **[User Guide](docs/GUIDA.md)** | Installation, server configuration, hardware tuning, and troubleshooting |
 | 🛠️ **[Technical Documentation](https://emanuelepaiano.github.io/rustico/en/tecnica.html)** | Architecture, memory planner, decode/prefill pipelines, `Backend` trait, and APIs |
 | 📖 **[Architecture Book (PDF)](https://emanuelepaiano.github.io/rustico/assets/rustico-architecture.pdf)** | Deep-dive PDF book covering all crates, diagrams, CUDA/SYCL kernels, and benchmarks |
-| 🚀 **[Mistral 5 Nano / NemoChonk Guide](docs/nemochonk-dgx-spark.md)** | Intel B60 (2K–400K, Pixtral Vision, 40+ tok/s) & NVIDIA DGX Spark (`sm_121`, MTP) |
+| 🚀 **[Mistral 5 Nano / NemoChonk Guide](docs/nemochonk-dgx-spark.md)** | Intel B60 (2K–400K, Pixtral Vision, 40+ tok/s, Continuous Batching) & NVIDIA DGX Spark (`sm_121`, MTP) |
+| 🔀 **[Multi-Model & Dual-GPU Examples](docs/models-b60-swap.example.yaml)** | Single-B60 auto-swap ([`models-b60-swap.example.yaml`](docs/models-b60-swap.example.yaml)) & simultaneous dual-GPU ([`models-dual-gpu.example.yaml`](docs/models-dual-gpu.example.yaml)) |
 | 🧭 **[Control Vectors Guide](docs/control-vectors.md)** | Activation steering (`--control-vector`, `add` & `project` modes) on GPU/CPU |
 | 📋 **Project Docs** (Italian) | [APP.md](APP.md) (specs) · [MILESTONES.md](MILESTONES.md) (plan) · [PROGRESS.md](PROGRESS.md) (status) |
 
@@ -118,7 +120,21 @@ source /opt/intel/oneapi/setvars.sh
   --mmproj "$RUSTICO_MODELS/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf" \
   --ctx 204800 --adaptive-topk --host 0.0.0.0 --port 8080
 ```
-*(Text-only max speed: `--ctx 256000 --adaptive-topk` → ~39.0 tok/s; extreme context: `--ctx 409600` → ~26.2 tok/s, 0 OOM.)*
+*(Text-only max speed: `--ctx 256000 --adaptive-topk` → ~39.0 tok/s; extreme context: `--ctx 409600` → ~26.2 tok/s, 0 OOM; concurrent sessions: add `--parallel 2` or `--parallel 4`.)*
+
+**DeepSeek-V4.1 (`deepseek41`) with external `--ple` Engram table (CUDA / SYCL / Vulkan / CPU):**
+```bash
+./target/release/rustico serve \
+  --model DeepSeek-V4.1-Flash-1214-GSQ-RCO-00001-of-00006.gguf \
+  --ple DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
+  --sycl 0 --vram-budget 22G --ctx 32768
+```
+
+**Multi-model serving (single-GPU auto-swap or simultaneous Dual-GPU):**
+```bash
+./target/release/rustico config check --config docs/models-b60-swap.example.yaml
+./target/release/rustico serve --config docs/models-b60-swap.example.yaml
+```
 
 ### Use Dashboard & API
 

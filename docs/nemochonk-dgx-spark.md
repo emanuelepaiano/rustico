@@ -134,6 +134,9 @@ CUDA_ARCHS=121 cargo build --release
 
 ### Varianti utili (sia B60 sia DGX Spark)
 - **Massima fedeltà (100% lossless, tutti i 10 expert)**: rimuovi `--adaptive-topk`.
+- **Sessioni parallele con Continuous Batching nativo** (`--parallel 2` o `--parallel 4`): condivide le letture degli expert VRAM e host RAM tra tutti gli slot attivi nello stesso pass (**+24.8% overall** a `--parallel 2`, **+44.5% overall** / **41.3 tok/s** decode aggregato a `--parallel 4` su 1× B60, **0% overhead** a singola sessione).
+- **Tool Calling & Thinking Tekken**: `[THINK]`/`[/THINK]` separato in `reasoning_content` e `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` estratto in `tool_calls` con `finish_reason: "tool_calls"` (auto-rilevato).
+- **Multi-modello / Dual-GPU (`models.yaml`)**: vedi [models-b60-swap.example.yaml](models-b60-swap.example.yaml) e [models-dual-gpu.example.yaml](models-dual-gpu.example.yaml).
 - **Con Control Vector anti-over-refusal** (vedi [control-vectors.md](control-vectors.md)):
   ```bash
   --control-vector nemochonk-refusal.gguf --steering-mode project --control-vector-scale 1.0 --control-vector-layers 14..32
@@ -142,6 +145,7 @@ CUDA_ARCHS=121 cargo build --release
 ---
 
 ## 5. Riferimenti benchmark
+- B60 Continuous Batching (`--parallel 1/2/4`): [2026-12-31-nemochonk-b60-continuous-batching.md](bench/2026-12-31-nemochonk-b60-continuous-batching.md)
 - B60 VRAM-aware Adaptive Top-K + scaling 2K–400K: [2026-12-30-nemochonk-b60-vram-aware-topk.md](bench/2026-12-30-nemochonk-b60-vram-aware-topk.md)
 - B60 Xe2 ESIMD MXFP4 & `route_buf` fuso: [2026-12-30-nemochonk-b60-esimd.md](bench/2026-12-30-nemochonk-b60-esimd.md)
 - B60 Adaptive Top-K + `ReLU²` zero-block skip: [2026-12-30-nemochonk-b60-adaptive-topk.md](bench/2026-12-30-nemochonk-b60-adaptive-topk.md)
