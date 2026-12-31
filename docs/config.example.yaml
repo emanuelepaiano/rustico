@@ -22,9 +22,9 @@ groups:
     swap: true
     backend: sycl
     device: 0
-  cpu-aux:
-    swap: false
-    backend: cpu
+  # cpu-aux:
+  #   swap: false
+  #   backend: cpu
 
 models:
   # Modello principale Qwen4-35B-A3B sulla RTX 3060 6 GB (con vision mmproj abilitato)
