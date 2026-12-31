@@ -41,6 +41,16 @@ unsafe extern "C" {
         e: c_int,
         eps: f32,
     ) -> c_int;
+    fn rsycl_vit_rmsnorm(
+        c: *mut RawCtx,
+        x: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        rows: c_int,
+        e: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsycl_vit_swiglu(c: *mut RawCtx, up: *mut f32, gate: *const f32, n: usize) -> c_int;
     fn rsycl_vit_to_half(
         c: *mut RawCtx,
         src: *const c_void,
@@ -161,6 +171,17 @@ pub struct VitInklingInput<'a> {
     /// Pre-summed `v.class_embd + v.class_position_embd.weight`, `n_embd`.
     pub cls: &'a [f32],
     /// `(cos, sin)` of each adjacent pair, `(nx * ny + 1) × head_dim/2 × 2`.
+    pub rope: &'a [f32],
+    pub nx: usize,
+    pub ny: usize,
+    pub merge: usize,
+}
+
+/// What the host prepares for one `pixtral` image (NemoChonk / Mistral 5 Nano).
+pub struct VitPixtralInput<'a> {
+    /// Patches in row-major `(y, x)` order, `(nx * ny) × patch_len`.
+    pub patches: &'a [f32],
+    /// `(cos, sin)` of each adjacent pair, `(nx * ny) × head_dim/2 × 2`.
     pub rope: &'a [f32],
     pub nx: usize,
     pub ny: usize,
@@ -330,6 +351,77 @@ impl VitSycl {
             )
         })?;
         Ok(dst)
+    }
+
+    /// Streams a single tensor from host `w` to a pooled f32 device buffer without caching it in
+    /// `self.resident` (keeps VRAM usage < 250 MiB for large 3+ GiB projectors like Pixtral).
+    fn tensor_stream<'a>(
+        &'a self,
+        w: &dyn VitWeights,
+        name: &str,
+        len: usize,
+    ) -> Result<Pooled<'a>> {
+        let (ty, bytes) = w
+            .tensor(name)
+            .ok_or_else(|| SyclError::Shape(format!("missing tensor {name}")))?;
+        let width = match ty {
+            VitDType::F32 => 4,
+            _ => 2,
+        };
+        if bytes.len() != len * width {
+            return Err(SyclError::Shape(format!(
+                "tensor {name}: {} bytes, {} expected",
+                bytes.len(),
+                len * width
+            )));
+        }
+        let raw = self.pooled(bytes.len().max(4))?;
+        raw.write_async(bytes)?;
+        let dst = self.pooled(len * 4)?;
+        let code = match ty {
+            VitDType::F32 => 0,
+            VitDType::F16 => 1,
+            VitDType::BF16 => 2,
+        };
+        // SAFETY: `raw` holds `len` values of `code`, `dst` holds `len` f32.
+        chk("vit_convert_stream", unsafe {
+            rsycl_vit_convert(
+                self.dev.c(),
+                raw.ptr as *const c_void,
+                code,
+                dst.ptr as *mut f32,
+                len,
+                0,
+            )
+        })?;
+        Ok(dst)
+    }
+
+    fn rms_norm(
+        &self,
+        out: &DeviceBuf,
+        x: &DeviceBuf,
+        w: &DeviceBuf,
+        rows: usize,
+        e: usize,
+        eps: f32,
+    ) -> Result<()> {
+        need(x, rows * e, "rms_norm x")?;
+        need(out, rows * e, "rms_norm out")?;
+        need(w, e, "rms_norm w")?;
+        // SAFETY: lengths checked above.
+        chk("vit_rmsnorm", unsafe {
+            rsycl_vit_rmsnorm(self.dev.c(), f(x), f(w), fm(out), ci(rows), ci(e), eps)
+        })
+    }
+
+    fn swiglu(&self, up: &DeviceBuf, gate: &DeviceBuf, n: usize) -> Result<()> {
+        need(up, n, "swiglu up")?;
+        need(gate, n, "swiglu gate")?;
+        // SAFETY: lengths checked above.
+        chk("vit_swiglu", unsafe {
+            rsycl_vit_swiglu(self.dev.c(), fm(up), f(gate), n)
+        })
     }
 
     /// A weight matrix for [`Self::linear`]: f16 when the matrix engine is used, else f32.
@@ -846,6 +938,228 @@ impl VitSycl {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
         out.read(bytes)?;
+        Ok(host)
+    }
+
+    /// Runs the `pixtral` vision tower + patch merger + projector on SYCL (streaming weights
+    /// layer-by-layer so peak VRAM stays under ~250 MiB even for the 3.34 GB NemoChonk mmproj).
+    pub fn encode_pixtral(
+        &self,
+        spec: &VitSpec,
+        w: &dyn VitWeights,
+        inp: &VitPixtralInput,
+    ) -> Result<Vec<f32>> {
+        let (nx, ny, merge) = (inp.nx, inp.ny, inp.merge);
+        let n = nx * ny;
+        let (e, hd) = (spec.n_embd, spec.n_embd / spec.n_head);
+        let half = hd / 2;
+        let m = merge * merge;
+        if n == 0
+            || nx % merge != 0
+            || ny % merge != 0
+            || n > VIT_MAX_TOKENS
+            || hd > 256
+            || hd % 2 != 0
+        {
+            return Err(SyclError::Shape(format!(
+                "pixtral: {nx}×{ny} patches, head_dim {hd} outside SYCL limits"
+            )));
+        }
+        if inp.patches.len() != n * spec.patch_len || inp.rope.len() != n * half * 2 {
+            return Err(SyclError::Shape("pixtral vision input sizes".into()));
+        }
+        let up = |data: &[f32]| -> Result<DeviceBuf> {
+            let b = self.buf(data.len())?;
+            // SAFETY: reinterpreting `f32` as bytes of the same length.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+            };
+            b.write(bytes)?;
+            Ok(b)
+        };
+
+        let x = self.buf(n * e)?;
+        {
+            let pin = up(inp.patches)?;
+            let pw = self.tensor_stream(w, "v.patch_embd.weight", e * spec.patch_len)?;
+            self.linear_opt_bias(&x, &pin, &pw, None, n, spec.patch_len, e)?;
+        }
+        let rope = up(inp.rope)?;
+        let cur = self.buf(n * e)?;
+        if w.tensor("v.pre_ln.weight").is_some() {
+            let pre_w = self.tensor_stream(w, "v.pre_ln.weight", e)?;
+            self.rms_norm(&cur, &x, &pre_w, n, e, spec.eps)?;
+            // SAFETY: `x` and `cur` both hold `n * e` f32s.
+            chk("vit_copy_preln", unsafe {
+                rsycl_copy(self.dev.c(), x.ptr, cur.ptr as *const c_void, n * e * 4)
+            })?;
+        }
+
+        let q = self.buf(n * e)?;
+        let k = self.buf(n * e)?;
+        let v = self.buf(n * e)?;
+        let qkv = self.buf(n * 3 * e)?;
+        let ctx = self.buf(n * e)?;
+        let proj = self.buf(n * e)?;
+        let h = self.buf(n * spec.n_ff)?;
+        let g = self.buf(n * spec.n_ff)?;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for li in 0..spec.n_layer {
+            let nm = |t: &str| format!("v.blk.{li}.{t}");
+            {
+                let ln_w = self.tensor_stream(w, &nm("ln1.weight"), e)?;
+                self.rms_norm(&cur, &x, &ln_w, n, e, spec.eps)?;
+            }
+            {
+                let qw = self.tensor_stream(w, &nm("attn_q.weight"), e * e)?;
+                self.linear_opt_bias(&q, &cur, &qw, None, n, e, e)?;
+            }
+            {
+                let kw = self.tensor_stream(w, &nm("attn_k.weight"), e * e)?;
+                self.linear_opt_bias(&k, &cur, &kw, None, n, e, e)?;
+            }
+            {
+                let vw = self.tensor_stream(w, &nm("attn_v.weight"), e * e)?;
+                self.linear_opt_bias(&v, &cur, &vw, None, n, e, e)?;
+            }
+            // SAFETY: `q`, `k`, `v` are `n × e`, `qkv` is `n × 3e`.
+            chk("vit_pack_qkv", unsafe {
+                rsycl_vit_pack_qkv(self.dev.c(), f(&q), f(&k), f(&v), fm(&qkv), ci(n), ci(e))
+            })?;
+            // SAFETY: `qkv` is `n × 3e` and `rope` is `n × half × 2`.
+            chk("vit_rope_norm", unsafe {
+                rsycl_vit_rope_norm(
+                    self.dev.c(),
+                    fm(&qkv),
+                    f(&rope),
+                    ci(n),
+                    ci(spec.n_head),
+                    ci(hd),
+                )
+            })?;
+            // SAFETY: `qkv` is `n × 3e`, `ctx` is `n × e`.
+            chk("vit_attention", unsafe {
+                rsycl_vit_attention(
+                    self.dev.c(),
+                    f(&qkv),
+                    fm(&ctx),
+                    ci(n),
+                    ci(spec.n_head),
+                    ci(hd),
+                    scale,
+                )
+            })?;
+            {
+                let ow = self.tensor_stream(w, &nm("attn_out.weight"), e * e)?;
+                self.linear_opt_bias(&proj, &ctx, &ow, None, n, e, e)?;
+            }
+            self.add(&x, &proj, n * e)?;
+
+            {
+                let ln_w = self.tensor_stream(w, &nm("ln2.weight"), e)?;
+                self.rms_norm(&cur, &x, &ln_w, n, e, spec.eps)?;
+            }
+            {
+                let uw = self.tensor_stream(w, &nm("ffn_up.weight"), spec.n_ff * e)?;
+                self.linear_opt_bias(&h, &cur, &uw, None, n, e, spec.n_ff)?;
+            }
+            {
+                let gw = self.tensor_stream(w, &nm("ffn_gate.weight"), spec.n_ff * e)?;
+                self.linear_opt_bias(&g, &cur, &gw, None, n, e, spec.n_ff)?;
+            }
+            self.swiglu(&h, &g, n * spec.n_ff)?;
+            {
+                let dw = self.tensor_stream(w, &nm("ffn_down.weight"), e * spec.n_ff)?;
+                self.linear_opt_bias(&proj, &h, &dw, None, n, spec.n_ff, e)?;
+            }
+            self.add(&x, &proj, n * e)?;
+        }
+
+        // Release large per-patch buffers before merger/projector.
+        drop((q, k, v, qkv, ctx, proj, h, g, rope));
+
+        // Pre-merger RMSNorm (`mm.input_norm.weight`).
+        if w.tensor("mm.input_norm.weight").is_some() {
+            let nw = self.tensor_stream(w, "mm.input_norm.weight", e)?;
+            self.rms_norm(&cur, &x, &nw, n, e, spec.eps)?;
+        } else {
+            // SAFETY: `cur` and `x` both hold `n * e` f32s.
+            chk("vit_copy_post", unsafe {
+                rsycl_copy(self.dev.c(), cur.ptr, x.ptr as *const c_void, n * e * 4)
+            })?;
+        }
+        drop(x);
+
+        let nt = n / m;
+        let me = m * e;
+        let merged = self.buf(nt * me)?;
+        // SAFETY: `cur` is `ny × nx × e`, `merged` is `nt × (m * e)`.
+        chk("vit_merge_patches", unsafe {
+            rsycl_vit_merge_patches(
+                self.dev.c(),
+                f(&cur),
+                fm(&merged),
+                ci(nx),
+                ci(ny),
+                ci(merge),
+                ci(e),
+            )
+        })?;
+        drop(cur);
+
+        // Patch merger (`mm.patch_merger.weight`: [m*m*e, e]) -> `[nt, e]`.
+        let pm_out = self.buf(nt * e)?;
+        {
+            let pm_w = self.tensor_stream(w, "mm.patch_merger.weight", e * me)?;
+            self.linear_opt_bias(&pm_out, &merged, &pm_w, None, nt, me, e)?;
+        }
+        drop(merged);
+
+        // 2-layer GELU adapter (`mm.1.weight`, `mm.2.weight`).
+        let proj_h = self.buf(nt * spec.proj_dim)?;
+        {
+            let w1 = self.tensor_stream(w, "mm.1.weight", spec.proj_dim * e)?;
+            let b1 = if w.tensor("mm.1.bias").is_some() {
+                Some(self.tensor_stream(w, "mm.1.bias", spec.proj_dim)?)
+            } else {
+                None
+            };
+            self.linear_opt_bias(&proj_h, &pm_out, &w1, b1.as_deref(), nt, e, spec.proj_dim)?;
+        }
+        drop(pm_out);
+        // SAFETY: `proj_h` holds `nt * proj_dim` f32s.
+        chk("vit_gelu", unsafe {
+            rsycl_vit_gelu(self.dev.c(), fm(&proj_h), nt * spec.proj_dim)
+        })?;
+
+        let out = self.buf(nt * spec.proj_dim)?;
+        {
+            let w2 = self.tensor_stream(w, "mm.2.weight", spec.proj_dim * spec.proj_dim)?;
+            let b2 = if w.tensor("mm.2.bias").is_some() {
+                Some(self.tensor_stream(w, "mm.2.bias", spec.proj_dim)?)
+            } else {
+                None
+            };
+            self.linear_opt_bias(
+                &out,
+                &proj_h,
+                &w2,
+                b2.as_deref(),
+                nt,
+                spec.proj_dim,
+                spec.proj_dim,
+            )?;
+        }
+        drop(proj_h);
+
+        let mut host = vec![0f32; nt * spec.proj_dim];
+        // SAFETY: `host` is `nt × proj_dim` f32; viewing it as bytes of the same length.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, host.len() * 4) };
+        out.read(bytes)?;
+        // Return pooled scratch VRAM immediately between images.
+        self.pool.borrow_mut().clear();
         Ok(host)
     }
 }

@@ -22,7 +22,8 @@ pub mod nemochonk;
 pub use gdp::{GdpBuffers, gdp_scratch_len};
 pub use mxfp4::mxfp4_scratch_bytes;
 pub use vision::{
-    VIT_MAX_TOKENS, VitDType, VitInklingInput, VitInput, VitSpec, VitSycl, VitWeights,
+    VIT_MAX_TOKENS, VitDType, VitInklingInput, VitInput, VitPixtralInput, VitSpec, VitSycl,
+    VitWeights,
 };
 
 #[repr(C)]

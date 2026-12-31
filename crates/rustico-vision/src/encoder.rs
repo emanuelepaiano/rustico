@@ -862,9 +862,14 @@ impl InputPrep {
         } else {
             None
         };
+        let pos = if cfg.projector == Projector::Pixtral {
+            Vec::new()
+        } else {
+            load(f, "v.position_embd.weight", want)?
+        };
         Ok(Self {
             cfg: cfg.clone(),
-            pos: load(f, "v.position_embd.weight", want)?,
+            pos,
             cls,
         })
     }
@@ -881,7 +886,8 @@ impl InputPrep {
         }
         let (nx, ny) = (img.w / p, img.h / p);
         let is_ink = c.projector == Projector::Inkling2V;
-        let coords: Vec<(usize, usize)> = if is_ink {
+        let is_pixtral = c.projector == Projector::Pixtral;
+        let coords: Vec<(usize, usize)> = if is_ink || is_pixtral {
             (0..ny)
                 .flat_map(|py| (0..nx).map(move |px| (py, px)))
                 .collect()
@@ -899,18 +905,25 @@ impl InputPrep {
                 }
             }
         }
-        // Position rows in token order.
-        let grid = if is_ink {
-            interpolated_positions_half_pixel(&self.pos, c.n_pos_side, e, nx, ny)
+        // Position rows in token order (Pixtral uses 2D RoPE only, no absolute pos embeddings).
+        let pos = if is_pixtral {
+            Vec::new()
         } else {
-            interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny)
+            let grid = if is_ink {
+                interpolated_positions_half_pixel(&self.pos, c.n_pos_side, e, nx, ny)
+            } else {
+                interpolated_positions(&self.pos, c.n_pos_side, e, nx, ny)
+            };
+            let mut pos = vec![0f32; coords.len() * e];
+            for (t, &(py, px)) in coords.iter().enumerate() {
+                pos[t * e..][..e].copy_from_slice(&grid[(py * nx + px) * e..][..e]);
+            }
+            pos
         };
-        let mut pos = vec![0f32; coords.len() * e];
-        for (t, &(py, px)) in coords.iter().enumerate() {
-            pos[t * e..][..e].copy_from_slice(&grid[(py * nx + px) * e..][..e]);
-        }
         let rope = if is_ink {
             rope_table_inkling2v(nx, ny, c.head_dim())
+        } else if is_pixtral {
+            rope_table_pixtral(nx, ny, c.head_dim())
         } else {
             rope_table(&coords, c.head_dim())
         };
