@@ -34,6 +34,15 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 21) — Audit tool calling su tutti i modelli + dialetti DeepSeek-V4.1 DSML, Inkling-2 e LFM2/LFM2.5 in `rustico-server`
+- **Modifiche**:
+  - `crates/rustico-server/src/toolcalls.rs`: aggiunti 3 nuovi dialetti (`ToolDialect::DeepSeekDsml`, `ToolDialect::Inkling2`, `ToolDialect::Lfm2`) con auto-rilevamento dal chat template (`｜DSML｜`, `<|content_invoke_tool_json|>`, `<|tool_call_start|>`) e dall'architettura, parsing streaming sicuro su confini UTF-8 multi-byte, supporto `args` in `json_call`, supporto V4.1 (`<｜DSML｜ calls>`) + V3.2 (`<｜DSML｜function_calls>`), parser Pythonic + JSON per LFM2, stripping wrapper Inkling-2 (`<|message_model|>`, `<|content_text|>`, `<|end_message|>`) e grammatiche GBNF per `tool_choice`.
+  - `crates/rustico-server/src/reasoning.rs`, `lib.rs`: aggiunto `INKLING_THINK` (`<|content_thinking|>` … `<|end_message|>`) e ampliata `keep_ids` in `read_events` per preservare i token di controllo di Qwen/Hermes (`<tool_call>`), DeepSeek V3/R1 (`<｜tool▁calls▁begin｜>` ecc.), LFM2 (`<|tool_call_start|>`/`<|tool_call_end|>`) e Inkling-2.
+  - `crates/rustico-cli/src/chatopts.rs`: aggiornato help di `--tool-parser`.
+- **Verifica**:
+  - `cargo test -p rustico-server`: **140/140 verdi** (inclusi `deepseek41_dsml_single_multi_types_and_streaming`, `inkling2_tool_calls_and_streaming`, `lfm2_pythonic_and_json_tool_calls_and_streaming`).
+  - `cargo clippy --workspace --all-targets --features sycl -- -D warnings`: 0 warning.
+
 ### 2026-12-31 (parte 20) — DeepSeek-V4.1 (`deepseek41`) Fase 2: motore backend GPU/CPU `DeepSeek41Gpu` con cache LRU expert `--vram-budget` + CLI/server (`--ple`)
 - **Modifiche**:
   - `crates/rustico-deepseek41/src/gpu.rs` (+ `Cargo.toml`, `src/lib.rs`, `src/cpu.rs`, `src/engram.rs`): implementato `DeepSeek41Gpu<'m, 'p, B: Backend + 'm>` agnostico al backend (CUDA, SYCL, Vulkan, CPU — nessun tipo CUDA fuori da `rustico-cuda`). Tutte le proiezioni dense (`q_a`, `q_b`, `kv`, `o_a` a gruppi, `o_b`, compressore KV, indexer DSA, shared expert, `mHC`, `Engram`, `output.weight`) girano su `B`; gli expert MoE routati usano una cache LRU per-layer in VRAM dimensionata automaticamente su `--vram-budget` (con headroom 512 MiB) e fallback `mmap` CPU per gli expert freddi. Aggiunto `Clone` su `DeepSeek41State` per `checkpoint`/`rewind` esatto (inclusi compressore temporale KV, sliding window e stato n-gram Engram).
