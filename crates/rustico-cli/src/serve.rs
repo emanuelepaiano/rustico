@@ -607,6 +607,31 @@ fn session(
     bail!("built without CUDA: use --cpu")
 }
 
+/// Publishes `state` to the multi-model registry (`--config`) or spawns the standalone HTTP
+/// server on `addr` (first load only), and returns the status tail for the startup log line.
+fn publish_or_serve(sup: &Supervisor, state: AppState, addr: SocketAddr) -> String {
+    if let Some(entry) = &sup.entry {
+        entry.publish(std::sync::Arc::new(state));
+        "ready".to_owned()
+    } else {
+        let mut guard = sup.server.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(std::thread::spawn(move || {
+                rustico_server::serve(state, addr)
+            }));
+        }
+        format!("listening on http://{addr} (Ctrl-C to stop)")
+    }
+}
+
+fn listening_tail(sup: &Supervisor, addr: SocketAddr) -> String {
+    if sup.entry.is_some() {
+        "ready".to_owned()
+    } else {
+        format!("listening on http://{addr} (Ctrl-C to stop)")
+    }
+}
+
 /// [`session`] for NemoChonk, which runs its own forward on a CUDA, SYCL or Vulkan device: no
 /// speculation, vision or Qwen4 options.
 fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
@@ -657,12 +682,13 @@ fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<Pa
         })?;
     }
     sched.attach(&sup.client);
-    let first = sup
-        .server
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none();
-    if first {
+    let first = sup.entry.is_some()
+        || sup
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+    let listening = if first {
         let name = a.alias.clone().unwrap_or_else(|| {
             model_path
                 .file_name()
@@ -688,12 +714,12 @@ fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<Pa
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,
         };
-        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
-        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    }
+        publish_or_serve(sup, state, addr)
+    } else {
+        listening_tail(sup, addr)
+    };
     eprintln!(
-        "loaded in {:.1} s on cpu; {n_slots} slot(s) of {n_ctx} positions; listening on \
-         http://{addr} (Ctrl-C to stop)",
+        "loaded in {:.1} s on cpu; {n_slots} slot(s) of {n_ctx} positions; {listening}",
         t_load.elapsed().as_secs_f64()
     );
     sup.ctl
@@ -821,12 +847,13 @@ fn session_deepseek41_on<B: Backend>(
         },
     )?;
     sched.attach(&sup.client);
-    let first = sup
-        .server
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none();
-    if first {
+    let first = sup.entry.is_some()
+        || sup
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+    let listening = if first {
         let name = a.alias.clone().unwrap_or_else(|| {
             model_path
                 .file_name()
@@ -852,12 +879,12 @@ fn session_deepseek41_on<B: Backend>(
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,
         };
-        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
-        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    }
+        publish_or_serve(sup, state, addr)
+    } else {
+        listening_tail(sup, addr)
+    };
     eprintln!(
-        "loaded in {:.1} s on {backend_label}; {n_slots} slot(s) of {n_ctx} positions; listening \
-         on http://{addr} (Ctrl-C to stop)",
+        "loaded in {:.1} s on {backend_label}; {n_slots} slot(s) of {n_ctx} positions; {listening}",
         t_load.elapsed().as_secs_f64()
     );
     sup.ctl
@@ -924,12 +951,13 @@ fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Ve
         })?;
     }
     sched.attach(&sup.client);
-    let first = sup
-        .server
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none();
-    if first {
+    let first = sup.entry.is_some()
+        || sup
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+    let listening = if first {
         let name = a.alias.clone().unwrap_or_else(|| {
             model_path
                 .file_name()
@@ -955,12 +983,12 @@ fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Ve
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,
         };
-        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
-        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    }
+        publish_or_serve(sup, state, addr)
+    } else {
+        listening_tail(sup, addr)
+    };
     eprintln!(
-        "loaded in {:.1} s on cpu; {n_slots} slot(s) of {n_ctx} positions; listening on \
-         http://{addr} (Ctrl-C to stop)",
+        "loaded in {:.1} s on cpu; {n_slots} slot(s) of {n_ctx} positions; {listening}",
         t_load.elapsed().as_secs_f64()
     );
     sup.ctl
@@ -1059,12 +1087,13 @@ fn session_universal_on<B: Backend>(
         prompt_checkpoints: false,
         max_queue: a.max_queue,
     };
-    let first = sup
-        .server
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none();
-    if first {
+    let first = sup.entry.is_some()
+        || sup
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+    let listening = if first {
         let name = a.alias.clone().unwrap_or_else(|| {
             model_path
                 .file_name()
@@ -1119,12 +1148,12 @@ fn session_universal_on<B: Backend>(
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,
         };
-        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
-        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    }
+        publish_or_serve(sup, state, addr)
+    } else {
+        listening_tail(sup, addr)
+    };
     eprintln!(
-        "loaded in {:.1} s on {dev}; {n_slots} slot(s) of {n_ctx} positions; listening on \
-         http://{addr} (Ctrl-C to stop)",
+        "loaded in {:.1} s on {dev}; {n_slots} slot(s) of {n_ctx} positions; {listening}",
         t_load.elapsed().as_secs_f64()
     );
     sup.ctl
@@ -1272,12 +1301,13 @@ fn session_sycl_inkling2(
         })?;
     }
     sched.attach(&sup.client);
-    let first = sup
-        .server
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none();
-    if first {
+    let first = sup.entry.is_some()
+        || sup
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+    let listening = if first {
         let name = a.alias.clone().unwrap_or_else(|| {
             model_path
                 .file_name()
@@ -1325,12 +1355,12 @@ fn session_sycl_inkling2(
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,
         };
-        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
-        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    }
+        publish_or_serve(sup, state, addr)
+    } else {
+        listening_tail(sup, addr)
+    };
     eprintln!(
-        "loaded in {:.1} s on {dev}; {n_slots} slot(s) of {n_ctx} positions; listening on \
-         http://{addr} (Ctrl-C to stop)",
+        "loaded in {:.1} s on {dev}; {n_slots} slot(s) of {n_ctx} positions; {listening}",
         t_load.elapsed().as_secs_f64()
     );
     sup.ctl
@@ -1485,12 +1515,13 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
         sched.enable_slot_files(disk_tag(a, false), a.kv_disk_zstd)?;
     }
     sched.attach(&sup.client);
-    let first = sup
-        .server
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none();
-    if first {
+    let first = sup.entry.is_some()
+        || sup
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+    let listening = if first {
         let name = a.alias.clone().unwrap_or_else(|| {
             model_path
                 .file_name()
@@ -1539,12 +1570,12 @@ fn serve_nemochonk<D: rustico_nemochonk::NemoDevice>(
             Some(d) => state.with_ui_dir(d.clone()),
             None => state,
         };
-        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
-        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    }
+        publish_or_serve(sup, state, addr)
+    } else {
+        listening_tail(sup, addr)
+    };
     eprintln!(
-        "loaded in {:.1} s on {device}; {n_slots} slot(s) of {n_ctx} positions; listening on \
-         http://{addr} (Ctrl-C to stop)",
+        "loaded in {:.1} s on {device}; {n_slots} slot(s) of {n_ctx} positions; {listening}",
         t_load.elapsed().as_secs_f64()
     );
     sup.ctl

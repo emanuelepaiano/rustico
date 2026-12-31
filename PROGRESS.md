@@ -34,6 +34,14 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 23) — Fix `--config` multi-modello (`publish_or_serve`) + `config check` multi-arch + esempi B60 Studio
+- **Problema**: in modalità `rustico serve --config models.yaml`, tutte le architetture diverse da Qwen4 (`nemochonk`, `minicpm`, `deepseek41`, `universal`, `inkling2`, `general_moe`) avviavano un secondo server HTTP spurio sulla porta `8080` invece di chiamare `entry.publish(...)` sul `Registry` multi-modello, causando sia `"no model is loaded"` nel Playground sia l'apparente ignoramento di `--port`. Inoltre `rustico config check` rifiutava le architetture non-`qwen4exp`.
+- **Modifiche**:
+  - `crates/rustico-cli/src/serve.rs`: aggiunto helper `publish_or_serve` / `listening_tail` e applicato a tutti e 6 i percorsi di sessione non-Qwen4.
+  - `crates/rustico-cli/src/config_yaml.rs`: esteso `estimate()` a `nemochonk`, `deepseek41`, `minicpm`, `moe_arch` e `universal`.
+  - `docs/models-b60-studio.example.yaml`, `docs/models-b60-swap.example.yaml`, `docs/models-dual-gpu.example.yaml`: esempi multi-modello e configurazione studio 7 profili su singola B60.
+- **Verifica**: `cargo clippy -p rustico-cli --all-targets --features sycl -- -D warnings` (0 warning), `cargo build --release --features sycl -p rustico-cli` ok, `rustico config check --config docs/models-b60-studio.example.yaml` (`0 error(s), 0 warning(s)`).
+
 ### 2026-12-31 (parte 22) — Continuous Batching nativo (`forward_batch`) per NemoChonk (Mistral 5)
 - **Modifiche**:
   - `crates/rustico-nemochonk/src/lib.rs` (`NemoChonk::forward_batch`) e `crates/rustico-cli/src/nemochonk.rs` (`Forward::forward_batch`): implementato continuous batching nativo multi-sequenza. Con 1 sola sequenza attiva (`items.len() == 1`) delega direttamente a `forward` (0% overhead); con `N > 1` sequenze attive esegue in un unico pass condiviso embedding, `attn.read`, router, `device_experts` + `host_experts` (lettura pesi condivisa fra tutte le sequenze), `attn.write`, shared FFN, `combine`/`add_stream_write`, steering e `head_read`, iterando solo il mixer (`GDP`/`Attention`) tramite staging D2D sui buffer workspace già allocati (`w.y`, `w.shared`, zero VRAM extra).
