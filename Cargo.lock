@@ -720,6 +720,7 @@ dependencies = [
  "rustico-backend",
  "rustico-cpu",
  "rustico-cuda",
+ "rustico-deepseek41",
  "rustico-engine",
  "rustico-gguf",
  "rustico-kv",
@@ -766,6 +767,17 @@ dependencies = [
  "rustico-model",
  "rustico-moe",
  "rustico-nemochonk",
+ "rustico-quant",
+ "thiserror",
+]
+
+[[package]]
+name = "rustico-deepseek41"
+version = "0.4.0"
+dependencies = [
+ "rustico-backend",
+ "rustico-cpu",
+ "rustico-gguf",
  "rustico-quant",
  "thiserror",
 ]

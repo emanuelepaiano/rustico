@@ -40,7 +40,7 @@ pub struct ChatArgs {
     #[arg(long, value_name = "N", default_value_t = -1, allow_negative_numbers = true)]
     pub reasoning_budget: i64,
     /// Syntax of the model's tool calls: `auto` (from the chat template and architecture),
-    /// `qwen4`, `hermes_json`, `deepseek` or `mistral`.
+    /// `qwen4`, `hermes_json`, `deepseek`, `deepseek_dsml`, `mistral`, `inkling2` or `lfm2`.
     #[arg(
         long,
         value_name = "DIALECT",

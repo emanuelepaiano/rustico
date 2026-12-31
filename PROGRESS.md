@@ -34,6 +34,54 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 22) — Continuous Batching nativo (`forward_batch`) per NemoChonk (Mistral 5)
+- **Modifiche**:
+  - `crates/rustico-nemochonk/src/lib.rs` (`NemoChonk::forward_batch`) e `crates/rustico-cli/src/nemochonk.rs` (`Forward::forward_batch`): implementato continuous batching nativo multi-sequenza. Con 1 sola sequenza attiva (`items.len() == 1`) delega direttamente a `forward` (0% overhead); con `N > 1` sequenze attive esegue in un unico pass condiviso embedding, `attn.read`, router, `device_experts` + `host_experts` (lettura pesi condivisa fra tutte le sequenze), `attn.write`, shared FFN, `combine`/`add_stream_write`, steering e `head_read`, iterando solo il mixer (`GDP`/`Attention`) tramite staging D2D sui buffer workspace già allocati (`w.y`, `w.shared`, zero VRAM extra).
+  - `docs/bench/2026-12-31-nemochonk-b60-continuous-batching.md`: benchmark reale su Intel Arc Pro B60.
+- **Risultati misurati su Intel Arc Pro B60** (`NemoChonk-Nano-95B-A7B-balanced.gguf`, `--sycl 0 --adaptive-topk --chat --temp 0 -n 64`):
+  - 2 prompt sequenziali (`--parallel 1`): 128 tok in 5.3 s = **24.29 tok/s overall** (queue wait 2.4 s).
+  - 2 prompt paralleli (`--parallel 2`): 128 tok in 4.2 s = **30.31 tok/s overall (+24.8%)**, decode aggregato **35.88 tok/s** (17.94 × 2), 0.0 s queue wait, output greedy prompt `[1]` identico parola per parola.
+  - 4 prompt paralleli (`--parallel 4`): 256 tok in 7.3 s = **35.09 tok/s overall (+44.5%)**, decode aggregato **41.30 tok/s** (10.32 × 4), 0.0 s queue wait.
+- **Verifica**: `cargo test -p rustico-nemochonk` (5/5 verdi), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `cargo build --release --features sycl` ok.
+
+### 2026-12-31 (parte 21) — Audit tool calling su tutti i modelli + dialetti DeepSeek-V4.1 DSML, Inkling-2 e LFM2/LFM2.5 in `rustico-server`
+- **Modifiche**:
+  - `crates/rustico-server/src/toolcalls.rs`: aggiunti 3 nuovi dialetti (`ToolDialect::DeepSeekDsml`, `ToolDialect::Inkling2`, `ToolDialect::Lfm2`) con auto-rilevamento dal chat template (`｜DSML｜`, `<|content_invoke_tool_json|>`, `<|tool_call_start|>`) e dall'architettura, parsing streaming sicuro su confini UTF-8 multi-byte, supporto `args` in `json_call`, supporto V4.1 (`<｜DSML｜ calls>`) + V3.2 (`<｜DSML｜function_calls>`), parser Pythonic + JSON per LFM2, stripping wrapper Inkling-2 (`<|message_model|>`, `<|content_text|>`, `<|end_message|>`) e grammatiche GBNF per `tool_choice`.
+  - `crates/rustico-server/src/reasoning.rs`, `lib.rs`: aggiunto `INKLING_THINK` (`<|content_thinking|>` … `<|end_message|>`) e ampliata `keep_ids` in `read_events` per preservare i token di controllo di Qwen/Hermes (`<tool_call>`), DeepSeek V3/R1 (`<｜tool▁calls▁begin｜>` ecc.), LFM2 (`<|tool_call_start|>`/`<|tool_call_end|>`) e Inkling-2.
+  - `crates/rustico-cli/src/chatopts.rs`: aggiornato help di `--tool-parser`.
+- **Verifica**:
+  - `cargo test -p rustico-server`: **140/140 verdi** (inclusi `deepseek41_dsml_single_multi_types_and_streaming`, `inkling2_tool_calls_and_streaming`, `lfm2_pythonic_and_json_tool_calls_and_streaming`).
+  - `cargo clippy --workspace --all-targets --features sycl -- -D warnings`: 0 warning.
+
+### 2026-12-31 (parte 20) — DeepSeek-V4.1 (`deepseek41`) Fase 2: motore backend GPU/CPU `DeepSeek41Gpu` con cache LRU expert `--vram-budget` + CLI/server (`--ple`)
+- **Modifiche**:
+  - `crates/rustico-deepseek41/src/gpu.rs` (+ `Cargo.toml`, `src/lib.rs`, `src/cpu.rs`, `src/engram.rs`): implementato `DeepSeek41Gpu<'m, 'p, B: Backend + 'm>` agnostico al backend (CUDA, SYCL, Vulkan, CPU — nessun tipo CUDA fuori da `rustico-cuda`). Tutte le proiezioni dense (`q_a`, `q_b`, `kv`, `o_a` a gruppi, `o_b`, compressore KV, indexer DSA, shared expert, `mHC`, `Engram`, `output.weight`) girano su `B`; gli expert MoE routati usano una cache LRU per-layer in VRAM dimensionata automaticamente su `--vram-budget` (con headroom 512 MiB) e fallback `mmap` CPU per gli expert freddi. Aggiunto `Clone` su `DeepSeek41State` per `checkpoint`/`rewind` esatto (inclusi compressore temporale KV, sliding window e stato n-gram Engram).
+  - `crates/rustico-deepseek41/tests/synthetic_forward.rs`: aggiunto test `backend_gpu_engine_matches_cpu_reference_full_and_offloaded` che verifica `DeepSeek41Gpu` contro `DeepSeek41Cpu` sia in modalità full-VRAM (`vram_budget = None`) sia in modalità 0-expert VRAM offload (`vram_budget = Some(0)`).
+  - `crates/rustico-cli/` (`Cargo.toml`, `src/deepseek41.rs`, `src/main.rs`, `src/run.rs`, `src/serve.rs`): aggiunto `Runner<'m, 'p, B>` (implementa `rustico_engine::Forward`), flag `--ple <FILE>` (e env `RUSTICO_PLE`) in `rustico run` e `rustico serve`, e dispatch automatico su `general.architecture == "deepseek41"` per `--cpu`, `--sycl`, `--vulkan` e CUDA.
+- **Verifica**:
+  - `cargo test -p rustico-deepseek41`: **4/4 verdi** (`real_shard1_header_parses_if_present`, `synthetic_prefill_matches_incremental_decode`, `synthetic_ple_engram_affects_logits`, `backend_gpu_engine_matches_cpu_reference_full_and_offloaded`).
+  - `cargo clippy --workspace --all-targets --features sycl -- -D warnings`: 0 warning.
+  - Nota hardware (`AGENTS.md §6`): verificato su GGUF sintetico + header reale shard 1; non eseguito su pesi reali da 215+ GB (richiede ≥ 128 GB RAM).
+
+### 2026-12-31 (parte 19) — DeepSeek-V4.1 (`deepseek41`) Fase 1: crate `rustico-deepseek41`, parser GGUF, `--ple` Engram e riferimento CPU
+- **Modifiche**:
+  - `crates/rustico-deepseek41/` (`Cargo.toml`, `src/{lib,config,engram,cpu}.rs`, `tests/synthetic_forward.rs`): nuovo crate per l'architettura `general.architecture = "deepseek41"` (DeepSeek-V4.1-Flash 763B-MoE, portata dal riferimento ufficiale MIT `deepseek-ai/DeepSeek-V4.1-Flash-1214` e dai nomi tensori GGUF reali di `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`).
+    - `config.rs`: parser completo delle 82 chiavi `deepseek41.*` e `deepseek41.ple.*` / `deepseek41.engram.*` senza iperparametri hardcodati.
+    - `engram.rs`: `PleTable` (`mmap` su `per_layer_token_embd.weight` da GGUF esterno `--ple`, paginato a richiesta riga per riga) e `NgramHashState` (mappa canonica `token_map`, moltiplicatori per layer, moduli primi e offset per head).
+    - `cpu.rs`: riferimento CPU f32 completo con 4-stream `mHC` (Sinkhorn-Knopp), `Engram` gating (signed-sqrt sigmoid), `CSA` (sliding window ring buffer, compressione temporale KV con softmax gate, KV sharing cross-layer, indexer DSA gerarchico a 2 livelli, `attn_sink`, inverse RoPE, proiezione output low-rank a gruppi) e `MoE` (`sqrtsoftplus` + bias selezione + SwiGLU clamped + shared expert).
+  - `THIRD_PARTY.md`: aggiunta attribuzione MIT per `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
+- **Verifica**:
+  - `cargo test -p rustico-deepseek41`: **3/3 verdi** (`real_shard1_header_parses_if_present` sullo shard 1 reale da 5.78 MB; `synthetic_prefill_matches_incremental_decode` prefill 6 tok == decode incrementale 4+1+1 a `< 1e-4`; `synthetic_ple_engram_affects_logits`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warning.
+  - Nota hardware (`AGENTS.md §6`): non eseguito test sui pesi reali da 215–249 GB (richiede ≥ 128 GB RAM e 250 GB disco); Fase 2 (offload GPU CUDA/SYCL + CLI `--ple`) pronta come passo successivo.
+
+### 2026-12-30 (parte 18) — Fix Mistral 5 / Tekken `[THINK]` e `[TOOL_CALLS]name[ARGS]{...}` in `rustico-server`
+- **Problema** (rilevato su DSH con NemoChonk-95B-A7B): `read_events` preservava solo `<think>`/`</think>` (scartando i token speciali Tekken `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]` prima dei parser), e `ToolDialect::Mistral` gestiva solo il vecchio formato JSON v3 `[TOOL_CALLS][{...}]`, lasciando sia il ragionamento sia `glob{"pattern":"*"}` dentro `content`.
+- **Modifiche**:
+  - `crates/rustico-server/src/lib.rs`: `read_events` preserva anche `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]`, inizializza `ThinkWatch` con i tag del template (`MISTRAL_THINK` o `THINK`) e chiude il budget con `tags.close`.
+  - `crates/rustico-server/src/toolcalls.rs`: aggiunto `Close::Mistral` + `mistral_end` / `mistral_calls` per parsare sia Mistral 5 / Tekken (`[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}`) sia legacy Mistral v3 (`[TOOL_CALLS][{...}]`), più rilevamento architettura `nemochonk` e test unitario `mistral5_tekken_tool_calls_single_multi_and_streaming`.
+- **Verifica**: `cargo test -p rustico-server` (137/137 verdi), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), build release SYCL ok + test live `/v1/chat/completions` con `tools` sulla B60.
+
 ### 2026-12-30 (parte 17) — NemoChonk Vision (Pixtral `--vision-only` + `--mmproj`) e scaling contesti 90K–400K su B60
 - **Modifiche**:
   - `crates/rustico-cli/src/convert_nemochonk.rs`: aggiunto `--vision-only` per estrarre i 276 tensori Pixtral (`vision_encoder.*`, `pre_mm_projector_norm.*`, `patch_merger.*`, `vision_language_adapter.*`) in un `mmproj` GGUF standard (`clip.projector_type = "pixtral"`, 3.34 GB in 9.7 s) con permutazione automatica delle colonne di `mm.patch_merger.weight` da PyTorch `nn.Unfold` `[c * m² + s]` a patch-major `[s * ve + c]` compatibile con `rustico-vision` / llama.cpp.

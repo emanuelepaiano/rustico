@@ -896,16 +896,47 @@ fn read_events(
     let started = std::time::Instant::now();
     let mut first: Option<std::time::Instant> = None;
     let mut staged = false;
+    let tags = think_tags(st.chat.as_ref());
     // The thinking budget: tokens so far, whether the block is still open, the ids to continue from.
-    let mut watch = reasoning::ThinkWatch::new(budget.is_some());
+    let mut watch = reasoning::ThinkWatch::new(budget.is_some()).with_tags(tags);
     let mut think_tokens = 0usize;
     let mut ids: Vec<u32> = Vec::new();
     let mut h = h;
-    // `<think>` and `</think>` are tokens the detokenizer would hide: the split needs their text.
-    let think_ids: Vec<u32> = ["<think>", "</think>"]
-        .iter()
-        .filter_map(|t| tok.token_id(t))
-        .collect();
+    let is_inkling = st
+        .chat
+        .as_ref()
+        .is_some_and(|c| c.source().contains("<|content_invoke_tool_json|>"));
+    // Control tokens that the detokenizer would hide, but the reasoning splitter and tool-call
+    // parser need their literal text (Qwen `<think>`/`<tool_call>`, Mistral 5 / Tekken `[THINK]`/
+    // `[TOOL_CALLS]`/`[ARGS]`/`[CALL_ID]`, DeepSeek V3/R1, LFM2, and Inkling-2).
+    let mut keep_tokens: Vec<&str> = vec![
+        "<think>",
+        "</think>",
+        "[THINK]",
+        "[/THINK]",
+        "[TOOL_CALLS]",
+        "[ARGS]",
+        "[CALL_ID]",
+        "<tool_call>",
+        "</tool_call>",
+        "<｜tool▁calls▁begin｜>",
+        "<｜tool▁calls▁end｜>",
+        "<｜tool▁call▁begin｜>",
+        "<｜tool▁call▁end｜>",
+        "<｜tool▁sep｜>",
+        "<|tool_call_start|>",
+        "<|tool_call_end|>",
+    ];
+    if is_inkling {
+        keep_tokens.extend([
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "<|content_text|>",
+            "<|content_invoke_tool_json|>",
+            "<|end_message|>",
+        ]);
+    }
+    let keep_ids: Vec<u32> = keep_tokens.iter().filter_map(|t| tok.token_id(t)).collect();
     'stage: loop {
         let mut force: Option<String> = None;
         for ev in h.events.iter() {
@@ -938,7 +969,7 @@ fn read_events(
                     if watch.open {
                         think_tokens += 1;
                     }
-                    pending.extend(tok.token_bytes(t, think_ids.contains(&t)));
+                    pending.extend(tok.token_bytes(t, keep_ids.contains(&t)));
                     let valid = utf8_prefix(&pending);
                     if valid > 0 {
                         let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
@@ -975,7 +1006,7 @@ fn read_events(
                         && pending.is_empty()
                         && think_tokens >= *b
                     {
-                        force = Some(format!("\n{msg}\n</think>\n\n"));
+                        force = Some(format!("\n{msg}\n{}\n\n", tags.close));
                         break;
                     }
                 }
@@ -1439,11 +1470,7 @@ async fn chat_completions(
     let text = ct
         .render(&vars)
         .map_err(|e| ApiError::bad(format!("chat template: {e}")))?;
-    let tags = if ct.mistral() {
-        reasoning::MISTRAL_THINK
-    } else {
-        reasoning::THINK
-    };
+    let tags = think_tags(Some(ct));
     let open = reasoning::prompt_opens_thinking(&text, tags);
     let think = Think {
         open,
@@ -1491,20 +1518,24 @@ async fn respond(
     p: GenParams,
 ) -> Result<Response, ApiError> {
     let mut rx = start(&st, prompt, media, &think, &p, kind.name()).await?;
-    let tags = if st.chat.as_ref().is_some_and(|c| c.mistral()) {
-        reasoning::MISTRAL_THINK
-    } else {
-        reasoning::THINK
-    };
+    let tags = think_tags(st.chat.as_ref());
     let mut splitter = (think.split && kind == Kind::Chat)
         .then(|| reasoning::Splitter::new(think.open).with_tags(tags));
-    let mut tool_parser = (tools && kind == Kind::Chat).then(|| {
+    let is_inkling = st
+        .chat
+        .as_ref()
+        .is_some_and(|c| c.source().contains("<|content_invoke_tool_json|>"));
+    let mut tool_parser = if tools && kind == Kind::Chat {
         let d = st
             .chat_defaults
             .tool_dialect
             .resolve(st.chat.as_ref().map_or("", |c| c.source()), "");
-        toolcalls::Parser::with_dialect(d)
-    });
+        Some(toolcalls::Parser::with_dialect(d))
+    } else if is_inkling && kind == Kind::Chat {
+        Some(toolcalls::Parser::inkling2_strip())
+    } else {
+        None
+    };
     let mut calls: Vec<(String, String)> = Vec::new();
     let id = kind.id(&st);
     let model = st.cfg.model_name.clone();
@@ -1688,6 +1719,15 @@ async fn respond(
     Ok(Sse::new(UnboundedReceiverStream::new(events))
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+/// Picks the thinking open/close tags from the model's chat template.
+fn think_tags(chat: Option<&ChatTemplate>) -> reasoning::Tags {
+    match chat {
+        Some(c) if c.mistral() => reasoning::MISTRAL_THINK,
+        Some(c) if c.source().contains("<|content_thinking|>") => reasoning::INKLING_THINK,
+        _ => reasoning::THINK,
+    }
 }
 
 /// Routes think-split parts into the accumulators, through the tool parser when there is one.

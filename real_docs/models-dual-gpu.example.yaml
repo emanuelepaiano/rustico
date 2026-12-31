@@ -1,0 +1,67 @@
+# Esempio: Due modelli carichi CONTEMPORANEAMENTE su GPU diverse (0 secondi di context switch).
+#
+# Configurazione A (predefinita qui): Intel Arc Pro B60 (SYCL device 0) per NemoChonk +
+#                                     NVIDIA RTX 3060 (CUDA device 0) per Qwen4.
+# Configurazione B (2× Intel B60):    cambia `rtx3060` in `backend: sycl`, `device: 1`
+#                                     (verifica gli indici con `./target/release/rustico hw`).
+#
+# Nota build: per avere CUDA + SYCL nello stesso binario compila con:
+#   source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1
+#   cargo build --release --features sycl
+#
+# Validazione:
+#   ./target/release/rustico config check --config docs/models-dual-gpu.example.yaml
+# Avvio:
+#   ./target/release/rustico serve --config docs/models-dual-gpu.example.yaml
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+  cors_origin: "*"
+  cache_dir: "~/.cache/rustico"
+  default_ttl_s: 0
+  drain_timeout_s: 30
+
+groups:
+  arc-b60:
+    swap: true
+    backend: sycl
+    device: 0
+  gpu-coder:
+    swap: true
+    backend: cuda             # oppure `sycl` con `device: 1` per una seconda Intel B60
+    device: 0
+
+models:
+  nemochonk:
+    group: arc-b60
+    pinned: true              # caricato subito all'avvio e tenuto residente sulla B60
+    model: "/path/to/NemoChonk-Nano-95B-A7B-balanced.gguf"
+    mmproj: "/path/to/NemoChonk-Nano-95B-A7B-mmproj.gguf"
+    vision_cache_mb: 256
+    aliases: ["planner", "reviewer", "mistral5"]
+    ctx: 204800
+    parallel: 2
+    cache_type_k: q8_0
+    cache_type_v: q8_0
+    ram_budget: "26G"
+    tool_parser: mistral
+    reasoning_format: auto
+    flags:
+      adaptive_topk: true
+
+  qwen4:
+    group: gpu-coder
+    pinned: true              # caricato subito all'avvio e tenuto residente sulla seconda GPU
+    model: "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    aliases: ["coder", "qwen4-35b"]
+    ctx: 65536
+    parallel: 2
+    cache_type_k: q4_0
+    cache_type_v: q4_0
+    ram_budget: "11G"         # su 2× B60 (24 GB VRAM) puoi rimuovere ram_budget e usare Q4_0
+    pre_fault: true
+    spec: ["mtp"]
+    spec_force: true
+    tool_parser: qwen4
+    reasoning_format: auto

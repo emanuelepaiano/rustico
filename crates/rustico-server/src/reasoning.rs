@@ -91,6 +91,12 @@ pub const MISTRAL_THINK: Tags = Tags {
     close: "[/THINK]",
 };
 
+/// Inkling-2's control tokens.
+pub const INKLING_THINK: Tags = Tags {
+    open: "<|content_thinking|>",
+    close: "<|end_message|>",
+};
+
 impl Default for Tags {
     fn default() -> Self {
         THINK

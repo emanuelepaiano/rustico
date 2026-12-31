@@ -11,6 +11,7 @@ mod convert_dflash;
 mod convert_nemochonk;
 mod cpu;
 mod cvector;
+mod deepseek41;
 mod describe;
 mod drafter;
 mod gpu;

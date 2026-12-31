@@ -33,6 +33,9 @@ pub struct Args {
     /// Extra split files with non-standard names.
     #[arg(long = "split", value_name = "FILE")]
     splits: Vec<PathBuf>,
+    /// External Per-Layer Embedding (Engram) GGUF file for DeepSeek-V4.1 (also `RUSTICO_PLE`).
+    #[arg(long, env = "RUSTICO_PLE", value_name = "FILE")]
+    ple: Option<PathBuf>,
     /// Prompt; repeat it to run several prompts at the same time (`--parallel` slots).
     #[arg(short, long, required = true)]
     prompt: Vec<String>,
@@ -160,6 +163,9 @@ pub fn run(mut args: Args, matches: &clap::ArgMatches) -> Result<()> {
     }
     if crate::universal::detect_arch(&a.model).is_some() {
         return run_universal(a, t_load);
+    }
+    if crate::deepseek41::is_deepseek41(&a.model) {
+        return run_deepseek41(a, t_load);
     }
     #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(&a.model) {
@@ -891,6 +897,115 @@ fn run_nemochonk_on<D: rustico_nemochonk::NemoDevice>(
         inputs.len(),
         inputs.iter().map(Vec::len).sum::<usize>(),
         cfg.n_ctx,
+        sparams.seed
+    );
+    drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)
+}
+
+fn run_deepseek41(a: &Args, t_load: Instant) -> Result<()> {
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(&a.model)
+    } else {
+        let mut all = vec![a.model.clone()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", a.model.display()))?;
+    let ple_file = match &a.ple {
+        Some(p) => Some(
+            rustico_gguf::GgufFile::open(p)
+                .with_context(|| format!("opening --ple {}", p.display()))?,
+        ),
+        None => None,
+    };
+    if a.cpu {
+        return run_deepseek41_on(
+            a,
+            &m,
+            ple_file.as_ref(),
+            CpuBackend::new(),
+            None,
+            "cpu",
+            t_load,
+        );
+    }
+    let budget = rustico_moe::parse_budget(&a.gpu.vram_budget)?;
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let lim =
+                crate::gpu::device_limit(budget, crate::gpu::device_memory(false, Some(idx), None));
+            let dev = rustico_vulkan::VulkanBackend::new(idx)?;
+            return run_deepseek41_on(a, &m, ple_file.as_ref(), dev, lim, "vulkan", t_load);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let lim =
+                crate::gpu::device_limit(budget, crate::gpu::device_memory(false, None, Some(idx)));
+            let dev = rustico_sycl::SyclBackend::new(idx)?;
+            return run_deepseek41_on(a, &m, ple_file.as_ref(), dev, lim, "sycl", t_load);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let lim = crate::gpu::device_limit(budget, crate::gpu::device_memory(false, None, None));
+        let opts = rustico_cuda::CudaOptions::new(lim.unwrap_or(usize::MAX as u64) as usize);
+        let dev = rustico_cuda::CudaBackend::with_options(0, opts)?;
+        run_deepseek41_on(a, &m, ple_file.as_ref(), dev, lim, "cuda", t_load)
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: use --cpu, --sycl N or --vulkan N")
+}
+
+fn run_deepseek41_on<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    ple_file: Option<&rustico_gguf::GgufFile>,
+    dev: B,
+    vram_budget: Option<u64>,
+    backend_label: &str,
+    t_load: Instant,
+) -> Result<()> {
+    let Prompts {
+        tok,
+        texts,
+        inputs,
+        sparams,
+    } = prepare(a, m)?;
+    let n_slots = a.gpu.parallel.max(1);
+    let runner = crate::deepseek41::Runner::load(
+        m,
+        ple_file,
+        dev,
+        a.gpu.slot_ctx(),
+        vram_budget,
+        backend_label,
+    )?;
+    let n_ctx = runner.net.ctx();
+    let cfg = SchedulerConfig {
+        n_slots,
+        n_ctx,
+        prefill_chunk: crate::deepseek41::MAX_CHUNK,
+        idle_chunk: 0,
+        prompt_checkpoints: false,
+        max_queue: 0,
+    };
+    let sched = Scheduler::new(runner, cfg)?;
+    let stop_tokens: Vec<u32> = (0..tok.n_vocab() as u32)
+        .filter(|&t| tok.is_eog(t))
+        .collect();
+    eprintln!(
+        "loaded in {:.1} s on {backend_label}; {} prompt(s), {} prompt tokens; {n_slots} slot(s) \
+         of {n_ctx} positions; seed {}",
+        t_load.elapsed().as_secs_f64(),
+        inputs.len(),
+        inputs.iter().map(Vec::len).sum::<usize>(),
         sparams.seed
     );
     drive(a, sched, &tok, &stop_tokens, &texts, &inputs, sparams)

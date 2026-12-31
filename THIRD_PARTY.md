@@ -114,3 +114,11 @@ Reference: https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark (Apache 
 |------------------|------------------------------------------------------|
 | `crates/rustico-nemochonk/src/lib.rs` (`AdaptiveTopK`) | Cumulative router-mass adaptive top-k pruning algorithm (`patches/gdp-adaptive-experts.diff`, originally by `0x666c6f`) |
 | `crates/rustico-nemochonk/src/mtp.rs` | MTP shortcut pre-norm ordering (`patches/drafter-shortcut.diff`) and 32K reduced draft head idea (`patches/mtp-fast-hybrid.diff`) |
+
+## DeepSeek-V4.1-Flash-1214 — MIT License
+
+Reference: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214 (MIT License).
+
+| Where in rustico | What derives from DeepSeek-V4.1-Flash-1214 |
+|------------------|--------------------------------------------|
+| `crates/rustico-deepseek41/src/{config,engram,cpu}.rs` | Architecture specification, 4-stream `mHC` Sinkhorn mixing, `CSA` (sliding window + temporal KV compression + cross-layer KV sharing + 2-level DSA indexer + grouped low-rank output), `sqrtsoftplus` MoE, and `--ple` Engram n-gram hashing (`inference/model.py`, `inference/engram.py`, `inference/kernel.py`) |
