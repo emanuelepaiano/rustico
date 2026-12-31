@@ -96,7 +96,6 @@ routes:
       temperature: 0.2
       top_p: 0.9
       enable_thinking: true
-      tool_parser: mistral
       system_prompt: >-
         You are a senior software architect and code reviewer. Analyze requirements thoroughly,
         design clean and maintainable architectures, identify edge cases and bugs, and produce
@@ -109,7 +108,6 @@ routes:
       temperature: 0.7
       top_p: 0.95
       enable_thinking: true
-      tool_parser: mistral
 
   # 3. Qwen4 chatbot veloce generico senza vision (200K)
   "qwen4/chat":
@@ -134,7 +132,6 @@ routes:
       temperature: 0.2
       top_p: 0.95
       enable_thinking: true
-      tool_parser: qwen4
       system_prompt: >-
         You are a fast, pragmatic software engineer. Keep reasoning concise and focused, write
         clean idiomatic code, and use available tools accurately to inspect, edit, and verify
@@ -147,7 +144,6 @@ routes:
       temperature: 0.2
       top_p: 0.95
       enable_thinking: true
-      tool_parser: qwen4
       system_prompt: >-
         You are a 3D technical artist and Blender automation agent operating through MCP tools
         and Blender Python (bpy). Always inspect the current scene state before modifying objects,
@@ -161,7 +157,6 @@ routes:
       temperature: 0.3
       top_p: 0.95
       enable_thinking: true
-      tool_parser: qwen4
       system_prompt: >-
         You are an autonomous tool-using assistant operating via MCP servers. Break tasks into
         clear tool calls, strictly follow every tool's parameter schema, verify tool outputs

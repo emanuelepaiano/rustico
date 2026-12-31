@@ -62,10 +62,8 @@ routes:
       temperature: 0.2
       top_p: 0.95
       enable_thinking: true
-      tool_parser: qwen4
   "review/nemochonk":
     target: nemochonk
     defaults:
       temperature: 0.2
       enable_thinking: true
-      tool_parser: mistral
