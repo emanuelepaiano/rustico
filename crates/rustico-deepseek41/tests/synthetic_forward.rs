@@ -423,13 +423,16 @@ fn build_synthetic_pair(ple_scale: f32) -> (GgufModel, GgufFile) {
         }
     }
 
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let uid = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
     let tmp_dir = std::env::temp_dir();
     let model_path = tmp_dir.join(format!(
-        "ds41_synth_model_{}.gguf",
+        "ds41_synth_model_{pid}_{uid}_{}.gguf",
         (ple_scale * 1000.0) as u32
     ));
     let ple_path = tmp_dir.join(format!(
-        "ds41_synth_ple_{}.gguf",
+        "ds41_synth_ple_{pid}_{uid}_{}.gguf",
         (ple_scale * 1000.0) as u32
     ));
     std::fs::write(&model_path, w.to_bytes()).unwrap();
@@ -552,4 +555,71 @@ fn real_shard1_header_parses_if_present() {
     assert_eq!(ple.heads_per_ngram, 8);
     assert_eq!(ple.head_dim, 256);
     assert_eq!(ple.token_map.len(), 129280);
+}
+
+#[test]
+fn backend_gpu_engine_matches_cpu_reference_full_and_offloaded() {
+    use rustico_cpu::CpuBackend;
+    use rustico_deepseek41::DeepSeek41Gpu;
+
+    let (model, ple_file) = build_synthetic_pair(0.3);
+    let cfg = DeepSeek41Config::from_header(model.header()).unwrap();
+    let ple_ref = PleTable::from_gguf(&ple_file, cfg.ple.as_ref().unwrap()).unwrap();
+    let cpu = DeepSeek41Cpu::new(cfg.clone(), &model, Some(ple_ref), 32).unwrap();
+
+    let tokens = [3u32, 7, 11, 5, 19, 2];
+    let mut st_cpu = cpu.new_state();
+    let logits_cpu = cpu.forward(&mut st_cpu, &tokens).unwrap();
+
+    // 1. Full VRAM cache (`vram_budget = None` -> all experts on device)
+    let ple_full = PleTable::from_gguf(&ple_file, cfg.ple.as_ref().unwrap()).unwrap();
+    let mut gpu_full = DeepSeek41Gpu::new(
+        CpuBackend::new(),
+        cfg.clone(),
+        &model,
+        Some(ple_full),
+        32,
+        None,
+    )
+    .unwrap();
+    assert_eq!(gpu_full.max_vram_experts_per_layer(), cfg.n_expert);
+    let mut st_full = gpu_full.new_state();
+    let logits_full = gpu_full.forward(&mut st_full, &tokens).unwrap();
+    assert!(gpu_full.gpu_expert_hits > 0 && gpu_full.cpu_expert_runs == 0);
+    let diff_full = logits_cpu
+        .iter()
+        .zip(&logits_full)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff_full < 1e-4,
+        "full-VRAM GPU diverged from CPU: {diff_full}"
+    );
+
+    // 2. Zero-expert VRAM budget (`vram_budget = Some(0)` -> dense on device, experts on CPU)
+    let ple_off = PleTable::from_gguf(&ple_file, cfg.ple.as_ref().unwrap()).unwrap();
+    let mut gpu_off = DeepSeek41Gpu::new(
+        CpuBackend::new(),
+        cfg.clone(),
+        &model,
+        Some(ple_off),
+        32,
+        Some(0),
+    )
+    .unwrap();
+    assert_eq!(gpu_off.max_vram_experts_per_layer(), 0);
+    let mut st_off = gpu_off.new_state();
+    let _ = gpu_off.forward(&mut st_off, &tokens[..4]).unwrap();
+    let _ = gpu_off.forward(&mut st_off, &tokens[4..5]).unwrap();
+    let logits_off = gpu_off.forward(&mut st_off, &tokens[5..6]).unwrap();
+    assert!(gpu_off.gpu_expert_hits == 0 && gpu_off.cpu_expert_runs > 0);
+    let diff_off = logits_cpu
+        .iter()
+        .zip(&logits_off)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff_off < 1e-4,
+        "offloaded GPU diverged from CPU: {diff_off}"
+    );
 }

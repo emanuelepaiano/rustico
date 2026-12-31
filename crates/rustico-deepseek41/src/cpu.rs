@@ -16,7 +16,7 @@ use rustico_gguf::{GgmlType, GgufModel};
 use crate::config::DeepSeek41Config;
 use crate::engram::{EngramError, NgramHashState, PleTable};
 
-type HcMixes = (Vec<f32>, Vec<f32>, Vec<f32>);
+pub(crate) type HcMixes = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// Errors during `DeepSeek41Cpu` loading or forward execution.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +32,7 @@ pub enum DeepSeek41Error {
 }
 
 /// Per-layer KV / compressor / indexer caches for one sequence.
+#[derive(Clone)]
 struct LayerCache {
     /// Sliding-window KV ring buffer: `[window_size, head_dim]`.
     window_kv: Vec<f32>,
@@ -44,15 +45,47 @@ struct LayerCache {
     index_k: Vec<f32>,
 }
 
-/// Sequence state for [`DeepSeek41Cpu`].
+/// Sequence state for [`DeepSeek41Cpu`] and [`crate::DeepSeek41Gpu`].
+#[derive(Clone)]
 pub struct DeepSeek41State {
     pub pos: usize,
     ctx: usize,
     layers: Vec<LayerCache>,
-    engram_hash: NgramHashState,
+    pub(crate) engram_hash: NgramHashState,
 }
 
 impl DeepSeek41State {
+    pub fn new(c: &DeepSeek41Config, ctx: usize) -> Self {
+        let layers = (0..c.n_layer)
+            .map(|il| {
+                let ratio = c.compress_ratios[il];
+                let is_kv_src = c.is_kv_source(il) && ratio > 0;
+                let comp_slots = if is_kv_src { ctx / ratio + 1 } else { 0 };
+                LayerCache {
+                    window_kv: vec![0.0; c.sliding_window * c.head_dim],
+                    comp_kv_state: if is_kv_src && ratio > 1 {
+                        vec![0.0; ratio * c.head_dim]
+                    } else {
+                        Vec::new()
+                    },
+                    comp_score_state: if is_kv_src && ratio > 1 {
+                        vec![f32::NEG_INFINITY; ratio * c.head_dim]
+                    } else {
+                        Vec::new()
+                    },
+                    compress_kv: vec![0.0; comp_slots * c.head_dim],
+                    index_k: vec![0.0; comp_slots * c.index_head_dim],
+                }
+            })
+            .collect();
+        Self {
+            pos: 0,
+            ctx,
+            layers,
+            engram_hash: NgramHashState::new(),
+        }
+    }
+
     pub fn pos(&self) -> usize {
         self.pos
     }
@@ -67,6 +100,132 @@ impl DeepSeek41State {
             l.compress_kv.fill(0.0);
             l.index_k.fill(0.0);
         }
+    }
+
+    pub(crate) fn update_window(
+        &mut self,
+        il: usize,
+        kv_raw: &[f32],
+        seq: usize,
+        start_pos: usize,
+        win: usize,
+        hd: usize,
+    ) -> (Vec<f32>, usize, Vec<Vec<i32>>) {
+        let cache = &mut self.layers[il];
+        for ti in 0..seq {
+            let slot = (start_pos + ti) % win;
+            cache.window_kv[slot * hd..(slot + 1) * hd]
+                .copy_from_slice(&kv_raw[ti * hd..(ti + 1) * hd]);
+        }
+        if start_pos == 0 {
+            let idxs = (0..seq)
+                .map(|ti| {
+                    let lo = ti.saturating_sub(win - 1);
+                    (lo..=ti).map(|p| p as i32).collect()
+                })
+                .collect();
+            (kv_raw.to_vec(), seq, idxs)
+        } else if seq == 1 {
+            let valid = (start_pos + 1).min(win);
+            let pool = cache.window_kv[..valid * hd].to_vec();
+            let idxs = vec![(0..valid).map(|p| p as i32).collect()];
+            (pool, valid, idxs)
+        } else {
+            let pool = cache.window_kv[..win * hd].to_vec();
+            let idxs = (0..seq)
+                .map(|ti| {
+                    let cur = start_pos + ti;
+                    let lo = cur.saturating_sub(win - 1);
+                    (lo..=cur).map(|p| (p % win) as i32).collect()
+                })
+                .collect();
+            (pool, win, idxs)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_compressor(
+        &mut self,
+        il: usize,
+        kv: &[f32],
+        scores: Option<&[f32]>,
+        norm_w: &[f32],
+        seq: usize,
+        start_pos: usize,
+        ratio: usize,
+        hd: usize,
+        rms_eps: f32,
+    ) -> Option<(usize, Vec<f32>)> {
+        if ratio == 1 {
+            let mut out = kv.to_vec();
+            rms_norm_rows(&mut out, norm_w, hd, rms_eps);
+            return Some((start_pos, out));
+        }
+        let scores = scores.expect("compressor gate scores required when ratio > 1");
+        let cache = &mut self.layers[il];
+        let first_grp = start_pos / ratio;
+        let mut out = Vec::new();
+        for ti in 0..seq {
+            let pos = start_pos + ti;
+            let slot = pos % ratio;
+            cache.comp_kv_state[slot * hd..(slot + 1) * hd]
+                .copy_from_slice(&kv[ti * hd..(ti + 1) * hd]);
+            cache.comp_score_state[slot * hd..(slot + 1) * hd]
+                .copy_from_slice(&scores[ti * hd..(ti + 1) * hd]);
+            if (pos + 1) % ratio == 0 {
+                let mut pooled = vec![0.0f32; hd];
+                for d_i in 0..hd {
+                    let mut smax = f32::NEG_INFINITY;
+                    for r in 0..ratio {
+                        let s = cache.comp_score_state[r * hd + d_i];
+                        if s > smax {
+                            smax = s;
+                        }
+                    }
+                    let mut ssum = 0.0f32;
+                    for r in 0..ratio {
+                        ssum += (cache.comp_score_state[r * hd + d_i] - smax).exp();
+                    }
+                    let mut acc = 0.0f32;
+                    for r in 0..ratio {
+                        let w = (cache.comp_score_state[r * hd + d_i] - smax).exp() / ssum;
+                        acc += w * cache.comp_kv_state[r * hd + d_i];
+                    }
+                    pooled[d_i] = acc;
+                }
+                rms_norm_rows(&mut pooled, norm_w, hd, rms_eps);
+                out.extend_from_slice(&pooled);
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some((first_grp, out))
+        }
+    }
+
+    pub(crate) fn write_index_k(&mut self, il: usize, first_grp: usize, k: &[f32], id: usize) {
+        let n_grp = k.len() / id;
+        self.layers[il].index_k[first_grp * id..(first_grp + n_grp) * id].copy_from_slice(k);
+    }
+
+    pub(crate) fn index_k_slice(&self, il: usize, n_comp: usize, id: usize) -> &[f32] {
+        &self.layers[il].index_k[..n_comp * id]
+    }
+
+    pub(crate) fn write_compress_kv(
+        &mut self,
+        il: usize,
+        first_grp: usize,
+        lat: &[f32],
+        hd: usize,
+    ) {
+        let n_grp = lat.len() / hd;
+        self.layers[il].compress_kv[first_grp * hd..(first_grp + n_grp) * hd].copy_from_slice(lat);
+    }
+
+    pub(crate) fn compress_kv_slice(&self, il: usize, n_comp: usize, hd: usize) -> &[f32] {
+        &self.layers[il].compress_kv[..n_comp * hd]
     }
 }
 
@@ -1050,7 +1209,7 @@ impl<'m, 'p> DeepSeek41Cpu<'m, 'p> {
     }
 }
 
-fn softplus(x: f32) -> f32 {
+pub(crate) fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
@@ -1060,7 +1219,7 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-fn clamped_swiglu(gate: &mut [f32], up: &[f32], limit: f32, weight: f32) {
+pub(crate) fn clamped_swiglu(gate: &mut [f32], up: &[f32], limit: f32, weight: f32) {
     for (g, &u) in gate.iter_mut().zip(up) {
         let mut gv = *g;
         let mut uv = u;
@@ -1073,7 +1232,7 @@ fn clamped_swiglu(gate: &mut [f32], up: &[f32], limit: f32, weight: f32) {
     }
 }
 
-fn rms_norm_rows(x: &mut [f32], w: &[f32], dim: usize, eps: f32) {
+pub(crate) fn rms_norm_rows(x: &mut [f32], w: &[f32], dim: usize, eps: f32) {
     for row in x.chunks_exact_mut(dim) {
         let ms = row.iter().map(|&v| v * v).sum::<f32>() / dim as f32;
         let rsqrt = (ms + eps).sqrt().recip();
@@ -1083,7 +1242,7 @@ fn rms_norm_rows(x: &mut [f32], w: &[f32], dim: usize, eps: f32) {
     }
 }
 
-fn hc_pre(h: &[f32], pre_mix: &[f32], seq: usize, hc: usize, d: usize) -> Vec<f32> {
+pub(crate) fn hc_pre(h: &[f32], pre_mix: &[f32], seq: usize, hc: usize, d: usize) -> Vec<f32> {
     let mut y = vec![0.0f32; seq * d];
     for ti in 0..seq {
         let yt = &mut y[ti * d..(ti + 1) * d];
@@ -1098,7 +1257,7 @@ fn hc_pre(h: &[f32], pre_mix: &[f32], seq: usize, hc: usize, d: usize) -> Vec<f3
     y
 }
 
-fn hc_post(
+pub(crate) fn hc_post(
     x: &[f32],
     residual: &[f32],
     post: &[f32],
@@ -1129,7 +1288,7 @@ fn hc_post(
     y
 }
 
-fn precompute_freqs(
+pub(crate) fn precompute_freqs(
     dim: usize,
     seqlen: usize,
     original_seq_len: usize,
@@ -1166,7 +1325,7 @@ fn precompute_freqs(
     table
 }
 
-fn apply_rope_adjacent(x: &mut [f32], freqs: &[(f32, f32)], inverse: bool) {
+pub(crate) fn apply_rope_adjacent(x: &mut [f32], freqs: &[(f32, f32)], inverse: bool) {
     for (pair, &(cos, sin)) in x.chunks_exact_mut(2).zip(freqs) {
         let s = if inverse { -sin } else { sin };
         let (a, b) = (pair[0], pair[1]);
@@ -1175,7 +1334,7 @@ fn apply_rope_adjacent(x: &mut [f32], freqs: &[(f32, f32)], inverse: bool) {
     }
 }
 
-fn select_candidate_blocks(
+pub(crate) fn select_candidate_blocks(
     logits: &[f32],
     compress_len: usize,
     topk_blocks: usize,
