@@ -771,6 +771,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustico-deepseek41"
+version = "0.4.0"
+dependencies = [
+ "rustico-cpu",
+ "rustico-gguf",
+ "rustico-quant",
+ "thiserror",
+]
+
+[[package]]
 name = "rustico-engine"
 version = "0.4.0"
 dependencies = [

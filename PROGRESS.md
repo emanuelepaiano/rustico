@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 19) — DeepSeek-V4.1 (`deepseek41`) Fase 1: crate `rustico-deepseek41`, parser GGUF, `--ple` Engram e riferimento CPU
+- **Modifiche**:
+  - `crates/rustico-deepseek41/` (`Cargo.toml`, `src/{lib,config,engram,cpu}.rs`, `tests/synthetic_forward.rs`): nuovo crate per l'architettura `general.architecture = "deepseek41"` (DeepSeek-V4.1-Flash 763B-MoE, portata dal riferimento ufficiale MIT `deepseek-ai/DeepSeek-V4.1-Flash-1214` e dai nomi tensori GGUF reali di `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`).
+    - `config.rs`: parser completo delle 82 chiavi `deepseek41.*` e `deepseek41.ple.*` / `deepseek41.engram.*` senza iperparametri hardcodati.
+    - `engram.rs`: `PleTable` (`mmap` su `per_layer_token_embd.weight` da GGUF esterno `--ple`, paginato a richiesta riga per riga) e `NgramHashState` (mappa canonica `token_map`, moltiplicatori per layer, moduli primi e offset per head).
+    - `cpu.rs`: riferimento CPU f32 completo con 4-stream `mHC` (Sinkhorn-Knopp), `Engram` gating (signed-sqrt sigmoid), `CSA` (sliding window ring buffer, compressione temporale KV con softmax gate, KV sharing cross-layer, indexer DSA gerarchico a 2 livelli, `attn_sink`, inverse RoPE, proiezione output low-rank a gruppi) e `MoE` (`sqrtsoftplus` + bias selezione + SwiGLU clamped + shared expert).
+  - `THIRD_PARTY.md`: aggiunta attribuzione MIT per `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
+- **Verifica**:
+  - `cargo test -p rustico-deepseek41`: **3/3 verdi** (`real_shard1_header_parses_if_present` sullo shard 1 reale da 5.78 MB; `synthetic_prefill_matches_incremental_decode` prefill 6 tok == decode incrementale 4+1+1 a `< 1e-4`; `synthetic_ple_engram_affects_logits`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: 0 warning.
+  - Nota hardware (`AGENTS.md §6`): non eseguito test sui pesi reali da 215–249 GB (richiede ≥ 128 GB RAM e 250 GB disco); Fase 2 (offload GPU CUDA/SYCL + CLI `--ple`) pronta come passo successivo.
+
 ### 2026-12-30 (parte 18) — Fix Mistral 5 / Tekken `[THINK]` e `[TOOL_CALLS]name[ARGS]{...}` in `rustico-server`
 - **Problema** (rilevato su DSH con NemoChonk-95B-A7B): `read_events` preservava solo `<think>`/`</think>` (scartando i token speciali Tekken `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]` prima dei parser), e `ToolDialect::Mistral` gestiva solo il vecchio formato JSON v3 `[TOOL_CALLS][{...}]`, lasciando sia il ragionamento sia `glob{"pattern":"*"}` dentro `content`.
 - **Modifiche**:
