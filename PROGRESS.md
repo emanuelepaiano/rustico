@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 22) — Continuous Batching nativo (`forward_batch`) per NemoChonk (Mistral 5)
+- **Modifiche**:
+  - `crates/rustico-nemochonk/src/lib.rs` (`NemoChonk::forward_batch`) e `crates/rustico-cli/src/nemochonk.rs` (`Forward::forward_batch`): implementato continuous batching nativo multi-sequenza. Con 1 sola sequenza attiva (`items.len() == 1`) delega direttamente a `forward` (0% overhead); con `N > 1` sequenze attive esegue in un unico pass condiviso embedding, `attn.read`, router, `device_experts` + `host_experts` (lettura pesi condivisa fra tutte le sequenze), `attn.write`, shared FFN, `combine`/`add_stream_write`, steering e `head_read`, iterando solo il mixer (`GDP`/`Attention`) tramite staging D2D sui buffer workspace già allocati (`w.y`, `w.shared`, zero VRAM extra).
+  - `docs/bench/2026-12-31-nemochonk-b60-continuous-batching.md`: benchmark reale su Intel Arc Pro B60.
+- **Risultati misurati su Intel Arc Pro B60** (`NemoChonk-Nano-95B-A7B-balanced.gguf`, `--sycl 0 --adaptive-topk --chat --temp 0 -n 64`):
+  - 2 prompt sequenziali (`--parallel 1`): 128 tok in 5.3 s = **24.29 tok/s overall** (queue wait 2.4 s).
+  - 2 prompt paralleli (`--parallel 2`): 128 tok in 4.2 s = **30.31 tok/s overall (+24.8%)**, decode aggregato **35.88 tok/s** (17.94 × 2), 0.0 s queue wait, output greedy prompt `[1]` identico parola per parola.
+  - 4 prompt paralleli (`--parallel 4`): 256 tok in 7.3 s = **35.09 tok/s overall (+44.5%)**, decode aggregato **41.30 tok/s** (10.32 × 4), 0.0 s queue wait.
+- **Verifica**: `cargo test -p rustico-nemochonk` (5/5 verdi), `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `cargo build --release --features sycl` ok.
+
 ### 2026-12-31 (parte 21) — Audit tool calling su tutti i modelli + dialetti DeepSeek-V4.1 DSML, Inkling-2 e LFM2/LFM2.5 in `rustico-server`
 - **Modifiche**:
   - `crates/rustico-server/src/toolcalls.rs`: aggiunti 3 nuovi dialetti (`ToolDialect::DeepSeekDsml`, `ToolDialect::Inkling2`, `ToolDialect::Lfm2`) con auto-rilevamento dal chat template (`｜DSML｜`, `<|content_invoke_tool_json|>`, `<|tool_call_start|>`) e dall'architettura, parsing streaming sicuro su confini UTF-8 multi-byte, supporto `args` in `json_call`, supporto V4.1 (`<｜DSML｜ calls>`) + V3.2 (`<｜DSML｜function_calls>`), parser Pythonic + JSON per LFM2, stripping wrapper Inkling-2 (`<|message_model|>`, `<|content_text|>`, `<|end_message|>`) e grammatiche GBNF per `tool_choice`.

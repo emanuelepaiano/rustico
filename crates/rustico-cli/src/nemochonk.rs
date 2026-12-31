@@ -523,6 +523,20 @@ impl<D: NemoDevice> Forward for Runner<'_, D> {
         Ok(())
     }
 
+    fn forward_batch(
+        &mut self,
+        items: &mut [(&mut Self::State, &[u32])],
+        logits: &mut [f32],
+    ) -> Result<(), D::Error> {
+        let n_tokens: usize = items.iter().map(|(_, t)| t.len()).sum();
+        self.net.forward_batch(items, logits)?;
+        self.unsaved += n_tokens;
+        if self.unsaved >= SAVE_EVERY {
+            self.save_usage();
+        }
+        Ok(())
+    }
+
     fn forward_argmax(
         &mut self,
         st: &mut Self::State,
