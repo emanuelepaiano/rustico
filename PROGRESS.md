@@ -34,6 +34,18 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 25) — Suite di integration test automatici multi-modello/config + CI su `develop` + script smoke B60
+- **Modifiche**:
+  - `crates/rustico-cli/tests/config_examples_and_multi.rs`: aggiunti 3 test d'integrazione end-to-end eseguiti automaticamente in `cargo test --workspace` (e in CI senza GPU):
+    1. `all_example_yaml_configs_validate_without_errors_or_warnings`: valida automaticamente tutti i `docs/*.example.yaml` (`0 error(s), 0 warning(s)`).
+    2. `config_check_handles_non_qwen4_architectures_and_tilde_flags`: verifica `config check` su GGUF sintetico non-Qwen4 (`llama`).
+    3. `serve_config_port_override_and_non_qwen4_route_chat_completion`: avvia un vero `rustico serve --config ... --port <ephemeral>` con `port: 8080` nello YAML, verifica il binding sulla porta overridata, `GET /v1/models` con route e `POST /v1/chat/completions` 200 OK (regression test diretto per `publish_or_serve` e `--port`).
+  - `crates/rustico-cli/src/config_yaml.rs`: aggiunto unit test `home_is_expanded_in_flags`.
+  - `docs/config.example.yaml`: commentato il gruppo inutilizzato `cpu-aux` così tutti gli esempi validano con 0 warning.
+  - `.github/workflows/ci.yml`: esteso il trigger CI anche al branch `develop`.
+  - `scripts/test-b60-smoke.sh`: script locale one-command per eseguire fmt, clippy SYCL, test unitari/integrazione e `config check` su tutti gli esempi + file reali B60 (~12 s a caldo).
+- **Verifica**: `./scripts/test-b60-smoke.sh` → **ALL CHECKS PASSED** (12 s, 211 test verdi, 0 warning).
+
 ### 2026-12-31 (parte 24) — Encoder Vision Pixtral (NemoChonk) su GPU SYCL: **40.9× più veloce** (87.46 s → **2.14 s** su B60)
 - **Modifiche**:
   - `crates/rustico-sycl/cpp/{rsycl.h,vision.cpp}`: aggiunti kernel `rsycl_vit_rmsnorm` e `rsycl_vit_swiglu` (+ stub per build senza oneAPI).

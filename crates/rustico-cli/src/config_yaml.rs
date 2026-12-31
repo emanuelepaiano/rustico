@@ -809,4 +809,18 @@ upstreams:
         assert_eq!(c.models["bge"].model, PathBuf::from("/home/x/bge.gguf"));
         assert_eq!(c.models["qwen4"].model, PathBuf::from("/m/qwen4.gguf"));
     }
+
+    #[test]
+    fn home_is_expanded_in_flags() {
+        let mut c: Config = serde_yaml_ng::from_str(
+            "models:\n  a:\n    model: /m/a.gguf\n    flags:\n      kv_disk_cache: \"~/.cache/rustico/kv\"\n",
+        )
+        .unwrap();
+        c.expand_home(Some(Path::new("/home/x")));
+        let argv = c.models["a"].argv("a", &c).join(" ");
+        assert!(
+            argv.contains("--kv-disk-cache /home/x/.cache/rustico/kv"),
+            "{argv}"
+        );
+    }
 }

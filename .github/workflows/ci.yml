@@ -3,7 +3,7 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 # shaderc-sys (crate rustico-vulkan) compila con cmake: i cmake recenti rifiutano i progetti vecchi senza questa soglia.
