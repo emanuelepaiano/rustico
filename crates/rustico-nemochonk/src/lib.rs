@@ -1289,6 +1289,271 @@ impl<'m, D: NemoDevice> NemoChonk<'m, D> {
         self.run(st, tokens, logits, trace, after_layer)
     }
 
+    /// True continuous batching: runs multiple sequences in **one forward pass** so every MoE
+    /// expert read (VRAM and host RAM), router, shared FFN, and stream projection is shared across
+    /// all sequences of the batch.
+    ///
+    /// When `items.len() == 1`, delegates directly to [`Self::forward`] with zero overhead.
+    pub fn forward_batch(
+        &mut self,
+        items: &mut [(&mut State<D::Buf>, &[u32])],
+        logits: &mut [f32],
+    ) -> Result<(), D::Error> {
+        let n_vocab = self.cfg.n_vocab as usize;
+        if items.is_empty() {
+            return Ok(());
+        }
+        if let [(st, tokens)] = items {
+            if let Some(out) = self.forward(st, tokens, true, None, None)? {
+                logits[..n_vocab].copy_from_slice(&out);
+            }
+            return Ok(());
+        }
+        let total_t: usize = items.iter().map(|(_, toks)| toks.len()).sum();
+        if total_t == 0 || total_t > self.chunk || items.iter().any(|(_, toks)| toks.is_empty()) {
+            // Fallback for oversized or empty-item batches.
+            for ((st, tokens), out) in items.iter_mut().zip(logits.chunks_mut(n_vocab)) {
+                if let Some(v) = self.forward(st, tokens, true, None, None)? {
+                    out.copy_from_slice(&v);
+                }
+            }
+            return Ok(());
+        }
+        for (st, tokens) in items.iter() {
+            if st.pos + tokens.len() > self.ctx {
+                return Err(D::shape_error(format!(
+                    "{} tokens at {} exceeds context {}",
+                    tokens.len(),
+                    st.pos,
+                    self.ctx
+                )));
+            }
+        }
+
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
+        let n_embd = self.cfg.n_embd as usize;
+        let ns = self.cfg.streams as usize;
+        let n = total_t * n_embd;
+
+        // Gather token embeddings (with per-sequence multimodal overrides) into one flat buffer.
+        let name = "token_embd.weight";
+        let l = Loader {
+            dev: &self.dev,
+            model: self.model,
+        };
+        let (dims, ty, data) = l.tensor(name)?;
+        let embd = Matrix::new(ty, dims[0] as usize, dims[1] as usize, data)
+            .map_err(|e| weight_error::<D>(name, e))?;
+        let mut e = vec![0.0f32; n];
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        let mut off = 0usize;
+        for (st, tokens) in items.iter() {
+            let ts = tokens.len();
+            spans.push((off, ts));
+            for (i, &token) in tokens.iter().enumerate() {
+                let row = &mut e[(off + i) * n_embd..(off + i + 1) * n_embd];
+                let pos = st.pos + i;
+                let mut from_media = false;
+                for (start, count, embeds) in &st.media {
+                    if pos >= *start && pos < *start + *count {
+                        let moff = (pos - *start) * n_embd;
+                        if moff + n_embd <= embeds.len() {
+                            row.copy_from_slice(&embeds[moff..moff + n_embd]);
+                            from_media = true;
+                            break;
+                        }
+                    }
+                }
+                if !from_media {
+                    embd.row(token as usize, row)
+                        .map_err(|err| weight_error::<D>(name, err))?;
+                }
+            }
+            off += ts;
+        }
+        self.dev.buf_write_async(&self.w.embd, &bytes_of(&e))?;
+        self.dev.stream_init(&self.w.embd, &self.w.streams, n, ns)?;
+
+        let mut uses = Vec::new();
+        let mut pending = std::mem::take(&mut self.pending);
+        let n_layers = self.layers.len();
+        for il in 0..n_layers {
+            let (here, mut swaps): (Vec<_>, Vec<_>) =
+                pending.into_iter().partition(|s| s.layer == il);
+            pending = swaps.split_off(swaps.len().div_ceil(n_layers - il));
+            pending.extend(here);
+            let layer = &self.layers[il];
+            self.read(&layer.attn.read, &layer.attn.norm, &self.w.x, total_t)?;
+
+            let tr = self.prof.enabled.then(std::time::Instant::now);
+            let route = match layer.ffn.as_ref().and_then(|f| f.moe.as_ref()) {
+                Some(moe) => Some(self.route(il, moe, total_t)?),
+                None => None,
+            };
+            if let Some(tr) = tr {
+                self.prof.route_s += tr.elapsed().as_secs_f64();
+            }
+
+            let prof_on = self.prof.enabled;
+            let mut enq_s = 0.0f64;
+            let mut enqueue = || -> Result<(), D::Error> {
+                let te = prof_on.then(std::time::Instant::now);
+                if let Some(r) = &route {
+                    self.device_experts(r, total_t)?;
+                }
+                // `w.y` and `w.shared` are idle during the mixer; stage `w.x` in `w.y` and
+                // collect each sequence's mixer output into `w.shared`.
+                self.dev.copy(&self.w.x, 0, &self.w.y, 0, 4 * n)?;
+                for ((st, _), &(seq_off, ts)) in items.iter().zip(&spans) {
+                    let b_off = 4 * seq_off * n_embd;
+                    let b_len = 4 * ts * n_embd;
+                    self.dev.copy(&self.w.y, b_off, &self.w.x, 0, b_len)?;
+                    match (&layer.mixer, &st.layers[il]) {
+                        (MixerWeights::Gdp(g), LayerState::Gdp { conv, ssm }) => {
+                            self.gdp(g, conv, ssm, None, ts)?;
+                        }
+                        (
+                            MixerWeights::Attention(a),
+                            LayerState::Attention {
+                                keys,
+                                values,
+                                index,
+                            },
+                        ) => {
+                            self.attention(a, [keys, values, index], st.pos, ts)?;
+                        }
+                        _ => return Err(D::shape_error("state of another model".into())),
+                    }
+                    self.dev
+                        .copy(&self.w.mixed, 0, &self.w.shared, b_off, b_len)?;
+                }
+                self.write(&layer.attn, &self.w.shared, total_t)?;
+                if let Some(f) = &layer.ffn {
+                    self.read(&f.io.read, &f.io.norm, &self.w.x, total_t)?;
+                    self.mul(&f.up, &self.w.x, &self.w.hidden, total_t)?;
+                    self.dev
+                        .relu_sqr(&self.w.hidden, total_t * f.up.rows, self.cfg.relu_clamp)?;
+                    let down = if route.is_some() {
+                        &self.w.shared
+                    } else {
+                        &self.w.y
+                    };
+                    self.mul(&f.down, &self.w.hidden, down, total_t)?;
+                }
+                self.dev.kick()?;
+                if !swaps.is_empty() {
+                    self.send(&swaps)?;
+                    self.dev.kick()?;
+                }
+                if let Some(te) = te {
+                    enq_s += te.elapsed().as_secs_f64();
+                }
+                Ok(())
+            };
+
+            let mut stats = MoeStats::default();
+            let th = self.prof.enabled.then(std::time::Instant::now);
+            let host = match &route {
+                Some(r) => {
+                    let mut enqueued = Ok(());
+                    let host = self.host_experts(r, &mut stats, &mut || enqueued = enqueue())?;
+                    enqueued?;
+                    host
+                }
+                None => {
+                    enqueue()?;
+                    Vec::new()
+                }
+            };
+            if let Some(th) = th {
+                self.prof.host_s += th.elapsed().as_secs_f64();
+                self.prof.enqueue_s += enq_s;
+            }
+            if let Some(f) = &layer.ffn {
+                if let Some(r) = &route {
+                    let tc = self.prof.enabled.then(std::time::Instant::now);
+                    let mut d2h_s = 0.0;
+                    let _ = self.combine(r, &host, total_t, false, &mut d2h_s)?;
+                    self.dev.add_stream_write(
+                        &self.w.streams,
+                        f.io.mix.raw(),
+                        f.io.write.raw(),
+                        &self.w.shared,
+                        &self.w.routed_out,
+                        &self.w.y,
+                        n,
+                        ns,
+                    )?;
+                    if let Some(tc) = tc {
+                        self.prof.combine_s += tc.elapsed().as_secs_f64();
+                        self.prof.combine_d2h_s += d2h_s;
+                    }
+                } else {
+                    self.write(&f.io, &self.w.y, total_t)?;
+                }
+            }
+            self.stats.device_experts += stats.device_experts;
+            self.stats.host_experts += stats.host_experts;
+            self.stats.host_seconds += stats.host_seconds;
+            for (_, exp, _) in route.iter().flat_map(|r| &r.uses) {
+                self.usage[il][*exp] += 1;
+            }
+            if let (Some(r), true) = (&route, self.adaptive.is_some()) {
+                let used = r
+                    .uses
+                    .iter()
+                    .map(|&(_, exp, _)| (il, exp, r.moe.slot[exp].is_none()));
+                uses.extend(used);
+            }
+            if let Some(Some(dir)) = self.steer_dirs.get(il) {
+                self.dev.steer_streams(
+                    &self.w.streams,
+                    dir,
+                    self.steer_scale,
+                    self.steer_mode,
+                    total_t,
+                    n_embd,
+                    ns,
+                )?;
+            }
+            swap_slots(&mut self.layers, &swaps);
+            self.stats.swaps += swaps.len() as u64;
+        }
+
+        for (st, tokens) in items.iter_mut() {
+            st.pos += tokens.len();
+        }
+
+        let th = self.prof.enabled.then(std::time::Instant::now);
+        self.read(&self.head_read, &self.output_norm, &self.w.x, total_t)?;
+        for (i, &(seq_off, ts)) in spans.iter().enumerate() {
+            let last_row = seq_off + ts - 1;
+            self.dev.copy(
+                &self.w.x,
+                4 * last_row * n_embd,
+                &self.w.last,
+                0,
+                4 * n_embd,
+            )?;
+            self.mul(&self.output, &self.w.last, &self.w.out, 1)?;
+            let row_logits = read_floats(&self.dev, &self.w.out, n_vocab)?;
+            logits[i * n_vocab..(i + 1) * n_vocab].copy_from_slice(&row_logits);
+        }
+        if let Some(th) = th {
+            self.prof.head_s += th.elapsed().as_secs_f64();
+        }
+
+        let tf = self.prof.enabled.then(std::time::Instant::now);
+        self.follow(&uses, total_t);
+        if let (Some(t0), Some(tf)) = (t0, tf) {
+            self.prof.prefill_calls += 1;
+            self.prof.prefill_tokens += total_t as u64;
+            self.prof.follow_s += tf.elapsed().as_secs_f64();
+            self.prof.total_s += t0.elapsed().as_secs_f64();
+        }
+        Ok(())
+    }
+
     /// Like [`Self::forward`] with `logits = true`, returning only the argmax token id selected
     /// on the device (no full-vocabulary logits download). Returns `Ok(None)` when the backend
     /// does not support device-side argmax (caller should call [`Self::forward`]).
