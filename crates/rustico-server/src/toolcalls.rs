@@ -187,8 +187,16 @@ pub enum ToolDialect {
     /// DeepSeek-V3/R1: `<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME` +
     /// a ```json fence + `<｜tool▁call▁end｜><｜tool▁calls▁end｜>`.
     DeepSeek,
-    /// Mistral/Llama-style: `[TOOL_CALLS][{"name": …, "arguments": {…}}]`.
+    /// DeepSeek-V4.1 / V3.2 DSML: `<｜DSML｜ calls>` (or `<｜DSML｜function_calls>`) with
+    /// `<｜DSML｜ invoke name="…">` and `<｜DSML｜ parameter name="…" string="true|false">`.
+    DeepSeekDsml,
+    /// Mistral/Llama-style: `[TOOL_CALLS][{"name": …, "arguments": {…}}]` or Mistral 5 / Tekken
+    /// `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{…}`.
     Mistral,
+    /// Inkling-2: `<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`.
+    Inkling2,
+    /// Liquid LFM2 / LFM2.5: `<|tool_call_start|>[func(k="v")]<|tool_call_end|>` (or JSON).
+    Lfm2,
     /// Decide from the chat template and the architecture (see [`ToolDialect::detect`]).
     #[default]
     Auto,
@@ -201,10 +209,13 @@ impl std::str::FromStr for ToolDialect {
             "qwen4" | "qwen" | "qwen3_coder" | "xml" => Ok(Self::Qwen4),
             "hermes" | "hermes_json" | "json" | "qwen3" | "qwen2" => Ok(Self::HermesJson),
             "deepseek" | "deepseek_v3" | "deepseek_r1" => Ok(Self::DeepSeek),
-            "mistral" | "llama" => Ok(Self::Mistral),
+            "deepseek_dsml" | "dsml" | "deepseek41" | "deepseek_v4" => Ok(Self::DeepSeekDsml),
+            "mistral" | "llama" | "nemochonk" => Ok(Self::Mistral),
+            "inkling" | "inkling2" => Ok(Self::Inkling2),
+            "lfm2" | "lfm25" | "liquid" => Ok(Self::Lfm2),
             "auto" | "" => Ok(Self::Auto),
             other => Err(format!(
-                "unknown tool parser `{other}` (qwen4, hermes_json, deepseek, mistral, auto)"
+                "unknown tool parser `{other}` (qwen4, hermes_json, deepseek, deepseek_dsml, mistral, inkling2, lfm2, auto)"
             )),
         }
     }
@@ -214,6 +225,15 @@ impl ToolDialect {
     /// The concrete dialect for a model: the template's own markers first (the most specific
     /// evidence), then the architecture name; Qwen4 when nothing says otherwise.
     pub fn detect(template: &str, arch: &str) -> Self {
+        if template.contains("｜DSML｜") {
+            return Self::DeepSeekDsml;
+        }
+        if template.contains("<|content_invoke_tool_json|>") {
+            return Self::Inkling2;
+        }
+        if template.contains("<|tool_call_start|>") {
+            return Self::Lfm2;
+        }
         if template.contains("<function=") {
             return Self::Qwen4;
         }
@@ -227,11 +247,17 @@ impl ToolDialect {
             return Self::HermesJson;
         }
         let a = arch.to_ascii_lowercase();
-        if a.starts_with("deepseek") {
+        if a.starts_with("deepseek41") {
+            Self::DeepSeekDsml
+        } else if a.starts_with("deepseek") {
             Self::DeepSeek
         } else if a.starts_with("mistral") || a.starts_with("mixtral") || a.starts_with("nemochonk")
         {
             Self::Mistral
+        } else if a.starts_with("inkling") {
+            Self::Inkling2
+        } else if a.starts_with("lfm2") {
+            Self::Lfm2
         } else if a.starts_with("qwen2") || a.starts_with("qwen3") {
             Self::HermesJson
         } else {
@@ -255,11 +281,16 @@ const DS_CALL_BEGIN: &str = "<｜tool▁call▁begin｜>";
 const DS_CALL_END: &str = "<｜tool▁call▁end｜>";
 const DS_SEP: &str = "<｜tool▁sep｜>";
 
+const DSML_OPENS: &[&str] = &["<｜DSML｜ calls>", "<｜DSML｜function_calls>"];
+const DSML_CLOSES: &[&str] = &["</｜DSML｜ calls>", "</｜DSML｜function_calls>"];
+
 /// How a block ends.
 #[derive(Clone, Copy, Debug)]
 enum Close {
     /// A closing tag.
     Tag(&'static str),
+    /// Any one of several closing tags.
+    AnyTag(&'static [&'static str]),
     /// Mistral `[TOOL_CALLS]`: either legacy JSON (`[{…}]` / `{…}`) right after the marker, or
     /// Mistral 5 / Tekken `NAME([CALL_ID]ID)?[ARGS]{…}`.
     Mistral,
@@ -270,7 +301,8 @@ type Calls = Vec<(String, String)>;
 /// A call syntax made of one block: `open` … end, the body turned into calls by `body`.
 #[derive(Debug)]
 struct BlockParser {
-    open: &'static str,
+    opens: &'static [&'static str],
+    matched_open: &'static str,
     close: Close,
     body: fn(&str) -> Option<Calls>,
     inside: bool,
@@ -279,8 +311,23 @@ struct BlockParser {
 
 impl BlockParser {
     fn new(open: &'static str, close: Close, body: fn(&str) -> Option<Calls>) -> Self {
+        Self::any(
+            match open {
+                "<tool_call>" => &["<tool_call>"],
+                DS_CALLS_BEGIN => &[DS_CALLS_BEGIN],
+                "[TOOL_CALLS]" => &["[TOOL_CALLS]"],
+                "<|tool_call_start|>" => &["<|tool_call_start|>"],
+                _ => &["<tool_call>"],
+            },
+            close,
+            body,
+        )
+    }
+
+    fn any(opens: &'static [&'static str], close: Close, body: fn(&str) -> Option<Calls>) -> Self {
         Self {
-            open,
+            opens,
+            matched_open: opens[0],
             close,
             body,
             inside: false,
@@ -301,6 +348,10 @@ impl BlockParser {
     fn end_of(&self) -> Option<(usize, usize)> {
         match self.close {
             Close::Tag(t) => self.held.find(t).map(|i| (i, t.len())),
+            Close::AnyTag(tags) => tags
+                .iter()
+                .filter_map(|t| self.held.find(t).map(|i| (i, t.len())))
+                .min_by_key(|&(i, _)| i),
             Close::Mistral => mistral_end(&self.held).map(|e| (e, 0)),
         }
     }
@@ -309,18 +360,28 @@ impl BlockParser {
         let mut out: Vec<Event> = Vec::new();
         loop {
             if !self.inside {
-                if let Some(i) = self.held.find(self.open) {
+                if let Some((i, tag)) = self
+                    .opens
+                    .iter()
+                    .filter_map(|&t| self.held.find(t).map(|i| (i, t)))
+                    .min_by_key(|&(i, _)| i)
+                {
                     if i > 0 {
                         out.push(Event::Content(self.held[..i].to_owned()));
                     }
-                    self.held.drain(..i + self.open.len());
+                    self.held.drain(..i + tag.len());
+                    self.matched_open = tag;
                     self.inside = true;
                     continue;
                 }
                 let keep = if end {
                     0
                 } else {
-                    crate::reasoning::partial_suffix(&self.held, self.open)
+                    self.opens
+                        .iter()
+                        .map(|t| crate::reasoning::partial_suffix(&self.held, t))
+                        .max()
+                        .unwrap_or(0)
                 };
                 let n = self.held.len() - keep;
                 if n > 0 {
@@ -336,7 +397,7 @@ impl BlockParser {
                 if let Some(a) = self.held.find("[ARGS]") {
                     let after = self.held[a + "[ARGS]".len()..].trim_start();
                     if !after.is_empty() && !after.starts_with('{') && !after.starts_with('[') {
-                        out.push(Event::Content(self.open.to_owned()));
+                        out.push(Event::Content(self.matched_open.to_owned()));
                         self.inside = false;
                         continue;
                     }
@@ -345,7 +406,7 @@ impl BlockParser {
                     && !t.starts_with('{')
                     && (t.contains('\n') || t.len() > 256)
                 {
-                    out.push(Event::Content(self.open.to_owned()));
+                    out.push(Event::Content(self.matched_open.to_owned()));
                     self.inside = false;
                     continue;
                 }
@@ -363,12 +424,15 @@ impl BlockParser {
                                 .map(|(name, arguments)| Event::Call { name, arguments }),
                         );
                     }
-                    _ => out.push(Event::Content(format!("{}{raw}", self.open))),
+                    _ => out.push(Event::Content(format!("{}{raw}", self.matched_open))),
                 }
                 continue;
             }
             if end {
-                out.push(Event::Content(format!("{}{}", self.open, self.held)));
+                out.push(Event::Content(format!(
+                    "{}{}",
+                    self.matched_open, self.held
+                )));
                 self.held.clear();
                 self.inside = false;
             }
@@ -434,7 +498,10 @@ fn json_call(v: &Value) -> Option<(String, String)> {
     if name.is_empty() {
         return None;
     }
-    let args = f.get("arguments").or_else(|| f.get("parameters"));
+    let args = f
+        .get("arguments")
+        .or_else(|| f.get("parameters"))
+        .or_else(|| f.get("args"));
     Some((name.to_owned(), args_string(args)))
 }
 
@@ -502,6 +569,346 @@ fn deepseek_calls(body: &str) -> Option<Calls> {
     Some(out)
 }
 
+/// Extracts an XML-style attribute `attr="value"` from a tag header slice.
+fn xml_attr<'a>(attrs: &'a str, attr: &str) -> Option<&'a str> {
+    let mut rest = attrs;
+    while let Some(i) = rest.find(attr) {
+        let before_ok = i == 0
+            || rest.as_bytes()[i - 1].is_ascii_whitespace()
+            || rest.as_bytes()[i - 1] == b'<';
+        let after = &rest[i + attr.len()..];
+        if before_ok && let Some(after_eq) = after.trim_start().strip_prefix('=') {
+            let v = after_eq.trim_start();
+            if let Some(q) = v.strip_prefix('"') {
+                return q.split_once('"').map(|(val, _)| val);
+            }
+            if let Some(q) = v.strip_prefix('\'') {
+                return q.split_once('\'').map(|(val, _)| val);
+            }
+        }
+        rest = &rest[i + attr.len()..];
+    }
+    None
+}
+
+/// DeepSeek-V4.1 / V3.2 DSML body parser:
+/// `<｜DSML｜ invoke name="NAME"><｜DSML｜ parameter name="K" string="true|false">V</｜DSML｜ parameter></｜DSML｜ invoke>`
+/// (also accepts the V3.2 no-space variants `<｜DSML｜invoke ...>` / `<｜DSML｜parameter ...>`).
+fn deepseek_dsml_calls(body: &str) -> Option<Calls> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some((inv_pos, inv_tag)) = ["<｜DSML｜ invoke", "<｜DSML｜invoke"]
+        .iter()
+        .filter_map(|&t| rest.find(t).map(|i| (i, t)))
+        .min_by_key(|&(i, _)| i)
+    {
+        let after_open = &rest[inv_pos + inv_tag.len()..];
+        let gt = after_open.find('>')?;
+        let inv_attrs = &after_open[..gt];
+        let name = xml_attr(inv_attrs, "name")?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let after_gt = &after_open[gt + 1..];
+        let (close_pos, close_len) = ["</｜DSML｜ invoke>", "</｜DSML｜invoke>"]
+            .iter()
+            .filter_map(|&t| after_gt.find(t).map(|i| (i, t.len())))
+            .min_by_key(|&(i, _)| i)?;
+        let inv_body = &after_gt[..close_pos];
+        rest = &after_gt[close_pos + close_len..];
+
+        let mut map = serde_json::Map::new();
+        let mut p_rest = inv_body;
+        while let Some((p_pos, p_tag)) = ["<｜DSML｜ parameter", "<｜DSML｜parameter"]
+            .iter()
+            .filter_map(|&t| p_rest.find(t).map(|i| (i, t)))
+            .min_by_key(|&(i, _)| i)
+        {
+            let p_after = &p_rest[p_pos + p_tag.len()..];
+            let p_gt = p_after.find('>')?;
+            let p_attrs = &p_after[..p_gt];
+            let pname = xml_attr(p_attrs, "name")?.trim();
+            let is_str = xml_attr(p_attrs, "string")
+                .map(|s| s.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+            let p_val_area = &p_after[p_gt + 1..];
+            let (p_close, p_close_len) = ["</｜DSML｜ parameter>", "</｜DSML｜parameter>"]
+                .iter()
+                .filter_map(|&t| p_val_area.find(t).map(|i| (i, t.len())))
+                .min_by_key(|&(i, _)| i)?;
+            let raw_val = &p_val_area[..p_close];
+            p_rest = &p_val_area[p_close + p_close_len..];
+
+            let val = if is_str {
+                Value::String(raw_val.to_owned())
+            } else {
+                serde_json::from_str::<Value>(raw_val.trim())
+                    .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+            };
+            if !pname.is_empty() {
+                map.insert(pname.to_owned(), val);
+            }
+        }
+        let args = if map.is_empty() && inv_body.trim().starts_with('{') {
+            arguments_to_json(inv_body)
+        } else {
+            serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_owned())
+        };
+        out.push((name.to_owned(), args));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Parses a single Pythonic keyword value (used by LFM2 `<|tool_call_start|>[fn(k=v)]<|tool_call_end|>`).
+fn py_val(raw: &str) -> Value {
+    let t = raw.trim();
+    if t == "True" {
+        return Value::Bool(true);
+    }
+    if t == "False" {
+        return Value::Bool(false);
+    }
+    if t == "None" {
+        return Value::Null;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        return v;
+    }
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        let inner = &t[1..t.len() - 1];
+        let unesc = inner.replace("\\'", "'").replace("\\\\", "\\");
+        return Value::String(unesc);
+    }
+    Value::String(t.to_owned())
+}
+
+/// Splits top-level comma-separated items (respecting quotes, `()`, `[]`, `{}`).
+fn split_top_level(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// LFM2 / LFM2.5 `<|tool_call_start|>…<|tool_call_end|>` parser: accepts JSON or Pythonic
+/// `[func_a(k="v", n=3), func_b()]`.
+fn lfm2_calls(body: &str) -> Option<Calls> {
+    if let Some(c) = json_calls(body) {
+        return Some(c);
+    }
+    let t = body.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(t)
+        .trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for item in split_top_level(inner) {
+        let lp = item.find('(')?;
+        let rp = item.rfind(')')?;
+        if rp < lp {
+            return None;
+        }
+        let name = item[..lp].trim();
+        if name.is_empty() {
+            return None;
+        }
+        let args_str = item[lp + 1..rp].trim();
+        let mut map = serde_json::Map::new();
+        if !args_str.is_empty() {
+            for kv in split_top_level(args_str) {
+                let (k, v) = kv.split_once('=')?;
+                let k = k.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !k.is_empty() {
+                    map.insert(k.to_owned(), py_val(v));
+                }
+            }
+        }
+        let args = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_owned());
+        out.push((name.to_owned(), args));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+const INK_MODEL: &str = "<|message_model|>";
+const INK_TEXT: &str = "<|content_text|>";
+const INK_INVOKE: &str = "<|content_invoke_tool_json|>";
+const INK_END: &str = "<|end_message|>";
+
+/// Incremental parser for Inkling-2 blocks:
+/// - `<|message_model|><|content_text|>TEXT<|end_message|>` -> `Event::Content(TEXT)`
+/// - `<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>` -> `Event::Call`
+/// - Strips stray wrapper tokens cleanly so they never leak into user-visible `content`.
+#[derive(Debug)]
+struct Inkling2Parser {
+    held: String,
+    emit_calls: bool,
+}
+
+impl Inkling2Parser {
+    fn new(emit_calls: bool) -> Self {
+        Self {
+            held: String::new(),
+            emit_calls,
+        }
+    }
+
+    fn push(&mut self, text: &str) -> Vec<Event> {
+        self.held.push_str(text);
+        self.drain(false)
+    }
+
+    fn finish(&mut self) -> Vec<Event> {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, end: bool) -> Vec<Event> {
+        let mut out = Vec::new();
+        loop {
+            // Strip leading control wrappers `<|content_text|>` or `<|end_message|>`.
+            if self.held.starts_with(INK_TEXT) {
+                self.held.drain(..INK_TEXT.len());
+                continue;
+            }
+            if self.held.starts_with(INK_END) {
+                self.held.drain(..INK_END.len());
+                continue;
+            }
+            if self.held.starts_with(INK_MODEL) {
+                let after = &self.held[INK_MODEL.len()..];
+                if after.starts_with(INK_TEXT) {
+                    self.held.drain(..INK_MODEL.len() + INK_TEXT.len());
+                    continue;
+                }
+                if after.starts_with(INK_END) {
+                    self.held.drain(..INK_MODEL.len() + INK_END.len());
+                    continue;
+                }
+                if let Some(inv_i) = after.find(INK_INVOKE) {
+                    let body_start = INK_MODEL.len() + inv_i + INK_INVOKE.len();
+                    if let Some(end_rel) = self.held[body_start..].find(INK_END) {
+                        let json_body = self.held[body_start..body_start + end_rel].to_owned();
+                        self.held.drain(..body_start + end_rel + INK_END.len());
+                        if self.emit_calls
+                            && let Some(calls) = json_calls(&json_body)
+                        {
+                            out.extend(
+                                calls
+                                    .into_iter()
+                                    .map(|(name, arguments)| Event::Call { name, arguments }),
+                            );
+                        } else if !self.emit_calls {
+                            // Strip tool block if tools disabled, or emit raw JSON.
+                            out.push(Event::Content(json_body));
+                        } else {
+                            out.push(Event::Content(json_body));
+                        }
+                        continue;
+                    }
+                    if !end {
+                        break;
+                    }
+                } else if !end {
+                    // Could still become `<|message_model|><|content_text|>` or
+                    // `<|message_model|>NAME<|content_invoke_tool_json|>`.
+                    let maybe_text = INK_TEXT.starts_with(after);
+                    let maybe_invoke =
+                        !after.contains('\n') && after.len() < 128 && !after.contains(INK_END);
+                    if maybe_text || maybe_invoke {
+                        break;
+                    }
+                }
+                // Not a recognized block: drop the `<|message_model|>` marker and continue.
+                self.held.drain(..INK_MODEL.len());
+                continue;
+            }
+            if self.held.starts_with(INK_INVOKE) {
+                let body_start = INK_INVOKE.len();
+                if let Some(end_rel) = self.held[body_start..].find(INK_END) {
+                    let json_body = self.held[body_start..body_start + end_rel].to_owned();
+                    self.held.drain(..body_start + end_rel + INK_END.len());
+                    if self.emit_calls
+                        && let Some(calls) = json_calls(&json_body)
+                    {
+                        out.extend(
+                            calls
+                                .into_iter()
+                                .map(|(name, arguments)| Event::Call { name, arguments }),
+                        );
+                    } else {
+                        out.push(Event::Content(json_body));
+                    }
+                    continue;
+                }
+                if !end {
+                    break;
+                }
+                self.held.drain(..INK_INVOKE.len());
+                continue;
+            }
+            // Scan for the next Inkling control token.
+            let next = [INK_MODEL, INK_TEXT, INK_INVOKE, INK_END]
+                .iter()
+                .filter_map(|&t| self.held.find(t))
+                .min();
+            if let Some(i) = next {
+                if i > 0 {
+                    out.push(Event::Content(self.held[..i].to_owned()));
+                    self.held.drain(..i);
+                }
+                continue;
+            }
+            let keep = if end {
+                0
+            } else {
+                [INK_MODEL, INK_TEXT, INK_INVOKE, INK_END]
+                    .iter()
+                    .map(|t| crate::reasoning::partial_suffix(&self.held, t))
+                    .max()
+                    .unwrap_or(0)
+            };
+            let n = self.held.len() - keep;
+            if n > 0 {
+                out.push(Event::Content(self.held[..n].to_owned()));
+                self.held.drain(..n);
+            }
+            break;
+        }
+        merge(out)
+    }
+}
+
 /// Incremental parser of the model's native tool-call syntax. See the module docs.
 #[derive(Debug)]
 pub struct Parser {
@@ -512,6 +919,7 @@ pub struct Parser {
 enum Inner {
     Qwen4(Qwen4Parser),
     Block(BlockParser),
+    Inkling2(Inkling2Parser),
 }
 
 impl Default for Parser {
@@ -524,6 +932,13 @@ impl Parser {
     /// The Qwen4 syntax.
     pub fn new() -> Self {
         Self::with_dialect(ToolDialect::Qwen4)
+    }
+
+    /// Inkling-2 wrapper stripper (without emitting `Event::Call`, for requests without `tools`).
+    pub fn inkling2_strip() -> Self {
+        Self {
+            inner: Inner::Inkling2(Inkling2Parser::new(false)),
+        }
     }
 
     /// A parser for `dialect`; `Auto` is not resolved here (resolve it against the model with
@@ -541,10 +956,21 @@ impl Parser {
                 Close::Tag(DS_CALLS_END),
                 deepseek_calls,
             )),
+            ToolDialect::DeepSeekDsml => Inner::Block(BlockParser::any(
+                DSML_OPENS,
+                Close::AnyTag(DSML_CLOSES),
+                deepseek_dsml_calls,
+            )),
             ToolDialect::Mistral => Inner::Block(BlockParser::new(
                 "[TOOL_CALLS]",
                 Close::Mistral,
                 mistral_calls,
+            )),
+            ToolDialect::Inkling2 => Inner::Inkling2(Inkling2Parser::new(true)),
+            ToolDialect::Lfm2 => Inner::Block(BlockParser::new(
+                "<|tool_call_start|>",
+                Close::Tag("<|tool_call_end|>"),
+                lfm2_calls,
             )),
         };
         Self { inner }
@@ -555,6 +981,7 @@ impl Parser {
         match &mut self.inner {
             Inner::Qwen4(p) => p.push(text),
             Inner::Block(p) => p.push(text),
+            Inner::Inkling2(p) => p.push(text),
         }
     }
 
@@ -563,6 +990,7 @@ impl Parser {
         match &mut self.inner {
             Inner::Qwen4(p) => p.finish(),
             Inner::Block(p) => p.finish(),
+            Inner::Inkling2(p) => p.finish(),
         }
     }
 }
@@ -783,7 +1211,31 @@ pub fn tool_grammar(
                 lit(&format!("{DS_CALL_BEGIN}function{DS_SEP}{name}\n```json\n")),
                 lit(&format!("\n```{DS_CALL_END}"))
             ),
+            ToolDialect::DeepSeekDsml => format!(
+                "{} {args} {}",
+                lit(&format!(
+                    "<｜DSML｜ invoke name=\"{}\">\n",
+                    json_escape(name)
+                )),
+                lit("\n</｜DSML｜ invoke>")
+            ),
             ToolDialect::Mistral => format!(
+                "{} {args} {}",
+                lit(&format!(
+                    "{{\"name\": \"{}\", \"arguments\": ",
+                    json_escape(name)
+                )),
+                lit("}")
+            ),
+            ToolDialect::Inkling2 => format!(
+                "{} {args} {}",
+                lit(&format!(
+                    "{INK_MODEL}{name}{INK_INVOKE}{{\"name\":\"{}\",\"args\":",
+                    json_escape(name)
+                )),
+                lit(&format!("}}{INK_END}"))
+            ),
+            ToolDialect::Lfm2 => format!(
                 "{} {args} {}",
                 lit(&format!(
                     "{{\"name\": \"{}\", \"arguments\": ",
@@ -797,7 +1249,10 @@ pub fn tool_grammar(
     let (sep, head, tail) = match dialect {
         ToolDialect::Qwen4 | ToolDialect::HermesJson | ToolDialect::Auto => ("\"\\n\"", "", ""),
         ToolDialect::DeepSeek => ("", DS_CALLS_BEGIN, DS_CALLS_END),
+        ToolDialect::DeepSeekDsml => ("\"\\n\"", "<｜DSML｜ calls>\n", "\n</｜DSML｜ calls>"),
         ToolDialect::Mistral => ("\",\" ws", "[TOOL_CALLS][", "]"),
+        ToolDialect::Inkling2 => ("", "", ""),
+        ToolDialect::Lfm2 => ("\",\" ws", "<|tool_call_start|>[", "]<|tool_call_end|>"),
     };
     let calls = if parallel {
         format!("tcall ({sep} tcall)*")
@@ -1485,5 +1940,135 @@ trailing text
                 arguments: "{\"pattern\":\"*\"}".into(),
             }]
         );
+    }
+
+    #[test]
+    fn deepseek41_dsml_single_multi_types_and_streaming() {
+        assert_eq!(
+            ToolDialect::detect("... {%- set DSML = \"｜DSML｜\" -%} ...", ""),
+            ToolDialect::DeepSeekDsml
+        );
+        assert_eq!(
+            ToolDialect::detect("", "deepseek41"),
+            ToolDialect::DeepSeekDsml
+        );
+
+        let input = "Checking files.\n<｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"glob\">\n\
+            <｜DSML｜ parameter name=\"pattern\" string=\"true\">*.rs</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"limit\" string=\"false\">25</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"hidden\" string=\"false\">false</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            <｜DSML｜ invoke name=\"ping\">\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
+
+        let mut p = Parser::with_dialect(ToolDialect::DeepSeekDsml);
+        let mut evs = p.push(input);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs,
+            vec![
+                Event::Content("Checking files.\n".into()),
+                Event::Call {
+                    name: "glob".into(),
+                    arguments: "{\"pattern\":\"*.rs\",\"limit\":25,\"hidden\":false}".into(),
+                },
+                Event::Call {
+                    name: "ping".into(),
+                    arguments: "{}".into(),
+                },
+            ]
+        );
+
+        // 1-char-at-a-time streaming across multi-byte UTF-8 DSML markers
+        let mut p2 = Parser::with_dialect(ToolDialect::DeepSeekDsml);
+        let mut evs2 = Vec::new();
+        for ch in input.chars() {
+            let mut s = [0u8; 4];
+            evs2.extend(p2.push(ch.encode_utf8(&mut s)));
+        }
+        evs2.extend(p2.finish());
+        assert_eq!(merge(evs2), evs);
+
+        // DeepSeek-V3.2 no-space DSML variant
+        let v32 = "<｜DSML｜function_calls><｜DSML｜invoke name=\"read\">\
+                   <｜DSML｜parameter name=\"path\" string=\"true\">a.rs</｜DSML｜parameter>\
+                   </｜DSML｜invoke></｜DSML｜function_calls>";
+        let mut p3 = Parser::with_dialect(ToolDialect::DeepSeekDsml);
+        let mut evs3 = p3.push(v32);
+        evs3.extend(p3.finish());
+        assert_eq!(
+            evs3,
+            vec![Event::Call {
+                name: "read".into(),
+                arguments: "{\"path\":\"a.rs\"}".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn inkling2_tool_calls_and_streaming() {
+        assert_eq!(
+            ToolDialect::detect("... <|content_invoke_tool_json|> ...", ""),
+            ToolDialect::Inkling2
+        );
+        let input = "<|message_model|><|content_text|>Let me check.<|end_message|>\
+            <|message_model|>glob<|content_invoke_tool_json|>{\"name\":\"glob\",\"args\":{\"pattern\":\"*\"}}<|end_message|>";
+        let mut p = Parser::with_dialect(ToolDialect::Inkling2);
+        let mut evs = p.push(input);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs,
+            vec![
+                Event::Content("Let me check.".into()),
+                Event::Call {
+                    name: "glob".into(),
+                    arguments: "{\"pattern\":\"*\"}".into(),
+                },
+            ]
+        );
+        let mut p2 = Parser::with_dialect(ToolDialect::Inkling2);
+        let mut evs2 = Vec::new();
+        for ch in input.chars() {
+            let mut s = [0u8; 4];
+            evs2.extend(p2.push(ch.encode_utf8(&mut s)));
+        }
+        evs2.extend(p2.finish());
+        assert_eq!(merge(evs2), evs);
+    }
+
+    #[test]
+    fn lfm2_pythonic_and_json_tool_calls_and_streaming() {
+        assert_eq!(
+            ToolDialect::detect("... <|tool_call_start|> ...", ""),
+            ToolDialect::Lfm2
+        );
+        let input = "Sure.<|tool_call_start|>[get_weather(city=\"Rome\", days=3, metric=True), ping()]<|tool_call_end|>";
+        let mut p = Parser::with_dialect(ToolDialect::Lfm2);
+        let mut evs = p.push(input);
+        evs.extend(p.finish());
+        assert_eq!(
+            evs,
+            vec![
+                Event::Content("Sure.".into()),
+                Event::Call {
+                    name: "get_weather".into(),
+                    arguments: "{\"city\":\"Rome\",\"days\":3,\"metric\":true}".into(),
+                },
+                Event::Call {
+                    name: "ping".into(),
+                    arguments: "{}".into(),
+                },
+            ]
+        );
+        let mut p2 = Parser::with_dialect(ToolDialect::Lfm2);
+        let mut evs2 = Vec::new();
+        for ch in input.chars() {
+            let mut s = [0u8; 4];
+            evs2.extend(p2.push(ch.encode_utf8(&mut s)));
+        }
+        evs2.extend(p2.finish());
+        assert_eq!(merge(evs2), evs);
     }
 }
