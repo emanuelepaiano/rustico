@@ -10,6 +10,8 @@ int rsycl_vit_linear(rsycl_ctx*, const float*, const float*, const float*, float
 int rsycl_vit_to_half(rsycl_ctx*, const void*, int, void*, size_t) { return 3; }
 int rsycl_vit_linear_xmx(rsycl_ctx*, const void*, const void*, const float*, float*, int, int, int) { return 3; }
 int rsycl_vit_layernorm(rsycl_ctx*, const float*, const float*, const float*, float*, int, int, float) { return 3; }
+int rsycl_vit_rmsnorm(rsycl_ctx*, const float*, const float*, float*, int, int, float) { return 3; }
+int rsycl_vit_swiglu(rsycl_ctx*, float*, const float*, size_t) { return 3; }
 int rsycl_vit_gelu(rsycl_ctx*, float*, size_t) { return 3; }
 int rsycl_vit_gelu_erf(rsycl_ctx*, float*, size_t) { return 3; }
 int rsycl_vit_add(rsycl_ctx*, float*, const float*, size_t) { return 3; }
@@ -222,6 +224,34 @@ int rsycl_vit_layernorm(rsycl_ctx* c, const float* x, const float* w, const floa
             const float inv = 1.f / sycl::sqrt(sycl::reduce_over_group(it.get_group(), q, sycl::plus<float>()) / e + eps);
             for (int i = lid; i < e; i += (int)WG) o[i] = (xr[i] - mean) * inv * w[i] + b[i];
         });
+    });
+}
+
+// RMSNorm of each row (one work-group per row): out = x / sqrt(mean(x^2) + eps) * w.
+int rsycl_vit_rmsnorm(rsycl_ctx* c, const float* x, const float* w, float* out, int rows, int e, float eps) {
+    if (rows == 0) return 0;
+    return run(c, [&](sycl::handler& h) {
+        h.parallel_for(nd_range<1>(range<1>((size_t)rows * WG), range<1>(WG)), [=](nd_item<1> it) {
+            const size_t row = it.get_group(0);
+            const int lid = (int)it.get_local_id(0);
+            const float* xr = x + row * e;
+            float* o = out + row * e;
+            float q = 0.f;
+            for (int i = lid; i < e; i += (int)WG) q += xr[i] * xr[i];
+            const float inv = 1.f / sycl::sqrt(sycl::reduce_over_group(it.get_group(), q, sycl::plus<float>()) / e + eps);
+            for (int i = lid; i < e; i += (int)WG) o[i] = xr[i] * inv * w[i];
+        });
+    });
+}
+
+// In-place SwiGLU: up[i] *= silu(gate[i]).
+int rsycl_vit_swiglu(rsycl_ctx* c, float* up, const float* gate, size_t n) {
+    return items(c, n, [=](nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i < n) {
+            const float g = gate[i];
+            up[i] *= g / (1.f + sycl::exp(-g));
+        }
     });
 }
 

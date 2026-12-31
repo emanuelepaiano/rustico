@@ -34,6 +34,17 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 24) — Encoder Vision Pixtral (NemoChonk) su GPU SYCL: **40.9× più veloce** (87.46 s → **2.14 s** su B60)
+- **Modifiche**:
+  - `crates/rustico-sycl/cpp/{rsycl.h,vision.cpp}`: aggiunti kernel `rsycl_vit_rmsnorm` e `rsycl_vit_swiglu` (+ stub per build senza oneAPI).
+  - `crates/rustico-sycl/src/{vision.rs,lib.rs}`: aggiunti `VitPixtralInput`, `tensor_stream` e `VitSycl::encode_pixtral` (streaming layer-by-layer dei 3.34 GB BF16, picco VRAM < 250 MiB, 0 byte trattenuti tra immagini).
+  - `crates/rustico-vision/src/encoder.rs` (`InputPrep`): supporto `Projector::Pixtral` (row-major + 2D RoPE senza `v.position_embd.weight`).
+  - `crates/rustico-cli/src/vision.rs`: abilitato `Projector::Pixtral` in `ImageTower::open_sycl` / `encode_uncached` e nel test `sycl_matches_cpu`.
+  - `docs/bench/2026-12-31-pixtral-sycl-b60.md`: benchmark reale CPU vs SYCL sulla B60.
+- **Risultati misurati su Intel Arc Pro B60** (`NemoChonk-Nano-95B-A7B-mmproj.gguf`, 1.67B parametri, 30 layer):
+  - `rainbow` 336×336 (144 token): **CPU 87.46 s → SYCL GPU 2.14 s (40.9×)**, errore relativo **0.186%** (`max |sycl - cpu| = 0.002865` su `1.542`).
+- **Verifica**: `cargo clippy --workspace --all-targets --features sycl -- -D warnings` (0 warning), `cargo build --release --features sycl -p rustico-cli` ok.
+
 ### 2026-12-31 (parte 23) — Fix `--config` multi-modello (`publish_or_serve`) + `config check` multi-arch + esempi B60 Studio
 - **Problema**: in modalità `rustico serve --config models.yaml`, tutte le architetture diverse da Qwen4 (`nemochonk`, `minicpm`, `deepseek41`, `universal`, `inkling2`, `general_moe`) avviavano un secondo server HTTP spurio sulla porta `8080` invece di chiamare `entry.publish(...)` sul `Registry` multi-modello, causando sia `"no model is loaded"` nel Playground sia l'apparente ignoramento di `--port`. Inoltre `rustico config check` rifiutava le architetture non-`qwen4exp`.
 - **Modifiche**:

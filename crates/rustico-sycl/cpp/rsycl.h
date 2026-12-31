@@ -203,6 +203,8 @@ int rsycl_mmvq_sorted(rsycl_ctx*, int type, const void* w, const float* x, float
 int rsycl_vit_convert(rsycl_ctx*, const void* src, int ty, float* dst, size_t n, int add);
 int rsycl_vit_linear(rsycl_ctx*, const float* x, const float* w, const float* b, float* y, int n, int k, int m);
 int rsycl_vit_layernorm(rsycl_ctx*, const float* x, const float* w, const float* b, float* out, int rows, int e, float eps);
+int rsycl_vit_rmsnorm(rsycl_ctx*, const float* x, const float* w, float* out, int rows, int e, float eps);
+int rsycl_vit_swiglu(rsycl_ctx*, float* up, const float* gate, size_t n);
 int rsycl_vit_to_half(rsycl_ctx*, const void* src, int ty, void* dst, size_t n);
 int rsycl_vit_linear_xmx(rsycl_ctx*, const void* x, const void* w, const float* b, float* y, int n, int k, int m);
 int rsycl_vit_gelu(rsycl_ctx*, float* x, size_t n);

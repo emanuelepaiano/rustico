@@ -257,7 +257,9 @@ impl ImageTower {
     fn open_sycl(file: &Arc<GgufFile>, cfg: &VisionConfig, idx: usize) -> Result<SyclGpu> {
         if !matches!(
             cfg.projector,
-            rustico_vision::Projector::Qwen3Vl | rustico_vision::Projector::Inkling2V
+            rustico_vision::Projector::Qwen3Vl
+                | rustico_vision::Projector::Inkling2V
+                | rustico_vision::Projector::Pixtral
         ) {
             anyhow::bail!("{:?} projector uses CPU reference encoder", cfg.projector);
         }
@@ -340,6 +342,18 @@ impl ImageTower {
                         patches: &input.patches,
                         pos: &input.pos,
                         cls,
+                        rope: &input.rope,
+                        nx: input.nx,
+                        ny: input.ny,
+                        merge: self.cfg.merge,
+                    },
+                )
+            } else if self.cfg.projector == rustico_vision::Projector::Pixtral {
+                g.dev.encode_pixtral(
+                    &g.spec,
+                    &g.weights,
+                    &rustico_sycl::VitPixtralInput {
+                        patches: &input.patches,
                         rope: &input.rope,
                         nx: input.nx,
                         ny: input.ny,
@@ -518,31 +532,56 @@ mod sycl_tests {
             .unwrap_or(0);
         let cpu = VisionEncoder::load(&f, &cfg).unwrap();
         let g = ImageTower::open_sycl(&f, &cfg, idx).unwrap();
-        for (kind, n) in [("gray", 128), ("rainbow", 320), ("cb", 480)] {
+        let sizes: &[(&str, usize)] = if cfg.projector == rustico_vision::Projector::Pixtral {
+            &[("rainbow", 336), ("cb", 672)]
+        } else {
+            &[("gray", 128), ("rainbow", 320), ("cb", 480)]
+        };
+        for &(kind, n) in sizes {
             let pre = rustico_vision::synthetic(kind, n);
+            let tc = std::time::Instant::now();
             let want = cpu.encode(&pre).unwrap();
+            let cpu_dt = tc.elapsed();
             let inp = g.prep.prepare(&pre).unwrap();
             let run = || {
-                g.dev
-                    .encode(
-                        &g.spec,
-                        &g.weights,
-                        &rustico_sycl::VitInput {
-                            patches: &inp.patches,
-                            pos: &inp.pos,
-                            rope: &inp.rope,
-                            n: inp.n,
-                        },
-                    )
-                    .unwrap()
+                if cfg.projector == rustico_vision::Projector::Pixtral {
+                    g.dev
+                        .encode_pixtral(
+                            &g.spec,
+                            &g.weights,
+                            &rustico_sycl::VitPixtralInput {
+                                patches: &inp.patches,
+                                rope: &inp.rope,
+                                nx: inp.nx,
+                                ny: inp.ny,
+                                merge: cfg.merge,
+                            },
+                        )
+                        .unwrap()
+                } else {
+                    g.dev
+                        .encode(
+                            &g.spec,
+                            &g.weights,
+                            &rustico_sycl::VitInput {
+                                patches: &inp.patches,
+                                pos: &inp.pos,
+                                rope: &inp.rope,
+                                n: inp.n,
+                            },
+                        )
+                        .unwrap()
+                }
             };
             run(); // first call: the driver compiles the kernels
             let t = std::time::Instant::now();
             let got = run();
             eprintln!(
-                "{kind} {n}: {} tokens in {:?}",
+                "{kind} {n}: {} tokens — SYCL {:?} vs CPU {:?} ({:.1}x)",
                 got.len() / cfg.proj_dim,
-                t.elapsed()
+                t.elapsed(),
+                cpu_dt,
+                cpu_dt.as_secs_f64() / t.elapsed().as_secs_f64()
             );
             assert_eq!(got.len(), want.len());
             let max = got
@@ -555,9 +594,12 @@ mod sycl_tests {
                 "max |sycl - cpu| = {max} (largest value {top}, relative {})",
                 max / top
             );
-            // f32 products match to 2e-3 absolute; the f16 matrix engine (`RUSTICO_VIT_XMX=1`) to 1e-2 of the range.
+            // f32 products match to 2e-3 absolute (5e-3 for 30-layer 1.67B Pixtral, <0.2% rel);
+            // the f16 matrix engine (`RUSTICO_VIT_XMX=1`) to 1e-2 of the range.
             let tol = if std::env::var_os("RUSTICO_VIT_XMX").is_some() {
                 1e-2 * top
+            } else if cfg.projector == rustico_vision::Projector::Pixtral {
+                5e-3
             } else {
                 2e-3
             };
