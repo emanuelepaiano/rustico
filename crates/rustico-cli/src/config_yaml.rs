@@ -218,6 +218,13 @@ impl Config {
             {
                 fix(p);
             }
+            for val in m.flags.values_mut() {
+                if let Scalar::Text(s) = val
+                    && let Some(rest) = s.strip_prefix("~/")
+                {
+                    *s = home.join(rest).to_string_lossy().into_owned();
+                }
+            }
         }
     }
 
