@@ -1,0 +1,168 @@
+# Configurazione "Studio" su SINGOLA Intel Arc Pro B60 (24 GB VRAM) — 7 profili / route
+#
+# Profili esposti su http://127.0.0.1:8080/v1 (selezionabili via campo `"model"`):
+#   1. nemochonk/planner   — NemoChonk 95B + Vision, 200K, planner / reviewer / architettura
+#   2. nemochonk/chat      — NemoChonk 95B + Vision, 200K, chatbot intelligente generico
+#   3. qwen4/chat          — Qwen4 35B, 200K, chatbot veloce senza vision
+#   4. qwen4/vision-chat   — Qwen4 35B + Vision, 200K, chatbot veloce con vision
+#   5. qwen4/coder         — Qwen4 35B, 200K, coder veloce con thinking medio/contenuto (MTP)
+#   6. qwen4/blender-mcp   — Qwen4 35B, 200K, agente Blender per MCP (bpy + tool calling)
+#   7. qwen4/agent-mcp     — Qwen4 35B, 200K, agente generico per MCP (tool calling multi-step)
+#
+# Zero swap VRAM tra le route che condividono lo stesso modello fisico:
+#   - nemochonk/planner <-> nemochonk/chat                              (0 s)
+#   - qwen4/chat <-> qwen4/coder <-> qwen4/blender-mcp <-> qwen4/agent-mcp (0 s)
+#
+# Validazione:
+#   source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1
+#   ./target/release/rustico config check --config docs/models-b60-studio.example.yaml
+# Avvio:
+#   ./target/release/rustico serve --config docs/models-b60-studio.example.yaml
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+  cors_origin: "*"
+  cache_dir: "~/.cache/rustico"
+  default_ttl_s: 0
+  drain_timeout_s: 30
+
+groups:
+  arc-b60:
+    swap: true
+    backend: sycl
+    device: 0
+
+models:
+  # --- 1) NemoChonk-95B + Pixtral Vision (200K, ~40.5 tok/s con --adaptive-topk) ---
+  nemochonk-200k:
+    group: arc-b60
+    model: "/home/lele/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-balanced.gguf"
+    mmproj: "/home/lele/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-mmproj.gguf"
+    vision_cache_mb: 256
+    ctx: 204800
+    cache_type_k: q8_0
+    cache_type_v: q8_0
+    tool_parser: mistral
+    reasoning_format: auto
+    flags:
+      adaptive_topk: true
+      reasoning_effort: "high"
+      prefix_cache_ram: "2G"
+      kv_disk_cache: "~/.cache/rustico/kv-nemochonk-200k"
+
+  # --- 2) Qwen4-35B senza Vision (200K, veloce con MTP + thinking contenuto) ---
+  qwen4-200k:
+    group: arc-b60
+    model: "/home/lele/models/Qwen4-35B-A3B-Q4_0/Qwen4-35B-A3B-Q4_0-00001-of-00002.gguf"
+    ctx: 204800
+    cache_type_k: q8_0
+    cache_type_v: q4_0
+    spec: ["mtp"]
+    spec_force: true
+    tool_parser: qwen4
+    reasoning_format: auto
+    flags:
+      reasoning_effort: "medium"
+      reasoning_budget: 1024
+      prefix_cache_ram: "2G"
+      kv_disk_cache: "~/.cache/rustico/kv-qwen4-200k"
+
+  # --- 3) Qwen4-35B con Vision (200K, veloce con MTP + mmproj) ---
+  # Nota: se preferisci 0 s di swap anche fra vision-chat e coder/chat, sposta `mmproj:`
+  # direttamente su `qwen4-200k` (il vision encoder non rallenta le richieste solo testo).
+  qwen4-vision-200k:
+    group: arc-b60
+    model: "/home/lele/models/Qwen4-35B-A3B-Q4_0/Qwen4-35B-A3B-Q4_0-00001-of-00002.gguf"
+    mmproj: "/home/lele/models/Qwen4-35B-A3B-Q4_0/mmproj-BF16.gguf"
+    vision_cache_mb: 256
+    ctx: 204800
+    cache_type_k: q4_0
+    cache_type_v: q4_0
+    spec: ["mtp"]
+    spec_force: true
+    tool_parser: qwen4
+    reasoning_format: auto
+    flags:
+      vision_device: "auto"
+      prefix_cache_ram: "2G"
+      kv_disk_cache: "~/.cache/rustico/kv-qwen4-vision-200k"
+
+routes:
+  # 1. NemoChonk planner / reviewer / architettura (con vision, 200K)
+  "nemochonk/planner":
+    target: nemochonk-200k
+    defaults:
+      temperature: 0.2
+      top_p: 0.9
+      enable_thinking: true
+      tool_parser: mistral
+      system_prompt: >-
+        You are a senior software architect and code reviewer. Analyze requirements thoroughly,
+        design clean and maintainable architectures, identify edge cases and bugs, and produce
+        clear, actionable step-by-step plans.
+
+  # 2. NemoChonk chatbot intelligente generico (con vision, 200K)
+  "nemochonk/chat":
+    target: nemochonk-200k
+    defaults:
+      temperature: 0.7
+      top_p: 0.95
+      enable_thinking: true
+      tool_parser: mistral
+
+  # 3. Qwen4 chatbot veloce generico senza vision (200K)
+  "qwen4/chat":
+    target: qwen4-200k
+    defaults:
+      temperature: 0.7
+      top_p: 0.95
+      enable_thinking: false
+
+  # 4. Qwen4 chatbot veloce generico con vision (200K)
+  "qwen4/vision-chat":
+    target: qwen4-vision-200k
+    defaults:
+      temperature: 0.7
+      top_p: 0.95
+      enable_thinking: false
+
+  # 5. Qwen4 coder veloce con thinking medio/contenuto (200K, budget 1024 tok)
+  "qwen4/coder":
+    target: qwen4-200k
+    defaults:
+      temperature: 0.2
+      top_p: 0.95
+      enable_thinking: true
+      tool_parser: qwen4
+      system_prompt: >-
+        You are a fast, pragmatic software engineer. Keep reasoning concise and focused, write
+        clean idiomatic code, and use available tools accurately to inspect, edit, and verify
+        changes.
+
+  # 6. Qwen4 agentico per Blender via MCP (200K)
+  "qwen4/blender-mcp":
+    target: qwen4-200k
+    defaults:
+      temperature: 0.2
+      top_p: 0.95
+      enable_thinking: true
+      tool_parser: qwen4
+      system_prompt: >-
+        You are a 3D technical artist and Blender automation agent operating through MCP tools
+        and Blender Python (bpy). Always inspect the current scene state before modifying objects,
+        materials, lighting, or cameras, call MCP tools with valid JSON schemas, and verify the
+        result after each step.
+
+  # 7. Qwen4 agentico generico per MCP (200K)
+  "qwen4/agent-mcp":
+    target: qwen4-200k
+    defaults:
+      temperature: 0.3
+      top_p: 0.95
+      enable_thinking: true
+      tool_parser: qwen4
+      system_prompt: >-
+        You are an autonomous tool-using assistant operating via MCP servers. Break tasks into
+        clear tool calls, strictly follow every tool's parameter schema, verify tool outputs
+        before proceeding, and summarize the final outcome concisely.

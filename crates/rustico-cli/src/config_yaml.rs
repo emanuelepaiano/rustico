@@ -567,6 +567,38 @@ struct Estimate {
 fn estimate(args: &crate::serve::Args) -> Result<Estimate> {
     use rustico_moe::{PlanOptions, parse_budget, parse_size, plan};
     let (path, splits) = args.model_path();
+    let is_other_arch = crate::deepseek41::is_deepseek41(path)
+        || crate::minicpm::is_minicpm(path)
+        || crate::moe_arch::is_general_moe(path)
+        || crate::universal::detect_arch(path).is_some()
+        || rustico_gguf::GgufFile::open(path)
+            .ok()
+            .and_then(|f| f.header.architecture().map(|a| a == "nemochonk"))
+            .unwrap_or(false);
+    if is_other_arch {
+        let m = if splits.is_empty() {
+            rustico_gguf::GgufModel::open(path)?
+        } else {
+            let mut all = vec![path.to_path_buf()];
+            all.extend_from_slice(splits);
+            rustico_gguf::GgufModel::open_files(&all)?
+        };
+        let mut fixed = 0u64;
+        let mut experts = 0u64;
+        for t in m.tensors() {
+            let sz = m.tensor_data(&t.name).map_or(0, |d| d.len() as u64);
+            if t.name.contains("_exps.") {
+                experts += sz;
+            } else {
+                fixed += sz;
+            }
+        }
+        return Ok(Estimate {
+            fixed,
+            experts,
+            cached: None,
+        });
+    }
     let (m, cfg) = crate::load::open(path, splits)?;
     let d = rustico_model::qwen4exp::Dims::from_config(&cfg);
     let g = args.gpu_args();
