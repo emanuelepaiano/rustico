@@ -34,6 +34,16 @@
 
 ## Log sessioni
 
+### 2026-12-31 (parte 20) — DeepSeek-V4.1 (`deepseek41`) Fase 2: motore backend GPU/CPU `DeepSeek41Gpu` con cache LRU expert `--vram-budget` + CLI/server (`--ple`)
+- **Modifiche**:
+  - `crates/rustico-deepseek41/src/gpu.rs` (+ `Cargo.toml`, `src/lib.rs`, `src/cpu.rs`, `src/engram.rs`): implementato `DeepSeek41Gpu<'m, 'p, B: Backend + 'm>` agnostico al backend (CUDA, SYCL, Vulkan, CPU — nessun tipo CUDA fuori da `rustico-cuda`). Tutte le proiezioni dense (`q_a`, `q_b`, `kv`, `o_a` a gruppi, `o_b`, compressore KV, indexer DSA, shared expert, `mHC`, `Engram`, `output.weight`) girano su `B`; gli expert MoE routati usano una cache LRU per-layer in VRAM dimensionata automaticamente su `--vram-budget` (con headroom 512 MiB) e fallback `mmap` CPU per gli expert freddi. Aggiunto `Clone` su `DeepSeek41State` per `checkpoint`/`rewind` esatto (inclusi compressore temporale KV, sliding window e stato n-gram Engram).
+  - `crates/rustico-deepseek41/tests/synthetic_forward.rs`: aggiunto test `backend_gpu_engine_matches_cpu_reference_full_and_offloaded` che verifica `DeepSeek41Gpu` contro `DeepSeek41Cpu` sia in modalità full-VRAM (`vram_budget = None`) sia in modalità 0-expert VRAM offload (`vram_budget = Some(0)`).
+  - `crates/rustico-cli/` (`Cargo.toml`, `src/deepseek41.rs`, `src/main.rs`, `src/run.rs`, `src/serve.rs`): aggiunto `Runner<'m, 'p, B>` (implementa `rustico_engine::Forward`), flag `--ple <FILE>` (e env `RUSTICO_PLE`) in `rustico run` e `rustico serve`, e dispatch automatico su `general.architecture == "deepseek41"` per `--cpu`, `--sycl`, `--vulkan` e CUDA.
+- **Verifica**:
+  - `cargo test -p rustico-deepseek41`: **4/4 verdi** (`real_shard1_header_parses_if_present`, `synthetic_prefill_matches_incremental_decode`, `synthetic_ple_engram_affects_logits`, `backend_gpu_engine_matches_cpu_reference_full_and_offloaded`).
+  - `cargo clippy --workspace --all-targets --features sycl -- -D warnings`: 0 warning.
+  - Nota hardware (`AGENTS.md §6`): verificato su GGUF sintetico + header reale shard 1; non eseguito su pesi reali da 215+ GB (richiede ≥ 128 GB RAM).
+
 ### 2026-12-31 (parte 19) — DeepSeek-V4.1 (`deepseek41`) Fase 1: crate `rustico-deepseek41`, parser GGUF, `--ple` Engram e riferimento CPU
 - **Modifiche**:
   - `crates/rustico-deepseek41/` (`Cargo.toml`, `src/{lib,config,engram,cpu}.rs`, `tests/synthetic_forward.rs`): nuovo crate per l'architettura `general.architecture = "deepseek41"` (DeepSeek-V4.1-Flash 763B-MoE, portata dal riferimento ufficiale MIT `deepseek-ai/DeepSeek-V4.1-Flash-1214` e dai nomi tensori GGUF reali di `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`).

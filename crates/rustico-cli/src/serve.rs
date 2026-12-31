@@ -48,6 +48,9 @@ pub struct Args {
         value_delimiter = ','
     )]
     splits: Vec<PathBuf>,
+    /// External Per-Layer Embedding (Engram) GGUF file for DeepSeek-V4.1 (also `RUSTICO_PLE`).
+    #[arg(long, env = "RUSTICO_PLE", value_name = "FILE")]
+    ple: Option<PathBuf>,
     #[command(flatten)]
     chat_opts: crate::chatopts::ChatArgs,
     /// NemoChonk adaptive top-k expert pruning: stop activating experts once cumulative router
@@ -464,6 +467,9 @@ fn session(
     if crate::universal::detect_arch(a.model_file()).is_some() {
         return session_universal(a, sup, t_load);
     }
+    if crate::deepseek41::is_deepseek41(a.model_file()) {
+        return session_deepseek41(a, sup, t_load);
+    }
     #[cfg(any(feature = "cuda", feature = "sycl", feature = "vulkan"))]
     if crate::nemochonk::is_nemochonk(a.model_file()) {
         return session_nemochonk(a, sup, t_load);
@@ -704,6 +710,170 @@ fn session_minicpm(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<Pa
         stats.generated_tokens
     );
     Ok(files)
+}
+
+fn session_deepseek41(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {
+    let model_path = a.model_file();
+    let m = if a.splits.is_empty() {
+        rustico_gguf::GgufModel::open(model_path)
+    } else {
+        let mut all = vec![model_path.to_path_buf()];
+        all.extend_from_slice(&a.splits);
+        rustico_gguf::GgufModel::open_files(&all)
+    }
+    .with_context(|| format!("opening {}", model_path.display()))?;
+    let files: Vec<PathBuf> = m.files().iter().map(|f| f.path.clone()).collect();
+    let ple_file = match &a.ple {
+        Some(p) => Some(
+            rustico_gguf::GgufFile::open(p)
+                .with_context(|| format!("opening --ple {}", p.display()))?,
+        ),
+        None => None,
+    };
+    if a.cpu {
+        session_deepseek41_on(
+            a,
+            &m,
+            ple_file.as_ref(),
+            CpuBackend::new(),
+            None,
+            "cpu",
+            sup,
+            t_load,
+        )?;
+        return Ok(files);
+    }
+    let budget = rustico_moe::parse_budget(&a.gpu.vram_budget)?;
+    if let Some(idx) = a.vulkan {
+        #[cfg(feature = "vulkan")]
+        {
+            let lim =
+                crate::gpu::device_limit(budget, crate::gpu::device_memory(false, Some(idx), None));
+            let dev = rustico_vulkan::VulkanBackend::new(idx)?;
+            session_deepseek41_on(a, &m, ple_file.as_ref(), dev, lim, "vulkan", sup, t_load)?;
+            return Ok(files);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        bail!("built without the `vulkan` feature (device {idx})");
+    }
+    if let Some(idx) = a.sycl {
+        #[cfg(feature = "sycl")]
+        {
+            let lim =
+                crate::gpu::device_limit(budget, crate::gpu::device_memory(false, None, Some(idx)));
+            let dev = rustico_sycl::SyclBackend::new(idx)?;
+            session_deepseek41_on(a, &m, ple_file.as_ref(), dev, lim, "sycl", sup, t_load)?;
+            return Ok(files);
+        }
+        #[cfg(not(feature = "sycl"))]
+        bail!("built without the `sycl` feature (device {idx})");
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let lim = crate::gpu::device_limit(budget, crate::gpu::device_memory(false, None, None));
+        let opts = rustico_cuda::CudaOptions::new(lim.unwrap_or(usize::MAX as u64) as usize);
+        let dev = rustico_cuda::CudaBackend::with_options(0, opts)?;
+        session_deepseek41_on(a, &m, ple_file.as_ref(), dev, lim, "cuda", sup, t_load)?;
+        Ok(files)
+    }
+    #[cfg(not(feature = "cuda"))]
+    bail!("built without CUDA: use --cpu, --sycl N or --vulkan N")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session_deepseek41_on<B: Backend>(
+    a: &Args,
+    m: &rustico_gguf::GgufModel,
+    ple_file: Option<&rustico_gguf::GgufFile>,
+    dev: B,
+    vram_budget: Option<u64>,
+    backend_label: &str,
+    sup: &Supervisor,
+    t_load: Instant,
+) -> Result<()> {
+    let model_path = a.model_file();
+    let addr: SocketAddr = format!("{}:{}", a.host, a.port)
+        .parse()
+        .with_context(|| format!("bad address {}:{}", a.host, a.port))?;
+    let n_slots = a.gpu.parallel.max(1);
+    let runner = crate::deepseek41::Runner::load(
+        m,
+        ple_file,
+        dev,
+        a.gpu.slot_ctx(),
+        vram_budget,
+        backend_label,
+    )?;
+    let n_ctx = runner.net.ctx();
+    let batch = a.batch.clamp(1, crate::deepseek41::MAX_CHUNK);
+    let tok = Tokenizer::from_gguf(m.header())?;
+    let chat = a.chat_opts.template(m.header(), &tok)?;
+    let chat_defaults = a.chat_opts.defaults()?;
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            n_slots,
+            n_ctx,
+            prefill_chunk: batch,
+            idle_chunk: 0,
+            prompt_checkpoints: false,
+            max_queue: a.max_queue,
+        },
+    )?;
+    sched.attach(&sup.client);
+    let first = sup
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if first {
+        let name = a.alias.clone().unwrap_or_else(|| {
+            model_path
+                .file_name()
+                .map_or("model".into(), |f| f.to_string_lossy().into_owned())
+        });
+        let state = AppState::new(
+            sup.client.clone(),
+            tok,
+            chat,
+            ServerConfig {
+                model_name: name,
+                n_ctx,
+                n_slots,
+                api_key: a.api_key.clone(),
+                slot_save_path: a.slot_save_path.clone(),
+            },
+        )
+        .with_model_control(sup.ctl.clone())
+        .with_chat_defaults(chat_defaults)
+        .with_capture(a.capture_requests)
+        .with_device(backend_label);
+        let state = match &a.ui_dir {
+            Some(d) => state.with_ui_dir(d.clone()),
+            None => state,
+        };
+        let handle = std::thread::spawn(move || rustico_server::serve(state, addr));
+        *sup.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+    eprintln!(
+        "loaded in {:.1} s on {backend_label}; {n_slots} slot(s) of {n_ctx} positions; listening \
+         on http://{addr} (Ctrl-C to stop)",
+        t_load.elapsed().as_secs_f64()
+    );
+    sup.ctl
+        .set_state(rustico_server::lifecycle::ModelState::Loaded);
+    let stats = sched.run();
+    eprintln!(
+        "served {} requests ({} cancelled, {} failed): {} prompt tokens ({} from the slot \
+         cache), {} generated",
+        stats.requests_done,
+        stats.requests_cancelled,
+        stats.requests_failed,
+        stats.prompt_tokens,
+        stats.cached_tokens,
+        stats.generated_tokens
+    );
+    Ok(())
 }
 
 fn session_general_moe(a: &Args, sup: &Supervisor, t_load: Instant) -> Result<Vec<PathBuf>> {

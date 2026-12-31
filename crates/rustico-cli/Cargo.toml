@@ -24,6 +24,7 @@ rustico-nemochonk = { path = "../rustico-nemochonk", optional = true }
 clap = { workspace = true, features = ["derive", "env"] }
 rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
+rustico-deepseek41 = { path = "../rustico-deepseek41" }
 rustico-engine = { path = "../rustico-engine" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-kv = { path = "../rustico-kv" }

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rustico-backend = { path = "../rustico-backend" }
 rustico-cpu = { path = "../rustico-cpu" }
 rustico-gguf = { path = "../rustico-gguf" }
 rustico-quant = { path = "../rustico-quant" }
